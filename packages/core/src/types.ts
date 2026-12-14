@@ -1,0 +1,458 @@
+/**
+ * 领域类型（v2：实体彻底拆开）。
+ *
+ * 原则：
+ * 1. 每个实体是一等公民，有独立字段、独立表、独立读模型，不再有统一 NodeRecord；
+ * 2. 进度 / 验收 / 阻塞 / 可执行都是派生结果，由 derived.ts 计算，不进入事实表；
+ * 3. 实体之间的关系一律用独立的边表表达，不靠 type 字段区分同表行。
+ */
+
+// ---------------------------------------------------------------------------
+// 通用值类型（生命周期状态值可复用，但实体各自独立定义，不共用实体结构）
+// ---------------------------------------------------------------------------
+
+export type LifecycleStatus =
+  | 'draft'
+  | 'not_started'
+  | 'in_progress'
+  | 'review'
+  | 'completed'
+  | 'paused'
+  | 'cancelled';
+
+export const LIFECYCLE_STATUSES: readonly LifecycleStatus[] = [
+  'draft',
+  'not_started',
+  'in_progress',
+  'review',
+  'completed',
+  'paused',
+  'cancelled',
+];
+
+/** 终态：不再产生进度贡献的常规状态（cancelled 是特殊终态，见范围策略）。 */
+export const TERMINAL_STATUSES: readonly LifecycleStatus[] = ['completed', 'cancelled'];
+
+/** @deprecated 兼容旧调用方；新代码请用 LifecycleStatus。 */
+export type NodeStatus = LifecycleStatus;
+/** @deprecated 兼容旧调用方。 */
+export const NODE_STATUSES = LIFECYCLE_STATUSES;
+
+export type CriterionStatus = 'unknown' | 'unmet' | 'met';
+
+/** 验收条件。`met` 必须有证据支撑，见 commands.submitEvidence。 */
+export interface Criterion {
+  id: string;
+  description: string;
+  required: boolean;
+  status: CriterionStatus;
+  evidenceIds: string[];
+}
+
+/** 证据。可以指向外部资源（测试报告、提交、构建产物、文档）。 */
+export interface Evidence {
+  id: string;
+  criterionIds: string[];
+  uri: string;
+  description: string;
+  createdAt: string;
+}
+
+/** 进度策略：叶事项如何得到 0~1 的工作进度。 */
+export type ProgressStrategyType =
+  | 'manual'
+  | 'metric'
+  | 'milestone'
+  | 'checklist'
+  | 'evidence'
+  | 'weighted';
+
+export interface EvaluationConfig {
+  type: ProgressStrategyType;
+  config: Record<string, unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// 事项：可分解、可验收、可依赖的工作单元
+// ---------------------------------------------------------------------------
+
+/**
+ * 事项是唯一拥有「工作进度」的实体：叶子按评估策略求值，
+ * 容器按子事项加权聚合。系统与版本都不存储 measuredProgress。
+ */
+export interface ItemRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  goal: string;
+  /** 事项种类（task / milestone / bug / research / ...），仅描述事项自身，不区分实体类型。 */
+  type: string;
+  status: LifecycleStatus;
+  /** 相对父容器的权重，必须 > 0（与 DDL CHECK 一致）。 */
+  weight: number;
+  sortOrder: number;
+  criteria: Criterion[];
+  evidence: Evidence[];
+  constraints: string[];
+  evaluation: EvaluationConfig;
+  metadata: Record<string, unknown>;
+  /** 仅叶事项有效，0~1；容器节点禁止设置。 */
+  measuredProgress: number | null;
+  owner: string | null;
+  plannedStart: string | null;
+  plannedEnd: string | null;
+  version: number;
+  reopenedCount: number;
+  completedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// 系统：组织维度，不与事项共用实体结构
+// ---------------------------------------------------------------------------
+
+/**
+ * 系统通过 SystemLink 关联事项，进度取关联事项按权重聚合。
+ * 系统不是事项的父节点，不参与项目/版本聚合，避免双算。
+ */
+export interface SystemRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  description: string;
+  status: LifecycleStatus;
+  criteria: Criterion[];
+  evidence: Evidence[];
+  metadata: Record<string, unknown>;
+  version: number;
+  completedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// 版本：交付一句话 + 事项容器，按版本预期衡量就绪度
+// ---------------------------------------------------------------------------
+
+/**
+ * 版本是交付容器：产品上只维护名称、状态和一句话版本交付（description）。
+ * 版本交付不关联目标或事项，也不单独跟踪完成度；它与版本预期互补：
+ * 交付描述「这一版交付什么」，预期定义「怎么算达成」。
+ * 通过 ItemParentLink 拥有事项，自身不计算工作进度（由所属事项聚合），也不存 evaluation / measuredProgress。
+ * owner / plannedStart / plannedEnd 为历史兼容字段，不再参与版本定义与界面。
+ */
+export interface VersionRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  description: string;
+  status: LifecycleStatus;
+  sortOrder: number;
+  owner: string | null;
+  plannedStart: string | null;
+  plannedEnd: string | null;
+  metadata: Record<string, unknown>;
+  version: number;
+  completedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// 关系边：全部独立，不靠 parentId / type 字段复用实体表
+// ---------------------------------------------------------------------------
+
+/** 事项的容器归属：parentId 可以是事项 id，也可以是版本 id。 */
+export interface ItemParentLink {
+  itemId: string;
+  parentId: string;
+}
+
+/** 事项 ↔ 系统 的多对多归属。 */
+export interface SystemLink {
+  itemId: string;
+  systemId: string;
+}
+
+/**
+ * 系统之间的关系：平级组织维度之间的有向关系，不带父子语义，不参与进度聚合。
+ * kind 是开放字符串，由业务约定（如 depends_on / integrates_with / shares_data / supersedes）。
+ */
+export interface SystemRelation {
+  projectId: string;
+  fromSystemId: string;
+  toSystemId: string;
+  kind: string;
+  note: string;
+  createdAt: string;
+}
+
+/** 前置依赖：prerequisite 完成后 dependent 才可执行。仅事项之间有效。 */
+export interface DependencyEdge {
+  prerequisiteId: string;
+  dependentId: string;
+}
+
+// ---------------------------------------------------------------------------
+// 项目与事件
+// ---------------------------------------------------------------------------
+
+export interface ProjectMeta {
+  id: string;
+  name: string;
+  /** 历史锚点字段，v2 不再指向节点；新代码不应依赖它。 */
+  rootId: string;
+  /** 每次成功命令 +1，乐观并发与事件序号基准。 */
+  revision: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ActorType = 'user' | 'agent' | 'system';
+
+export interface Actor {
+  id: string;
+  type: ActorType;
+}
+
+export type DomainEventType =
+  | 'project.created'
+  | 'project.updated'
+  | 'item.created'
+  | 'item.updated'
+  | 'item.moved'
+  | 'item.decomposed'
+  | 'item.status_changed'
+  | 'item.completed'
+  | 'item.reopened'
+  | 'item.cancelled'
+  | 'item.deleted'
+  | 'item.progress_changed'
+  | 'item.weight_changed'
+  | 'system.created'
+  | 'system.updated'
+  | 'system.deleted'
+  | 'version.created'
+  | 'version.updated'
+  | 'version.deleted'
+  | 'goal.changed'
+  | 'dependency.added'
+  | 'dependency.removed'
+  | 'evidence.submitted'
+  | 'criterion.updated'
+  | 'item.system_linked'
+  | 'item.system_unlinked'
+  | 'system.relation_added'
+  | 'system.relation_removed'
+  | 'goal.created'
+  | 'goal.updated'
+  | 'goal.deleted'
+  | 'goal.item_linked'
+  | 'goal.item_unlinked'
+  | 'item.activated'
+  | 'item.deactivated'
+  | 'progress_record.added'
+  | 'version.expectation_changed'
+  | 'item.active_in_system_changed'
+  | 'project.direction_changed';
+
+/** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
+export interface DomainEvent {
+  eventId: string;
+  projectId: string;
+  nodeId: string | null;
+  actorId: string;
+  actorType: ActorType;
+  type: DomainEventType;
+  projectRevision: number;
+  occurredAt: string;
+  payload: Record<string, unknown>;
+  correlationId: string | null;
+  reason: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// 演化数据结构：独立成表，不与任何实体共用结构
+// ---------------------------------------------------------------------------
+
+export type GoalScope = 'version' | 'longterm';
+export type GoalKind = 'implementation' | 'exploration';
+export type GoalRemovalKind = 'achieved' | 'redirected';
+export type ProgressKind = 'implementation' | 'exploration';
+
+export interface GoalRecord {
+  id: string;
+  projectId: string;
+  parentGoalId: string | null;
+  name: string;
+  content: string;
+  status: LifecycleStatus;
+  scope: GoalScope;
+  versionId: string | null;
+  systemId: string | null;
+  kind: GoalKind;
+  itemIds: string[];
+  progress: number | null;
+  removalKind: GoalRemovalKind | null;
+  removalReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GoalView extends GoalRecord {}
+
+export interface GoalDelta {
+  goalId: string;
+  goalName: string;
+  goalContent: string;
+  before: number | null;
+  after: number | null;
+}
+
+export interface ProgressRecord {
+  id: string;
+  projectId: string;
+  nodeId: string;
+  kind: ProgressKind;
+  content: string;
+  outcome: string;
+  cognition: string;
+  decisions: string;
+  goalDeltas: GoalDelta[];
+  createdAt: string;
+  actorId: string;
+}
+
+export interface ExpectationEntry {
+  text: string;
+  changedAt: string;
+  reason: string;
+}
+
+export interface VersionExpectationRecord {
+  id: string;
+  projectId: string;
+  ownerType: 'version' | 'project';
+  ownerId: string;
+  current: string;
+  history: ExpectationEntry[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ItemActivityRecord {
+  id: string;
+  projectId: string;
+  nodeId: string;
+  systemId: string | null;
+  active: boolean;
+  updatedAt: string;
+}
+
+/**
+ * 规范化项目状态：每个实体一个集合，关系独立成边。
+ */
+export interface ProjectState {
+  project: ProjectMeta;
+  items: Record<string, ItemRecord>;
+  systems: Record<string, SystemRecord>;
+  versions: Record<string, VersionRecord>;
+  goals: Record<string, GoalRecord>;
+  progressRecords: ProgressRecord[];
+  expectations: VersionExpectationRecord[];
+  itemActivities: ItemActivityRecord[];
+  itemParents: ItemParentLink[];
+  dependencies: DependencyEdge[];
+  systemLinks: SystemLink[];
+  systemRelations: SystemRelation[];
+  events: DomainEvent[];
+}
+
+// ---------------------------------------------------------------------------
+// 派生结果（只读，不入库）
+// ---------------------------------------------------------------------------
+
+export interface ProgressResult {
+  value: number | null;
+  accepted: boolean;
+  strategyVersion: string;
+  unknownChildren: string[];
+  source: 'status' | 'measured' | 'strategy' | 'weighted';
+}
+
+export interface AcceptanceResult {
+  accepted: boolean;
+  unmetRequiredCriteria: string[];
+  incompleteChildren: string[];
+  reasons: string[];
+}
+
+export type BlockedReasonType =
+  | 'prerequisite_incomplete'
+  | 'prerequisite_cancelled'
+  | 'prerequisite_missing';
+
+export interface BlockedReason {
+  prerequisiteId: string;
+  type: BlockedReasonType;
+  rootCauseId: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// 读模型：彻底按实体拆开，前端 / CLI 不再消费统一树
+// ---------------------------------------------------------------------------
+
+export interface ItemReadModel extends ItemRecord {
+  /** 派生自 itemParents 边表，方便视图建树。 */
+  parentId: string | null;
+  progress: ProgressResult;
+  acceptance: AcceptanceResult;
+  blockedBy: BlockedReason[];
+  ready: boolean;
+  systemIds: string[];
+  children: ItemReadModel[];
+}
+
+export interface SystemReadModel extends SystemRecord {
+  progress: ProgressResult;
+  itemIds: string[];
+  /** 该系统参与的关系（出边 + 入边）。 */
+  relations: SystemRelation[];
+}
+
+export interface VersionReadModel extends VersionRecord {
+  itemIds: string[];
+  readiness: 'unknown' | 'incomplete' | 'ready';
+  expectation: string | null;
+}
+
+export interface ProjectSummary {
+  projectId: string;
+  revision: number;
+  itemCount: number;
+  leafItemCount: number;
+  systemCount: number;
+  versionCount: number;
+  statusCounts: Record<LifecycleStatus, number>;
+  /** 派生视图字段：便于依赖图与统计直接使用。 */
+  nodeCount: number;
+  /** 兼容旧视图字段：等价于 leafItemCount。 */
+  leafCount: number;
+  unknownLeafCount: number;
+  readyIds: string[];
+  blockedIds: string[];
+}
+
+/** v2 顶层读模型：前端 / CLI 按实体分别消费。 */
+export interface ProjectReadModel {
+  project: ProjectMeta;
+  items: ItemReadModel[];
+  systems: SystemReadModel[];
+  versions: VersionReadModel[];
+  summary: ProjectSummary;
+  strategyVersion: string;
+}

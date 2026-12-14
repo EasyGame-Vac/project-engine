@@ -1,0 +1,513 @@
+// 研发中台数据模型（v2）
+// 实体各自独立成表：items / systems / versions / goals / progress_records ...
+// 关系由独立边表表达：item_parents / system_links / dependencies ...
+// 派生结果（进度/阻塞/验收结论）不入库，全部读时计算。
+
+generator client {
+  provider             = "prisma-client"
+  output               = "../src/generated/prisma"
+  moduleFormat         = "esm"
+  generatedFileExtension = "ts"
+  importFileExtension  = "js"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+model Project {
+  id        String @id @db.VarChar(64)
+  name      String @db.VarChar(200)
+  goal      String @default("") @db.Text
+  rootId    String @map("root_id") @db.VarChar(64)
+  revision  Int    @default(0)
+  createdAt String @map("created_at") @db.VarChar(32)
+  updatedAt String @map("updated_at") @db.VarChar(32)
+
+  items             Item[]
+  systems           System[]
+  versions          Version[]
+  criteria          Criterion[]
+  evidence          Evidence[]
+  dependencies      Dependency[]
+  systemLinks       SystemLink[]
+  systemRelations   SystemRelation[]
+  events            Event[]
+  devDocs           DevDoc[]
+  dataStructures    DataStructure[]
+  experienceScenarios ExperienceScenario[]
+  versionQas        VersionQa[]
+  goals             Goal[]
+  goalFollows       GoalFollow[]
+  progressRecords   ProgressRecord[]
+  expectations      VersionExpectation[]
+  expectationEntries ExpectationEntry[]
+  goalDeltas        GoalDelta[]
+  itemActivities    ItemActivity[]
+
+  @@map("projects")
+}
+
+/// 事项：唯一拥有工作进度的实体。
+model Item {
+  id               String  @id @db.VarChar(64)
+  projectId        String  @map("project_id") @db.VarChar(64)
+  name             String  @db.VarChar(200)
+  goal             String  @db.Text
+  type             String  @db.VarChar(40)
+  status           String  @db.VarChar(20)
+  weight           Float
+  sortOrder        Int     @map("sort_order")
+  evaluationType   String  @map("evaluation_type") @db.VarChar(20)
+  evaluationConfig Json    @map("evaluation_config")
+  metadata         Json
+  constraints      Json
+  measuredProgress Float?  @map("measured_progress")
+  owner            String? @db.VarChar(64)
+  plannedStart     String? @map("planned_start") @db.VarChar(10)
+  plannedEnd       String? @map("planned_end") @db.VarChar(10)
+  version          Int     @default(1)
+  reopenedCount    Int     @default(0) @map("reopened_count")
+  completedAt      String? @map("completed_at") @db.VarChar(32)
+  createdAt        String  @map("created_at") @db.VarChar(32)
+  updatedAt        String  @map("updated_at") @db.VarChar(32)
+  deletedAt        String? @map("deleted_at") @db.VarChar(32)
+
+  project       Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  parentLinks   ItemParent[]     @relation("ItemChild")
+  prerequisiteOf Dependency[]    @relation("Prerequisite")
+  dependentOf    Dependency[]    @relation("Dependent")
+  systemLinks    SystemLink[]    @relation("LinkItem")
+  progressRecords ProgressRecord[] @relation("ProgressRecordItem")
+  activities     ItemActivity[]  @relation("ActivityItem")
+
+  @@index([projectId, sortOrder], map: "items_project_sort")
+  @@index([projectId, status], map: "items_project_status")
+  @@map("items")
+}
+
+/// 系统：组织维度，独立表，不与事项共用结构。
+model System {
+  id          String  @id @db.VarChar(64)
+  projectId   String  @map("project_id") @db.VarChar(64)
+  name        String  @db.VarChar(200)
+  description String  @db.Text
+  status      String  @db.VarChar(20)
+  metadata    Json
+  version     Int     @default(1)
+  completedAt String? @map("completed_at") @db.VarChar(32)
+  createdAt   String  @map("created_at") @db.VarChar(32)
+  updatedAt   String  @map("updated_at") @db.VarChar(32)
+  deletedAt   String? @map("deleted_at") @db.VarChar(32)
+
+  project     Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  linkedItems    SystemLink[]     @relation("LinkSystem")
+  relationsFrom  SystemRelation[] @relation("RelationFrom")
+  relationsTo    SystemRelation[] @relation("RelationTo")
+
+  @@index([projectId, status], map: "systems_project_status")
+  @@map("systems")
+}
+
+/// 版本：时间盒容器，独立表。
+model Version {
+  id               String  @id @db.VarChar(64)
+  projectId        String  @map("project_id") @db.VarChar(64)
+  name             String  @db.VarChar(200)
+  description      String  @db.Text
+  status           String  @db.VarChar(20)
+  sortOrder        Int     @map("sort_order")
+  owner            String? @db.VarChar(64)
+  plannedStart     String? @map("planned_start") @db.VarChar(10)
+  plannedEnd       String? @map("planned_end") @db.VarChar(10)
+  metadata         Json
+  version          Int     @default(1)
+  completedAt      String? @map("completed_at") @db.VarChar(32)
+  createdAt        String  @map("created_at") @db.VarChar(32)
+  updatedAt        String  @map("updated_at") @db.VarChar(32)
+  deletedAt        String? @map("deleted_at") @db.VarChar(32)
+
+  project     Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, sortOrder], map: "versions_project_sort")
+  @@index([projectId, status], map: "versions_project_status")
+  @@map("versions")
+}
+
+/// 事项的容器归属：parentId 可以是事项 id，也可以是版本 id。
+model ItemParent {
+  itemId   String @map("item_id") @db.VarChar(64)
+  parentId String @map("parent_id") @db.VarChar(64)
+  projectId String @map("project_id") @db.VarChar(64)
+
+  item Item @relation("ItemChild", fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@id([itemId, parentId])
+  @@index([parentId], map: "item_parents_parent")
+  @@index([projectId], map: "item_parents_project")
+  @@map("item_parents")
+}
+
+/// 验收条件：node_id 是事项或系统的 id（两类实体各自持有）。
+model Criterion {
+  nodeId      String  @map("node_id") @db.VarChar(64)
+  id          String  @db.VarChar(64)
+  description String  @db.VarChar(500)
+  isRequired  Boolean @default(true) @map("required")
+  status      String  @default("unknown") @db.VarChar(16)
+  sortOrder   Int     @default(0) @map("sort_order")
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectId String @map("project_id") @db.VarChar(64)
+
+  @@id([nodeId, id])
+  @@index([projectId], map: "criteria_project")
+  @@map("criteria")
+}
+
+model Evidence {
+  id          String @id @db.VarChar(64)
+  nodeId      String @map("node_id") @db.VarChar(64)
+  uri         String @db.VarChar(1000)
+  description String @db.Text
+  createdAt   String @map("created_at") @db.VarChar(32)
+
+  project        Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  projectId      String             @map("project_id") @db.VarChar(64)
+  criterionLinks EvidenceCriterion[]
+
+  @@index([nodeId], map: "evidence_node")
+  @@index([projectId], map: "evidence_project")
+  @@map("evidence")
+}
+
+model EvidenceCriterion {
+  evidenceId  String @map("evidence_id") @db.VarChar(64)
+  criterionId String @map("criterion_id") @db.VarChar(64)
+
+  evidence Evidence @relation(fields: [evidenceId], references: [id], onDelete: Cascade)
+
+  @@id([evidenceId, criterionId])
+  @@map("evidence_criteria")
+}
+
+/// 前置依赖：仅事项之间有效。
+model Dependency {
+  projectId      String @map("project_id") @db.VarChar(64)
+  prerequisiteId String @map("prerequisite_id") @db.VarChar(64)
+  dependentId    String @map("dependent_id") @db.VarChar(64)
+
+  project      Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  prerequisite Item    @relation("Prerequisite", fields: [prerequisiteId], references: [id], onDelete: Cascade)
+  dependent    Item    @relation("Dependent", fields: [dependentId], references: [id], onDelete: Cascade)
+
+  @@id([projectId, prerequisiteId, dependentId])
+  @@index([projectId, dependentId], map: "dependencies_reverse")
+  @@map("dependencies")
+}
+
+/// 事项 ↔ 系统 多对多归属。
+model SystemLink {
+  projectId String @map("project_id") @db.VarChar(64)
+  itemId    String @map("item_id") @db.VarChar(64)
+  systemId  String @map("system_id") @db.VarChar(64)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  item    Item    @relation("LinkItem", fields: [itemId], references: [id], onDelete: Cascade)
+  system  System  @relation("LinkSystem", fields: [systemId], references: [id], onDelete: Cascade)
+
+  @@id([projectId, itemId, systemId])
+  @@index([projectId, systemId], map: "system_links_system")
+  @@map("system_links")
+}
+
+/// 系统之间的平级关系：kind 是开放字符串，不参与进度聚合，不带父子语义。
+model SystemRelation {
+  projectId    String @map("project_id") @db.VarChar(64)
+  fromSystemId String @map("from_system_id") @db.VarChar(64)
+  toSystemId   String @map("to_system_id") @db.VarChar(64)
+  kind         String @db.VarChar(40)
+  note         String @db.Text
+  createdAt    String @map("created_at") @db.VarChar(32)
+
+  project    Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  fromSystem System  @relation("RelationFrom", fields: [fromSystemId], references: [id], onDelete: Cascade)
+  toSystem   System  @relation("RelationTo", fields: [toSystemId], references: [id], onDelete: Cascade)
+
+  @@id([projectId, fromSystemId, toSystemId, kind])
+  @@index([projectId, toSystemId], map: "system_relations_to")
+  @@map("system_relations")
+}
+
+model Event {
+  eventId         String  @id @map("event_id") @db.VarChar(64)
+  projectId       String  @map("project_id") @db.VarChar(64)
+  nodeId          String? @map("node_id") @db.VarChar(64)
+  actorId         String  @map("actor_id") @db.VarChar(64)
+  actorType       String  @map("actor_type") @db.VarChar(10)
+  type            String  @db.VarChar(40)
+  projectRevision Int     @map("project_revision")
+  occurredAt      String  @map("occurred_at") @db.VarChar(32)
+  payload         Json
+  correlationId   String? @map("correlation_id") @db.VarChar(64)
+  reason          String? @db.Text
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, projectRevision], map: "events_project_revision")
+  @@map("events")
+}
+
+model User {
+  id           String  @id @db.VarChar(64)
+  username     String  @unique @db.VarChar(64)
+  passwordHash String  @map("password_hash") @db.VarChar(255)
+  displayName  String  @map("display_name") @db.VarChar(100)
+  role         String  @db.VarChar(16)
+  active       Boolean @default(true)
+  createdAt    String  @map("created_at") @db.VarChar(32)
+  updatedAt    String  @map("updated_at") @db.VarChar(32)
+
+  sessions    Session[]
+  goalFollows GoalFollow[]
+
+  @@map("users")
+}
+
+model Session {
+  id        String @id @db.VarChar(64)
+  userId    String @map("user_id") @db.VarChar(64)
+  tokenHash String @unique @map("token_hash") @db.VarChar(64)
+  createdAt String @map("created_at") @db.VarChar(32)
+  expiresAt String @map("expires_at") @db.VarChar(32)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId], map: "sessions_user")
+  @@index([expiresAt], map: "sessions_expires")
+  @@map("sessions")
+}
+
+model DevDoc {
+  id        String @id @db.VarChar(64)
+  projectId String @map("project_id") @db.VarChar(64)
+  title     String @db.VarChar(200)
+  kind      String @db.VarChar(16)
+  content   String @db.Text
+  url       String @db.VarChar(1000)
+  sortOrder Int    @default(0) @map("sort_order")
+  createdBy String @map("created_by") @db.VarChar(64)
+  createdAt String @map("created_at") @db.VarChar(32)
+  updatedAt String @map("updated_at") @db.VarChar(32)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, sortOrder], map: "dev_docs_project")
+  @@map("dev_docs")
+}
+
+model DataStructure {
+  id          String @id @db.VarChar(64)
+  projectId   String @map("project_id") @db.VarChar(64)
+  category    String @db.VarChar(32)
+  name        String @db.VarChar(200)
+  location    String @db.VarChar(500)
+  description String @db.Text
+  fields      Json
+  sortOrder   Int    @default(0) @map("sort_order")
+  createdBy   String @map("created_by") @db.VarChar(64)
+  createdAt   String @map("created_at") @db.VarChar(32)
+  updatedAt   String @map("updated_at") @db.VarChar(32)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, sortOrder], map: "data_structures_project")
+  @@map("data_structures")
+}
+
+/// 版本体验场景：某个版本里用户可以完成哪些实际操作与业务流程。
+/// versionId 指向版本实体 id；goalId / systemIds 是真正的外键式引用（应用层校验），
+/// goalRef 保留为自由文本标号（如 G1）；steps 存步骤字符串数组。
+model ExperienceScenario {
+  id          String @id @db.VarChar(64)
+  projectId   String @map("project_id") @db.VarChar(64)
+  versionId   String @map("version_id") @db.VarChar(64)
+  title       String @db.VarChar(200)
+  description String @db.Text
+  steps       Json
+  goalRef     String @map("goal_ref") @db.VarChar(64)
+  goalId      String? @map("goal_id") @db.VarChar(64)
+  goalIds     Json?   @map("goal_ids")
+  systemIds   Json?   @map("system_ids")
+  /// true 表示 systemIds 已由人显式维护；false/空数组时系统仍从目标→事项推导。
+  systemIdsExplicit Boolean @default(false) @map("system_ids_explicit")
+  sortOrder   Int    @default(0) @map("sort_order")
+  createdBy   String @map("created_by") @db.VarChar(64)
+  createdAt   String @map("created_at") @db.VarChar(32)
+  updatedAt   String @map("updated_at") @db.VarChar(32)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, versionId, sortOrder], map: "experience_scenarios_version")
+  @@map("experience_scenarios")
+}
+
+/// 版本 Q&A：沉淀版本相关的疑问与结论，记录决策依据。
+/// versionId 指向版本实体 id；relatedRef 为关联目标/事项标号（如 G1 或事项名）。
+model VersionQa {
+  id          String  @id @db.VarChar(64)
+  projectId   String  @map("project_id") @db.VarChar(64)
+  versionId   String  @map("version_id") @db.VarChar(64)
+  question    String  @db.VarChar(500)
+  answer      String  @db.Text
+  relatedRef  String  @map("related_ref") @db.VarChar(200)
+  confirmed   Boolean @default(false)
+  sortOrder   Int     @default(0) @map("sort_order")
+  createdBy   String  @map("created_by") @db.VarChar(64)
+  updatedBy   String  @map("updated_by") @db.VarChar(64)
+  confirmedBy String? @map("confirmed_by") @db.VarChar(64)
+  createdAt   String  @map("created_at") @db.VarChar(32)
+  updatedAt   String  @map("updated_at") @db.VarChar(32)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, versionId, sortOrder], map: "version_qa_version")
+  @@map("version_qa")
+}
+
+model Goal {
+  id           String  @id @db.VarChar(64)
+  projectId    String  @map("project_id") @db.VarChar(64)
+  parentGoalId String? @map("parent_goal_id") @db.VarChar(64)
+  name         String  @db.VarChar(200)
+  content      String  @db.Text
+  status       String  @db.VarChar(20)
+  scope        String  @db.VarChar(16)
+  versionId    String? @map("version_id") @db.VarChar(64)
+  systemId     String? @map("system_id") @db.VarChar(64)
+  kind         String  @db.VarChar(20)
+  progress     Float?
+  removalKind   String? @map("removal_kind") @db.VarChar(20)
+  removalReason String? @map("removal_reason") @db.VarChar(20)
+  createdAt    String  @map("created_at") @db.VarChar(32)
+  updatedAt    String  @map("updated_at") @db.VarChar(32)
+
+  project Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  follows GoalFollow[]
+
+  @@index([projectId, status], map: "goals_project")
+  @@index([projectId, parentGoalId], map: "goals_parent")
+  @@index([projectId, versionId], map: "goals_version")
+  @@index([projectId, systemId], map: "goals_system")
+  @@map("goals")
+}
+
+/// 用户对目标的个人跟进标记：只影响自己的侧边栏，不改变项目共享状态与 revision。
+model GoalFollow {
+  userId    String @map("user_id") @db.VarChar(64)
+  projectId String @map("project_id") @db.VarChar(64)
+  goalId    String @map("goal_id") @db.VarChar(64)
+  createdAt String @map("created_at") @db.VarChar(32)
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  goal    Goal    @relation(fields: [goalId], references: [id], onDelete: Cascade)
+
+  @@id([userId, goalId])
+  @@index([projectId, userId], map: "goal_follows_project_user")
+  @@map("goal_follows")
+}
+
+model ProgressRecord {
+  id         String @id @db.VarChar(64)
+  projectId  String @map("project_id") @db.VarChar(64)
+  nodeId     String @map("node_id") @db.VarChar(64)
+  kind       String @db.VarChar(20)
+  content    String @db.VarChar(4000)
+  outcome    String @db.VarChar(4000)
+  cognition  String @db.VarChar(4000)
+  decisions  String @db.VarChar(4000)
+  createdAt  String @map("created_at") @db.VarChar(32)
+  actorId    String @map("actor_id") @db.VarChar(64)
+
+  project Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  item    Item           @relation("ProgressRecordItem", fields: [nodeId], references: [id], onDelete: Cascade)
+  deltas  GoalDelta[]    @relation("DeltaRecord")
+
+  @@index([projectId, nodeId, createdAt], map: "progress_records_node")
+  @@index([projectId, createdAt], map: "progress_records_project")
+  @@map("progress_records")
+}
+
+model VersionExpectation {
+  id        String @id @db.VarChar(64)
+  projectId String @map("project_id") @db.VarChar(64)
+  ownerType String @map("owner_type") @db.VarChar(16)
+  ownerId   String @map("owner_id") @db.VarChar(64)
+  current   String @db.Text
+  createdAt String @map("created_at") @db.VarChar(32)
+  updatedAt String @map("updated_at") @db.VarChar(32)
+
+  project Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  entries ExpectationEntry[]
+
+  @@unique([projectId, ownerType, ownerId], map: "expectations_owner")
+  @@map("version_expectations")
+}
+
+model ItemActivity {
+  id        String  @id @db.VarChar(64)
+  projectId String  @map("project_id") @db.VarChar(64)
+  nodeId    String  @map("node_id") @db.VarChar(64)
+  systemId  String  @map("system_id") @db.VarChar(64)
+  active    Boolean
+  updatedAt String  @map("updated_at") @db.VarChar(32)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  item    Item    @relation("ActivityItem", fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, nodeId, systemId], map: "activity_owner")
+  @@index([projectId, nodeId], map: "activity_node")
+  @@map("item_activity")
+}
+
+model ExpectationEntry {
+  id            String @id @db.VarChar(64)
+  projectId     String @map("project_id") @db.VarChar(64)
+  expectationId String @map("expectation_id") @db.VarChar(64)
+  text          String @db.Text
+  reason        String @db.VarChar(500)
+  changedAt     String @map("changed_at") @db.VarChar(32)
+
+  project    Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  expectation VersionExpectation @relation(fields: [expectationId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, expectationId, changedAt], map: "entries_expectation")
+  @@map("expectation_entries")
+}
+
+model GoalItem {
+  goalId String @map("goal_id") @db.VarChar(64)
+  nodeId String @map("node_id") @db.VarChar(64)
+
+  @@id([goalId, nodeId])
+  @@index([nodeId], map: "goal_items_node")
+  @@map("goal_items")
+}
+
+model GoalDelta {
+  id          String  @id @db.VarChar(64)
+  projectId   String  @map("project_id") @db.VarChar(64)
+  recordId    String  @map("record_id") @db.VarChar(64)
+  goalId      String  @map("goal_id") @db.VarChar(64)
+  goalName    String  @map("goal_name") @db.VarChar(200)
+  goalContent String  @map("goal_content") @db.Text
+  beforeValue Float?  @map("before_value")
+  afterValue  Float?  @map("after_value")
+
+  project Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  record  ProgressRecord @relation("DeltaRecord", fields: [recordId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, recordId], map: "deltas_record")
+  @@map("goal_deltas")
+}

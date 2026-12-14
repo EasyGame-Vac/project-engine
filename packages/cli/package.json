@@ -1,0 +1,18 @@
+{
+  "name": "@project-engine/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "研发中台 CLI：给人和 AI 用的命令行客户端（JSON 输出、稳定退出码）",
+  "bin": {
+    "rdhub": "./bin/rdhub.mjs"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@project-engine/core": "workspace:*",
+    "@project-engine/schema": "workspace:*"
+  }
+}

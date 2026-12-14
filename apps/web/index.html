@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>研发中台 · 项目进度</title>
+    <style>
+      /* JS 加载前先展示的静态骨架；React 挂载后会替换 #root 内容。 */
+      .boot-shell {
+        --boot-bg: #f7f8fb;
+        --boot-panel: #ffffff;
+        --boot-line: #e8ebf0;
+        --boot-bar: #eef1f5;
+        --boot-shine: #f8f9fc;
+        --boot-text: #7b8390;
+        display: flex;
+        min-height: 100vh;
+        background: var(--boot-bg);
+        color: var(--boot-text);
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      }
+      @media (prefers-color-scheme: dark) {
+        .boot-shell {
+          --boot-bg: #141821;
+          --boot-panel: #1b202b;
+          --boot-line: #262d39;
+          --boot-bar: #2a3140;
+          --boot-shine: #333b4b;
+          --boot-text: #8f97a5;
+        }
+      }
+      .boot-side {
+        width: 224px;
+        flex-shrink: 0;
+        background: var(--boot-panel);
+        border-right: 1px solid var(--boot-line);
+        padding: 22px 16px;
+      }
+      .boot-brand {
+        height: 20px;
+        width: 96px;
+        border-radius: 5px;
+        background: var(--boot-bar);
+        margin-bottom: 28px;
+      }
+      .boot-nav {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .boot-nav i {
+        display: block;
+        height: 12px;
+        border-radius: 4px;
+        background: var(--boot-bar);
+      }
+      .boot-nav i:nth-child(3n) { width: 72%; }
+      .boot-nav i:nth-child(4n) { width: 86%; }
+      .boot-main {
+        flex: 1;
+        min-width: 0;
+        padding: 28px 32px;
+      }
+      .boot-head {
+        display: flex;
+        justify-content: space-between;
+        margin-bottom: 24px;
+      }
+      .boot-head span {
+        display: block;
+        height: 16px;
+        border-radius: 5px;
+        background: var(--boot-bar);
+      }
+      .boot-head span:first-child { width: 168px; }
+      .boot-head span:last-child { width: 96px; }
+      .boot-cards {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+        gap: 16px;
+        margin-bottom: 18px;
+      }
+      .boot-cards i,
+      .boot-panels i {
+        display: block;
+        border-radius: 10px;
+        background: var(--boot-panel);
+        border: 1px solid var(--boot-line);
+      }
+      .boot-cards i { height: 96px; }
+      .boot-panels {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+      }
+      .boot-panels i { height: 220px; }
+      .boot-shell .boot-bar,
+      .boot-shell .boot-cards i,
+      .boot-shell .boot-panels i {
+        background-image: linear-gradient(100deg, transparent 20%, var(--boot-shine) 50%, transparent 80%);
+        background-size: 220% 100%;
+        animation: boot-shimmer 1.6s linear infinite;
+      }
+      .boot-hint {
+        margin-top: 24px;
+        font-size: 13px;
+      }
+      @keyframes boot-shimmer {
+        from { background-position: 180% 0; }
+        to { background-position: -80% 0; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .boot-shell .boot-bar,
+        .boot-shell .boot-cards i,
+        .boot-shell .boot-panels i { animation: none; }
+      }
+      @media (max-width: 900px) {
+        .boot-side { display: none; }
+        .boot-panels { grid-template-columns: minmax(0, 1fr); }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="boot-shell" aria-busy="true" aria-label="正在加载研发中台">
+        <aside class="boot-side">
+          <div class="boot-brand boot-bar"></div>
+          <div class="boot-nav">
+            <i class="boot-bar"></i><i class="boot-bar"></i><i class="boot-bar"></i>
+            <i class="boot-bar"></i><i class="boot-bar"></i><i class="boot-bar"></i>
+            <i class="boot-bar"></i><i class="boot-bar"></i>
+          </div>
+        </aside>
+        <main class="boot-main">
+          <div class="boot-head"><span class="boot-bar"></span><span class="boot-bar"></span></div>
+          <div class="boot-cards"><i></i><i></i><i></i><i></i></div>
+          <div class="boot-panels"><i></i><i></i></div>
+          <p class="boot-hint">正在加载研发中台…</p>
+        </main>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,24 @@
+{
+  "name": "project-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.18.0",
+  "description": "研发中台：目标树 + 依赖图 + 验收事实 + 派生进度",
+  "scripts": {
+    "generate": "pnpm --filter @project-engine/api prisma:generate",
+    "build:packages": "pnpm --filter @project-engine/core build && pnpm --filter @project-engine/schema build",
+    "build": "pnpm build:packages && pnpm generate && pnpm --filter @project-engine/web build && pnpm --filter @project-engine/api build && pnpm --filter @project-engine/cli build",
+    "test": "pnpm generate && vitest run",
+    "test:watch": "vitest",
+    "typecheck": "pnpm build:packages && pnpm generate && pnpm -r typecheck",
+    "dev": "pnpm build:packages && pnpm generate && pnpm --filter @project-engine/web dev",
+    "preview": "pnpm --filter @project-engine/web preview",
+    "rdhub": "node packages/cli/dist/main.js"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.1"
+  }
+}

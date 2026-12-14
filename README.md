@@ -1,0 +1,129 @@
+# Project Engine
+
+> 一个面向 AI 协作的项目推进工具：**目标树 + 依赖图 + 验收事实 + 事件流**。
+>
+> 它不只记录项目，而是回答三个问题：**下一步做什么、什么卡住了、做完没有。**
+
+[![CI](https://github.com/EasyGame-Vac/project-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/EasyGame-Vac/project-engine/actions/workflows/ci.yml)
+
+Project Engine 是一个自托管的研发中台。它把「方向、下一步、完成标准、历史」变成 AI 必须面对的硬事实，让 Agent 在受约束的轨道上推进，而不是自由发挥。
+
+**English**: Project Engine is a self-hosted, AI-friendly project advancement tool. It combines a goal tree, dependency graph, acceptance criteria with evidence gates, and an append-only event stream. Humans use the web UI; agents use the `rdhub` CLI. The same command layer enforces invariants for both.
+
+## 为什么
+
+AI 的天然倾向是「能跑就继续跑」——沿着自己找到的方向推进，最后做出一套看起来完整、实则偏离需求的东西。
+
+这个工具的首要价值不是帮人做表格，而是：
+
+- 每次开工先读目标树和现状，只能做依赖允许的可执行节点；
+- 完成必须过验收并提交证据，不能自我声明；
+- 所有写入生成事件，能回答「怎么走到这的」；
+- 进度由子节点加权聚合，未知不会被悄悄算成 0。
+
+## 核心能力
+
+- **目标树**：项目 → 版本 → 系统 → 事项，容器进度按权重聚合；
+- **依赖与阻塞**：阻塞由前置计算，前置完成自动解除，并给出可执行清单；
+- **验收门禁**：`complete` 要求处于 `review`、必要验收条件全部 `met`、必要子目标完成，且验收前必须有证据；
+- **事件流**：每次写入记录 actor、原因与时间，可审计、可复盘；
+- **版本 / 目标 / 事项 / 系统**：版本管理目标，事项可关联多个系统；
+- **Web 界面**：概览、目标、版本、事项、系统、依赖、缺陷、汇报、文档等页面；
+- **`rdhub` CLI**：给人、脚本和 Agent 使用，JSON 输出、稳定退出码、乐观锁；
+- **多项目与成员**：owner / editor / viewer 角色，Cookie 会话与 Bearer Token 两种身份。
+
+## 快速开始
+
+要求：Node.js ≥ 22、pnpm ≥ 10、MySQL 8。
+
+```bash
+git clone https://github.com/EasyGame-Vac/project-engine.git
+cd project-engine
+pnpm install
+
+# 1. 配置后端
+cp apps/api/.env.example apps/api/.env
+# 编辑 apps/api/.env，至少填写 DATABASE_URL 和 API_TOKEN
+# 例：mysql://engine_app:password@127.0.0.1:3306/project_engine
+
+# 2. 建表
+pnpm --filter @project-engine/api prisma:migrate
+
+# 3. 启动后端（读取 apps/api/.env）
+pnpm --filter @project-engine/api start
+
+# 4. 另开一个终端启动前端
+pnpm dev
+# 打开 http://localhost:5173
+```
+
+首次启动后使用 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 登录；数据库为空时会引导创建第一个项目。
+
+也可以直接把前端构建产物交给任意静态服务器，把 `/api` 反向代理到后端 `8091` 端口。
+
+## rdhub CLI
+
+```bash
+pnpm --filter @project-engine/cli build
+
+export RDHUB_TOKEN=<API_TOKEN>
+export RDHUB_API_URL=http://127.0.0.1:8091
+
+node packages/cli/bin/rdhub.mjs projects
+node packages/cli/bin/rdhub.mjs tree
+node packages/cli/bin/rdhub.mjs next --json --limit 10
+node packages/cli/bin/rdhub.mjs show <节点>
+node packages/cli/bin/rdhub.mjs status <节点> in_progress
+node packages/cli/bin/rdhub.mjs progress <叶节点> 60
+node packages/cli/bin/rdhub.mjs evidence <节点> --uri <链接> --description "说明"
+node packages/cli/bin/rdhub.mjs status <节点> review
+node packages/cli/bin/rdhub.mjs complete <节点> --reason "验收通过"
+```
+
+节点可以用 **id / 唯一名称 / 路径** 引用；重名会返回 `AMBIGUOUS_NODE` 和候选路径。完整命令见 [命令行说明](docs/命令行说明.md)。
+
+## 目录结构
+
+```text
+project-engine/
+├── packages/
+│   ├── core/       # 纯领域引擎：命令、不变量、派生、依赖、状态机
+│   ├── schema/     # 导出协议与命令协议的 zod schema
+│   └── cli/        # rdhub 命令行客户端
+├── apps/
+│   ├── web/        # React + Vite 前端
+│   └── api/        # NestJS + Prisma + MySQL 后端
+├── docs/           # 产品定位、技术方案、数据模型、AI 工作流
+└── .github/        # CI
+```
+
+## 设计原则
+
+1. **进度不是字段**：容器进度由子节点加权聚合，计算口径写入 `strategyVersion`。
+2. **未知 ≠ 0**：没有可靠进度的节点返回 `null` 并向上传播。
+3. **完成必须验收**：直接改状态为 `completed` 会被拒绝。
+4. **阻塞不是状态**：由前置依赖计算得出，不覆盖生命周期状态。
+5. **取消不等于删除**：取消保留历史并级联后代；删除有严格前置条件。
+6. **写入只能走命令**：每个命令校验不变量、生成事件、递增修订号。
+
+## 文档
+
+- [产品定位](docs/产品定位.md)
+- [技术方案](docs/技术方案.md)
+- [数据结构说明](docs/数据结构说明.md)
+- [演化式项目管理](docs/演化式项目管理.md)
+- [AI 推进开发工作流](docs/AI推进开发工作流.md)
+- [命令行说明](docs/命令行说明.md)
+- [项目管理能力差距](docs/项目管理能力差距.md)
+
+## 状态
+
+当前为 **V0.2**：领域引擎、Web 界面、后台 API 与 CLI 已可用。后续方向包括风险登记、汇报留档、MCP 工具与审批流。详见 [项目管理能力差距](docs/项目管理能力差距.md)。
+
+## 贡献
+
+欢迎 issue 和 PR。开发前请先看 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## License
+
+[MIT](LICENSE)

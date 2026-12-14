@@ -1,0 +1,206 @@
+import type { IconName } from './components/Icon';
+
+export type PageKey =
+  | 'overview'
+  | 'project'
+  | 'projectSettings'
+  | 'versions'
+  | 'goalDetail'
+  | 'evolution'
+  | 'development'
+  | 'items'
+  | 'itemDetail'
+  | 'systemDetail'
+  | 'systems'
+  | 'defects'
+  | 'logs'
+  | 'devdocs'
+  | 'datastruct'
+  | 'manual'
+  | 'reports'
+  | 'settings';
+
+export interface PageMeta {
+  key: PageKey;
+  label: string;
+  icon: IconName;
+  title: string;
+  subtitle: string;
+  /** 侧边栏图标的主色，与截图里每个模块一个色调一致 */
+  tint: string;
+  /** 侧边栏分组；不填则不进侧边栏 */
+  group?: 'work' | 'execute' | 'reference';
+  /** 隐藏的页面仍可通过项目菜单等入口进入，但不占侧栏位置 */
+  hidden?: boolean;
+}
+
+export const PAGES: readonly PageMeta[] = [
+  {
+    key: 'overview',
+    label: '概览',
+    icon: 'overview',
+    title: '概览',
+    subtitle: '项目进度、已完成事项与待完成缺口',
+    tint: '#34c48a',
+    group: 'work',
+  },
+  {
+    key: 'project',
+    label: '项目信息',
+    icon: 'project',
+    title: '项目信息',
+    subtitle: '项目介绍、Git 地址、相关链接与基本信息',
+    tint: '#0ea5e9',
+    hidden: true,
+  },
+  {
+    key: 'versions',
+    label: '版本',
+    icon: 'version',
+    title: '版本管理',
+    subtitle: '版本交付、目标与验收',
+    tint: '#9a7bff',
+    group: 'work',
+  },
+  {
+    key: 'goalDetail',
+    label: '目标详情',
+    icon: 'version',
+    title: '目标详情',
+    subtitle: '目标内容、进度、关联事项与跟进状态',
+    tint: '#9a7bff',
+    hidden: true,
+  },
+  {
+    key: 'evolution',
+    label: '演化推进',
+    icon: 'requirement',
+    title: '演化推进',
+    subtitle: '目标、活跃事项、结构化推进记录与版本预期',
+    tint: '#d97706',
+    hidden: true,
+  },
+  {
+    key: 'development',
+    label: '开发进度',
+    icon: 'development',
+    title: '开发进度',
+    subtitle: '每个系统已实现、进行中与未开始的事项',
+    tint: '#16a085',
+    hidden: true,
+  },
+  {
+    key: 'items',
+    label: '事项',
+    icon: 'requirement',
+    title: '开发事项',
+    subtitle: '跨系统查看全部事项，按状态、系统、优先级筛选',
+    tint: '#3fc98a',
+    group: 'execute',
+  },
+  {
+    key: 'itemDetail',
+    label: '事项详情',
+    icon: 'requirement',
+    title: '事项详情',
+    subtitle: '事项概览、挂载目标与推进记录',
+    tint: '#8a73ff',
+    hidden: true,
+  },
+  {
+    key: 'systemDetail',
+    label: '系统详情',
+    icon: 'project',
+    title: '系统详情',
+    subtitle: '系统说明、关联事项、系统关系与进度',
+    tint: '#0ea5e9',
+    hidden: true,
+  },
+  {
+    key: 'systems',
+    label: '系统',
+    icon: 'project',
+    title: '开发系统',
+    subtitle: '系统 / 模块列表，以及每个系统关联的事项与进度',
+    tint: '#0ea5e9',
+    group: 'execute',
+  },
+  {
+    key: 'defects',
+    label: '缺陷',
+    icon: 'defect',
+    title: '缺陷管理',
+    subtitle: '记录、指派并追踪测试发现的问题',
+    tint: '#f0759f',
+    group: 'execute',
+  },
+  {
+    key: 'logs',
+    label: '日志中心',
+    icon: 'log',
+    title: '日志中心',
+    subtitle: '只追加的操作历史，可追溯到人',
+    tint: '#5b6b8c',
+    hidden: true,
+  },
+  {
+    key: 'devdocs',
+    label: '文档',
+    icon: 'doc',
+    title: '开发文档',
+    subtitle: '项目设计、开发记录与本地 md 文档链接',
+    tint: '#7f8c3a',
+    group: 'reference',
+  },
+  {
+    key: 'datastruct',
+    label: '数据结构',
+    icon: 'database',
+    title: '数据结构',
+    subtitle: '领域事实、派生、命令、数据库表与导出协议',
+    tint: '#0e7490',
+    hidden: true,
+  },
+  {
+    key: 'manual',
+    label: '使用手册',
+    icon: 'manual',
+    title: '使用手册',
+    subtitle: '数据口径、状态机与导入导出说明',
+    tint: '#5bb8f0',
+    hidden: true,
+  },
+  {
+    key: 'reports',
+    label: '汇报',
+    icon: 'report',
+    title: '汇报系统',
+    subtitle: '从事实与事件生成的本期汇报',
+    tint: '#7f8c3a',
+    group: 'work',
+  },
+  {
+    key: 'projectSettings',
+    label: '项目设置',
+    icon: 'settings',
+    title: '项目设置',
+    subtitle: '项目名称、介绍、链接与危险操作',
+    tint: '#6b74ff',
+    hidden: true,
+  },
+  {
+    key: 'settings',
+    label: '设置',
+    icon: 'settings',
+    title: '设置',
+    subtitle: '界面偏好与工具配置',
+    tint: '#6b74ff',
+    hidden: true,
+  },
+];
+
+export function pageMeta(key: PageKey): PageMeta {
+  const found = PAGES.find((page) => page.key === key);
+  if (!found) throw new Error(`未知页面：${key}`);
+  return found;
+}

@@ -1,0 +1,673 @@
+import { useState } from 'react';
+import { evaluateVersion, type ItemReadModel } from '@project-engine/core';
+import { openEntity } from '../components/EntityLink';
+import { PageHeader } from '../components/PageHeader';
+import { Person, StatusPill, Tag } from '../components/Pills';
+import { eventLabel, actorName, eventNodeName } from '../lib/events';
+import { formatDateTime, percent } from '../lib/format';
+import { isDefectEntity, matches, type PageProps } from './shared';
+
+function flatten(node: ItemReadModel): ItemReadModel[] {
+  return [node, ...node.children.flatMap(flatten)];
+}
+
+function leafGroups(items: readonly ItemReadModel[]) {
+  const leaves = items.filter((node) => node.status !== 'cancelled');
+  return {
+    leaves,
+    done: leaves.filter((node) => node.status === 'completed'),
+    doing: leaves.filter((node) => ['in_progress', 'review', 'paused'].includes(node.status)),
+    todo: leaves.filter((node) => ['not_started', 'draft'].includes(node.status)),
+  };
+}
+
+function Bar({ groups }: { groups: ReturnType<typeof leafGroups> }) {
+  const total = Math.max(1, groups.leaves.length);
+  const width = (count: number) => `${(count / total) * 100}%`;
+  return (
+    <span className="dev-bar">
+      <span className="dev-seg dev-seg-done" style={{ width: width(groups.done.length) }} />
+      <span className="dev-seg dev-seg-doing" style={{ width: width(groups.doing.length) }} />
+      <span className="dev-seg dev-seg-todo" style={{ width: width(groups.todo.length) }} />
+    </span>
+  );
+}
+
+export function OverviewPage({
+  workspace,
+  me,
+  query,
+  onQuery,
+  onOpen,
+  onNavigate,
+  onOpenSystem,
+}: PageProps) {
+  const [tab, setTab] = useState<'global' | 'time'>('global');
+  const [rangeDays, setRangeDays] = useState(7);
+  const [selectedSystem, setSelectedSystem] = useState<string>('all');
+  const { service } = workspace;
+  const state = service.state;
+  // 新项目或「我的第一个项目」这类还没有版本的工程，不能按当前版本读模型渲染。
+  const version = state.versions[workspace.ids.version]
+    ? service.versionReadModel(workspace.ids.version)
+    : null;
+  const versionProgress = version ? evaluateVersion(service.state, version.id).estimatedProgress : null;
+  const root = service.itemTree();
+  const all = flatten(root);
+
+  // 版本目标没有全部估算时，概览卡片同样按事项完成度兜底，避免只显示「—」。
+  const versionGoalItemIds = new Set(
+    version
+      ? Object.values(state.goals)
+          .filter((goal) => goal.versionId === version.id && goal.status !== 'cancelled')
+          .flatMap((goal) => goal.itemIds)
+          .filter((id) => !isDefectEntity(state.items[id]))
+      : [],
+  );
+  const versionScopedItemIds = new Set([
+    ...(version?.itemIds ?? []),
+    ...versionGoalItemIds,
+  ]);
+  const versionItems = all.filter(
+    (node) => node.status !== 'cancelled' && versionScopedItemIds.has(node.id),
+  );
+  const versionItemDone = versionItems.filter((node) => node.status === 'completed').length;
+  const versionFallbackPct = versionItems.length > 0
+    ? Math.round((versionItemDone / versionItems.length) * 100)
+    : null;
+  const versionDisplayPct = versionProgress === null
+    ? versionFallbackPct
+    : Math.round(versionProgress * 100);
+  const versionUsesItems = versionProgress === null && versionFallbackPct !== null;
+
+  // 系统是独立实体，通过 SystemLink 与事项多对多关联，不再是版本/事项的子树。
+  const systems = Object.values(service.state.systems)
+    .filter((system) => system.deletedAt === null && system.status !== 'cancelled')
+    .filter((system) => matches(query, system.name, system.description))
+    .map((system) => ({ id: system.id, name: system.name, description: system.description }));
+  const rows = systems.map((system) => ({
+    system,
+    ...leafGroups(all.filter((node) => node.systemIds.includes(system.id))),
+  }));
+  const doneRows = rows
+    .filter((row) => row.done.length > 0)
+    .sort((a, b) => b.done.length - a.done.length);
+  const gapRows = rows
+    .filter((row) => row.doing.length + row.todo.length > 0)
+    .sort((a, b) => b.doing.length + b.todo.length - (a.doing.length + a.todo.length));
+  const activeRows = rows
+    .filter((row) => row.doing.length > 0)
+    .sort((a, b) => b.doing.length - a.doing.length);
+
+  const open = all.filter(
+    (node) =>
+      node.children.length === 0 &&
+      node.type !== 'system' &&
+      !isDefectEntity(node) &&
+      node.status !== 'completed' &&
+      node.status !== 'cancelled' &&
+      node.status !== 'draft',
+  );
+  const myTodo = open
+    .filter((node) => node.owner === me.id && matches(query, node.name, node.goal))
+    .sort((a, b) => (a.plannedEnd ?? '9999').localeCompare(b.plannedEnd ?? '9999'));
+  const risks = all.filter(
+    (node) => node.blockedBy.length > 0 && node.status !== 'completed' && node.status !== 'cancelled',
+  );
+  const recent = [...service.state.events].slice(-7).reverse();
+
+  const rank = (node: ItemReadModel) => {
+    const raw = String(node.metadata['priority'] ?? '');
+    return /^P[0-3]$/.test(raw) ? Number(raw[1]) : 9;
+  };
+  const byPriority = (a: ItemReadModel, b: ItemReadModel) =>
+    rank(a) - rank(b) ||
+    (a.plannedEnd ?? '9999').localeCompare(b.plannedEnd ?? '9999') ||
+    a.name.localeCompare(b.name);
+
+  // 全局面板：动作导向的事实
+  const readyItems = all
+    .filter((node) => node.ready && node.type !== 'system' && node.type !== 'defect_group')
+    .sort(byPriority);
+  const reviewItems = all
+    .filter((node) => node.status === 'review' && node.type !== 'system')
+    .sort(byPriority);
+  const unknownItems = all.filter(
+    (node) => node.progress.value === null && node.type !== 'system' && node.children.length === 0,
+  );
+  const blockedItems = all
+    .filter(
+      (node) =>
+        node.blockedBy.some((reason) => reason.rootCauseId) &&
+        node.status !== 'completed' &&
+        node.status !== 'cancelled',
+    )
+    .slice(0, 8);
+
+  // 时间面板：完成用 completedAt；推进只看事件，updatedAt 会被普通编辑污染
+  const fromDate = new Date(Date.now() - (rangeDays - 1) * 86_400_000).toISOString().slice(0, 10);
+  const completedItems = all
+    .filter(
+      (node) =>
+        node.status === 'completed' &&
+        !!node.completedAt &&
+        node.completedAt.slice(0, 10) >= fromDate,
+    )
+    .sort((a, b) => (b.completedAt ?? '').localeCompare(a.completedAt ?? ''));
+
+  const inSystem = (node: ItemReadModel) =>
+    selectedSystem === 'all' || node.systemIds.includes(selectedSystem);
+  const scopedCompleted = completedItems.filter(inSystem);
+  const allItems = all.filter(
+    (node) =>
+      node.type !== 'system' &&
+      node.type !== 'defect_group' &&
+      node.children.length === 0 &&
+      node.status !== 'cancelled',
+  );
+  const scopedAll = allItems.filter(inSystem);
+  const scopedDone = scopedAll.filter((node) => node.status === 'completed');
+  const selectedSystemName =
+    selectedSystem === 'all'
+      ? '全部系统'
+      : service.state.systems[selectedSystem]?.name ?? selectedSystem;
+
+  return (
+    <>
+      <PageHeader
+        page="overview"
+        query={query}
+        onQuery={onQuery}
+        subtitle={null}
+        searchPlaceholder="搜索系统 / 模块 / 待办"
+        actions={
+          <>
+            <button type="button" className="ghost" onClick={() => onNavigate('project')}>
+              详细信息 →
+            </button>
+            <button type="button" className="primary" onClick={() => onNavigate('reports')}>
+              生成本期汇报
+            </button>
+          </>
+        }
+      />
+
+      <div className="page-body">
+        <div className="overview-tabs" role="tablist">
+          <button
+            type="button"
+            className={`overview-tab ${tab === 'global' ? 'overview-tab-active' : ''}`}
+            onClick={() => setTab('global')}
+          >
+            全局面板
+          </button>
+          <button
+            type="button"
+            className={`overview-tab ${tab === 'time' ? 'overview-tab-active' : ''}`}
+            onClick={() => setTab('time')}
+          >
+            时间面板
+          </button>
+        </div>
+        {tab === 'global' ? (
+          <>
+        <section className="panel panel-wide">
+          <div className="panel-head">
+            <h2>现在该做什么</h2>
+            <div className="row-actions">
+              <span className="muted small">与 rdhub next 同源 · 按优先级 / 截止日排序</span>
+              <button type="button" className="link-button" onClick={() => onNavigate('evolution')}>
+                推进建议 →
+              </button>
+            </div>
+          </div>
+          <div className={`action-grid ${reviewItems.length === 0 ? 'action-grid-single' : ''}`}>
+            <div className="action-col">
+              <h3>可开工（{readyItems.length}）</h3>
+              {readyItems.length === 0 ? (
+                <p className="muted small">没有可执行事项</p>
+              ) : (
+                <ul className="action-list">
+                  {readyItems.slice(0, 8).map((node) => (
+                    <li key={node.id}>
+                      <button type="button" className="action-row" onClick={() => onOpen(node.id)}>
+                        <span className="action-priority">
+                          {node.metadata['priority'] ? String(node.metadata['priority']) : '—'}
+                        </span>
+                        <span className="action-main">
+                          <span>{node.name}</span>
+                          <span className="muted small">
+                            {node.plannedEnd ? `截止 ${node.plannedEnd}` : '未排期'}
+                            {node.systemIds.length > 0
+                              ? ` · ${node.systemIds.map((id) => service.state.systems[id]?.name ?? id).join('、')}`
+                              : ''}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            {reviewItems.length > 0 ? (
+              <div className="action-col">
+                <h3>待验收（{reviewItems.length}）</h3>
+                <ul className="action-list">
+                  {reviewItems.slice(0, 8).map((node) => (
+                    <li key={node.id}>
+                      <button type="button" className="action-row" onClick={() => onOpen(node.id)}>
+                        <StatusPill status={node.status} defect={node.type === 'defect'} />
+                        <span className="action-main">
+                          <span>{node.name}</span>
+                          <span className="muted small">
+                            {node.acceptance.unmetRequiredCriteria.length > 0
+                              ? `未满足 ${node.acceptance.unmetRequiredCriteria.length} 项验收条件`
+                              : '验收条件已满足'}
+                            {' · '}
+                            {node.criteria.reduce((sum, c) => sum + c.evidenceIds.length, 0)} 份证据
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+        </section>
+
+        {(unknownItems.length > 0 || blockedItems.length > 0) ? (
+          <div className="action-grid">
+            <section className="panel">
+              <div className="panel-head"><h2>未知范围（{unknownItems.length}）</h2></div>
+              {unknownItems.length === 0 ? (
+                <p className="muted small">没有未知进度</p>
+              ) : (
+                <ul className="action-list">
+                  {unknownItems.slice(0, 6).map((node) => (
+                    <li key={node.id}>
+                      <button type="button" className="action-row" onClick={() => onOpen(node.id)}>
+                        <Tag tone="warn">?</Tag>
+                        <span className="action-main"><span>{node.name}</span></span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+            <section className="panel">
+              <div className="panel-head"><h2>阻塞根因（{blockedItems.length}）</h2></div>
+              {blockedItems.length === 0 ? (
+                <p className="muted small">没有阻塞</p>
+              ) : (
+                <ul className="action-list">
+                  {blockedItems.map((node) => {
+                    const root = node.blockedBy.find((reason) => reason.rootCauseId);
+                    const rootName = root?.rootCauseId
+                      ? service.state.items[root.rootCauseId]?.name ?? root.rootCauseId
+                      : node.blockedBy.map((r) => service.state.items[r.prerequisiteId]?.name ?? '未知').join('、');
+                    return (
+                      <li key={node.id}>
+                        <button type="button" className="action-row" onClick={() => onOpen(node.id)}>
+                          <Tag tone="danger">阻塞</Tag>
+                          <span className="action-main">
+                            <span>{node.name}</span>
+                            <span className="muted small">根因：{rootName}</span>
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+          </div>
+        ) : null}
+
+        <section className="panel panel-wide">
+          <div className="panel-head">
+            <h2>当前正在推进的系统</h2>
+            <button type="button" className="link-button" onClick={() => onNavigate('systems')}>
+              开发系统 →
+            </button>
+          </div>
+          {activeRows.length === 0 ? (
+            <p className="muted small">当前版本没有正在推进的系统。</p>
+          ) : (
+            <div className="dev-table">
+              <div className="dev-table-head">
+                <span>系统 / 模块</span>
+                <span>正在推进的事项</span>
+                <span>进行中</span>
+              </div>
+              {activeRows.map((row) => (
+                <button
+                  type="button"
+                  className="dev-row"
+                  key={row.system.id}
+                  onClick={() => openEntity(state, row.system.id, { onNavigate, onOpenSystem })}
+                >
+                  <span className="dev-row-main">
+                    <span className="dev-row-name">{row.system.name}</span>
+                    <span className="dev-row-goal muted small">
+                      {row.system.description || '（未填写描述）'}
+                    </span>
+                  </span>
+                  <span className="active-system-items">
+                    {row.doing.slice(0, 4).map((node) => (
+                      <Tag key={node.id} tone="neutral">{node.name}</Tag>
+                    ))}
+                    {row.doing.length > 4 ? (
+                      <span className="muted small">+{row.doing.length - 4}</span>
+                    ) : null}
+                  </span>
+                  <span className="dev-row-pct">
+                    <strong>{row.doing.length}</strong>
+                    <span className="muted small">进行中</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <div className="overview-grid">
+          <section className={`panel ${myTodo.length === 0 ? 'panel-wide' : ''}`}>
+            <div className="panel-head">
+              <h2>版本推进</h2>
+              <button type="button" className="link-button" onClick={() => onNavigate('versions')}>
+                版本管理 →
+              </button>
+            </div>
+            {version ? (
+              <button type="button" className="version-card" onClick={() => onNavigate('versions')}>
+                <div className="version-card-top">
+                  <div>
+                    <div className="version-name">{version.name}</div>
+                  </div>
+                  <StatusPill status={version.status} />
+                </div>
+                <div className="version-progress">
+                  <span className="big-percent">
+                    {versionDisplayPct === null ? '—' : `${versionDisplayPct}%`}
+                  </span>
+                  <span className="muted small">
+                    {versionUsesItems
+                      ? `事项完成度 ${versionItemDone}/${versionItems.length}`
+                      : '按版本目标估算'}
+                  </span>
+                </div>
+                <div className="bar bar-lg">
+                  <div className="bar-fill" style={{ width: `${versionDisplayPct ?? 0}%` }} />
+                </div>
+                {versionUsesItems ? (
+                  <p className="muted small">目标未全部估算，暂按事项完成度显示</p>
+                ) : null}
+                <div className="version-gates">
+                  <Tag tone="neutral">功能冻结 {String(version.metadata['freeze'] ?? '—')}</Tag>
+                  <Tag tone="neutral">提测 {String(version.metadata['qa'] ?? '—')}</Tag>
+                  <Tag tone="neutral">分支 {String(version.metadata['branch'] ?? '—')}</Tag>
+                </div>
+              </button>
+            ) : (
+              <div className="version-empty">
+                <h2>还没有版本</h2>
+                <p className="muted">先创建一个版本，目标、事项和汇报都会挂到版本上。</p>
+                <button type="button" className="ghost" onClick={() => onNavigate('versions')}>
+                  去创建版本
+                </button>
+              </div>
+            )}
+          </section>
+
+          {myTodo.length > 0 ? (
+            <section className="panel">
+              <div className="panel-head">
+                <h2>我的待办（{myTodo.length}）</h2>
+                <Person id={me.id} />
+              </div>
+              <ul className="todo-list">
+                {myTodo.map((node) => (
+                  <li key={node.id}>
+                    <button type="button" className="todo-row" onClick={() => onOpen(node.id)}>
+                      <span className={`todo-dot ${node.blockedBy.length > 0 ? 'todo-dot-blocked' : ''}`} />
+                      <span className="todo-main">
+                        <span className="todo-name">{node.name}</span>
+                        <span className="muted small">
+                          {node.plannedEnd ? `截止 ${node.plannedEnd}` : '未排期'} · 权重 {node.weight}
+                        </span>
+                      </span>
+                      <span className="todo-side">
+                        <StatusPill status={node.status} defect={node.type === 'defect'} />
+                        <span className="muted small">{percent(node.progress)}</span>
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+
+          <section className="panel panel-wide">
+            <div className="panel-head">
+              <h2>已经做了什么</h2>
+              <span className="muted small">按系统 / 模块聚合，点一行进入系统界面</span>
+            </div>
+            {doneRows.length === 0 ? (
+              <p className="muted small">还没有已完成的事项。</p>
+            ) : (
+              <div className="dev-table">
+                <div className="dev-table-head">
+                  <span>系统 / 模块</span>
+                  <span>进度分布</span>
+                  <span>完成度</span>
+                </div>
+                {doneRows.map((row) => {
+                  const total = row.leaves.length;
+                  const pct = total > 0 ? Math.round((row.done.length / total) * 100) : 0;
+                  return (
+                    <button
+                      type="button"
+                      className="dev-row"
+                      key={row.system.id}
+                      onClick={() => openEntity(state, row.system.id, { onNavigate, onOpenSystem })}
+                    >
+                        <span className="dev-row-main">
+                          <span className="dev-row-name">{row.system.name}</span>
+                          <span className="dev-row-goal muted small">
+                            {row.system.description || '（未填写描述）'}
+                          </span>
+                        </span>
+                        <span className="dev-row-bar">
+                          <Bar groups={row} />
+                          <span className="dev-bar-legend">
+                            <span className="dev-legend dev-legend-done">{row.done.length}</span>
+                            <span className="dev-legend dev-legend-doing">{row.doing.length}</span>
+                            <span className="dev-legend dev-legend-todo">{row.todo.length}</span>
+                          </span>
+                        </span>
+                        <span className="dev-row-pct">
+                          <strong>{pct}%</strong>
+                          <span className="muted small">
+                            {row.done.length}/{total}
+                          </span>
+                        </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <section className="panel panel-wide">
+            <div className="panel-head">
+              <h2>还差什么</h2>
+              <button type="button" className="link-button" onClick={() => onNavigate('systems')}>
+                开发系统 →
+              </button>
+            </div>
+            {gapRows.length === 0 ? (
+              <p className="muted small">当前版本没有未完成事项。</p>
+            ) : (
+              <div className="dev-table">
+                <div className="dev-table-head">
+                  <span>系统 / 模块</span>
+                  <span>进度分布</span>
+                  <span>待完成</span>
+                </div>
+                {gapRows.map((row) => {
+                  const pending = [...row.doing, ...row.todo].sort(
+                    (a, b) => (a.plannedEnd ?? '9999').localeCompare(b.plannedEnd ?? '9999'),
+                  );
+                  const total = row.leaves.length;
+                  const pct = total > 0 ? Math.round((row.done.length / total) * 100) : 0;
+                  return (
+                    <button
+                      type="button"
+                      className="dev-row"
+                      key={row.system.id}
+                      onClick={() => openEntity(state, row.system.id, { onNavigate, onOpenSystem })}
+                    >
+                        <span className="dev-row-main">
+                          <span className="dev-row-name">{row.system.name}</span>
+                          <span className="dev-row-goal muted small">
+                            {row.system.description || '（未填写描述）'}
+                          </span>
+                        </span>
+                        <span className="dev-row-bar">
+                          <Bar groups={row} />
+                          <span className="dev-bar-legend">
+                            <span className="dev-legend dev-legend-done">{row.done.length}</span>
+                            <span className="dev-legend dev-legend-doing">{row.doing.length}</span>
+                            <span className="dev-legend dev-legend-todo">{row.todo.length}</span>
+                          </span>
+                        </span>
+                        <span className="dev-row-pct">
+                          <strong>{pending.length}</strong>
+                          <span className="muted small">已完成 {pct}%</span>
+                        </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <section className="panel">
+            <div className="panel-head">
+              <h2>风险（{risks.length}）</h2>
+            </div>
+            {risks.length === 0 ? (
+              <p className="muted small">没有阻塞</p>
+            ) : (
+              <ul className="risk-list">
+                {risks.map((node) => (
+                  <li key={node.id}>
+                    <button type="button" className="risk-row" onClick={() => onOpen(node.id)}>
+                      <Tag tone="danger">阻塞</Tag>
+                      <span className="risk-main">
+                        <span>{node.name}</span>
+                        <span className="muted small">
+                          等待{' '}
+                          {node.blockedBy
+                            .map((reason) => service.state.items[reason.prerequisiteId]?.name ?? '未知')
+                            .join('、')}
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="panel">
+            <div className="panel-head">
+              <h2>最近动态</h2>
+              <button type="button" className="link-button" onClick={() => onNavigate('logs')}>
+                日志中心 →
+              </button>
+            </div>
+            <ul className="event-list">
+              {recent.map((event) => (
+                <li key={event.eventId}>
+                  <span className="event-time">{formatDateTime(event.occurredAt).slice(11)}</span>
+                  <span className="event-actor">{actorName(event)}</span>
+                  <span className="event-type">{eventLabel(event.type)}</span>
+                  <span className="event-node">{eventNodeName(event, service)}</span>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </div>
+          </>
+        ) : (
+          <div className="time-panel">
+            <div className="time-range">
+              {[1, 7, 30].map((days) => (
+                <button
+                  key={days}
+                  type="button"
+                  className={`overview-tab ${rangeDays === days ? 'overview-tab-active' : ''}`}
+                  onClick={() => setRangeDays(days)}
+                >
+                  {days === 1 ? '今日' : days === 7 ? '近 7 天' : '近 30 天'}
+                </button>
+              ))}
+            </div>
+            <div className="time-systems">
+              <button
+                type="button"
+                className={`overview-tab ${selectedSystem === 'all' ? 'overview-tab-active' : ''}`}
+                onClick={() => setSelectedSystem('all')}
+              >
+                全部系统
+              </button>
+              {systems.map((system) => (
+                <button
+                  key={system.id}
+                  type="button"
+                  className={`overview-tab ${selectedSystem === system.id ? 'overview-tab-active' : ''}`}
+                  onClick={() => setSelectedSystem(system.id)}
+                >
+                  {system.name}
+                </button>
+              ))}
+            </div>
+            <div className="time-summary">
+              <strong>{selectedSystemName}</strong>
+              <span className="muted small">完成 {scopedDone.length} / 全部 {scopedAll.length}</span>
+            </div>
+            <div className="time-grid">
+              <section className="panel panel-wide">
+                <div className="panel-head"><h2>时段完成（{scopedCompleted.length}）</h2></div>
+                {scopedCompleted.length === 0 ? (
+                  <p className="muted small">这段时间没有完成事项</p>
+                ) : (
+                  <ul className="action-list">
+                    {scopedCompleted.slice(0, 10).map((node) => (
+                      <li key={node.id}>
+                        <button type="button" className="action-row" onClick={() => onOpen(node.id)}>
+                          <Tag tone="ok">{node.completedAt?.slice(5, 10)}</Tag>
+                          <span className="action-main">
+                            <span>{node.name}</span>
+                            {node.systemIds.length > 0 ? (
+                              <span className="muted small">
+                                系统：{node.systemIds.map((id) => service.state.systems[id]?.name ?? id).join('、')}
+                              </span>
+                            ) : null}
+                          </span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+
+            </div>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}

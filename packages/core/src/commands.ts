@@ -1,0 +1,1602 @@
+import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
+import { ProjectCalculator } from './derived.js';
+import { findExpectation, requireGoal, requireVersion } from './evolution.js';
+import { DomainError } from './errors.js';
+import {
+  childItemIds,
+  getEntity,
+  getItem,
+  getSystem,
+  isAncestorOf,
+  isSystemNode,
+  itemParentId,
+  tryGetItem,
+} from './graph.js';
+import {
+  buildCriteria,
+  createItemRecord,
+  createSystemRecord,
+  createVersionRecord,
+  type NewItemInput,
+} from './project.js';
+import type { CommandContext } from './runtime.js';
+import { assertTransition } from './state.js';
+import {
+  commit,
+  draftEvent,
+  patchEntity,
+  patchItem,
+  patchSystem,
+  validateName,
+  validateProgressValue,
+  validateWeight,
+} from './transaction.js';
+import type { CommandResult, DraftEvent } from './transaction.js';
+import type {
+  CriterionStatus,
+  EvaluationConfig,
+  GoalDelta,
+  GoalKind,
+  GoalRecord,
+  GoalRemovalKind,
+  GoalScope,
+  ItemActivityRecord,
+  ItemRecord,
+  LifecycleStatus,
+  ProgressKind,
+  ProgressRecord,
+  ProjectState,
+  SystemRecord,
+  VersionExpectationRecord,
+  VersionRecord,
+} from './types.js';
+
+export interface NodePatch {
+  name?: string;
+  goal?: string;
+  /** @deprecated v2 实体类型由所属集合决定，不再可变。 */
+  type?: string;
+  owner?: string | null;
+  plannedStart?: string | null;
+  plannedEnd?: string | null;
+  constraints?: string[];
+  metadata?: Record<string, unknown>;
+  evaluation?: EvaluationConfig;
+  sortOrder?: number;
+}
+
+const PATCHABLE_KEYS: ReadonlySet<string> = new Set([
+  'name',
+  'goal',
+  'owner',
+  'plannedStart',
+  'plannedEnd',
+  'constraints',
+  'metadata',
+  'evaluation',
+  'sortOrder',
+  'type',
+]);
+
+export type Command =
+  | { type: 'create_node'; parentId: string; input: NewItemInput & { type?: string } }
+  | { type: 'update_node'; nodeId: string; patch: NodePatch; expectedVersion?: number }
+  | { type: 'move_node'; nodeId: string; newParentId: string; sortOrder?: number }
+  | { type: 'decompose_node'; nodeId: string; children: NewItemInput[] }
+  | { type: 'change_status'; nodeId: string; to: LifecycleStatus; reason?: string }
+  | { type: 'complete_node'; nodeId: string; reason?: string }
+  | { type: 'reopen_node'; nodeId: string; reason?: string }
+  | { type: 'cancel_node'; nodeId: string; reason: string; cascade?: boolean }
+  | { type: 'delete_node'; nodeId: string; reason?: string }
+  | { type: 'set_progress'; nodeId: string; value: number | null; reason?: string }
+  | { type: 'set_weight'; nodeId: string; weight: number }
+  | { type: 'change_goal'; nodeId: string; goal: string; reason?: string }
+  | { type: 'add_dependency'; prerequisiteId: string; dependentId: string }
+  | { type: 'remove_dependency'; prerequisiteId: string; dependentId: string }
+  | { type: 'link_system'; nodeId: string; systemId: string }
+  | { type: 'unlink_system'; nodeId: string; systemId: string }
+  | {
+      type: 'link_system_relation';
+      fromSystemId: string;
+      toSystemId: string;
+      kind: string;
+      note?: string;
+    }
+  | {
+      type: 'unlink_system_relation';
+      fromSystemId: string;
+      toSystemId: string;
+      kind: string;
+    }
+  | {
+      type: 'submit_evidence';
+      nodeId: string;
+      uri: string;
+      description?: string;
+      criterionIds?: string[];
+    }
+  | { type: 'set_criterion_status'; nodeId: string; criterionId: string; status: CriterionStatus }
+  | { type: 'add_criterion'; nodeId: string; description: string; required?: boolean }
+  | {
+      type: 'update_criterion';
+      nodeId: string;
+      criterionId: string;
+      description?: string;
+      required?: boolean;
+    }
+  | {
+      type: 'create_goal';
+      parentGoalId?: string | null;
+      name: string;
+      content: string;
+      scope: GoalScope;
+      versionId?: string | null;
+      systemId?: string | null;
+      kind?: GoalKind;
+      itemIds?: string[];
+    }
+  | {
+      type: 'update_goal';
+      goalId: string;
+      patch: {
+        name?: string;
+        content?: string;
+        status?: LifecycleStatus;
+        parentGoalId?: string | null;
+        scope?: GoalScope;
+        versionId?: string | null;
+        systemId?: string | null;
+        kind?: GoalKind;
+        itemIds?: string[];
+        progress?: number | null;
+      };
+      reason?: string;
+    }
+  | { type: 'delete_goal'; goalId: string; reason: string; removalKind: GoalRemovalKind }
+  | { type: 'link_goal_item'; goalId: string; nodeId: string }
+  | { type: 'unlink_goal_item'; goalId: string; nodeId: string }
+  | { type: 'set_item_active'; nodeId: string; active: boolean; reason?: string }
+  | {
+      type: 'set_item_active_in_system';
+      nodeId: string;
+      systemId: string;
+      active: boolean | null;
+      reason?: string;
+    }
+  | { type: 'set_project_direction'; expectation: string; reason?: string }
+  | {
+      type: 'add_progress_record';
+      nodeId: string;
+      kind: ProgressKind;
+      content: string;
+      outcome?: string;
+      cognition?: string;
+      decisions?: string;
+      goalDeltas?: GoalDelta[];
+    }
+  | { type: 'set_version_expectation'; versionId: string; expectation: string; reason?: string };
+
+function assertPatchKeys(patch: NodePatch): void {
+  for (const key of Object.keys(patch)) {
+    if (!PATCHABLE_KEYS.has(key)) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `update_node 不允许修改 ${key}；状态用 change_status/complete_node，进度用 set_progress，` +
+          `权重用 set_weight，结构用 move_node/decompose_node`,
+        { key },
+      );
+    }
+  }
+}
+
+function requireActiveEntity(state: ProjectState, id: string): ItemRecord | SystemRecord | VersionRecord {
+  const entity = getEntity(state, id);
+  if (entity.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `实体已删除：${id}`, { nodeId: id });
+  }
+  return entity;
+}
+
+function requireActiveItem(state: ProjectState, id: string): ItemRecord {
+  const item = getItem(state, id);
+  if (item.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `事项已删除：${id}`, { nodeId: id });
+  }
+  return item;
+}
+
+/** 系统是组织维度，不是容器：事项只能挂在项目 / 版本 / 事项下。 */
+function assertNotSystemParent(state: ProjectState, parentId: string): void {
+  if (isSystemNode(state, parentId)) {
+    throw new DomainError(
+      'INVARIANT_VIOLATION',
+      `系统不能作为父容器，事项请用 link_system 关联系统：${parentId}`,
+      { parentId },
+    );
+  }
+}
+
+function setItemParent(state: ProjectState, itemId: string, parentId: string | null): ProjectState {
+  const rest = state.itemParents.filter((link) => link.itemId !== itemId);
+  return {
+    ...state,
+    itemParents: parentId === null ? rest : [...rest, { itemId, parentId }],
+  };
+}
+
+/** 新建事项时一并建立系统归属，保证「建事项 + 关联系统」是一次原子命令。 */
+function linksForNewItem(
+  state: ProjectState,
+  itemId: string,
+  systemIds: readonly string[] | undefined,
+): { links: Array<{ itemId: string; systemId: string }>; events: DraftEvent[] } {
+  const links: Array<{ itemId: string; systemId: string }> = [];
+  const events: DraftEvent[] = [];
+  const seen = new Set<string>();
+  for (const systemId of systemIds ?? []) {
+    if (seen.has(systemId)) continue;
+    seen.add(systemId);
+    if (!isSystemNode(state, systemId)) {
+      throw new DomainError('INVALID_ARGUMENT', `目标不是系统：${systemId}`, { systemId });
+    }
+    links.push({ itemId, systemId });
+    events.push(draftEvent('item.system_linked', itemId, { systemId }));
+  }
+  return { links, events };
+}
+
+/** 实体事件名：按实体种类分发，审计时能直接区分。 */
+function entityEvent(prefix: 'item' | 'system' | 'version', action: string): DomainEventName {
+  return `${prefix}.${action}` as DomainEventName;
+}
+
+type DomainEventName = Parameters<typeof draftEvent>[0];
+
+function kindOf(state: ProjectState, id: string): 'item' | 'system' | 'version' {
+  if (state.items[id] !== undefined) return 'item';
+  if (state.systems[id] !== undefined) return 'system';
+  if (state.versions[id] !== undefined) return 'version';
+  throw new DomainError('NODE_NOT_FOUND', `实体不存在：${id}`, { nodeId: id });
+}
+
+/**
+ * 命令入口：唯一允许的写入方式。
+ * 命令协议保持兼容，内部按实体集合分发写入，不修改入参。
+ */
+export function execute(
+  state: ProjectState,
+  command: Command,
+  ctx: CommandContext,
+): CommandResult {
+  const now = ctx.clock();
+
+  switch (command.type) {
+    case 'create_node': {
+      const parentKind = kindOf(state, command.parentId);
+      const parent = requireActiveEntity(state, command.parentId);
+      assertNotSystemParent(state, command.parentId);
+      const declaredType = command.input.type;
+      if (declaredType === 'system') {
+        const system = createSystemRecord(command.input, state.project.id, ctx);
+        const next: ProjectState = { ...state, systems: { ...state.systems, [system.id]: system } };
+        return commit(
+          next,
+          [draftEvent('system.created', system.id, { name: system.name })],
+          ctx,
+        );
+      }
+      if (declaredType === 'version') {
+        const version = createVersionRecord(command.input, state.project.id, ctx);
+        const next: ProjectState = {
+          ...state,
+          versions: { ...state.versions, [version.id]: version },
+        };
+        return commit(
+          next,
+          [draftEvent('version.created', version.id, { name: version.name })],
+          ctx,
+        );
+      }
+      const siblings = childItemIds(state, command.parentId);
+      const item = createItemRecord(
+        command.input,
+        { projectId: state.project.id, parentId: null, sortOrder: siblings.length },
+        ctx,
+      );
+      const attached = linksForNewItem(state, item.id, command.input.systemIds);
+      let next: ProjectState = setItemParent(
+        {
+          ...state,
+          items: { ...state.items, [item.id]: item },
+          systemLinks: [...state.systemLinks, ...attached.links],
+        },
+        item.id,
+        parent.id,
+      );
+      const drafts: DraftEvent[] = [
+        draftEvent('item.created', item.id, {
+          name: item.name,
+          parentId: parent.id,
+          parentKind,
+        }),
+        ...attached.events,
+      ];
+      // 事项长出第一个子事项后变成容器：清掉人工进度，避免「容器带手工百分比」。
+      if (
+        parentKind === 'item' &&
+        siblings.length === 0 &&
+        (getItem(state, parent.id).evaluation.type === 'manual' ||
+          getItem(state, parent.id).measuredProgress !== null)
+      ) {
+        const old = getItem(state, parent.id);
+        next = patchItem(
+          next,
+          parent.id,
+          { measuredProgress: null, evaluation: { type: 'weighted', config: {} } },
+          now,
+        );
+        drafts.push(
+          draftEvent('item.updated', parent.id, {
+            becameContainer: true,
+            clearedMeasuredProgress: old.measuredProgress,
+          }),
+        );
+      }
+      return commit(next, drafts, ctx);
+    }
+
+    case 'update_node': {
+      assertPatchKeys(command.patch);
+      const entity = requireActiveEntity(state, command.nodeId);
+      if (command.expectedVersion !== undefined && command.expectedVersion !== entity.version) {
+        throw new DomainError('VERSION_CONFLICT', '实体已被其他操作修改，请刷新后重试', {
+          nodeId: entity.id,
+          expectedVersion: command.expectedVersion,
+          actualVersion: entity.version,
+        });
+      }
+      const kind = kindOf(state, command.nodeId);
+      const patch = { ...command.patch };
+      if (patch.name !== undefined) patch.name = validateName(patch.name);
+      if (patch.evaluation !== undefined && !patch.evaluation.type) {
+        throw new DomainError('INVALID_CONFIG', '评估策略必须指定 type', { nodeId: entity.id });
+      }
+      let next: ProjectState;
+      if (kind === 'item') {
+        if (patch.evaluation !== undefined && kindOf(state, command.nodeId) !== 'item') {
+          throw new DomainError('INVALID_ARGUMENT', '只有事项支持评估策略', { nodeId: entity.id });
+        }
+        next = patchItem(state, entity.id, patch, now);
+      } else if (kind === 'system') {
+        const systemPatch: Record<string, unknown> = {};
+        if (patch.name !== undefined) systemPatch.name = patch.name;
+        // 系统说明存在 description；CLI/页面的 --goal 对应它。
+        if (patch.goal !== undefined) systemPatch.description = String(patch.goal).trim();
+        if (patch.metadata !== undefined) systemPatch.metadata = patch.metadata;
+        next = patchSystem(state, entity.id, systemPatch, now);
+      } else {
+        // 只放实际提供的字段：写死 undefined 键会覆盖实体原值（patchVersion 直接展开 patch）。
+        const versionPatch: Record<string, unknown> = {};
+        if (patch.name !== undefined) versionPatch.name = patch.name;
+        // 版本的交付画面存在 description 字段；CLI/页面的 --goal 对应它。
+        if (patch.goal !== undefined) versionPatch.description = String(patch.goal).trim();
+        if (patch.owner !== undefined) versionPatch.owner = patch.owner;
+        if (patch.plannedStart !== undefined) versionPatch.plannedStart = patch.plannedStart;
+        if (patch.plannedEnd !== undefined) versionPatch.plannedEnd = patch.plannedEnd;
+        if (patch.metadata !== undefined) versionPatch.metadata = patch.metadata;
+        if (patch.sortOrder !== undefined) versionPatch.sortOrder = patch.sortOrder;
+        next = patchEntity(state, entity.id, versionPatch, now);
+      }
+      return commit(
+        next,
+        [
+          draftEvent(entityEvent(kind, 'updated'), entity.id, {
+            fields: Object.keys(command.patch),
+            from: pickFields(entity as object, Object.keys(command.patch)),
+          }),
+        ],
+        ctx,
+      );
+    }
+
+    case 'move_node': {
+      if (command.nodeId === state.project.rootId) {
+        throw new DomainError('ROOT_CONSTRAINT', '项目锚点版本不能移动', { nodeId: command.nodeId });
+      }
+      const item = requireActiveItem(state, command.nodeId);
+      const oldParentId = itemParentId(state, item.id);
+      if (command.newParentId === item.id) {
+        throw new DomainError('INVALID_ARGUMENT', '事项不能移动到自身之下', { nodeId: item.id });
+      }
+      if (isAncestorOf(state, item.id, command.newParentId)) {
+        throw new DomainError('INVALID_ARGUMENT', '事项不能移动到自己的后代之下', {
+          nodeId: item.id,
+          newParentId: command.newParentId,
+        });
+      }
+      const newParent = requireActiveEntity(state, command.newParentId);
+      assertNotSystemParent(state, command.newParentId);
+      const sortOrder = command.sortOrder ?? childItemIds(state, newParent.id).length;
+      let next = patchItem(state, item.id, { sortOrder }, now);
+      next = setItemParent(next, item.id, newParent.id);
+      if (kindOf(state, newParent.id) === 'item' && childItemIds(next, newParent.id).length === 1) {
+        next = patchItem(
+          next,
+          newParent.id,
+          { measuredProgress: null, evaluation: { type: 'weighted', config: {} } },
+          now,
+        );
+      }
+      if (oldParentId !== null && childItemIds(next, oldParentId).length === 0) {
+        next = patchItem(
+          next,
+          oldParentId,
+          { measuredProgress: null, evaluation: { type: 'manual', config: {} } },
+          now,
+        );
+      }
+      const deadlock = findStructuralDeadlock(next);
+      if (deadlock) {
+        throw new DomainError(
+          'DEADLOCK_DETECTED',
+          `移动后依赖与父子完成条件形成死锁：${deadlock.join(' → ')}`,
+          { cycle: deadlock },
+        );
+      }
+      const drafts: DraftEvent[] = [
+        draftEvent('item.moved', item.id, {
+          fromParentId: oldParentId,
+          toParentId: newParent.id,
+          sortOrder,
+        }),
+      ];
+      if (oldParentId !== null && childItemIds(next, oldParentId).length === 0) {
+        drafts.push(draftEvent('item.updated', oldParentId, { becameLeaf: true }));
+      }
+      return commit(next, drafts, ctx);
+    }
+
+    case 'decompose_node': {
+      const item = requireActiveItem(state, command.nodeId);
+      if (command.children.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '分解必须至少包含一个子事项', {
+          nodeId: item.id,
+        });
+      }
+      const drafts: DraftEvent[] = [];
+      let next: ProjectState = patchItem(
+        state,
+        item.id,
+        { measuredProgress: null, evaluation: { type: 'weighted', config: {} } },
+        now,
+      );
+      if (item.measuredProgress !== null) {
+        drafts.push(
+          draftEvent('item.updated', item.id, {
+            becameContainer: true,
+            clearedMeasuredProgress: item.measuredProgress,
+          }),
+        );
+      }
+      const createdIds: string[] = [];
+      let order = childItemIds(next, item.id).length;
+      for (const input of command.children) {
+        const child = createItemRecord(
+          input,
+          { projectId: state.project.id, parentId: null, sortOrder: order },
+          ctx,
+        );
+        const attached = linksForNewItem(next, child.id, input.systemIds);
+        next = setItemParent(
+          {
+            ...next,
+            items: { ...next.items, [child.id]: child },
+            systemLinks: [...next.systemLinks, ...attached.links],
+          },
+          child.id,
+          item.id,
+        );
+        createdIds.push(child.id);
+        order += 1;
+        drafts.push(
+          draftEvent('item.created', child.id, {
+            name: child.name,
+            parentId: item.id,
+            viaDecompose: true,
+          }),
+          ...attached.events,
+        );
+      }
+      drafts.push(draftEvent('item.decomposed', item.id, { childIds: createdIds }));
+      return commit(next, drafts, ctx);
+    }
+
+    case 'change_status': {
+      const entity = requireActiveEntity(state, command.nodeId);
+      if (command.to === 'completed') {
+        throw new DomainError(
+          'INVALID_TRANSITION',
+          '完成必须走 complete_node，以便校验验收条件',
+          { nodeId: entity.id },
+        );
+      }
+      if (command.to === 'cancelled') {
+        throw new DomainError(
+          'INVALID_TRANSITION',
+          '取消必须走 cancel_node，以记录原因并处理级联',
+          { nodeId: entity.id },
+        );
+      }
+      assertTransition(entity.status, command.to, entity.id);
+      const patch: Record<string, unknown> = { status: command.to };
+      if (command.to === 'in_progress' && entity.status === 'completed') patch.completedAt = null;
+      const next = patchEntity(state, entity.id, patch, now);
+      return commit(
+        next,
+        [
+          draftEvent(
+            entityEvent(kindOf(state, entity.id), 'status_changed'),
+            entity.id,
+            { from: entity.status, to: command.to },
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'complete_node': {
+      const entity = requireActiveEntity(state, command.nodeId);
+      if (entity.status !== 'review') {
+        throw new DomainError(
+          'INVALID_TRANSITION',
+          `实体当前为 ${entity.status}，需先提交验收（change_status → review）才能完成`,
+          { nodeId: entity.id, status: entity.status },
+        );
+      }
+      const calc = new ProjectCalculator(state);
+      const acceptance = calc.acceptance(entity.id);
+      if (!acceptance.accepted) {
+        throw new DomainError(
+          'ACCEPTANCE_NOT_MET',
+          `验收未通过：${acceptance.reasons.join('；')}`,
+          { nodeId: entity.id, ...acceptance },
+        );
+      }
+      const next = patchEntity(
+        state,
+        entity.id,
+        { status: 'completed', completedAt: now },
+        now,
+      );
+      return commit(
+        next,
+        [
+          draftEvent(
+            entityEvent(kindOf(state, entity.id), 'completed'),
+            entity.id,
+            { from: 'review' },
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'reopen_node': {
+      const entity = requireActiveEntity(state, command.nodeId);
+      if (entity.status !== 'completed') {
+        throw new DomainError('INVALID_TRANSITION', `只有已完成实体可以重新打开：${entity.status}`, {
+          nodeId: entity.id,
+          status: entity.status,
+        });
+      }
+      const next = patchEntity(
+        state,
+        entity.id,
+        {
+          status: 'in_progress',
+          completedAt: null,
+          reopenedCount: (entity as ItemRecord).reopenedCount + 1 || 1,
+        },
+        now,
+      );
+      return commit(
+        next,
+        [
+          draftEvent(
+            entityEvent(kindOf(state, entity.id), 'reopened'),
+            entity.id,
+            {},
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'cancel_node': {
+      if (command.nodeId === state.project.rootId) {
+        throw new DomainError('ROOT_CONSTRAINT', '项目锚点版本不能取消', { nodeId: command.nodeId });
+      }
+      const entity = requireActiveEntity(state, command.nodeId);
+      if (command.reason.trim().length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '取消必须给出原因', { nodeId: entity.id });
+      }
+      const kind = kindOf(state, entity.id);
+      const targets = [entity.id];
+      if ((command.cascade ?? true) && kind === 'item') {
+        const stack = [...childItemIds(state, entity.id)];
+        while (stack.length > 0) {
+          const current = stack.pop();
+          if (current === undefined) break;
+          targets.push(current);
+          stack.push(...childItemIds(state, current));
+        }
+      }
+      let next = state;
+      const drafts: DraftEvent[] = [];
+      for (const targetId of targets) {
+        const target = getEntity(next, targetId);
+        if (target.status === 'cancelled') continue;
+        next = patchEntity(next, targetId, { status: 'cancelled' }, now);
+        drafts.push(
+          draftEvent(
+            entityEvent(kindOf(next, targetId), 'cancelled'),
+            targetId,
+            { from: target.status, cascadeRoot: entity.id, cascaded: targetId !== entity.id },
+            command.reason,
+          ),
+        );
+      }
+      if (drafts.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '目标实体已经是取消状态', { nodeId: entity.id });
+      }
+      return commit(next, drafts, ctx);
+    }
+
+    case 'delete_node': {
+      if (command.nodeId === state.project.rootId) {
+        throw new DomainError('ROOT_CONSTRAINT', '项目锚点版本不能删除', { nodeId: command.nodeId });
+      }
+      const entity = requireActiveEntity(state, command.nodeId);
+      if (entity.status !== 'draft' && entity.status !== 'not_started') {
+        throw new DomainError(
+          'INVARIANT_VIOLATION',
+          '只有 draft / not_started 实体可以删除；已开展的工作请使用 cancel_node 保留历史',
+          { nodeId: entity.id, status: entity.status },
+        );
+      }
+      const kind = kindOf(state, entity.id);
+      if (kind === 'item') {
+        if (childItemIds(state, entity.id).length > 0) {
+          throw new DomainError('INVARIANT_VIOLATION', '不能删除仍有子事项的事项', {
+            nodeId: entity.id,
+          });
+        }
+        if (getItem(state, entity.id).evidence.length > 0) {
+          throw new DomainError('INVARIANT_VIOLATION', '已有证据的事项不能删除，请取消', {
+            nodeId: entity.id,
+          });
+        }
+      }
+      const refs = state.dependencies.filter(
+        (edge) => edge.prerequisiteId === entity.id || edge.dependentId === entity.id,
+      );
+      if (refs.length > 0) {
+        throw new DomainError(
+          'INVARIANT_VIOLATION',
+          '实体仍在依赖关系中，请先移除依赖，避免悬空引用',
+          { nodeId: entity.id, dependencies: refs },
+        );
+      }
+      const systemRefs = state.systemLinks.filter(
+        (link) => link.itemId === entity.id || link.systemId === entity.id,
+      );
+      if (systemRefs.length > 0) {
+        throw new DomainError(
+          'INVARIANT_VIOLATION',
+          '实体仍在系统归属关系中，请先移除关联，避免悬空引用',
+          { nodeId: entity.id, systemLinks: systemRefs },
+        );
+      }
+      const next = patchEntity(state, entity.id, { deletedAt: now }, now);
+      return commit(
+        next,
+        [draftEvent(entityEvent(kind, 'deleted'), entity.id, { name: entity.name }, command.reason ?? null)],
+        ctx,
+      );
+    }
+
+    case 'set_progress': {
+      const item = requireActiveItem(state, command.nodeId);
+      if (item.status === 'completed') {
+        throw new DomainError(
+          'INVARIANT_VIOLATION',
+          '已完成事项以状态为准；如需调整进度请先 reopen_node',
+          { nodeId: item.id },
+        );
+      }
+      if (item.status === 'cancelled') {
+        throw new DomainError('INVARIANT_VIOLATION', '已取消事项不接受进度上报', {
+          nodeId: item.id,
+        });
+      }
+      if (childItemIds(state, item.id).length > 0) {
+        throw new DomainError(
+          'INVARIANT_VIOLATION',
+          '容器事项的进度由子事项聚合，不允许人工上报',
+          { nodeId: item.id },
+        );
+      }
+      if (command.value !== null) validateProgressValue(command.value, item.id);
+      const next = patchItem(state, item.id, { measuredProgress: command.value }, now);
+      return commit(
+        next,
+        [
+          draftEvent(
+            'item.progress_changed',
+            item.id,
+            { from: item.measuredProgress, to: command.value },
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'set_weight': {
+      const item = requireActiveItem(state, command.nodeId);
+      validateWeight(command.weight, item.id);
+      const next = patchItem(state, item.id, { weight: command.weight }, now);
+      return commit(
+        next,
+        [draftEvent('item.weight_changed', item.id, { from: item.weight, to: command.weight })],
+        ctx,
+      );
+    }
+
+    case 'change_goal': {
+      const entity = requireActiveEntity(state, command.nodeId);
+      const goal = command.goal.trim();
+      if (goal.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '目标不能为空', { nodeId: entity.id });
+      }
+      const next = patchItem(state, entity.id, { goal }, now);
+      return commit(
+        next,
+        [
+          draftEvent(
+            'goal.changed',
+            entity.id,
+            { from: (entity as ItemRecord).goal ?? '', to: goal },
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'add_dependency': {
+      const edge = {
+        prerequisiteId: command.prerequisiteId,
+        dependentId: command.dependentId,
+      };
+      assertDependencyEndpoints(state, edge);
+      assertNoDependencyCycle(state, edge);
+      const next: ProjectState = { ...state, dependencies: [...state.dependencies, edge] };
+      return commit(next, [draftEvent('dependency.added', null, edge)], ctx);
+    }
+
+    case 'remove_dependency': {
+      const exists = state.dependencies.some(
+        (edge) =>
+          edge.prerequisiteId === command.prerequisiteId &&
+          edge.dependentId === command.dependentId,
+      );
+      if (!exists) {
+        throw new DomainError('INVALID_ARGUMENT', '依赖边不存在', {
+          prerequisiteId: command.prerequisiteId,
+          dependentId: command.dependentId,
+        });
+      }
+      const next: ProjectState = {
+        ...state,
+        dependencies: state.dependencies.filter(
+          (edge) =>
+            !(
+              edge.prerequisiteId === command.prerequisiteId &&
+              edge.dependentId === command.dependentId
+            ),
+        ),
+      };
+      return commit(
+        next,
+        [
+          draftEvent('dependency.removed', null, {
+            prerequisiteId: command.prerequisiteId,
+            dependentId: command.dependentId,
+          }),
+        ],
+        ctx,
+      );
+    }
+
+    case 'link_system': {
+      const item = requireActiveItem(state, command.nodeId);
+      if (!isSystemNode(state, command.systemId)) {
+        throw new DomainError('INVALID_ARGUMENT', `目标不是系统：${command.systemId}`, {
+          systemId: command.systemId,
+        });
+      }
+      const system = getSystem(state, command.systemId);
+      if (item.id === system.id) {
+        throw new DomainError('INVALID_ARGUMENT', '事项不能关联自身', { nodeId: item.id });
+      }
+      if (item.projectId !== system.projectId) {
+        throw new DomainError('PROJECT_MISMATCH', '事项与系统不属于同一项目', {
+          nodeId: item.id,
+          systemId: system.id,
+        });
+      }
+      const exists = state.systemLinks.some(
+        (link) => link.itemId === item.id && link.systemId === system.id,
+      );
+      if (exists) {
+        throw new DomainError('DUPLICATE', '该事项已关联此系统', {
+          nodeId: item.id,
+          systemId: system.id,
+        });
+      }
+      const link = { itemId: item.id, systemId: system.id };
+      return commit(
+        { ...state, systemLinks: [...state.systemLinks, link] },
+        [draftEvent('item.system_linked', item.id, link)],
+        ctx,
+      );
+    }
+
+    case 'unlink_system': {
+      const exists = state.systemLinks.some(
+        (link) => link.itemId === command.nodeId && link.systemId === command.systemId,
+      );
+      if (!exists) {
+        throw new DomainError('INVALID_ARGUMENT', '系统归属关系不存在', {
+          nodeId: command.nodeId,
+          systemId: command.systemId,
+        });
+      }
+      const next: ProjectState = {
+        ...state,
+        systemLinks: state.systemLinks.filter(
+          (link) => !(link.itemId === command.nodeId && link.systemId === command.systemId),
+        ),
+      };
+      return commit(
+        next,
+        [draftEvent('item.system_unlinked', command.nodeId, { systemId: command.systemId })],
+        ctx,
+      );
+    }
+
+    case 'link_system_relation': {
+      const from = requireActiveEntity(state, command.fromSystemId);
+      const to = requireActiveEntity(state, command.toSystemId);
+      if (state.systems[from.id] === undefined) {
+        throw new DomainError('INVALID_ARGUMENT', `不是系统：${from.id}`, { systemId: from.id });
+      }
+      if (state.systems[to.id] === undefined) {
+        throw new DomainError('INVALID_ARGUMENT', `不是系统：${to.id}`, { systemId: to.id });
+      }
+      const kind = command.kind.trim();
+      if (kind.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '关系类型不能为空', {});
+      }
+      if (from.id === to.id) {
+        throw new DomainError('INVALID_ARGUMENT', '系统不能与自身建立关系', { systemId: from.id });
+      }
+      if (from.projectId !== to.projectId) {
+        throw new DomainError('PROJECT_MISMATCH', '两个系统不属于同一项目', {
+          fromSystemId: from.id,
+          toSystemId: to.id,
+        });
+      }
+      const exists = state.systemRelations.some(
+        (relation) =>
+          relation.fromSystemId === from.id &&
+          relation.toSystemId === to.id &&
+          relation.kind === kind,
+      );
+      if (exists) {
+        throw new DomainError('DUPLICATE', '该系统关系已存在', {
+          fromSystemId: from.id,
+          toSystemId: to.id,
+          kind,
+        });
+      }
+      const relation = {
+        projectId: state.project.id,
+        fromSystemId: from.id,
+        toSystemId: to.id,
+        kind,
+        note: command.note?.trim() ?? '',
+        createdAt: now,
+      };
+      return commit(
+        { ...state, systemRelations: [...state.systemRelations, relation] },
+        [draftEvent('system.relation_added', from.id, relation)],
+        ctx,
+      );
+    }
+
+    case 'unlink_system_relation': {
+      const kind = command.kind.trim();
+      const exists = state.systemRelations.some(
+        (relation) =>
+          relation.fromSystemId === command.fromSystemId &&
+          relation.toSystemId === command.toSystemId &&
+          relation.kind === kind,
+      );
+      if (!exists) {
+        throw new DomainError('INVALID_ARGUMENT', '系统关系不存在', {
+          fromSystemId: command.fromSystemId,
+          toSystemId: command.toSystemId,
+          kind,
+        });
+      }
+      const next: ProjectState = {
+        ...state,
+        systemRelations: state.systemRelations.filter(
+          (relation) =>
+            !(
+              relation.fromSystemId === command.fromSystemId &&
+              relation.toSystemId === command.toSystemId &&
+              relation.kind === kind
+            ),
+        ),
+      };
+      return commit(
+        next,
+        [
+          draftEvent('system.relation_removed', command.fromSystemId, {
+            toSystemId: command.toSystemId,
+            kind,
+          }),
+        ],
+        ctx,
+      );
+    }
+
+    case 'submit_evidence': {
+      const entity = requireActiveEntity(state, command.nodeId);
+      const kind = kindOf(state, entity.id);
+      if (kind === 'version') {
+        throw new DomainError('INVALID_ARGUMENT', '版本不接受证据', { nodeId: entity.id });
+      }
+      const uri = command.uri.trim();
+      if (uri.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '证据必须包含 uri（链接或路径）', {
+          nodeId: entity.id,
+        });
+      }
+      const criteria = kind === 'item'
+        ? getItem(state, entity.id).criteria
+        : getSystem(state, entity.id).criteria;
+      const criterionIds = command.criterionIds ?? [];
+      for (const criterionId of criterionIds) {
+        if (!criteria.some((criterion) => criterion.id === criterionId)) {
+          throw new DomainError('NODE_NOT_FOUND', `验收条件不存在：${criterionId}`, {
+            nodeId: entity.id,
+            criterionId,
+          });
+        }
+      }
+      const evidence = {
+        id: ctx.ids.next('evidence'),
+        criterionIds: [...criterionIds],
+        uri,
+        description: command.description?.trim() ?? '',
+        createdAt: now,
+      };
+      const nextCriteria = criteria.map((criterion) =>
+        criterionIds.includes(criterion.id)
+          ? {
+              ...criterion,
+              status: 'met' as const,
+              evidenceIds: [...criterion.evidenceIds, evidence.id],
+            }
+          : criterion,
+      );
+      const patch = {
+        evidence: [...(kind === 'item' ? getItem(state, entity.id).evidence : getSystem(state, entity.id).evidence), evidence],
+        criteria: nextCriteria,
+      };
+      const next = kind === 'item'
+        ? patchItem(state, entity.id, patch, now)
+        : patchSystem(state, entity.id, patch, now);
+      return commit(
+        next,
+        [
+          draftEvent('evidence.submitted', entity.id, {
+            evidenceId: evidence.id,
+            uri,
+            criteriaSatisfied: criterionIds,
+          }),
+        ],
+        ctx,
+      );
+    }
+
+    case 'set_criterion_status': {
+      const entity = requireActiveEntity(state, command.nodeId);
+      const kind = kindOf(state, entity.id);
+      if (kind === 'version') {
+        throw new DomainError('INVALID_ARGUMENT', '版本没有验收条件', { nodeId: entity.id });
+      }
+      const criteria = kind === 'item'
+        ? getItem(state, entity.id).criteria
+        : getSystem(state, entity.id).criteria;
+      const criterion = criteria.find((c) => c.id === command.criterionId);
+      if (!criterion) {
+        throw new DomainError('NODE_NOT_FOUND', `验收条件不存在：${command.criterionId}`, {
+          nodeId: entity.id,
+        });
+      }
+      if (!['unknown', 'unmet', 'met'].includes(command.status)) {
+        throw new DomainError('INVALID_ARGUMENT', `非法的验收状态：${command.status}`, {});
+      }
+      if (command.status === 'met' && criterion.evidenceIds.length === 0) {
+        throw new DomainError(
+          'INVARIANT_VIOLATION',
+          '把验收条件标记为满足必须提交证据（submit_evidence）',
+          { nodeId: entity.id, criterionId: criterion.id },
+        );
+      }
+      const nextCriteria = criteria.map((c) =>
+        c.id === criterion.id ? { ...c, status: command.status } : c,
+      );
+      const next = kind === 'item'
+        ? patchItem(state, entity.id, { criteria: nextCriteria }, now)
+        : patchSystem(state, entity.id, { criteria: nextCriteria }, now);
+      return commit(
+        next,
+        [
+          draftEvent('criterion.updated', entity.id, {
+            criterionId: criterion.id,
+            from: criterion.status,
+            to: command.status,
+          }),
+        ],
+        ctx,
+      );
+    }
+
+    case 'add_criterion': {
+      const entity = requireActiveEntity(state, command.nodeId);
+      const kind = kindOf(state, entity.id);
+      if (kind === 'version') {
+        throw new DomainError('INVALID_ARGUMENT', '版本没有验收条件', { nodeId: entity.id });
+      }
+      const description = command.description.trim();
+      if (description.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '验收条件描述不能为空', { nodeId: entity.id });
+      }
+      const criterion = buildCriteria(
+        [{ description, required: command.required }],
+        () => ctx.ids.next('criterion'),
+      )[0]!;
+      const criteria = kind === 'item'
+        ? getItem(state, entity.id).criteria
+        : getSystem(state, entity.id).criteria;
+      const next = kind === 'item'
+        ? patchItem(state, entity.id, { criteria: [...criteria, criterion] }, now)
+        : patchSystem(state, entity.id, { criteria: [...criteria, criterion] }, now);
+      return commit(
+        next,
+        [
+          draftEvent('criterion.updated', entity.id, {
+            criterionId: criterion.id,
+            created: true,
+            required: criterion.required,
+          }),
+        ],
+        ctx,
+      );
+    }
+
+    case 'update_criterion': {
+      const entity = requireActiveEntity(state, command.nodeId);
+      const kind = kindOf(state, entity.id);
+      if (kind === 'version') {
+        throw new DomainError('INVALID_ARGUMENT', '版本没有验收条件', { nodeId: entity.id });
+      }
+      const criteria = kind === 'item'
+        ? getItem(state, entity.id).criteria
+        : getSystem(state, entity.id).criteria;
+      const criterion = criteria.find((c) => c.id === command.criterionId);
+      if (!criterion) {
+        throw new DomainError('NODE_NOT_FOUND', `验收条件不存在：${command.criterionId}`, {
+          nodeId: entity.id,
+          criterionId: command.criterionId,
+        });
+      }
+      const description = command.description === undefined
+        ? criterion.description
+        : command.description.trim();
+      if (description.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '验收条件描述不能为空', { nodeId: entity.id });
+      }
+      const changedText = description !== criterion.description;
+      const nextCriteria = criteria.map((c) =>
+        c.id === criterion.id
+          ? {
+              ...c,
+              description,
+              required: command.required ?? c.required,
+              // 描述变化意味着验收口径变化，旧证据不再自动成立，退回未判定。
+              ...(changedText ? { status: 'unknown' as CriterionStatus } : {}),
+            }
+          : c,
+      );
+      const next = kind === 'item'
+        ? patchItem(state, entity.id, { criteria: nextCriteria }, now)
+        : patchSystem(state, entity.id, { criteria: nextCriteria }, now);
+      return commit(
+        next,
+        [
+          draftEvent('criterion.updated', entity.id, {
+            criterionId: criterion.id,
+            description,
+            required: command.required ?? criterion.required,
+            resetStatus: changedText,
+          }),
+        ],
+        ctx,
+      );
+    }
+
+    case 'create_goal': {
+      const content = command.content.trim();
+      if (!content) throw new DomainError('INVALID_ARGUMENT', '目标内容不能为空', {});
+      const parentGoalId = command.parentGoalId ?? null;
+      if (parentGoalId !== null) requireGoal(state, parentGoalId);
+      const versionId = assertGoalPlacement(state, command.scope, command.versionId ?? null);
+      const itemIds = assertGoalItems(state, command.itemIds ?? []);
+      const systemId = assertGoalSystem(state, command.systemId ?? null);
+      const kind = command.kind ?? 'implementation';
+      assertGoalKind(kind);
+      const goal: GoalRecord = {
+        id: ctx.ids.next('goal'),
+        projectId: state.project.id,
+        parentGoalId,
+        name: validateName(command.name),
+        content,
+        status: 'draft',
+        scope: command.scope,
+        versionId,
+        systemId,
+        kind,
+        itemIds,
+        progress: null,
+        removalKind: null,
+        removalReason: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      return commit(
+        { ...state, goals: { ...state.goals, [goal.id]: goal } },
+        [draftEvent('goal.created', goal.id, { name: goal.name, scope: goal.scope, systemId, kind })],
+        ctx,
+      );
+    }
+
+    case 'update_goal': {
+      const goal = requireGoal(state, command.goalId);
+      const allowed = new Set([
+        'name',
+        'content',
+        'status',
+        'parentGoalId',
+        'scope',
+        'versionId',
+        'systemId',
+        'kind',
+        'itemIds',
+        'progress',
+      ]);
+      for (const key of Object.keys(command.patch)) {
+        if (!allowed.has(key)) {
+          throw new DomainError('INVALID_ARGUMENT', `update_goal 不允许修改 ${key}`, { key });
+        }
+      }
+      const patch = command.patch;
+      const name = patch.name === undefined ? goal.name : validateName(patch.name);
+      let content = goal.content;
+      if (patch.content !== undefined) {
+        content = patch.content.trim();
+        if (!content) throw new DomainError('INVALID_ARGUMENT', '目标内容不能为空', { goalId: goal.id });
+      }
+      const status = patch.status === undefined ? goal.status : patch.status;
+      const parentGoalId = patch.parentGoalId === undefined ? goal.parentGoalId : patch.parentGoalId;
+      if (parentGoalId !== null) requireGoal(state, parentGoalId);
+      const scope = patch.scope ?? goal.scope;
+      const versionId =
+        patch.versionId !== undefined
+          ? patch.versionId
+          : patch.scope !== undefined
+            ? null
+            : goal.versionId;
+      assertGoalPlacement(state, scope, versionId);
+      const itemIds = patch.itemIds === undefined ? goal.itemIds : assertGoalItems(state, patch.itemIds);
+      const systemId =
+        patch.systemId === undefined ? goal.systemId : assertGoalSystem(state, patch.systemId);
+      const kind = patch.kind === undefined ? goal.kind : patch.kind;
+      assertGoalKind(kind);
+      let progress = goal.progress;
+      if (patch.progress !== undefined) {
+        progress = patch.progress;
+        if (progress !== null) validateProgressValue(progress, goal.id);
+      }
+      const nextGoal: GoalRecord = {
+        ...goal,
+        name,
+        content,
+        status,
+        parentGoalId,
+        scope,
+        versionId,
+        systemId,
+        kind,
+        itemIds,
+        progress,
+        updatedAt: now,
+      };
+      return commit(
+        { ...state, goals: { ...state.goals, [goal.id]: nextGoal } },
+        [draftEvent('goal.updated', goal.id, pickFields(patch, [...allowed]), command.reason ?? null)],
+        ctx,
+      );
+    }
+
+    case 'delete_goal': {
+      const goal = requireGoal(state, command.goalId);
+      if (!command.reason.trim()) {
+        throw new DomainError('INVALID_ARGUMENT', '删除目标必须说明原因', { goalId: goal.id });
+      }
+      if (command.removalKind !== 'achieved' && command.removalKind !== 'redirected') {
+        throw new DomainError('INVALID_ARGUMENT', 'removalKind 必须是 achieved 或 redirected', {
+          removalKind: command.removalKind,
+        });
+      }
+      const nextGoal: GoalRecord = {
+        ...goal,
+        status: 'cancelled',
+        removalKind: command.removalKind,
+        removalReason: command.reason,
+        updatedAt: now,
+      };
+      return commit(
+        { ...state, goals: { ...state.goals, [goal.id]: nextGoal } },
+        [
+          draftEvent(
+            'goal.deleted',
+            goal.id,
+            { name: goal.name, removalKind: command.removalKind },
+            command.reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'link_goal_item':
+    case 'unlink_goal_item': {
+      const goal = requireGoal(state, command.goalId);
+      const item = requireActiveItem(state, command.nodeId);
+      const has = goal.itemIds.includes(item.id);
+      if (command.type === 'link_goal_item' && has) {
+        throw new DomainError('DUPLICATE', '事项已挂载该目标', { goalId: goal.id, nodeId: item.id });
+      }
+      if (command.type === 'unlink_goal_item' && !has) {
+        throw new DomainError('INVALID_ARGUMENT', '事项未挂载该目标', { goalId: goal.id, nodeId: item.id });
+      }
+      const itemIds =
+        command.type === 'link_goal_item'
+          ? [...goal.itemIds, item.id]
+          : goal.itemIds.filter((id) => id !== item.id);
+      const nextGoal: GoalRecord = { ...goal, itemIds, updatedAt: now };
+      return commit(
+        { ...state, goals: { ...state.goals, [goal.id]: nextGoal } },
+        [
+          draftEvent(
+            command.type === 'link_goal_item' ? 'goal.item_linked' : 'goal.item_unlinked',
+            goal.id,
+            { itemId: item.id },
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'set_item_active': {
+      requireActiveItem(state, command.nodeId);
+      const next = upsertItemActivity(state, command.nodeId, null, command.active, now);
+      return commit(
+        next,
+        [
+          draftEvent(
+            command.active ? 'item.activated' : 'item.deactivated',
+            command.nodeId,
+            { active: command.active },
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'set_item_active_in_system': {
+      requireActiveItem(state, command.nodeId);
+      if (!isSystemNode(state, command.systemId)) {
+        throw new DomainError('INVALID_ARGUMENT', `不是系统：${command.systemId}`, {
+          systemId: command.systemId,
+        });
+      }
+      if (
+        !state.systemLinks.some(
+          (link) => link.itemId === command.nodeId && link.systemId === command.systemId,
+        )
+      ) {
+        throw new DomainError('INVALID_ARGUMENT', '事项未归属该系统，不能设置系统内活跃', {
+          nodeId: command.nodeId,
+          systemId: command.systemId,
+        });
+      }
+      const next = upsertItemActivity(state, command.nodeId, command.systemId, command.active, now);
+      return commit(
+        next,
+        [
+          draftEvent(
+            'item.active_in_system_changed',
+            command.nodeId,
+            { systemId: command.systemId, active: command.active },
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'set_project_direction': {
+      const expectation = command.expectation.trim();
+      if (!expectation) throw new DomainError('INVALID_ARGUMENT', '项目方向不能为空', {});
+      const ownerId = state.project.id;
+      const previous = findExpectation(state, 'project', ownerId);
+      const record: VersionExpectationRecord = {
+        id: previous?.id ?? ctx.ids.next('expectation'),
+        projectId: state.project.id,
+        ownerType: 'project',
+        ownerId,
+        current: expectation,
+        history: [
+          ...(previous?.history ?? []),
+          { text: previous?.current ?? '', changedAt: now, reason: command.reason?.trim() ?? '' },
+        ].filter((entry) => entry.text !== ''),
+        createdAt: previous?.createdAt ?? now,
+        updatedAt: now,
+      };
+      return commit(
+        upsertExpectation(state, record),
+        [
+          draftEvent(
+            'project.direction_changed',
+            ownerId,
+            { from: previous?.current ?? null, to: expectation },
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'add_progress_record': {
+      const item = requireActiveItem(state, command.nodeId);
+      const content = command.content.trim();
+      if (!content) {
+        throw new DomainError('INVALID_ARGUMENT', '推进记录内容不能为空', { nodeId: item.id });
+      }
+      const deltas: GoalDelta[] = [];
+      const goalPatches = new Map<string, { progress: number | null }>();
+      for (const delta of command.goalDeltas ?? []) {
+        const goal = requireGoal(state, delta.goalId);
+        if (
+          delta.before !== null &&
+          delta.before !== undefined &&
+          delta.before !== goal.progress
+        ) {
+          throw new DomainError(
+            'INVARIANT_VIOLATION',
+            `目标进度基线不一致：${goal.id}，当前 ${goal.progress ?? 'null'}，记录 ${delta.before}`,
+            { goalId: goal.id, before: delta.before, actual: goal.progress },
+          );
+        }
+        if (delta.after !== null) validateProgressValue(delta.after, goal.id);
+        deltas.push({
+          goalId: goal.id,
+          goalName: goal.name,
+          goalContent: goal.content,
+          before: goal.progress,
+          after: delta.after,
+        });
+        goalPatches.set(goal.id, { progress: delta.after });
+      }
+      const record: ProgressRecord = {
+        id: ctx.ids.next('progress'),
+        projectId: state.project.id,
+        nodeId: item.id,
+        kind: command.kind,
+        content,
+        outcome: command.outcome?.trim() ?? '',
+        cognition: command.cognition?.trim() ?? '',
+        decisions: command.decisions?.trim() ?? '',
+        goalDeltas: deltas,
+        createdAt: now,
+        actorId: ctx.actor.id,
+      };
+      let next: ProjectState = {
+        ...state,
+        progressRecords: [...state.progressRecords, record],
+      };
+      const drafts = [
+        draftEvent('progress_record.added', item.id, {
+          recordId: record.id,
+          kind: record.kind,
+          goalDeltas: deltas,
+        }),
+      ];
+      for (const [goalId, patch] of goalPatches) {
+        const goal = requireGoal(next, goalId);
+        const nextGoal: GoalRecord = { ...goal, progress: patch.progress, updatedAt: now };
+        next = { ...next, goals: { ...next.goals, [goalId]: nextGoal } };
+        drafts.push(draftEvent('goal.updated', goalId, { progress: patch.progress }, '推进记录更新'));
+      }
+      return commit(next, drafts, ctx);
+    }
+
+    case 'set_version_expectation': {
+      const version = requireVersion(state, command.versionId);
+      const expectation = command.expectation.trim();
+      if (!expectation) {
+        throw new DomainError('INVALID_ARGUMENT', '版本预期不能为空', { versionId: version.id });
+      }
+      const previous = findExpectation(state, 'version', version.id);
+      const record: VersionExpectationRecord = {
+        id: previous?.id ?? ctx.ids.next('expectation'),
+        projectId: state.project.id,
+        ownerType: 'version',
+        ownerId: version.id,
+        current: expectation,
+        history: [
+          ...(previous?.history ?? []),
+          { text: previous?.current ?? '', changedAt: now, reason: command.reason?.trim() ?? '' },
+        ].filter((entry) => entry.text !== ''),
+        createdAt: previous?.createdAt ?? now,
+        updatedAt: now,
+      };
+      return commit(
+        upsertExpectation(state, record),
+        [
+          draftEvent(
+            'version.expectation_changed',
+            version.id,
+            { from: previous?.current ?? null, to: expectation },
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    default: {
+      const exhaustive: never = command;
+      throw new DomainError('INVALID_ARGUMENT', '未知命令', { command: exhaustive });
+    }
+  }
+}
+
+function assertGoalPlacement(
+  state: ProjectState,
+  scope: GoalScope,
+  versionId: string | null,
+): string | null {
+  if (scope === 'version') {
+    if (!versionId) {
+      throw new DomainError('INVALID_ARGUMENT', '版本目标必须指定 versionId', {});
+    }
+    requireVersion(state, versionId);
+    return versionId;
+  }
+  if (versionId !== null) {
+    throw new DomainError('INVALID_ARGUMENT', '长线目标不能绑定版本', { versionId });
+  }
+  return null;
+}
+
+function assertGoalKind(kind: GoalKind): void {
+  if (kind !== 'implementation' && kind !== 'exploration') {
+    throw new DomainError('INVALID_ARGUMENT', '目标 kind 非法', { kind });
+  }
+}
+
+function upsertItemActivity(
+  state: ProjectState,
+  itemId: string,
+  systemId: string | null,
+  active: boolean | null,
+  now: string,
+): ProjectState {
+  const id = `${itemId}:${systemId ?? ''}`;
+  const existing = state.itemActivities.find((item) => item.id === id);
+  if (active === null) {
+    if (!existing) return state;
+    return {
+      ...state,
+      itemActivities: state.itemActivities.filter((item) => item.id !== id),
+    };
+  }
+  const record: ItemActivityRecord = {
+    id,
+    projectId: state.project.id,
+    nodeId: itemId,
+    systemId,
+    active,
+    updatedAt: now,
+  };
+  return {
+    ...state,
+    itemActivities: existing
+      ? state.itemActivities.map((item) => (item.id === id ? record : item))
+      : [...state.itemActivities, record],
+  };
+}
+
+function upsertExpectation(
+  state: ProjectState,
+  record: VersionExpectationRecord,
+): ProjectState {
+  const exists = state.expectations.some((entry) => entry.id === record.id);
+  return {
+    ...state,
+    expectations: exists
+      ? state.expectations.map((entry) => (entry.id === record.id ? record : entry))
+      : [...state.expectations, record],
+  };
+}
+
+function assertGoalSystem(state: ProjectState, systemId: string | null): string | null {
+  if (systemId === null) return null;
+  if (!isSystemNode(state, systemId)) {
+    throw new DomainError('INVALID_ARGUMENT', `目标服务的实体不是系统：${systemId}`, { systemId });
+  }
+  return getSystem(state, systemId).id;
+}
+
+function assertGoalItems(state: ProjectState, ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  for (const id of ids) {
+    requireActiveItem(state, id);
+    if (seen.has(id)) {
+      throw new DomainError('DUPLICATE', `目标重复挂载事项：${id}`, { nodeId: id });
+    }
+    seen.add(id);
+  }
+  return [...ids];
+}
+
+function pickFields<T extends object>(source: T, keys: string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    out[key] = (source as Record<string, unknown>)[key];
+  }
+  return out;
+}

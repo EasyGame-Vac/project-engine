@@ -1,0 +1,22 @@
+node_modules/
+dist/
+.vite/
+coverage/
+*.log
+*.tsbuildinfo
+
+# 环境变量：只提交模板
+.env
+.env.*
+!.env.example
+
+# Prisma 生成的 client（构建/类型检查前自动生成）
+apps/api/src/generated/
+
+# 本地临时脚本与数据快照
+.tmp-*
+temp/
+.runtime/
+
+.DS_Store
+Thumbs.db

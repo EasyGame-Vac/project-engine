@@ -1,0 +1,305 @@
+import { z } from 'zod';
+import type { Command } from '@project-engine/core';
+
+/**
+ * 命令协议：与 @project-engine/core 的 Command 一一对应。
+ * 服务端只接受这里校验过的命令，客户端不能提交派生字段。
+ */
+
+const nodeStatusInput = z.enum(['draft', 'not_started', 'in_progress']);
+const evaluationSchema = z.object({
+  type: z.enum(['manual', 'metric', 'milestone', 'checklist', 'evidence', 'weighted']),
+  config: z.record(z.string(), z.unknown()),
+});
+
+const newNodeSchema = z.object({
+  name: z.string().min(1).max(200),
+  goal: z.string().optional(),
+  type: z.string().min(1).max(40).optional(),
+  status: nodeStatusInput.optional(),
+  weight: z.number().positive().optional(),
+  owner: z.string().max(64).nullable().optional(),
+  plannedStart: z.string().max(32).nullable().optional(),
+  plannedEnd: z.string().max(32).nullable().optional(),
+  criteria: z
+    .array(z.object({ description: z.string().min(1).max(500), required: z.boolean().optional() }))
+    .optional(),
+  constraints: z.array(z.string()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  evaluation: evaluationSchema.optional(),
+  measuredProgress: z.number().min(0).max(1).nullable().optional(),
+  systemIds: z.array(z.string().min(1)).optional(),
+});
+
+const nodePatchSchema = z
+  .object({
+    name: z.string().min(1).max(200).optional(),
+    goal: z.string().optional(),
+    type: z.string().min(1).max(40).optional(),
+    owner: z.string().max(64).nullable().optional(),
+    plannedStart: z.string().max(32).nullable().optional(),
+    plannedEnd: z.string().max(32).nullable().optional(),
+    constraints: z.array(z.string()).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    evaluation: evaluationSchema.optional(),
+    sortOrder: z.number().int().optional(),
+  })
+  .strict();
+
+export const commandSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('create_node'), parentId: z.string().min(1), input: newNodeSchema }),
+  z.object({
+    type: z.literal('update_node'),
+    nodeId: z.string().min(1),
+    patch: nodePatchSchema,
+    expectedVersion: z.number().int().positive().optional(),
+  }),
+  z.object({
+    type: z.literal('move_node'),
+    nodeId: z.string().min(1),
+    newParentId: z.string().min(1),
+    sortOrder: z.number().int().optional(),
+  }),
+  z.object({
+    type: z.literal('decompose_node'),
+    nodeId: z.string().min(1),
+    children: z.array(newNodeSchema).min(1),
+  }),
+  z.object({
+    type: z.literal('change_status'),
+    nodeId: z.string().min(1),
+    to: z.enum([
+      'draft',
+      'not_started',
+      'in_progress',
+      'review',
+      'completed',
+      'paused',
+      'cancelled',
+    ]),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('complete_node'),
+    nodeId: z.string().min(1),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('reopen_node'),
+    nodeId: z.string().min(1),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('cancel_node'),
+    nodeId: z.string().min(1),
+    reason: z.string().min(1).max(500),
+    cascade: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('delete_node'),
+    nodeId: z.string().min(1),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('set_progress'),
+    nodeId: z.string().min(1),
+    value: z.number().min(0).max(1).nullable(),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('set_weight'),
+    nodeId: z.string().min(1),
+    weight: z.number().positive(),
+  }),
+  z.object({
+    type: z.literal('change_goal'),
+    nodeId: z.string().min(1),
+    goal: z.string().min(1),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('add_dependency'),
+    prerequisiteId: z.string().min(1),
+    dependentId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('remove_dependency'),
+    prerequisiteId: z.string().min(1),
+    dependentId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('link_system'),
+    nodeId: z.string().min(1),
+    systemId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('unlink_system'),
+    nodeId: z.string().min(1),
+    systemId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal('link_system_relation'),
+    fromSystemId: z.string().min(1),
+    toSystemId: z.string().min(1),
+    kind: z.string().min(1).max(40),
+    note: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('unlink_system_relation'),
+    fromSystemId: z.string().min(1),
+    toSystemId: z.string().min(1),
+    kind: z.string().min(1).max(40),
+  }),
+  z.object({
+    type: z.literal('submit_evidence'),
+    nodeId: z.string().min(1),
+    uri: z.string().min(1).max(1000),
+    description: z.string().max(2000).optional(),
+    criterionIds: z.array(z.string().min(1)).optional(),
+  }),
+  z.object({
+    type: z.literal('set_criterion_status'),
+    nodeId: z.string().min(1),
+    criterionId: z.string().min(1),
+    status: z.enum(['unknown', 'unmet', 'met']),
+  }),
+  z.object({
+    type: z.literal('add_criterion'),
+    nodeId: z.string().min(1),
+    description: z.string().min(1).max(500),
+    required: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal('update_criterion'),
+    nodeId: z.string().min(1),
+    criterionId: z.string().min(1),
+    description: z.string().min(1).max(500).optional(),
+    required: z.boolean().optional(),
+  }),
+  // 演化式项目管理
+  z.object({
+    type: z.literal('create_goal'),
+    parentGoalId: z.string().nullable().optional(),
+    name: z.string().min(1).max(200),
+    content: z.string().min(1).max(2000),
+    scope: z.enum(['version', 'longterm']),
+    versionId: z.string().min(1).nullable().optional(),
+    systemId: z.string().min(1).nullable().optional(),
+    kind: z.enum(['implementation', 'exploration']).optional(),
+    itemIds: z.array(z.string().min(1)).optional(),
+  }),
+  z.object({
+    type: z.literal('update_goal'),
+    goalId: z.string().min(1),
+    patch: z
+      .object({
+        name: z.string().min(1).max(200).optional(),
+        content: z.string().min(1).max(2000).optional(),
+        scope: z.enum(['version', 'longterm']).optional(),
+        versionId: z.string().min(1).nullable().optional(),
+        systemId: z.string().min(1).nullable().optional(),
+        kind: z.enum(['implementation', 'exploration']).optional(),
+        itemIds: z.array(z.string().min(1)).optional(),
+        progress: z.number().min(0).max(1).nullable().optional(),
+        status: z.enum([
+          'draft',
+          'not_started',
+          'in_progress',
+          'review',
+          'completed',
+          'paused',
+          'cancelled',
+        ]).optional(),
+      })
+      .strict(),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('delete_goal'),
+    goalId: z.string().min(1),
+    reason: z.string().min(1).max(500),
+    removalKind: z.enum(['achieved', 'redirected']),
+  }),
+  z.object({ type: z.literal('link_goal_item'), goalId: z.string().min(1), nodeId: z.string().min(1) }),
+  z.object({ type: z.literal('unlink_goal_item'), goalId: z.string().min(1), nodeId: z.string().min(1) }),
+  z.object({
+    type: z.literal('set_item_active'),
+    nodeId: z.string().min(1),
+    active: z.boolean(),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('set_item_active_in_system'),
+    nodeId: z.string().min(1),
+    systemId: z.string().min(1),
+    active: z.boolean().nullable(),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('set_project_direction'),
+    expectation: z.string().min(1).max(4000),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('add_progress_record'),
+    nodeId: z.string().min(1),
+    kind: z.enum(['implementation', 'exploration']),
+    content: z.string().min(1).max(4000),
+    outcome: z.string().max(4000).optional(),
+    cognition: z.string().max(4000).optional(),
+    decisions: z.string().max(4000).optional(),
+    goalDeltas: z
+      .array(
+        z.object({
+          goalId: z.string().min(1),
+          goalName: z.string().max(200).default(''),
+          goalContent: z.string().max(2000).default(''),
+          before: z.number().min(0).max(1).nullable(),
+          after: z.number().min(0).max(1).nullable(),
+        }),
+      )
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('set_version_expectation'),
+    versionId: z.string().min(1),
+    expectation: z.string().min(1).max(4000),
+    reason: z.string().max(500).optional(),
+  }),
+]);
+
+/** 编译期保证协议与核心命令类型一致；新加命令会在这里报错。 */
+export type ParsedCommand = z.infer<typeof commandSchema>;
+const _assertParsedIsCommand: ParsedCommand extends Command ? true : never = true;
+void _assertParsedIsCommand;
+
+export const createProjectSchema = z
+  .object({
+    name: z.string().min(1).max(200),
+    status: nodeStatusInput.optional(),
+  })
+  .strict();
+
+export const commandRequestSchema = z
+  .object({
+    command: commandSchema,
+    expectedRevision: z.number().int().min(0).optional(),
+  })
+  .strict();
+
+export const updateProjectSchema = z
+  .object({
+    name: z.string().min(1).max(200).optional(),
+  })
+  .strict();
+
+export type UpdateProjectInput = z.infer<typeof updateProjectSchema>;
+
+/** 删除项目必须显式传项目名称，防止误删。 */
+export const deleteProjectSchema = z
+  .object({
+    name: z.string().min(1).max(200),
+  })
+  .strict();
+
+export type DeleteProjectInput = z.infer<typeof deleteProjectSchema>;

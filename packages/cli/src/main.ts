@@ -1,0 +1,1413 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import {
+  ProjectCalculator,
+  listGoals,
+  listProgressRecords,
+  estimateGoalProgress,
+  evaluateVersion,
+  findExpectation,
+  isItemActive,
+  nextAdvances,
+  type Command,
+  type NodeStatus,
+  type ProjectState,
+  type ItemReadModel,
+} from '@project-engine/core';
+import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/schema';
+import { flagBool, flagNumber, flagString, parseArgv, type ParsedArgs } from './args.js';
+import { HubClient, HubError, type ProjectListItem } from './client.js';
+import { configPath, loadConfig, readConfigFile, saveConfig, type CliConfig } from './config.js';
+import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
+import { renderTree } from './render.js';
+import { registerAuxNodes, resolveNode, resolveProject } from './resolve.js';
+
+const HELP = `研发中台 CLI（rdhub）
+
+用法：rdhub <命令> [参数...] [--project <id|名称>]
+
+身份
+  login --username <u> --password <p>   登录并保存会话（人类）
+  logout                                退出并清除本地会话
+  whoami                                当前身份
+
+项目
+  projects                              列出项目
+  use <id|名称>                         设为当前项目（后续命令可省略 --project）
+  project create <名称> [--goal <目标>] 新建空项目
+  project rename <新名称>               重命名当前项目
+
+读取
+  tree [--depth N] [--json]             目标树（默认文本，--json 输出读模型）
+  next [--version <版本>] [--limit N] [--json] 下一步：活跃事项（按优先级/截止日）
+  show <节点>                           节点详情（JSON）
+  state                                 完整事实状态（JSON）
+  events [--limit N]                    事件流（JSON）
+  export [--out <文件>]                 导出 project-engine/v1
+
+项目数据结构与体验场景
+  ds import <JSON文件>                   批量导入数据结构（同名跳过）
+  scenario list [--version <版本id>]     列出版本体验场景
+  scenario import <JSON文件>             批量导入体验场景
+  scenario update <id> <JSON文件>        更新一条体验场景（局部字段）
+  scenario rm <id>                       删除一条体验场景
+
+ 版本 Q&A（沉淀疑问与结论）
+   qa list [--version <版本id>]           列出版本 Q&A（未确认的标记为讨论中）
+   qa add <问题> --answer <答案> [--version <版本id>] [--ref <关联>] [--confirmed]
+   qa confirm <id> [--undo]               标记已确认 / 取消确认
+   qa rm <id>                             删除一条 Q&A
+
+写入（节点可用 id、名称或路径）
+  add <名称> [--parent <节点>] [--type <类型>] [--weight <w>] [--owner <人>] [--due YYYY-MM-DD] [--goal <目标>] [--system <系统>]
+  update <节点> [--goal <目标>] [--due YYYY-MM-DD] [--priority P0|P1|P2|P3|off]
+                [--owner <人>] [--name <名称>] [--sort <n>] [--doc-link <链接>] [--doc-link-rm <链接>] [--doc-title <标题>]
+  move <节点> <新父节点>                移动节点到新父节点（保留历史与验收条件）
+  progress <节点> <0-100>               人工进度（仅叶节点）
+  status <节点> <状态>                  状态：not_started/in_progress/review/paused
+  complete <节点> [--reason <原因>]     通过验收（需处于 review 且验收条件满足）
+  reopen <节点> [--reason <原因>]       重新打开
+  cancel <节点> --reason <原因>         取消（级联后代）
+  dep add <前置> <后续>                 添加依赖
+  dep rm <前置> <后续>                  移除依赖
+  link <事项> <系统>                    事项从属于系统（可多次关联不同系统）
+  unlink <事项> <系统>                  移除事项与系统的归属
+  migrate system-links [--yes]          把旧版「系统子节点」转成系统归属并移到版本下（默认预览）
+  evidence <节点> --uri <链接> [--criterion <id>] [--description <说明>]
+  criterion add <节点> <描述> [--optional]  添加验收条件（默认必要）
+  criterion update <节点> <条件 id> <描述> [--optional|--required]  修改验收条件；改描述会退回未判定
+  criterion met <节点> <条件 id>            标记条件已满足
+  criterion unset <节点> <条件 id>          把条件恢复为未判定（静态证据不等于验收）
+  note <节点> <内容>                        追加一条旧式推进笔记（metadata.progressNotes）
+  record <节点> <内容> [--kind implementation|exploration]   结构化推进记录
+         [--outcome <结果>] [--cognition <认知>] [--decision <决策>] [--delta <目标>=<0-100>]
+  evolve next [--version <版本>] [--json]    下一步建议：预期定义/推进/探索/重估（含回退）
+  evolve ready <版本> [--json]               版本就绪评估：预期、版本目标、活跃缺口
+  goals [--json]                            目标清单（范围/进度/挂载事项）
+  goal add <名称> [--content <内容>] [--parent <节点>] [--scope version|longterm]
+         [--version <版本>] [--system <系统>] [--kind implementation|exploration] [--items <事项,事项>]
+  goal update <目标> [--name] [--content] [--scope] [--version] [--system] [--kind]
+         [--progress <0-100>] [--status draft|not_started|in_progress|review|completed|paused] [--items <事项,事项>]
+  goal estimate <目标>                      按子目标权重估算父目标进度（不写回）
+  goal rm <目标> --reason <原因> --removal-kind achieved|redirected
+  goal link <目标> <事项> / goal unlink <目标> <事项>
+  active <事项> on|off [--reason <原因>]     事项活跃开关（与状态无关）
+  active system <事项> <系统> on|off|clear    系统内活跃（clear 表示回落到事项级）
+  direction [预期] [--reason <原因>]         查看/修订项目整体方向（保留历史）
+  records [--node <节点>] [--json]           推进记录清单
+  expect <版本> [预期] [--reason <原因>]    查看/修订版本预期（保留历史）
+
+本地信息（只存本机 ~/.rdhub/local.json，不写数据库）
+  local                                 查看当前项目的本地信息
+  local path [路径]                      查看或设置本地路径
+  local docs                            列出本地文档
+  local docs add <路径> [--title <标题>] 登记本地文档
+  local docs rm <路径>                   移除本地文档
+  local docs scan <目录>                 预览目录下的 md（只读）
+  local docs import <目录>               扫描并批量登记（按路径去重）
+  local resolve <repo://路径>            用本机 localPath 解析仓库相对证据地址
+  local clear-remote                     清除数据库里遗留的 metadata.localPath
+
+环境变量
+  RDHUB_API_URL   后端地址（默认 http://127.0.0.1:8091）
+  RDHUB_TOKEN     API_TOKEN（AI/脚本首选，无需登录）
+  RDHUB_COOKIE    会话 Cookie（一般由 login 自动保存）
+
+退出码：0 成功 / 1 业务错误 / 2 用法错误 / 3 未认证`;
+
+interface Ctx {
+  client: HubClient;
+  config: CliConfig;
+}
+
+function fail(message: string): never {
+  throw new HubError('USAGE', message);
+}
+
+function print(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** 目标已独立成表，不能再用节点树解析。 */
+function resolveGoal(state: ProjectState, ref: string) {
+  const goal = listGoals(state).find((item) => item.id === ref || item.name === ref);
+  if (!goal) fail(`找不到目标「${ref}」`);
+  return goal;
+}
+
+function projectFlag(args: ParsedArgs): string | undefined {
+  return flagString(args.flags, 'project');
+}
+
+/** 只把「本地设置」写盘：环境变量里的 token / cookie 绝不落盘。 */
+function persist(patch: Partial<CliConfig>): void {
+  const file = readConfigFile();
+  saveConfig({
+    apiUrl: file.apiUrl ?? 'http://127.0.0.1:8091',
+    cookie: file.cookie,
+    currentProject: file.currentProject,
+    ...patch,
+  });
+}
+
+async function resolveProjectRef(ctx: Ctx, args: ParsedArgs): Promise<ProjectListItem> {
+  const projects = await ctx.client.listProjects();
+  const ref = projectFlag(args) ?? ctx.config.currentProject;
+  if (!ref) fail('请指定 --project <id|名称>，或先运行 rdhub use <项目>');
+  return resolveProject(projects, ref);
+}
+
+/** 纯本机命令不需要服务端：只用 --project 或本地 currentProject，不调用 API。 */
+function resolveLocalProjectId(ctx: Ctx, args: ParsedArgs): string {
+  const ref = projectFlag(args) ?? ctx.config.currentProject;
+  if (!ref) fail('请指定 --project <项目 id>，或先运行 rdhub use <项目 id>');
+  return ref;
+}
+
+async function loadModel(ctx: Ctx, args: ParsedArgs) {
+  const project = await resolveProjectRef(ctx, args);
+  const state = await ctx.client.getState(project.id);
+  // 兼容仍在运行旧版（实体拆表前）的 API：旧状态只有一个 nodes 表，节点带 parentId/type；
+  // 本地 core 已按 items / systems / versions / itemParents 拆表，读取前先做内存转换（不写回服务器）。
+  const legacy = state as typeof state & {
+    nodes?: Record<
+      string,
+      Record<string, unknown> & { type?: string; parentId?: string | null; deletedAt?: string | null }
+    >;
+  };
+  if (!legacy.items && legacy.nodes && typeof legacy.nodes === 'object') {
+    const items: Record<string, unknown> = {};
+    const systems: Record<string, unknown> = {};
+    const versions: Record<string, unknown> = {};
+    const itemParents: { itemId: string; parentId: string }[] = [];
+    for (const [id, node] of Object.entries(legacy.nodes)) {
+      const copy = { ...node, id };
+      if (node.type === 'version') versions[id] = copy;
+      else if (node.type === 'system') systems[id] = copy;
+      else {
+        items[id] = copy;
+        if (node.parentId) itemParents.push({ itemId: id, parentId: node.parentId });
+      }
+    }
+    Object.assign(state, { items, systems, versions, itemParents });
+  }
+  // 服务器 API 可能仍是旧版本、未返回 systemLinks；本地 core 已把它当必需字段。
+  // 补空数组以跨版本兼容，避免所有读取命令直接崩溃。
+  if (!Array.isArray(state.systemLinks)) Object.assign(state, { systemLinks: [] });
+  if (!state.goals || typeof state.goals !== 'object') Object.assign(state, { goals: {} });
+  if (!Array.isArray(state.progressRecords)) Object.assign(state, { progressRecords: [] });
+  if (!Array.isArray(state.expectations)) Object.assign(state, { expectations: [] });
+  if (!Array.isArray(state.itemActivities)) Object.assign(state, { itemActivities: [] });
+  if (!Array.isArray(state.systemRelations)) Object.assign(state, { systemRelations: [] });
+  // 让 --system / --version / expect 等命令能按名称引用系统、版本（它们不在事项树里）。
+  registerAuxNodes([
+    ...Object.values(state.systems ?? {}),
+    ...Object.values(state.versions ?? {}),
+  ]);
+  const model = new ProjectCalculator(state).itemTree();
+  return { project, state, model };
+}
+
+async function sendCommand(
+  ctx: Ctx,
+  projectId: string,
+  command: Command,
+): Promise<{ revision: number; events: unknown[] }> {
+  const state = await ctx.client.getState(projectId);
+  return ctx.client.command(projectId, command, state.project.revision);
+}
+
+type Handler = (ctx: Ctx, args: ParsedArgs) => Promise<void>;
+
+const handlers: Record<string, Handler> = {
+  async login(ctx, args) {
+    const username = flagString(args.flags, 'username') ?? args.positionals[0];
+    const password = flagString(args.flags, 'password') ?? args.positionals[1];
+    if (!username || !password) fail('用法：rdhub login --username <u> --password <p>');
+    const result = await ctx.client.login(username, password);
+    if (!result.setCookie) fail('登录成功但后端没有返回会话 Cookie');
+    saveConfig({
+      apiUrl: readConfigFile().apiUrl ?? 'http://127.0.0.1:8091',
+      cookie: result.setCookie.split(';')[0],
+      currentProject: readConfigFile().currentProject,
+    });
+    print({ user: result.user, config: configPath() });  },
+
+  async logout(ctx) {
+    try {
+      await ctx.client.logout();
+    } catch {
+      /* 会话可能已失效 */
+    }
+    persist({ cookie: undefined });
+    print({ ok: true });
+  },
+
+  async whoami(ctx) {
+    print(await ctx.client.me());
+  },
+
+  async projects(ctx) {
+    const projects = await ctx.client.listProjects();
+    print({
+      current: ctx.config.currentProject,
+      projects: projects.map((project) => ({
+        id: project.id,
+        name: project.name,
+        revision: project.revision,
+        nodeCount: project.nodeCount,
+        updatedAt: project.updatedAt,
+      })),
+    });
+  },
+
+  async use(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub use <id|名称>');
+    const project = resolveProject(await ctx.client.listProjects(), ref);
+    persist({ currentProject: project.id });
+    print({ current: { id: project.id, name: project.name } });
+  },
+
+  async 'project create'(ctx, args) {
+    const name = args.positionals[0];
+    if (!name) fail('用法：rdhub project create <名称>');
+    const created = await ctx.client.createProject(name);
+    persist({ currentProject: created.id });
+    print(created);
+  },
+
+  async 'project rename'(ctx, args) {
+    const name = args.positionals[0];
+    if (!name) fail('用法：rdhub project rename <新名称>');
+    const project = await resolveProjectRef(ctx, args);
+    print(await ctx.client.renameProject(project.id, { name }));
+  },
+
+  async tree(ctx, args) {
+    const { model } = await loadModel(ctx, args);
+    if (flagBool(args.flags, 'json')) {
+      print(model);
+      return;
+    }
+    const depth = flagNumber(args.flags, 'depth') ?? Number.POSITIVE_INFINITY;
+    process.stdout.write(`${renderTree(model, depth)}\n`);
+  },
+
+  async show(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub show <节点>');
+    const { model } = await loadModel(ctx, args);
+    print(resolveNode(model, ref));
+  },
+
+  /**
+   * AI 的「下一步」入口：直接给出可执行事项与被阻塞事项，不让 AI 自己从树里猜。
+   * ready 由领域层计算（已排除系统、容器、草稿、暂停、终态和阻塞节点）。
+   */
+  async next(ctx, args) {
+    const { project, model, state } = await loadModel(ctx, args);
+    const versionRef = flagString(args.flags, 'version');
+    const versionId = versionRef ? resolveNode(model, versionRef).id : null;
+    if (versionId && !state.versions[versionId]) fail('--version 必须指向版本');
+    const limit = flagNumber(args.flags, 'limit') ?? 10;
+    type Flat = ItemReadModel & { path: string; priority: number };
+    const flat: Flat[] = [];
+    const walk = (node: ItemReadModel, parent: string) => {
+      const path = parent ? `${parent}/${node.name}` : node.name;
+      const raw = String(node.metadata['priority'] ?? '');
+      const priority = /^P[0-3]$/.test(raw) ? Number(raw[1]) : 9;
+      flat.push({ ...node, path, priority });
+      node.children.forEach((child) => walk(child, path));
+    };
+    walk(model, '');
+    const names = new Map(flat.map((node) => [node.id, node.name]));
+
+    const active = flat.filter(
+      (node) =>
+        !['completed', 'cancelled', 'draft', 'paused'].includes(node.status) &&
+        node.type !== 'defect_group' &&
+        isItemActive(state, node.id) &&
+        (!versionId || state.itemParents.some((link) => link.itemId === node.id && link.parentId === versionId)),
+    );
+    const order = (a: Flat, b: Flat) =>
+      a.priority - b.priority ||
+      (a.plannedEnd ?? '9999').localeCompare(b.plannedEnd ?? '9999') ||
+      a.name.localeCompare(b.name);
+    const ready = active.filter((node) => node.ready).sort(order);
+    const blocked = active
+      .filter((node) => !node.ready && node.blockedBy.length > 0)
+      .sort(order);
+
+    const brief = (node: Flat) => ({
+      id: node.id,
+      name: node.name,
+      path: node.path,
+      status: node.status,
+      priority: String(node.metadata['priority'] ?? ''),
+      due: node.plannedEnd,
+      goal: node.goal,
+      systems: node.systemIds,
+      ...(node.blockedBy.length > 0
+        ? {
+            blockedBy: node.blockedBy.map(
+              (reason) => names.get(reason.prerequisiteId) ?? reason.prerequisiteId,
+            ),
+          }
+        : {}),
+    });
+
+    if (flagBool(args.flags, 'json')) {
+      print({
+        project: project.name,
+        ready: ready.slice(0, limit).map(brief),
+        blocked: blocked.slice(0, limit).map(brief),
+        total: { ready: ready.length, blocked: blocked.length },
+      });
+      return;
+    }
+
+    const lines = [`项目：${project.name}`, '', `可开工（${ready.length}）：`];
+    for (const node of ready.slice(0, limit)) {
+      const p = node.priority <= 3 ? `P${node.priority}` : '—';
+      lines.push(`  [${p}] ${node.name} · ${node.path} · id=${node.id}`);
+    }
+    if (ready.length > limit) lines.push(`  ...还有 ${ready.length - limit} 个（--limit N 查看更多）`);
+    lines.push('', `被阻塞（${blocked.length}）：`);
+    for (const node of blocked.slice(0, limit)) {
+      const reason = node.blockedBy
+        .map((r) => names.get(r.prerequisiteId) ?? r.prerequisiteId)
+        .join('、');
+      lines.push(`  ${node.name} ← 等 ${reason} · id=${node.id}`);
+    }
+    if (blocked.length > limit) lines.push(`  ...还有 ${blocked.length - limit} 个`);
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  async state(ctx, args) {
+    const { state } = await loadModel(ctx, args);
+    print(state);
+  },
+
+  async add(ctx, args) {
+    const name = args.positionals[0];
+    if (!name) fail('用法：rdhub add <名称> [--parent <节点>] ...');
+    const { project, model } = await loadModel(ctx, args);
+    const parentRef = flagString(args.flags, 'parent');
+    const parent = parentRef ? resolveNode(model, parentRef) : model;
+    const due = flagString(args.flags, 'due');
+    const result = await sendCommand(ctx, project.id, {
+      type: 'create_node',
+      parentId: parent.id,
+      input: {
+        name,
+        ...(flagString(args.flags, 'goal') ? { goal: flagString(args.flags, 'goal') } : {}),
+        ...(flagString(args.flags, 'type') ? { type: flagString(args.flags, 'type') } : {}),
+        ...(flagNumber(args.flags, 'weight') ? { weight: flagNumber(args.flags, 'weight') } : {}),
+        ...(flagString(args.flags, 'owner') ? { owner: flagString(args.flags, 'owner') } : {}),
+        ...(due ? { plannedEnd: due } : {}),
+      },
+    });
+    const systemRef = flagString(args.flags, 'system');
+    let linked: string | null = null;
+    if (systemRef) {
+      const system = resolveNode(model, systemRef);
+      const created = result.events.find(
+        (event) => (event as { type?: string }).type === 'item.created',
+      ) as { nodeId?: string } | undefined;
+      if (!created?.nodeId) fail('节点已创建，但后端没有返回新节点 id，无法关联系统');
+      await sendCommand(ctx, project.id, {
+        type: 'link_system',
+        nodeId: created.nodeId,
+        systemId: system.id,
+      });
+      linked = system.name;
+    }
+    print({ ok: true, parent: parent.name, ...(linked ? { linked } : {}), revision: result.revision });
+  },
+
+  async link(ctx, args) {
+    const [itemRef, systemRef] = args.positionals;
+    if (!itemRef || !systemRef) fail('用法：rdhub link <事项> <系统>');
+    const { project, model } = await loadModel(ctx, args);
+    const item = resolveNode(model, itemRef);
+    const system = resolveNode(model, systemRef);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'link_system',
+      nodeId: item.id,
+      systemId: system.id,
+    });
+    print({ ok: true, item: item.name, system: system.name, revision: result.revision });
+  },
+
+  async unlink(ctx, args) {
+    const [itemRef, systemRef] = args.positionals;
+    if (!itemRef || !systemRef) fail('用法：rdhub unlink <事项> <系统>');
+    const { project, model } = await loadModel(ctx, args);
+    const item = resolveNode(model, itemRef);
+    const system = resolveNode(model, systemRef);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'unlink_system',
+      nodeId: item.id,
+      systemId: system.id,
+    });
+    print({ ok: true, item: item.name, system: system.name, revision: result.revision });
+  },
+
+  /**
+   * 旧模型里事项是系统的子节点；新模型要求系统和事项都挂在版本下，
+   * 事项通过 systemLinks 从属于系统。本命令把旧结构一次性转成新结构，
+   * 默认只预览，--yes 才逐条发命令写入（全部走 API 命令层）。
+   */
+  async 'migrate system-links'(ctx, args) {
+    const apply = flagBool(args.flags, 'yes');
+    const { project, state } = await loadModel(ctx, args);
+    const active = Object.values(state.items).filter((node) => node.deletedAt === null);
+    const parentOf = (itemId: string) =>
+      state.itemParents.find((link) => link.itemId === itemId)?.parentId ?? null;
+    const childrenOf = (parentId: string) =>
+      active
+        .filter((node) => parentOf(node.id) === parentId)
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id));
+
+    const versions = active.filter((node) => node.type === 'version');
+    const containers =
+      versions.length > 0 ? versions : active.filter((node) => node.id === state.project.rootId);
+    const containerIds = new Set(containers.map((node) => node.id));
+    const linked = new Set(state.systemLinks.map((link) => `${link.itemId} ${link.systemId}`));
+
+    // 先识别全部系统候选：容器（版本/根）本身不算；有子节点或已是系统的节点才算。
+    const systemIds = new Set(
+      active
+        .filter(
+          (node) =>
+            !containerIds.has(node.id) &&
+            node.type !== 'defect_group' &&
+            (node.type === 'system' ||
+              state.systemLinks.some((link) => link.systemId === node.id) ||
+              childrenOf(node.id).length > 0),
+        )
+        .map((node) => node.id),
+    );
+
+    // 找每个系统的容器祖先（版本或项目根）
+    const containerOf = (id: string) => {
+      let cursor = active.find((node) => node.id === id);
+      while (cursor) {
+        if (containerIds.has(cursor.id)) return cursor;
+        const nextParentId = parentOf(cursor.id);
+        cursor = nextParentId === null ? undefined : active.find((node) => node.id === nextParentId);
+      }
+      return undefined;
+    };
+
+    const actions: Command[] = [];
+    const moves = new Set<string>();
+    const addMove = (nodeId: string, parentId: string) => {
+      const key = `${nodeId} ${parentId}`;
+      if (moves.has(key)) return;
+      moves.add(key);
+      actions.push({ type: 'move_node', nodeId, newParentId: parentId });
+    };
+
+    for (const system of active.filter((node) => systemIds.has(node.id))) {
+      const container = containerOf(system.id);
+      if (!container) continue;
+      if (system.type !== 'system') {
+        actions.push({ type: 'update_node', nodeId: system.id, patch: { type: 'system' } });
+      }
+      if (parentOf(system.id) !== container.id) addMove(system.id, container.id);
+      for (const kid of childrenOf(system.id)) {
+        // 嵌套系统也是系统，不能当成事项关联回去；但都要平铺到版本下。
+        if (!systemIds.has(kid.id) && !linked.has(`${kid.id} ${system.id}`)) {
+          actions.push({ type: 'link_system', nodeId: kid.id, systemId: system.id });
+        }
+        if (parentOf(kid.id) === system.id && parentOf(kid.id) !== container.id) {
+          addMove(kid.id, container.id);
+        }
+      }
+    }
+
+    const counts: Record<string, number> = {};
+    for (const action of actions) counts[action.type] = (counts[action.type] ?? 0) + 1;
+    if (!apply) {
+      print({ dryRun: true, project: project.name, planned: counts, total: actions.length });
+      return;
+    }
+
+    let done = 0;
+    const failures: Array<{ command: string; error: string }> = [];
+    for (const action of actions) {
+      try {
+        await sendCommand(ctx, project.id, action);
+        done += 1;
+      } catch (error) {
+        failures.push({ command: action.type, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    print({ applied: true, project: project.name, planned: counts, done, failures });
+    if (failures.length > 0) fail(`迁移未完成：${failures.length} 条命令失败`);
+  },
+
+  async update(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub update <节点> [--goal] [--due] [--priority] [--doc-link <链接>] [--doc-title <标题>] [--doc-link-rm <链接>]');
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const patch: Record<string, unknown> = {};
+    const name = flagString(args.flags, 'name');
+    const goal = flagString(args.flags, 'goal');
+    const due = flagString(args.flags, 'due');
+    const owner = flagString(args.flags, 'owner');
+    const priority = flagString(args.flags, 'priority');
+    const sortOrder = flagNumber(args.flags, 'sort');
+    const docLink = flagString(args.flags, 'doc-link');
+    const docLinkRm = flagString(args.flags, 'doc-link-rm');
+    const docTitle = flagString(args.flags, 'doc-title');
+    if (name) patch['name'] = name;
+    if (goal) patch['goal'] = goal;
+    if (due) patch['plannedEnd'] = due;
+    if (owner) patch['owner'] = owner;
+    if (sortOrder !== undefined) patch['sortOrder'] = sortOrder;
+    let metadata: Record<string, unknown> | null = null;
+    const meta = (): Record<string, unknown> => (metadata ??= { ...(node.metadata ?? {}) });
+    if (priority !== undefined) {
+      if (priority === 'off' || priority === '') delete meta()['priority'];
+      else if (!['P0', 'P1', 'P2', 'P3'].includes(priority)) fail(`非法优先级：${priority}（应为 P0/P1/P2/P3/off）`);
+      else meta()['priority'] = priority;
+    }
+    if (docLink || docLinkRm) {
+      let links = Array.isArray(node.metadata['docLinks']) ? [...(node.metadata['docLinks'] as { url: string }[])] : [];
+      if (docLinkRm) links = links.filter((item) => item.url !== docLinkRm);
+      if (docLink) links.push({ url: docLink, ...(docTitle ? { title: docTitle } : {}) });
+      meta()['docLinks'] = links;
+    }
+    if (metadata) patch['metadata'] = metadata;
+    if (Object.keys(patch).length === 0) fail('用法：rdhub update <节点> 需要至少一个要修改的字段');
+    const result = await sendCommand(ctx, project.id, {
+      type: 'update_node',
+      nodeId: node.id,
+      patch,
+    });
+    print({ ok: true, node: node.name, changed: Object.keys(patch), revision: result.revision });
+  },
+
+  async move(ctx, args) {
+    const [nodeRef, parentRef] = args.positionals;
+    if (!nodeRef || !parentRef) fail('用法：rdhub move <节点> <新父节点>');
+    const { project, model, state } = await loadModel(ctx, args);
+    const node = resolveNode(model, nodeRef);
+    const parent = resolveNode(model, parentRef);
+    if (node.id === parent.id) fail('不能把节点移动到自身下面');
+    // 防止把父节点移动到自己的后代下面，造成树环。
+    let cursor: string | undefined = parent.id;
+    const seen = new Set<string>();
+    while (cursor && !seen.has(cursor)) {
+      if (cursor === node.id) fail('不能把节点移动到自己的后代下面');
+      seen.add(cursor);
+      cursor = state.itemParents.find((link) => link.itemId === cursor)?.parentId;
+    }
+    const result = await sendCommand(ctx, project.id, {
+      type: 'move_node',
+      nodeId: node.id,
+      newParentId: parent.id,
+    });
+    print({ ok: true, node: node.name, parent: parent.name, revision: result.revision });
+  },
+
+  async progress(ctx, args) {
+    const ref = args.positionals[0];
+    const percent = Number(args.positionals[1]);
+    if (!ref || !Number.isFinite(percent) || percent < 0 || percent > 100) {
+      fail('用法：rdhub progress <节点> <0-100>');
+    }
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'set_progress',
+      nodeId: node.id,
+      value: percent / 100,
+    });
+    print({ ok: true, node: node.name, percent, revision: result.revision });
+  },
+
+  async status(ctx, args) {
+    const ref = args.positionals[0];
+    const to = args.positionals[1] as NodeStatus | undefined;
+    const allowed: NodeStatus[] = ['draft', 'not_started', 'in_progress', 'review', 'paused'];
+    if (!ref || !to || !allowed.includes(to)) {
+      fail(`用法：rdhub status <节点> <${allowed.join('|')}>`);
+    }
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'change_status',
+      nodeId: node.id,
+      to,
+      ...(flagString(args.flags, 'reason') ? { reason: flagString(args.flags, 'reason') } : {}),
+    });
+    print({ ok: true, node: node.name, status: to, revision: result.revision });
+  },
+
+  async complete(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub complete <节点> [--reason <原因>]');
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'complete_node',
+      nodeId: node.id,
+      ...(flagString(args.flags, 'reason') ? { reason: flagString(args.flags, 'reason') } : {}),
+    });
+    print({ ok: true, node: node.name, status: 'completed', revision: result.revision });
+  },
+
+  async reopen(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub reopen <节点> [--reason <原因>]');
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'reopen_node',
+      nodeId: node.id,
+      ...(flagString(args.flags, 'reason') ? { reason: flagString(args.flags, 'reason') } : {}),
+    });
+    print({ ok: true, node: node.name, status: 'in_progress', revision: result.revision });
+  },
+
+  async cancel(ctx, args) {
+    const ref = args.positionals[0];
+    const reason = flagString(args.flags, 'reason');
+    if (!ref || !reason) fail('用法：rdhub cancel <节点> --reason <原因>');
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'cancel_node',
+      nodeId: node.id,
+      reason,
+    });
+    print({ ok: true, node: node.name, status: 'cancelled', revision: result.revision });
+  },
+
+  async 'dep add'(ctx, args) {
+    const [fromRef, toRef] = args.positionals;
+    if (!fromRef || !toRef) fail('用法：rdhub dep add <前置> <后续>');
+    const { project, model } = await loadModel(ctx, args);
+    const from = resolveNode(model, fromRef);
+    const to = resolveNode(model, toRef);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'add_dependency',
+      prerequisiteId: from.id,
+      dependentId: to.id,
+    });
+    print({ ok: true, prerequisite: from.name, dependent: to.name, revision: result.revision });
+  },
+
+  async 'dep rm'(ctx, args) {
+    const [fromRef, toRef] = args.positionals;
+    if (!fromRef || !toRef) fail('用法：rdhub dep rm <前置> <后续>');
+    const { project, model } = await loadModel(ctx, args);
+    const from = resolveNode(model, fromRef);
+    const to = resolveNode(model, toRef);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'remove_dependency',
+      prerequisiteId: from.id,
+      dependentId: to.id,
+    });
+    print({ ok: true, prerequisite: from.name, dependent: to.name, revision: result.revision });
+  },
+
+  async evidence(ctx, args) {
+    const ref = args.positionals[0];
+    const uri = flagString(args.flags, 'uri');
+    if (!ref || !uri) fail('用法：rdhub evidence <节点> --uri <链接> [--criterion <id>]');
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const criterion = flagString(args.flags, 'criterion');
+    const result = await sendCommand(ctx, project.id, {
+      type: 'submit_evidence',
+      nodeId: node.id,
+      uri,
+      ...(criterion ? { criterionIds: criterion.split(',') } : {}),
+      ...(flagString(args.flags, 'description')
+        ? { description: flagString(args.flags, 'description') }
+        : {}),
+    });
+    print({ ok: true, node: node.name, uri, revision: result.revision });
+  },
+
+  async 'criterion add'(ctx, args) {
+    const [ref, ...parts] = args.positionals;
+    const description = parts.join(' ').trim();
+    if (!ref || !description) fail('用法：rdhub criterion add <节点> <描述> [--optional]');
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const required = !flagBool(args.flags, 'optional');
+    const result = await sendCommand(ctx, project.id, {
+      type: 'add_criterion',
+      nodeId: node.id,
+      description,
+      required,
+    });
+    print({ ok: true, node: node.name, description, required, revision: result.revision });
+  },
+
+  async 'criterion update'(ctx, args) {
+    const [ref, criterionId, ...parts] = args.positionals;
+    const description = parts.join(' ').trim();
+    if (!ref || !criterionId || !description) {
+      fail('用法：rdhub criterion update <节点> <条件 id> <描述> [--optional|--required]');
+    }
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const required = flagBool(args.flags, 'optional')
+      ? false
+      : flagBool(args.flags, 'required')
+        ? true
+        : undefined;
+    const result = await sendCommand(ctx, project.id, {
+      type: 'update_criterion',
+      nodeId: node.id,
+      criterionId,
+      description,
+      ...(required === undefined ? {} : { required }),
+    });
+    print({ ok: true, node: node.name, criterionId, description, revision: result.revision });
+  },
+
+  async 'criterion met'(ctx, args) {
+    const [ref, criterionId] = args.positionals;
+    if (!ref || !criterionId) fail('用法：rdhub criterion met <节点> <条件 id>');
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'set_criterion_status',
+      nodeId: node.id,
+      criterionId,
+      status: 'met',
+    });
+    print({ ok: true, node: node.name, criterionId, revision: result.revision });
+  },
+
+  async 'criterion unset'(ctx, args) {
+    const [ref, criterionId] = args.positionals;
+    if (!ref || !criterionId) fail('用法：rdhub criterion unset <节点> <条件 id>');
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'set_criterion_status',
+      nodeId: node.id,
+      criterionId,
+      status: 'unknown',
+    });
+    print({ ok: true, node: node.name, criterionId, status: 'unknown', revision: result.revision });
+  },
+
+  async note(ctx, args) {
+    const ref = args.positionals[0];
+    const text = args.positionals.slice(1).join(' ').trim();
+    if (!ref || !text) fail('用法：rdhub note <节点> <推进记录内容>');
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const existing = Array.isArray(node.metadata['progressNotes'])
+      ? (node.metadata['progressNotes'] as unknown[])
+      : [];
+    const result = await sendCommand(ctx, project.id, {
+      type: 'update_node',
+      nodeId: node.id,
+      patch: {
+        metadata: {
+          ...node.metadata,
+          progressNotes: [
+            ...existing,
+            { text, createdAt: new Date().toISOString() },
+          ],
+        },
+      },
+    });
+    print({ ok: true, node: node.name, notes: existing.length + 1, revision: result.revision });
+  },
+
+  async 'evolve next'(ctx, args) {
+    const { project, model, state } = await loadModel(ctx, args);
+    const versionRef = flagString(args.flags, 'version');
+    const versionId = versionRef ? resolveNode(model, versionRef).id : undefined;
+    const suggestions = nextAdvances(state, versionId);
+    if (flagBool(args.flags, 'json')) {
+      print(suggestions);
+      return;
+    }
+    if (suggestions.length === 0) {
+      process.stdout.write('（暂无建议）\n');
+      return;
+    }
+    for (const item of suggestions) {
+      const target = item.nodeId ? state.items[item.nodeId]?.name ?? item.nodeId : '';
+      process.stdout.write(`[${item.kind}] ${item.reason}${target ? ` → ${target}` : ''}\n`);
+    }
+    process.stdout.write(`项目：${project.name}\n`);
+  },
+
+  async 'evolve ready'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub evolve ready <版本> [--json]');
+    const { model, state } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    const readiness = evaluateVersion(state, version.id);
+    if (flagBool(args.flags, 'json')) {
+      print(readiness);
+      return;
+    }
+    process.stdout.write(`版本：${version.name}\n`);
+    process.stdout.write(`预期：${readiness.expectation ?? '（未定义）'}\n`);
+    process.stdout.write(
+      `目标进度估算：${readiness.estimatedProgress === null ? '未知' : `${Math.round(readiness.estimatedProgress * 100)}%`}\n`,
+    );
+    process.stdout.write(`数字门槛：${readiness.progressComplete ? '已达终点' : '未达终点'}\n`);
+    for (const note of readiness.notes) process.stdout.write(`  · ${note}\n`);
+  },
+
+  async goals(ctx, args) {
+    const { state } = await loadModel(ctx, args);
+    const goals = listGoals(state);
+    if (flagBool(args.flags, 'json')) {
+      print(goals);
+      return;
+    }
+    if (goals.length === 0) {
+      process.stdout.write('（暂无目标）\n');
+      return;
+    }
+    for (const goal of goals) {
+      const progress = goal.progress === null ? '?' : `${Math.round(goal.progress * 100)}%`;
+      const scope = goal.scope === 'version' ? `版本 ${goal.versionId ?? ''}` : '长线';
+      const kind = goal.kind === 'exploration' ? '探索' : '实现';
+      const system = goal.systemId ? ` 系统=${goal.systemId}` : '';
+      const items = goal.itemIds.length > 0 ? ` 事项=${goal.itemIds.join(',')}` : '';
+      process.stdout.write(`${goal.id}  ${goal.name}  [${scope}/${kind}] ${progress}${system}${items}\n`);
+      if (goal.content) process.stdout.write(`    ${goal.content}\n`);
+    }
+  },
+
+  async 'goal add'(ctx, args) {
+    const name = args.positionals[0];
+    if (!name) fail('用法：rdhub goal add <名称> [--content <内容>] [--parent <目标>] [--scope version|longterm] [--version <版本>] [--items <事项,事项>]');
+    const { project, model, state } = await loadModel(ctx, args);
+    const scope = flagString(args.flags, 'scope') ?? 'longterm';
+    if (scope !== 'version' && scope !== 'longterm') fail('--scope 只能是 version 或 longterm');
+    const parentRef = flagString(args.flags, 'parent');
+    const parentGoalId = parentRef ? resolveGoal(state, parentRef).id : null;
+    const versionRef = flagString(args.flags, 'version');
+    const versionId = versionRef ? resolveNode(model, versionRef).id : null;
+    const systemRef = flagString(args.flags, 'system');
+    const systemId = systemRef ? resolveNode(model, systemRef).id : null;
+    const kind = flagString(args.flags, 'kind') ?? 'implementation';
+    if (kind !== 'implementation' && kind !== 'exploration') fail('--kind 只能是 implementation 或 exploration');
+    const items = (flagString(args.flags, 'items') ?? '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .map((ref) => resolveNode(model, ref).id);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'create_goal',
+      parentGoalId,
+      name,
+      content: flagString(args.flags, 'content') ?? name,
+      scope,
+      versionId,
+      systemId,
+      kind,
+      itemIds: items,
+    });
+    print({ ok: true, revision: result.revision });
+  },
+
+  async 'goal update'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub goal update <目标> [--name] [--content] [--scope] [--version] [--progress <0-100>] [--status <状态>] [--items <事项,事项>]');
+    const { project, model, state } = await loadModel(ctx, args);
+    const goal = resolveGoal(state, ref);
+    const patch: Record<string, unknown> = {};
+    const name = flagString(args.flags, 'name');
+    const content = flagString(args.flags, 'content');
+    const scope = flagString(args.flags, 'scope');
+    if (name !== undefined) patch.name = name;
+    if (content !== undefined) patch.content = content;
+    if (scope !== undefined) {
+      if (scope !== 'version' && scope !== 'longterm') fail('--scope 只能是 version 或 longterm');
+      patch.scope = scope;
+    }
+    if (args.flags.version !== undefined) {
+      const versionRef = flagString(args.flags, 'version');
+      patch.versionId = versionRef ? resolveNode(model, versionRef).id : null;
+    }
+    if (args.flags.system !== undefined) {
+      const systemRef = flagString(args.flags, 'system');
+      patch.systemId = systemRef ? resolveNode(model, systemRef).id : null;
+    }
+    const kind = flagString(args.flags, 'kind');
+    if (kind !== undefined) {
+      if (kind !== 'implementation' && kind !== 'exploration') fail('--kind 只能是 implementation 或 exploration');
+      patch.kind = kind;
+    }
+    const progress = flagString(args.flags, 'progress');
+    if (progress !== undefined) {
+      const value = Number(progress);
+      if (!Number.isFinite(value) || value < 0 || value > 100) fail('--progress 应在 0~100');
+      patch.progress = value / 100;
+    }
+    const status = flagString(args.flags, 'status');
+    if (status !== undefined) {
+      const allowed = ['draft', 'not_started', 'in_progress', 'review', 'completed', 'paused', 'cancelled'];
+      if (!allowed.includes(status)) fail(`--status 只能是 ${allowed.join(' / ')}`);
+      patch.status = status;
+    }
+    if (args.flags.items !== undefined) {
+      patch.itemIds = (flagString(args.flags, 'items') ?? '')
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .map((itemRef) => resolveNode(model, itemRef).id);
+    }
+    if (Object.keys(patch).length === 0) fail('未提供任何要更新的字段');
+    const result = await sendCommand(ctx, project.id, {
+      type: 'update_goal',
+      goalId: goal.id,
+      patch: patch as Extract<Command, { type: 'update_goal' }>['patch'],
+    });
+    print({ ok: true, goal: goal.name, revision: result.revision });
+  },
+
+  async 'goal rm'(ctx, args) {
+    const ref = args.positionals[0];
+    const reason = flagString(args.flags, 'reason');
+    const removalKind = flagString(args.flags, 'removal-kind') ?? 'redirected';
+    if (!ref || !reason) fail('用法：rdhub goal rm <目标> --reason <原因> [--removal-kind achieved|redirected]');
+    if (removalKind !== 'achieved' && removalKind !== 'redirected') {
+      fail('--removal-kind 只能是 achieved 或 redirected');
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const goal = resolveGoal(state, ref);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'delete_goal',
+      goalId: goal.id,
+      reason,
+      removalKind,
+    });
+    print({ ok: true, goal: goal.name, removalKind, revision: result.revision });
+  },
+
+  async 'goal estimate'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub goal estimate <目标>');
+    const { state } = await loadModel(ctx, args);
+    const goal = resolveGoal(state, ref);
+    print(estimateGoalProgress(state, goal.id));
+  },
+
+  async 'goal link'(ctx, args) {
+    const [goalRef, itemRef] = args.positionals;
+    if (!goalRef || !itemRef) fail('用法：rdhub goal link <目标> <事项>');
+    const { project, model, state } = await loadModel(ctx, args);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'link_goal_item',
+      goalId: resolveGoal(state, goalRef).id,
+      nodeId: resolveNode(model, itemRef).id,
+    });
+    print({ ok: true, revision: result.revision });
+  },
+
+  async 'goal unlink'(ctx, args) {
+    const [goalRef, itemRef] = args.positionals;
+    if (!goalRef || !itemRef) fail('用法：rdhub goal unlink <目标> <事项>');
+    const { project, model, state } = await loadModel(ctx, args);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'unlink_goal_item',
+      goalId: resolveGoal(state, goalRef).id,
+      nodeId: resolveNode(model, itemRef).id,
+    });
+    print({ ok: true, revision: result.revision });
+  },
+
+  async active(ctx, args) {
+    const [first, second, third] = args.positionals;
+    const { project, model, state } = await loadModel(ctx, args);
+    if (first === 'system') {
+      if (!second || !third || !['on', 'off', 'clear'].includes(third)) {
+        fail('用法：rdhub active system <事项> <系统> on|off|clear');
+      }
+      const node = resolveNode(model, second);
+      const systemRef = third === 'clear' ? flagString(args.flags, 'system') : third;
+      if (!systemRef) fail('clear 需要用 --system <系统> 指定要清除的系统');
+      const system = resolveNode(model, systemRef);
+      const active = third === 'clear' ? null : third === 'on';
+      const result = await sendCommand(ctx, project.id, {
+        type: 'set_item_active_in_system',
+        nodeId: node.id,
+        systemId: system.id,
+        active,
+        reason: flagString(args.flags, 'reason'),
+      });
+      const effective = isItemActive(state, node.id, active === null ? null : system.id);
+      print({ ok: true, node: node.name, system: system.name, active, effective, revision: result.revision });
+      return;
+    }
+    if (!first || (second !== 'on' && second !== 'off')) fail('用法：rdhub active <事项> on|off [--reason <原因>]');
+    const node = resolveNode(model, first);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'set_item_active',
+      nodeId: node.id,
+      active: second === 'on',
+      reason: flagString(args.flags, 'reason'),
+    });
+    print({ ok: true, node: node.name, active: second === 'on', revision: result.revision });
+  },
+
+  async direction(ctx, args) {
+    const text = args.positionals.join(' ').trim();
+    const { project, state } = await loadModel(ctx, args);
+    if (!text) {
+      print(findExpectation(state, 'project', state.project.id) ?? { current: null, history: [] });
+      return;
+    }
+    const result = await sendCommand(ctx, project.id, {
+      type: 'set_project_direction',
+      expectation: text,
+      reason: flagString(args.flags, 'reason'),
+    });
+    print({ ok: true, revision: result.revision });
+  },
+
+  async record(ctx, args) {
+    const ref = args.positionals[0];
+    const text = args.positionals.slice(1).join(' ').trim();
+    if (!ref || !text) fail('用法：rdhub record <节点> <内容> [--kind implementation|exploration] [--outcome] [--cognition] [--decision] [--delta <目标>=<0-100>]');
+    const { project, model, state } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const kind = flagString(args.flags, 'kind') ?? 'implementation';
+    if (kind !== 'implementation' && kind !== 'exploration') fail('--kind 只能是 implementation 或 exploration');
+    const deltas = (flagString(args.flags, 'delta') ?? '')
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map((entry) => {
+        const eq = entry.indexOf('=');
+        if (eq < 1) fail('--delta 格式应为 <目标>=<0-100>');
+        const goalRef = entry.slice(0, eq);
+        const value = Number(entry.slice(eq + 1));
+        if (!Number.isFinite(value) || value < 0 || value > 100) fail('--delta 百分比应在 0~100');
+        const goal = listGoals(state).find((item) => item.id === goalRef || item.name === goalRef);
+        if (!goal) fail(`找不到目标「${goalRef}」`);
+        return {
+          goalId: goal.id,
+          goalName: goal.name,
+          goalContent: goal.content,
+          before: goal.progress,
+          after: value / 100,
+        };
+      });
+    const result = await sendCommand(ctx, project.id, {
+      type: 'add_progress_record',
+      nodeId: node.id,
+      kind,
+      content: text,
+      outcome: flagString(args.flags, 'outcome'),
+      cognition: flagString(args.flags, 'cognition'),
+      decisions: flagString(args.flags, 'decision'),
+      goalDeltas: deltas,
+    });
+    print({ ok: true, node: node.name, records: listProgressRecords(state).length + 1, revision: result.revision });
+  },
+
+  async records(ctx, args) {
+    const { state } = await loadModel(ctx, args);
+    let records = listProgressRecords(state);
+    const nodeRef = flagString(args.flags, 'node');
+    if (nodeRef) {
+      const { model } = await loadModel(ctx, args);
+      const node = resolveNode(model, nodeRef);
+      records = records.filter((record) => record.nodeId === node.id);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(records);
+      return;
+    }
+    for (const record of records) {
+      process.stdout.write(`${record.createdAt}  [${record.kind}]  ${record.content}\n`);
+      if (record.cognition) process.stdout.write(`    认知：${record.cognition}\n`);
+      if (record.decisions) process.stdout.write(`    决策：${record.decisions}\n`);
+    }
+  },
+
+  async expect(ctx, args) {
+    const ref = args.positionals[0];
+    const text = args.positionals.slice(1).join(' ').trim();
+    if (!ref) fail('用法：rdhub expect <版本> [预期] [--reason <原因>]');
+    const { project, model, state } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    if (!text) {
+      const expectation = findExpectation(state, 'version', version.id);
+      print(expectation ?? { versionId: version.id, current: null, history: [] });
+      return;
+    }
+    const result = await sendCommand(ctx, project.id, {
+      type: 'set_version_expectation',
+      versionId: version.id,
+      expectation: text,
+      reason: flagString(args.flags, 'reason'),
+    });
+    print({ ok: true, version: version.name, revision: result.revision });
+  },
+
+  async local(ctx, args) {
+    const projectId = resolveLocalProjectId(ctx, args);
+    print({ projectId, file: localFilePath(), ...getLocalProject(projectId) });
+  },
+
+  async 'local path'(ctx, args) {
+    const projectId = resolveLocalProjectId(ctx, args);
+    const value = flagString(args.flags, 'path') ?? args.positionals[0];
+    if (!value) {
+      print({ projectId, localPath: getLocalProject(projectId).localPath ?? null });
+      return;
+    }
+    print({ ok: true, projectId, localPath: setLocalPath(projectId, value) });
+  },
+
+  async 'local docs'(ctx, args) {
+    const projectId = resolveLocalProjectId(ctx, args);
+    print({ projectId, docs: getLocalProject(projectId).localDocs });
+  },
+
+  async 'local docs add'(ctx, args) {
+    const projectId = resolveLocalProjectId(ctx, args);
+    const path = args.positionals[0];
+    if (!path) fail('用法：rdhub local docs add <路径> [--title <标题>]');
+    print({ ok: true, doc: addLocalDoc(projectId, path, flagString(args.flags, 'title')) });
+  },
+
+  async 'local docs rm'(ctx, args) {
+    const projectId = resolveLocalProjectId(ctx, args);
+    const path = args.positionals[0];
+    if (!path) fail('用法：rdhub local docs rm <路径>');
+    print({ ok: true, removed: removeLocalDoc(projectId, path) });
+  },
+
+  async 'local docs scan'(ctx, args) {
+    const dir = args.positionals[0];
+    if (!dir) fail('用法：rdhub local docs scan <目录>');
+    print({ directory: dir, files: scanMarkdown(dir) });
+  },
+
+  async 'local docs import'(ctx, args) {
+    const projectId = resolveLocalProjectId(ctx, args);
+    const dir = args.positionals[0];
+    if (!dir) fail('用法：rdhub local docs import <目录>');
+    print({ ok: true, projectId, added: addLocalDocs(projectId, scanMarkdown(dir)) });
+  },
+
+  async 'local resolve'(ctx, args) {
+    const projectId = resolveLocalProjectId(ctx, args);
+    const uri = args.positionals[0];
+    if (!uri) fail('用法：rdhub local resolve <repo://相对路径>');
+    print(resolveRepoUri(projectId, uri));
+  },
+
+  async 'local clear-remote'(ctx, args) {
+    const project = await resolveProjectRef(ctx, args);
+    const state = await ctx.client.getState(project.id);
+    const root = state.items[state.project.rootId];
+    const metadata = { ...(root?.metadata ?? {}) };
+    if (!('localPath' in metadata)) {
+      print({ ok: true, changed: false, reason: '远端没有 metadata.localPath' });
+      return;
+    }
+    delete metadata.localPath;
+    const result = await sendCommand(ctx, project.id, {
+      type: 'update_node',
+      nodeId: state.project.rootId,
+      patch: { metadata },
+    });
+    print({ ok: true, changed: true, revision: result.revision });
+  },
+
+  async 'ds import'(ctx, args) {
+    const project = await resolveProjectRef(ctx, args);
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub ds import <JSON文件>');
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    if (!Array.isArray(parsed)) fail('导入文件必须是数据结构数组');
+    const seen = new Set((await ctx.client.listDataStructures(project.id)).map((item) => item.name));
+    let imported = 0;
+    let skipped = 0;
+    for (const row of parsed) {
+      const value = row as { name?: string };
+      if (!value?.name || seen.has(value.name)) {
+        skipped += 1;
+        continue;
+      }
+      await ctx.client.createDataStructure(project.id, value as never);
+      seen.add(value.name);
+      imported += 1;
+    }
+    print({ ok: true, imported, skipped });
+  },
+
+  async 'scenario list'(ctx, args) {
+    const project = await resolveProjectRef(ctx, args);
+    print(await ctx.client.listExperienceScenarios(project.id, flagString(args.flags, 'version')));
+  },
+
+  async 'scenario import'(ctx, args) {
+    const project = await resolveProjectRef(ctx, args);
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub scenario import <JSON文件>');
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    if (!Array.isArray(parsed)) fail('导入文件必须是体验场景数组');
+    const existing = await ctx.client.listExperienceScenarios(project.id);
+    const seen = new Set(existing.map((item) => `${item.versionId}|${item.title}`));
+    let imported = 0;
+    let skipped = 0;
+    for (const row of parsed) {
+      const value = row as ExperienceScenarioInput;
+      const key = `${value.versionId}|${value.title}`;
+      if (!value?.title || !value?.versionId || seen.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      await ctx.client.createExperienceScenario(project.id, value);
+      seen.add(key);
+      imported += 1;
+    }
+    print({ ok: true, imported, skipped });
+  },
+
+  async 'scenario rm'(ctx, args) {
+    const project = await resolveProjectRef(ctx, args);
+    const id = args.positionals[0];
+    if (!id) fail('用法：rdhub scenario rm <id>');
+    await ctx.client.deleteExperienceScenario(project.id, id);
+    print({ ok: true, removed: id });
+  },
+
+  async 'scenario update'(ctx, args) {
+    const project = await resolveProjectRef(ctx, args);
+    const id = args.positionals[0];
+    const file = args.positionals[1];
+    if (!id || !file) fail('用法：rdhub scenario update <id> <JSON文件>');
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      fail('更新文件必须是体验场景对象');
+    }
+    print(await ctx.client.updateExperienceScenario(project.id, id, parsed as Partial<ExperienceScenarioInput>));
+  },
+
+  async 'qa list'(ctx, args) {
+    const project = await resolveProjectRef(ctx, args);
+    print(await ctx.client.listVersionQa(project.id, flagString(args.flags, 'version')));
+  },
+
+  async 'qa add'(ctx, args) {
+    const project = await resolveProjectRef(ctx, args);
+    const question = args.positionals[0];
+    if (!question) fail('用法：rdhub qa add <问题> --answer <答案> [--version <版本id>] [--ref <关联>] [--confirmed]');
+    const versionId = flagString(args.flags, 'version');
+    if (!versionId) fail('请用 --version 指定版本 id（可先用 rdhub versions 查看）');
+    const input: VersionQaInput = {
+      versionId,
+      question,
+      answer: flagString(args.flags, 'answer') ?? '',
+      relatedRef: flagString(args.flags, 'ref') ?? '',
+      confirmed: flagBool(args.flags, 'confirmed'),
+    };
+    print(await ctx.client.createVersionQa(project.id, input));
+  },
+
+  async 'qa confirm'(ctx, args) {
+    const project = await resolveProjectRef(ctx, args);
+    const id = args.positionals[0];
+    if (!id) fail('用法：rdhub qa confirm <id> [--undo]');
+    const confirmed = !flagBool(args.flags, 'undo');
+    print(await ctx.client.updateVersionQa(project.id, id, { confirmed }));
+  },
+
+  async 'qa rm'(ctx, args) {
+    const project = await resolveProjectRef(ctx, args);
+    const id = args.positionals[0];
+    if (!id) fail('用法：rdhub qa rm <id>');
+    await ctx.client.deleteVersionQa(project.id, id);
+    print({ ok: true, id });
+  },
+
+  async events(ctx, args) {
+    const { project } = await loadModel(ctx, args);
+    print(await ctx.client.events(project.id, flagNumber(args.flags, 'limit') ?? 50));
+  },
+
+  async export(ctx, args) {
+    const { project } = await loadModel(ctx, args);
+    const data = await ctx.client.exportProject(project.id);
+    const out = flagString(args.flags, 'out');
+    if (out) {
+      writeFileSync(out, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+      print({ ok: true, out });
+      return;
+    }
+    print(data);
+  },
+
+  async import(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub import <文件>');
+    const { project } = await loadModel(ctx, args);
+    const data: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    print(await ctx.client.importProject(project.id, data));
+  },
+};
+
+async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  if (argv.length === 0 || argv[0] === 'help' || argv[0] === '--help' || argv[0] === '-h') {
+    process.stdout.write(`${HELP}\n`);
+    return;
+  }
+
+  const args = parseArgv(argv);
+  const [first, second, third] = args.positionals;
+
+  // 多段命令：project create / dep add / local docs add
+  let key = first ?? '';
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa']);
+  if (twoWordPrefixes.has(first ?? '') && second) {
+    key = `${first} ${second}`;
+  }
+  // active <事项> on|off 的第二个参数是事项名，只有 active system 才是双段命令。
+  if (first === 'active' && second === 'system') key = 'active system';
+  if (first === 'local' && second === 'docs' && ['add', 'rm', 'scan', 'import'].includes(third ?? '')) {
+    key = `local docs ${third}`;
+  }
+  const handler = handlers[key];
+  if (!handler || !key) fail(`未知命令：${argv.join(' ')}\n${HELP}`);
+
+  args.positionals = args.positionals.slice(key.split(' ').length);
+
+  const config = loadConfig();
+  const client = new HubClient({
+    apiUrl: config.apiUrl,
+    token: config.token,
+    cookie: config.cookie,
+  });
+  await handler({ client, config }, args);
+}
+
+main().catch((error: unknown) => {
+  if (error instanceof HubError) {
+    process.stderr.write(
+      `${JSON.stringify({ ok: false, error: { code: error.code, message: error.message, details: error.details } }, null, 2)}\n`,
+    );
+    const exit = error.code === 'USAGE' ? 2 : error.status === 401 ? 3 : 1;
+    process.exitCode = exit;
+    return;
+  }
+  process.stderr.write(`${JSON.stringify({ ok: false, error: { code: 'INTERNAL', message: String(error) } }, null, 2)}\n`);
+  process.exitCode = 1;
+});

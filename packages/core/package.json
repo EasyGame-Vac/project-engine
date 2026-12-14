@@ -1,0 +1,21 @@
+{
+  "name": "@project-engine/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "纯领域引擎：目标树、依赖图、验收事实与派生进度，不依赖数据库、框架或 UI",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "src"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

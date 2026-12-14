@@ -1,0 +1,1875 @@
+import { createPortal } from 'react-dom';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  evaluateVersion,
+  findExpectation,
+  listGoals,
+  listProgressRecords,
+} from '@project-engine/core';
+import { EntityLink, openEntity } from '../components/EntityLink';
+import { NodeDialog, type DialogField } from '../components/NodeDialog';
+import { VersionEditDialog, type VersionEditValues } from '../components/VersionEditDialog';
+import { PageHeader } from '../components/PageHeader';
+import { ProgressCell, StatusPill, Tag } from '../components/Pills';
+import {
+  api,
+  ApiError,
+  type ExperienceScenario,
+  type VersionQa,
+} from '../lib/api';
+import { formatDate, formatDateTime } from '../lib/format';
+import { createGoalProgressResolver } from '../lib/goal-progress';
+import { flattenItems } from '../data/workspace';
+import { allVersionViews, canWrite, entityName, isDefectEntity, matches, nodeOptions, type PageProps } from './shared';
+
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa';
+type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
+type Goal = ReturnType<typeof listGoals>[number];
+
+interface ScenarioForm {
+  editing: string | null;
+  title: string;
+  description: string;
+  steps: string;
+  goalRef: string;
+  goalIds: string[];
+  systemIds: string[];
+}
+
+interface QaForm {
+  editing: string | null;
+  question: string;
+  answer: string;
+  relatedRef: string;
+  confirmed: boolean;
+}
+const pct = (value: number | null) => (value === null ? null : Math.round(value * 100));
+/** 目标名里的 v0.1 等版本前缀只是命名习惯，展示时去掉，不改数据。 */
+const goalLabel = (name: string) => name.replace(/^v\d+(?:\.\d+)*\s*/i, '');
+
+/** 版本管理：单个版本为目标 / 推进记录 / 实现事项 / 预期的聚合视图。 */
+export function VersionsPage({
+  workspace, me, query, onQuery, onCreateNode, onUpdateNode, onCommand, onNavigate, onOpenSystem,
+  followedGoalIds, onToggleGoalFollow, selectedNodeId,
+}: PageProps) {
+  const state = workspace.service.state;
+  const versions = useMemo(() => allVersionViews(workspace), [workspace]);
+  // 记住上次所在页签与版本：从详情返回时恢复到离开前的位置。
+  const restore = (): { tab: Tab; versionId: string } => {
+    try {
+      const raw = sessionStorage.getItem('versions-view-state-v2');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { tab?: Tab; versionId?: string };
+        return { tab: parsed.tab ?? 'overview', versionId: parsed.versionId ?? '' };
+      }
+    } catch { /* 忽略损坏的缓存 */ }
+    return { tab: 'overview', versionId: '' };
+  };
+  const [restored] = useState(restore);
+  const [versionId, setVersionId] = useState(() => {
+    // 从其他页面点版本过来时，URL 里的 node 就是这个版本；优先于上次停留位置。
+    if (selectedNodeId && versions.some((version) => version.id === selectedNodeId)) return selectedNodeId;
+    return restored.versionId;
+  });
+  const [tab, setTab] = useState<Tab>(restored.tab);
+  useEffect(() => {
+    if (selectedNodeId && versions.some((version) => version.id === selectedNodeId)) {
+      setVersionId(selectedNodeId);
+    }
+  }, [selectedNodeId, versions]);
+  useEffect(() => {
+    try { sessionStorage.setItem('versions-view-state-v2', JSON.stringify({ tab, versionId })); } catch { /* 忽略 */ }
+  }, [tab, versionId]);
+  const [dialog, setDialog] = useState<DialogKind>(null);
+  const [editingGoal, setEditingGoal] = useState<Goal | null>(null);
+  const [scenarioForm, setScenarioForm] = useState<ScenarioForm | null>(null);
+  const [qaForm, setQaForm] = useState<QaForm | null>(null);
+  const [activeScenarioId, setActiveScenarioId] = useState<string | null>(null);
+  const [relatedBusy, setRelatedBusy] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const writable = canWrite(me.role);
+
+  const selected = versions.find((v) => v.id === versionId) ?? versions[0] ?? null;
+  const versionGoals = useMemo(
+    () =>
+      listGoals(state).filter(
+        (g) => g.status !== 'cancelled' && g.scope === 'version' && g.versionId === selected?.id,
+      ),
+    [state, selected?.id],
+  );
+  const goals = useMemo(
+    () => versionGoals.filter((g) => matches(query, g.name, g.content)),
+    [versionGoals, query],
+  );
+  const allGoals = useMemo(() => listGoals(state), [state]);
+  const goalIds = useMemo(() => new Set(versionGoals.map((g) => g.id)), [versionGoals]);
+  const goalItemIds = useMemo(
+    // 缺陷是独立域，目标即使历史上挂过缺陷，也不计入「实现事项」和进度。
+    () => new Set(
+      versionGoals.flatMap((g) => g.itemIds.filter((id) => !isDefectEntity(state.items[id]))),
+    ),
+    [versionGoals, state.items],
+  );
+  const versionItemIds = useMemo(
+    () => new Set(
+      (selected?.children ?? [])
+        .filter((node) => !isDefectEntity(node))
+        .map((node) => node.id),
+    ),
+    [selected],
+  );
+  // 目标可以挂任意事项。若某个事项属于其他版本，它不能被这版的目标「借」进来，
+  // 否则实现事项会串版本、分母虚高；这里显式排除并单独提示。
+  const parentOfItem = useMemo(
+    () => new Map(state.itemParents.map((link) => [link.itemId, link.parentId])),
+    [state.itemParents],
+  );
+  /**
+   * 事项实际归属的版本：沿父链向上找到版本或项目根。
+   * 只看直接父节点会把「版本 A 下的子事项」误算进版本 B 的目标范围。
+   */
+  const versionOwnerOf = useCallback((itemId: string): string | null => {
+    let current = itemId;
+    const seen = new Set<string>();
+    while (current.length > 0 && !seen.has(current)) {
+      seen.add(current);
+      const parent = parentOfItem.get(current);
+      if (!parent) return null;
+      if (state.versions[parent]) return parent;
+      current = parent;
+    }
+    return null;
+  }, [parentOfItem, state.versions]);
+  const crossVersionItemIds = useMemo(
+    () => [...goalItemIds].filter((id) => {
+      const owner = versionOwnerOf(id);
+      return owner !== null && owner !== selected?.id;
+    }),
+    [goalItemIds, versionOwnerOf, selected?.id],
+  );
+  const crossVersionItems = useMemo(() => {
+    const names = new Map(Object.values(state.versions).map((version) => [version.id, version.name]));
+    return crossVersionItemIds.map((id) => ({
+      id,
+      name: entityName(state, id),
+      versionName: names.get(versionOwnerOf(id) ?? '') ?? '其他版本',
+    }));
+  }, [crossVersionItemIds, state, versionOwnerOf]);
+  const scopedGoalItemIds = useMemo(
+    () => new Set([...goalItemIds].filter((id) => !crossVersionItemIds.includes(id))),
+    [goalItemIds, crossVersionItemIds],
+  );
+  /** 每个事项的来源：版本直接拥有，或由哪些目标挂载。 */
+  const itemSource = useMemo(() => {
+    const map = new Map<string, string[]>();
+    versionGoals.forEach((goal) => {
+      goal.itemIds.forEach((id) => {
+        const list = map.get(id) ?? [];
+        list.push(goal.name);
+        map.set(id, list);
+      });
+    });
+    return map;
+  }, [versionGoals]);
+  // 实现事项 = 版本直接拥有的事项 + 版本目标挂载的事项（排除其他版本直接拥有的事项）。
+  const versionItems = useMemo(() => {
+    const index = new Map(
+      flattenItems([workspace.service.itemTree()]).map((node) => [node.id, node]),
+    );
+    const ids = new Set<string>([...versionItemIds, ...scopedGoalItemIds]);
+    return [...ids]
+      .flatMap((id) => {
+        const node = index.get(id);
+        return node ? [node] : [];
+      })
+      .sort((a, b) => Number(a.status === 'completed') - Number(b.status === 'completed'));
+  }, [workspace, versionItemIds, scopedGoalItemIds]);
+  const records = useMemo(
+    () =>
+      listProgressRecords(state).filter(
+        (r) =>
+          r.goalDeltas.some((d) => goalIds.has(d.goalId)) ||
+          versionItemIds.has(r.nodeId) ||
+          scopedGoalItemIds.has(r.nodeId),
+      ),
+    [state, goalIds, versionItemIds, scopedGoalItemIds],
+  );
+  const visibleRecords = useMemo(
+    () =>
+      records.filter((record) =>
+        matches(query, record.content, record.cognition, record.decisions, entityName(state, record.nodeId)),
+      ),
+    [records, query, state],
+  );
+  const expectation = selected ? findExpectation(state, 'version', selected.id) : undefined;
+  const readiness = selected ? evaluateVersion(state, selected.id) : null;
+
+  // 版本维度独立数据：体验场景与 Q&A
+  const projectId = state.project.id;
+  const [scenarios, setScenarios] = useState<ExperienceScenario[]>([]);
+  const [qaEntries, setQaEntries] = useState<VersionQa[]>([]);
+  const [relatedError, setRelatedError] = useState<string | null>(null);
+  /** loading / error 必须和「确实没有数据」区分开，否则 0 条会被读成事实。 */
+  const [relatedState, setRelatedState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const loadRelated = useCallback(async () => {
+    if (!selected) {
+      setScenarios([]);
+      setQaEntries([]);
+      setRelatedState('ready');
+      return;
+    }
+    setRelatedState('loading');
+    try {
+      const [scenarioRows, qaRows] = await Promise.all([
+        api.listExperienceScenarios(projectId, selected.id),
+        api.listVersionQa(projectId, selected.id),
+      ]);
+      setScenarios(scenarioRows);
+      setQaEntries(qaRows);
+      setRelatedError(null);
+      setRelatedState('ready');
+    } catch (caught) {
+      setRelatedError(describeError(caught));
+      setRelatedState('error');
+    }
+  }, [projectId, selected?.id]);
+
+  useEffect(() => {
+    void loadRelated();
+  }, [loadRelated]);
+
+  const openGoalDialog = (kind: DialogKind, goal?: Goal) => {
+    setError(null);
+    setEditingGoal(goal ?? null);
+    setDialog(kind);
+  };
+
+  const openScenarioForm = (item?: ExperienceScenario) => {
+    setScenarioForm({
+      editing: item?.id ?? null,
+      title: item?.title ?? '',
+      description: item?.description ?? '',
+      steps: item?.steps.join('\n') ?? '',
+      goalRef: item?.goalRef ?? '',
+      goalIds: item ? scenarioGoalIds(item) : [],
+      systemIds: item ? scenarioSystemIds(item) : [],
+    });
+    setRelatedError(null);
+  };
+
+  const saveScenario = () => {
+    if (!selected || !scenarioForm || !scenarioForm.title.trim()) {
+      setRelatedError('请填写场景标题');
+      return;
+    }
+    setRelatedBusy(true);
+    void (async () => {
+      try {
+        const input = {
+          versionId: selected.id,
+          title: scenarioForm.title.trim(),
+          description: scenarioForm.description.trim(),
+          steps: scenarioForm.steps.split('\n').map((step) => step.trim()).filter(Boolean),
+          goalRef: scenarioForm.goalRef.trim(),
+          goalIds: scenarioForm.goalIds,
+          systemIds: scenarioForm.systemIds,
+        };
+        if (scenarioForm.editing) {
+          await api.updateExperienceScenario(projectId, scenarioForm.editing, input);
+        } else {
+          await api.createExperienceScenario(projectId, input);
+        }
+        await loadRelated();
+        setScenarioForm(null);
+      } catch (caught) {
+        setRelatedError(describeError(caught));
+      } finally {
+        setRelatedBusy(false);
+      }
+    })();
+  };
+
+  const removeScenario = (item: ExperienceScenario) => {
+    if (!window.confirm(`删除体验场景「${item.title}」？`)) return;
+    setRelatedBusy(true);
+    void (async () => {
+      try {
+        await api.deleteExperienceScenario(projectId, item.id);
+        await loadRelated();
+      } catch (caught) {
+        setRelatedError(describeError(caught));
+      } finally {
+        setRelatedBusy(false);
+      }
+    })();
+  };
+
+  const openQaForm = (entry?: VersionQa) => {
+    setQaForm({
+      editing: entry?.id ?? null,
+      question: entry?.question ?? '',
+      answer: entry?.answer ?? '',
+      relatedRef: entry?.relatedRef ?? '',
+      confirmed: entry?.confirmed ?? false,
+    });
+    setRelatedError(null);
+  };
+
+  const saveQa = () => {
+    if (!selected || !qaForm || !qaForm.question.trim()) {
+      setRelatedError('请填写问题');
+      return;
+    }
+    setRelatedBusy(true);
+    void (async () => {
+      try {
+        const input = {
+          versionId: selected.id,
+          question: qaForm.question.trim(),
+          answer: qaForm.answer.trim(),
+          relatedRef: qaForm.relatedRef.trim(),
+          confirmed: qaForm.confirmed,
+        };
+        if (qaForm.editing) {
+          await api.updateVersionQa(projectId, qaForm.editing, input);
+        } else {
+          await api.createVersionQa(projectId, input);
+        }
+        await loadRelated();
+        setQaForm(null);
+      } catch (caught) {
+        setRelatedError(describeError(caught));
+      } finally {
+        setRelatedBusy(false);
+      }
+    })();
+  };
+
+  const toggleQaConfirm = (entry: VersionQa) => {
+    if (!writable) return;
+    setRelatedBusy(true);
+    void (async () => {
+      try {
+        await api.updateVersionQa(projectId, entry.id, { confirmed: !entry.confirmed });
+        await loadRelated();
+      } catch (caught) {
+        setRelatedError(describeError(caught));
+      } finally {
+        setRelatedBusy(false);
+      }
+    })();
+  };
+
+  const removeQa = (entry: VersionQa) => {
+    if (!writable || !window.confirm(`删除这条 Q&A？\n${entry.question}`)) return;
+    setRelatedBusy(true);
+    void (async () => {
+      try {
+        await api.deleteVersionQa(projectId, entry.id);
+        await loadRelated();
+      } catch (caught) {
+        setRelatedError(describeError(caught));
+      } finally {
+        setRelatedBusy(false);
+      }
+    })();
+  };
+
+  const [expectText, setExpectText] = useState('');
+  const [expectReason, setExpectReason] = useState('');
+
+  // 版本交付是一句话描述（存 versions.description），不关联目标/事项，也不跟踪完成度。
+  const deliveryText = selected?.goal?.trim() ?? '';
+
+  // 首屏摘要 / 页签计数：全部来自事实，不额外维护数字。
+  const estimatePct = pct(readiness?.estimatedProgress ?? null);
+  const readinessNotes = readiness?.notes ?? [];
+  const itemDone = versionItems.filter((node) => node.status === 'completed').length;
+  const itemDoing = versionItems.filter((node) =>
+    ['in_progress', 'review', 'paused'].includes(node.status),
+  ).length;
+  const itemTodo = versionItems.filter((node) =>
+    ['not_started', 'draft'].includes(node.status),
+  ).length;
+  const resolveGoalProgress = useMemo(() => createGoalProgressResolver(state), [state]);
+  // 目标没有全部估算时，版本进度用「事项完成度」兜底，保证首屏永远有可解释的数字。
+  const versionItemTotal = versionItems.filter((node) => node.status !== 'cancelled').length;
+  const itemCompletionPct = versionItemTotal > 0
+    ? Math.round((itemDone / versionItemTotal) * 100)
+    : null;
+  const heroPct = estimatePct ?? itemCompletionPct;
+  const heroUsesItems = estimatePct === null && itemCompletionPct !== null;
+  const readyLabel = selected
+    ? !expectation
+      ? '未评估'
+      : selected.ready
+        ? '已就绪'
+        : '未就绪'
+    : '—';
+  // 版本验收先看「有多少目标真正走到终点」，而不是所有目标进度的平均值。
+  const goalsAtEnd = readiness?.goals.filter((goal) => (goal.progress ?? 0) >= 1).length ?? 0;
+  /** 场景/Q&A 是异步数据：加载中或失败时不能把 0 当成事实。 */
+  const relatedReady = relatedState === 'ready';
+  const qaOpen = relatedReady ? qaEntries.filter((entry) => !entry.confirmed).length : null;
+  const visibleScenarios = useMemo(
+    () => scenarios.filter((item) => matches(query, item.title, item.description, ...item.steps)),
+    [scenarios, query],
+  );
+  const visibleItems = useMemo(
+    () => versionItems.filter((node) => matches(query, node.name, node.goal)),
+    [versionItems, query],
+  );
+  const visibleQa = useMemo(
+    () => qaEntries.filter((entry) => matches(query, entry.question, entry.answer, entry.relatedRef)),
+    [qaEntries, query],
+  );
+  const requestedScenario =
+    scenarios.find((item) => item.id === activeScenarioId) ?? scenarios[0] ?? null;
+  const activeScenario =
+    visibleScenarios.find((item) => item.id === requestedScenario?.id) ??
+    visibleScenarios[0] ??
+    null;
+
+  const goalsOfScenario = (item: ExperienceScenario) => {
+    const ids: string[] = item.goalIds?.length
+      ? item.goalIds
+      : item.goalId
+        ? [item.goalId]
+        : [];
+    return ids
+      .map((id) => allGoals.find((goal) => goal.id === id))
+      .filter((goal): goal is Goal => goal !== undefined);
+  };
+  /**
+   * 场景完成进度 = 关联目标进度的加权平均（按目标挂载事项数加权，避免小目标拉平整体）。
+   * 没有关联目标时返回 null，界面必须显示「无法计算」，不能伪装成 0%。
+   */
+  const scenarioProgress = (item: ExperienceScenario): {
+    pct: number | null;
+    done: number;
+    total: number;
+  } => {
+    const linked = goalsOfScenario(item);
+    if (linked.length === 0) return { pct: null, done: 0, total: 0 };
+    let sum = 0;
+    let weight = 0;
+    let done = 0;
+    for (const goal of linked) {
+      const info = resolveGoalProgress(goal.id);
+      const goalWeight = Math.max(
+        1,
+        goal.itemIds.filter((id) => !isDefectEntity(state.items[id])).length,
+      );
+      sum += info.progress * goalWeight;
+      weight += goalWeight;
+      if (goal.status === 'completed' || info.progress >= 1) done += 1;
+    }
+    return {
+      pct: weight > 0 ? Math.round((sum / weight) * 100) : null,
+      done,
+      total: linked.length,
+    };
+  };
+  const systemsOfScenario = (item: ExperienceScenario) => {
+    const itemIds = new Set(goalsOfScenario(item).flatMap((goal) => goal.itemIds));
+    return [
+      ...new Set(
+        state.systemLinks
+          .filter((link) => link.itemId && itemIds.has(link.itemId))
+          .map((link) => link.systemId),
+      ),
+    ];
+  };
+  const scenarioGoalIds = (item: ExperienceScenario): string[] =>
+    item.goalIds?.length ? item.goalIds : item.goalId ? [item.goalId] : [];
+  /** systemIdsExplicit=false 时继续用目标推导；一旦显式维护，空列表也表示「没有系统」。 */
+  const scenarioSystemIds = (item: ExperienceScenario): string[] =>
+    item.systemIdsExplicit
+      ? item.systemIds
+      : [...new Set([...item.systemIds, ...systemsOfScenario(item)])];
+  const patchScenario = (
+    item: ExperienceScenario,
+    patch: { goalIds?: string[]; systemIds?: string[] },
+  ) => {
+    setRelatedBusy(true);
+    void (async () => {
+      try {
+        await api.updateExperienceScenario(projectId, item.id, patch);
+        await loadRelated();
+      } catch (caught) {
+        setRelatedError(describeError(caught));
+      } finally {
+        setRelatedBusy(false);
+      }
+    })();
+  };
+  const activeGoalIds = activeScenario ? scenarioGoalIds(activeScenario) : [];
+  const activeSystemIds = activeScenario ? scenarioSystemIds(activeScenario) : [];
+  const activeProgress = activeScenario ? scenarioProgress(activeScenario) : null;
+  const addGoalToScenario = (goalId: string) => {
+    if (!activeScenario) return;
+    patchScenario(activeScenario, { goalIds: [...new Set([...activeGoalIds, goalId])] });
+  };
+  const removeGoalFromScenario = (goalId: string) => {
+    if (!activeScenario) return;
+    patchScenario(activeScenario, { goalIds: activeGoalIds.filter((id) => id !== goalId) });
+  };
+  const addSystemToScenario = (systemId: string) => {
+    if (!activeScenario) return;
+    patchScenario(activeScenario, { systemIds: [...new Set([...activeSystemIds, systemId])] });
+  };
+  const removeSystemFromScenario = (systemId: string) => {
+    if (!activeScenario) return;
+    patchScenario(activeScenario, { systemIds: activeSystemIds.filter((id) => id !== systemId) });
+  };
+  const goalAddOptions = versionGoals
+    .filter((goal) => !activeGoalIds.includes(goal.id))
+    .map((goal) => ({ id: goal.id, label: goalLabel(goal.name) }));
+  const systemAddOptions = Object.values(state.systems)
+    .filter((system) =>
+      system.deletedAt === null &&
+      system.status !== 'cancelled' &&
+      !activeSystemIds.includes(system.id),
+    )
+    .map((system) => ({ id: system.id, label: system.name }));
+
+  // 编辑弹窗：目标/系统用 chip 选择器，不用原生多选框。
+  const formGoalIds = scenarioForm?.goalIds ?? [];
+  const formSystemIds = scenarioForm?.systemIds ?? [];
+  const goalNameById = new Map(versionGoals.map((goal) => [goal.id, goalLabel(goal.name)]));
+  const formGoalSelected = formGoalIds.map((id) => ({ id, label: goalNameById.get(id) ?? id }));
+  const formGoalOptions = versionGoals
+    .filter((goal) => !formGoalIds.includes(goal.id))
+    .map((goal) => ({ id: goal.id, label: goalLabel(goal.name) }));
+  const formSystemOptions = Object.values(state.systems)
+    .filter((system) =>
+      (system.deletedAt === null && system.status !== 'cancelled') ||
+      formSystemIds.includes(system.id),
+    )
+    .map((system) => ({ id: system.id, label: system.name }));
+  const formSystemSelected = formSystemIds.map((id) => {
+    const system = state.systems[id];
+    return { id, label: system?.name ?? id };
+  });
+  const formSystemAddOptions = formSystemOptions.filter((option) => !formSystemIds.includes(option.id));
+
+  // 场景-目标覆盖：验收时要能回答「每个体验是否都有目标承载」。
+  const coveredGoalIds = new Set(
+    scenarios.flatMap((item) => goalsOfScenario(item).map((goal) => goal.id)),
+  );
+  const uncoveredGoals = versionGoals.filter((goal) => !coveredGoalIds.has(goal.id));
+  const scenariosWithoutGoal = scenarios.filter((item) => goalsOfScenario(item).length === 0);
+  const scenarioCountOfGoal = (goalId: string) => scenarios.filter(
+    (item) => goalsOfScenario(item).some((goal) => goal.id === goalId),
+  ).length;
+
+  const openDialog = (kind: DialogKind) => { setError(null); setEditingGoal(null); setDialog(kind); };
+  const [editing, setEditing] = useState(false);
+  const openEditVersion = () => { setError(null); setEditing(true); };
+
+  const createFields: DialogField[] = [
+    { key: 'name', label: '版本名称', required: true, placeholder: '如 v0.5 公测' },
+    { key: 'delivery', label: '版本交付（一句话）', placeholder: '完成这一版，玩家能……' },
+  ];
+  // 目标只能挂本版可解释的事项：其他版本拥有的事项不出现在备选里（编辑旧数据时保留）。
+  const itemOptions = nodeOptions(
+    workspace.service.itemTree(),
+    (node) => node.type !== 'version' && node.type !== 'system' && node.type !== 'defect_group' && node.type !== 'defect',
+  )
+    .filter((option) => {
+      const owner = versionOwnerOf(option.id);
+      return owner === null || owner === selected?.id;
+    })
+    .map((option) => ({ value: option.id, label: option.label }));
+  const goalFields = (goal?: Goal): DialogField[] => {
+    const keepIds = new Set(goal?.itemIds ?? []);
+    const options = [
+      ...itemOptions,
+      ...nodeOptions(
+        workspace.service.itemTree(),
+        (node) => {
+          if (!keepIds.has(node.id)) return false;
+          const owner = versionOwnerOf(node.id);
+          return owner !== null && owner !== selected?.id;
+        },
+      ).map((option) => ({ value: option.id, label: `${option.label}（其他版本）` })),
+      // 历史目标可能挂过缺陷：保留选项，避免保存时静默丢关联；它不会计入事项。
+      ...nodeOptions(
+        workspace.service.itemTree(),
+        (node) => keepIds.has(node.id) && node.type === 'defect',
+      ).map((option) => ({ value: option.id, label: `${option.label}（缺陷，不计入事项）` })),
+    ];
+    return [
+      { key: 'name', label: '目标名称', required: true, initial: goal?.name ?? '', placeholder: '如 首章节奏与防卡死回归' },
+      { key: 'content', label: '目标内容', type: 'textarea', initial: goal?.content ?? '' },
+      {
+        key: 'itemIds', label: '关联事项', type: 'multi', options,
+        initial: goal?.itemIds.join(',') ?? '', hint: '目标可挂在多个事项上；聚合目标可以不挂事项。',
+      },
+      {
+        key: 'kind', label: '类型', type: 'select', initial: goal?.kind ?? 'implementation',
+        options: [
+          { value: 'implementation', label: '实现性' },
+          { value: 'exploration', label: '探索性' },
+        ],
+      },
+    ];
+  };
+  const dialogConfig = ((): { title: string; submitLabel: string; fields: DialogField[] } | null => {
+    if (!dialog) return null;
+    if (dialog === 'create-version') {
+      return { title: '新建版本', submitLabel: '创建版本', fields: createFields };
+    }
+    if (dialog === 'add-goal') {
+      return { title: '新增版本目标', submitLabel: '创建目标', fields: goalFields() };
+    }
+    if (dialog === 'edit-goal') {
+      return {
+        title: '编辑目标', submitLabel: '保存修改',
+        fields: [
+          ...goalFields(editingGoal ?? undefined),
+          { key: 'reason', label: '调整原因', type: 'textarea' },
+        ],
+      };
+    }
+    if (dialog === 'split-goal') {
+      return {
+        title: `拆分子目标 · ${editingGoal?.name ?? ''}`, submitLabel: '创建子目标',
+        fields: goalFields(),
+      };
+    }
+    return {
+      title: '移除目标', submitLabel: '确认移除',
+      fields: [
+        { key: 'removalKind', label: '移除原因', type: 'select', initial: 'redirected', options: [
+          { value: 'redirected', label: '方向调整，不再追求' },
+          { value: 'achieved', label: '目标已达成' },
+        ] },
+        { key: 'reason', label: '补充说明', type: 'textarea', required: true },
+      ],
+    };
+  })();
+
+  const submit = (values: Record<string, string>) => {
+    setBusy(true);
+    setError(null);
+    void (async () => {
+      try {
+        const itemIds = (values['itemIds'] ?? '').split(',').map((id) => id.trim()).filter(Boolean);
+        const kind = values['kind'] === 'exploration' ? 'exploration' : 'implementation';
+        if (dialog === 'create-version') {
+          await onCreateNode({
+            type: 'version',
+            name: values['name']?.trim() ?? '',
+            parentId: workspace.service.rootId,
+            goal: values['delivery']?.trim() || undefined,
+          });
+        } else if (dialog === 'add-goal' && selected) {
+          onCommand({
+            type: 'create_goal',
+            name: values['name']?.trim() ?? '',
+            content: values['content']?.trim() || values['name']?.trim() || '',
+            scope: 'version',
+            versionId: selected.id,
+            kind,
+            itemIds,
+          });
+        } else if ((dialog === 'edit-goal' || dialog === 'split-goal') && editingGoal) {
+          if (!values['name']?.trim() || !values['content']?.trim()) return;
+          if (dialog === 'edit-goal') {
+            onCommand({
+              type: 'update_goal',
+              goalId: editingGoal.id,
+              patch: {
+                name: values['name'].trim(),
+                content: values['content'].trim(),
+                itemIds,
+                kind,
+              },
+              reason: values['reason']?.trim() || undefined,
+            });
+          } else {
+            onCommand({
+              type: 'create_goal',
+              parentGoalId: editingGoal.id,
+              name: values['name'].trim(),
+              content: values['content'].trim(),
+              scope: editingGoal.scope,
+              versionId: editingGoal.versionId,
+              kind,
+              itemIds,
+            });
+          }
+        } else if (dialog === 'remove-goal' && editingGoal && values['reason']?.trim()) {
+          onCommand({
+            type: 'delete_goal',
+            goalId: editingGoal.id,
+            reason: values['reason'].trim(),
+            removalKind: values['removalKind'] === 'achieved' ? 'achieved' : 'redirected',
+          });
+        }
+        setDialog(null);
+        setEditingGoal(null);
+      } catch (caught) {
+        setError(caught instanceof Error ? caught.message : String(caught));
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  const submitExpectation = () => {
+    if (!selected || !expectText.trim()) return;
+    onCommand({
+      type: 'set_version_expectation',
+      versionId: selected.id,
+      expectation: expectText.trim(),
+      reason: expectReason.trim() || undefined,
+    });
+    setExpectText('');
+    setExpectReason('');
+  };
+
+  const submitEditVersion = async (values: VersionEditValues) => {
+    if (!selected) return;
+    setBusy(true);
+    setError(null);
+    try {
+      // 版本说明就是一句话版本交付，写回 versions.description（领域层映射为 goal）。
+      await onUpdateNode(selected.id, {
+        name: values.name,
+        goal: values.delivery,
+      });
+      if (values.status !== selected.status) {
+        onCommand({ type: 'change_status', nodeId: selected.id, to: values.status });
+      }
+      setEditing(false);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const nameOf = (id: string | null) => (id ? entityName(state, id) : '—');
+
+  /** 搜索时给出「匹配 / 总数」，避免页签计数和筛选结果看起来互相矛盾。 */
+  const filterSummary = ((): { label: string; matched: number; total: number } | null => {
+    if (!query.trim() || tab === 'overview') return null;
+    if (tab === 'scenarios') return { label: '个体验场景', matched: visibleScenarios.length, total: scenarios.length };
+    if (tab === 'goals') return { label: '个目标', matched: goals.length, total: versionGoals.length };
+    if (tab === 'items') return { label: '个实现事项', matched: visibleItems.length, total: versionItems.length };
+    if (tab === 'records') return { label: '条推进记录', matched: visibleRecords.length, total: records.length };
+    return { label: '条 Q&A', matched: visibleQa.length, total: qaEntries.length };
+  })();
+
+  return (
+    <>
+      <PageHeader
+        page="versions"
+        query={query}
+        onQuery={onQuery}
+        searchable={tab !== 'overview'}
+        searchPlaceholder={
+          tab === 'goals'
+            ? '搜索版本目标'
+            : tab === 'records'
+              ? '搜索推进记录'
+              : tab === 'scenarios'
+                ? '搜索体验场景'
+                : tab === 'items'
+                  ? '搜索实现事项'
+                  : '搜索 Q&A'
+        }
+        actions={
+          <>
+            <label className="version-switch">
+              版本
+              <select value={selected?.id ?? ''} onChange={(event) => setVersionId(event.target.value)}>
+                {versions.map((v) => (
+                  <option key={v.id} value={v.id}>{v.name}</option>
+                ))}
+              </select>
+            </label>
+            {writable ? <button type="button" className="ghost" onClick={() => openDialog('create-version')}>新建版本</button> : null}
+            {!writable ? <Tag tone="neutral">只读</Tag> : null}
+          </>
+        }
+      />
+      <div className="page-body version-page">
+        {versions.length > 1 ? (
+          <nav className="version-rail" aria-label="版本列表">
+            {versions.map((version) => {
+              const scopedGoals = listGoals(state).filter(
+                (goal) =>
+                  goal.scope === 'version' &&
+                  goal.versionId === version.id &&
+                  goal.status !== 'cancelled',
+              );
+              const railEstimate = scopedGoals.length > 0
+                ? Math.round(
+                    (scopedGoals.reduce((sum, goal) => sum + resolveGoalProgress(goal.id).progress, 0) /
+                      scopedGoals.length) *
+                      100,
+                  )
+                : 0;
+              const active = version.id === selected?.id;
+              return (
+                <button
+                  key={version.id}
+                  type="button"
+                  className={`version-rail-item${active ? ' is-active' : ''}`}
+                  aria-pressed={active}
+                  onClick={() => {
+                    if (active) return;
+                    setVersionId(version.id);
+                    setActiveScenarioId(null);
+                  }}
+                >
+                  <StatusPill status={version.status} />
+                  <span className="version-rail-name">{version.name}</span>
+                  <span className="version-rail-metric">{railEstimate}%</span>
+                </button>
+              );
+            })}
+          </nav>
+        ) : null}
+
+        {!selected ? (
+          <section className="version-empty">
+            <h2>还没有版本</h2>
+            <p className="muted">新建一个版本后，目标、体验场景、推进记录和事项都可以挂到它下面。</p>
+            {writable ? (
+              <button type="button" className="primary" onClick={() => openDialog('create-version')}>
+                新建版本
+              </button>
+            ) : null}
+          </section>
+        ) : (
+          <>
+            <div className="tab-strip version-tabs">
+              <button type="button" className={tab === 'overview' ? 'tab active' : 'tab'} onClick={() => setTab('overview')}>概览</button>
+              <button type="button" className={tab === 'scenarios' ? 'tab active' : 'tab'} onClick={() => setTab('scenarios')}>
+                体验场景 <span className="tab-count">{relatedReady ? scenarios.length : '—'}</span>
+              </button>
+              <button type="button" className={tab === 'goals' ? 'tab active' : 'tab'} onClick={() => setTab('goals')}>
+                目标 <span className="tab-count">{versionGoals.length}</span>
+              </button>
+              <button type="button" className={tab === 'items' ? 'tab active' : 'tab'} onClick={() => setTab('items')}>
+                实现事项 <span className="tab-count">{versionItems.length}</span>
+              </button>
+              <button type="button" className={tab === 'records' ? 'tab active' : 'tab'} onClick={() => setTab('records')}>
+                推进记录 <span className="tab-count">{records.length}</span>
+              </button>
+              <button type="button" className={tab === 'qa' ? 'tab active' : 'tab'} onClick={() => setTab('qa')}>
+                版本 Q&amp;A <span className="tab-count">{relatedReady ? qaEntries.length : '—'}</span>
+                {relatedReady && (qaOpen ?? 0) > 0 ? (
+                  <span className="tab-count is-warn">{qaOpen} 待确认</span>
+                ) : null}
+              </button>
+            </div>
+
+            {tab === 'overview' ? (
+              <section className="version-hero">
+              <div className="version-hero-main">
+                <div className="version-hero-eyebrow">
+                  <StatusPill status={selected.status} />
+                  <span>{readyLabel}</span>
+                </div>
+                <h2 className="version-hero-name">{selected.name}</h2>
+                <p className="version-hero-delivery-text">
+                  <span className="version-hero-delivery-label">版本交付</span>
+                  {deliveryText || '（尚未填写版本交付）'}
+                </p>
+
+                <div className="version-goal-summary">
+                  <div className="version-goal-summary-head">
+                    <b>版本目标</b>
+                    <span>{versionGoals.length} 个 · 按挂载事项自动计算</span>
+                  </div>
+                  <div className="version-goal-summary-grid">
+                    {readiness?.goals.map((goal) => {
+                      const value = Math.round((goal.progress ?? 0) * 100);
+                      const total = goal.itemIds.length;
+                      const active = goal.activeItems.length;
+                      return (
+                        <div className="version-goal-summary-item" key={goal.id}>
+                          <div className="version-goal-summary-top">
+                            <EntityLink
+                              state={state}
+                              id={goal.id}
+                              label={goalLabel(goal.name)}
+                              className="link-button strong-link version-goal-summary-title"
+                              onNavigate={onNavigate}
+                              onOpenSystem={onOpenSystem}
+                            />
+                            <b>{value}%</b>
+                          </div>
+                          <div className="version-goal-bar">
+                            <span style={{ width: `${value}%` }} />
+                          </div>
+                          <div className="version-goal-summary-meta">
+                            <span className={total === 0 || (active === 0 && goal.status !== 'completed') ? 'is-warn-text' : undefined}>
+                              {total === 0
+                                ? '未挂事项'
+                                : `${total} 事项${active === 0 && goal.status !== 'completed' ? ' · 0 活跃' : ''}`}
+                            </span>
+                            {relatedReady ? (
+                              <span className={scenarioCountOfGoal(goal.id) === 0 ? 'is-warn-text' : undefined}>
+                                场景 {scenarioCountOfGoal(goal.id)}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {readiness?.goals.length === 0 ? (
+                      <p className="muted small">还没有版本目标，交付清单没有目标承载。</p>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="version-hero-facts">
+                  <span>事项 <b>{itemDone}</b>/{versionItemTotal} 完成 · {itemDoing} 进行中 · {itemTodo} 未开始</span>
+                  <span>体验场景 <b>{relatedReady ? scenarios.length : '—'}</b></span>
+                  <span>推进记录 <b>{records.length}</b></span>
+                </div>
+              </div>
+
+              <div className="version-hero-side">
+                <div className="version-hero-side-head">
+                  <span>版本验收</span>
+                </div>
+
+                <div className="version-accept-expect">
+                  <span>版本预期</span>
+                  <p
+                    className={expectation ? undefined : 'is-warn-text'}
+                    title={expectation?.current ?? undefined}
+                  >
+                    {expectation?.current || '（尚未定义，无法判断是否符合预期）'}
+                  </p>
+                  {expectation?.history.length ? (
+                    <details className="version-expect-history">
+                      <summary>历史修订 {expectation.history.length} 条</summary>
+                      {expectation.history.map((entry, index) => (
+                        <p key={index} className="muted small">
+                          {formatDateTime(entry.changedAt)} · {entry.text}
+                          {entry.reason ? ` · 依据：${entry.reason}` : ''}
+                        </p>
+                      ))}
+                    </details>
+                  ) : null}
+                  {writable ? (
+                    <details className="version-expect-editor">
+                      <summary>修订预期</summary>
+                      <label className="field">
+                        <span>新的预期形态</span>
+                        <textarea value={expectText} onChange={(event) => setExpectText(event.target.value)} rows={3} />
+                      </label>
+                      <label className="field">
+                        <span>修订原因</span>
+                        <input value={expectReason} onChange={(event) => setExpectReason(event.target.value)} />
+                      </label>
+                      <button type="button" disabled={!expectText.trim()} onClick={submitExpectation}>保存修订</button>
+                    </details>
+                  ) : null}
+                </div>
+
+                <div className="version-accept-list">
+                  <div>
+                    <span>目标到 100%</span>
+                    <b className={goalsAtEnd < versionGoals.length ? 'is-warn-text' : undefined}>
+                      {goalsAtEnd}/{versionGoals.length}
+                    </b>
+                  </div>
+                  <div>
+                    <span>场景覆盖</span>
+                    <b className={relatedReady && uncoveredGoals.length > 0 ? 'is-warn-text' : undefined}>
+                      {relatedReady ? `${versionGoals.length - uncoveredGoals.length}/${versionGoals.length}` : '—'}
+                    </b>
+                  </div>
+                  <div>
+                    <span>Q&amp;A 待确认</span>
+                    <b className={(qaOpen ?? 0) > 0 ? 'is-warn-text' : undefined}>
+                      {relatedReady ? `${qaOpen}/${qaEntries.length}` : '—'}
+                    </b>
+                  </div>
+                </div>
+
+                {relatedReady && uncoveredGoals.length > 0 ? (
+                  <div className="version-accept-gaps">
+                    <span>未被体验场景覆盖</span>
+                    {uncoveredGoals.slice(0, 4).map((goal) => (
+                      <EntityLink
+                        key={goal.id}
+                        state={state}
+                        id={goal.id}
+                        label={goalLabel(goal.name)}
+                        onNavigate={onNavigate}
+                        onOpenSystem={onOpenSystem}
+                        className="entity-chip entity-chip-goal"
+                      />
+                    ))}
+                    {uncoveredGoals.length > 4 ? (
+                      <span className="muted small">等 {uncoveredGoals.length} 个</span>
+                    ) : null}
+                  </div>
+                ) : null}
+                {relatedReady && scenariosWithoutGoal.length > 0 ? (
+                  <p className="muted small">另有 {scenariosWithoutGoal.length} 个体验场景没有关联目标。</p>
+                ) : null}
+
+                {readinessNotes.length > 0 ? (
+                  <ul className="version-ready-notes version-hero-notes">
+                    {readinessNotes.map((note, index) => <li key={index}>{note}</li>)}
+                  </ul>
+                ) : (
+                  <p className="muted small">没有发现阻塞项。</p>
+                )}
+
+                <div className="version-hero-side-progress">
+                  <div className="version-hero-side-head">
+                    <span>目标估算</span>
+                    <strong className={heroPct === null ? 'is-unknown' : ''}>
+                      {heroPct === null ? '—' : `${heroPct}%`}
+                    </strong>
+                  </div>
+                  <div className={`version-hero-bar${heroPct === null ? ' is-unknown' : ''}`}>
+                    <span style={{ width: `${heroPct ?? 0}%` }} />
+                  </div>
+                  <p className="version-hero-hint">
+                    {heroUsesItems
+                      ? `还没有版本目标，暂按事项完成度 ${itemDone}/${versionItemTotal} 显示`
+                      : `按 ${versionGoals.length} 个版本目标等权平均；不是验收结论`}
+                  </p>
+                </div>
+
+                {writable ? (
+                  <button type="button" className="ghost version-hero-edit" onClick={openEditVersion}>
+                    编辑版本
+                  </button>
+                ) : null}
+              </div>
+              </section>
+            ) : null}
+
+            {relatedState === 'error' && relatedError ? (
+              <div className="notice notice-warn version-related-error">
+                <span>体验场景 / Q&amp;A 加载失败：{relatedError}</span>
+                <button type="button" className="link-button" onClick={() => void loadRelated()}>重试</button>
+              </div>
+            ) : null}
+
+            {filterSummary ? (
+              <div className="version-filter-bar">
+                <span>
+                  搜索「{query.trim()}」：{filterSummary.matched}/{filterSummary.total} {filterSummary.label}
+                </span>
+                <button type="button" className="link-button" onClick={() => onQuery('')}>清除筛选</button>
+              </div>
+            ) : null}
+
+            {tab === 'scenarios' ? (
+              <div className="scenario-workspace">
+                <aside className="scenario-list">
+                  <div className="scenario-list-head">
+                    <div>
+                      <b>体验场景</b>
+                      <span className="muted small">
+                        {relatedReady
+                          ? `${scenarios.length} 个 · 覆盖 ${versionGoals.length - uncoveredGoals.length}/${versionGoals.length} 个目标`
+                          : '—'}
+                      </span>
+                    </div>
+                    {writable ? (
+                      <button type="button" className="link-button" disabled={relatedBusy} onClick={() => openScenarioForm()}>＋ 新增</button>
+                    ) : null}
+                  </div>
+                  {visibleScenarios.map((item) => {
+                    const linked = goalsOfScenario(item);
+                    const progress = scenarioProgress(item);
+                    const index = scenarios.indexOf(item);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`scenario-list-item${activeScenario?.id === item.id ? ' is-active' : ''}`}
+                        onClick={() => setActiveScenarioId(item.id)}
+                      >
+                        <span className="scenario-list-index">{String(index + 1).padStart(2, '0')}</span>
+                        <span className="scenario-list-main">
+                          <span className="scenario-list-title">{item.title}</span>
+                          <span className="scenario-list-meta">
+                            {item.steps.length} 步 · {linked.length} 个目标
+                            {progress.pct !== null ? ` · ${progress.done}/${progress.total} 达成` : ''}
+                          </span>
+                          {progress.pct !== null ? (
+                            <span className="scenario-list-bar" aria-hidden="true">
+                              <span style={{ width: `${progress.pct}%` }} />
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className={`scenario-list-pct${progress.pct === null ? ' is-unknown' : ''}`}>
+                          {progress.pct === null ? '—' : `${progress.pct}%`}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {visibleScenarios.length === 0 ? (
+                    <p className="muted small scenario-list-empty">
+                      {relatedState === 'error'
+                        ? '加载失败，点上方「重试」。'
+                        : relatedState === 'loading'
+                          ? '加载中…'
+                          : scenarios.length === 0
+                            ? '该版本暂无体验场景。'
+                            : '没有匹配的场景。'}
+                    </p>
+                  ) : null}
+                </aside>
+
+                <section className="scenario-detail">
+                  {activeScenario ? (
+                    <>
+                      <header className="scenario-detail-head">
+                        <div>
+                          <span className="scenario-detail-eyebrow">
+                            场景 {String(scenarios.indexOf(activeScenario) + 1).padStart(2, '0')}
+                          </span>
+                          <h2>{activeScenario.title}</h2>
+                        </div>
+                        <div className="row-actions">
+                          <Tag tone="neutral">{activeScenario.steps.length} 步</Tag>
+                          <Tag tone={activeProgress?.pct === 100 ? 'ok' : 'neutral'}>
+                            {activeProgress === null || activeProgress.pct === null
+                              ? '未关联目标'
+                              : `${activeProgress.pct}%`}
+                          </Tag>
+                          {writable ? (
+                            <>
+                              <button type="button" className="link-button" onClick={() => openScenarioForm(activeScenario)}>编辑</button>
+                              <button type="button" className="link-button" disabled={relatedBusy} onClick={() => removeScenario(activeScenario)}>删除</button>
+                            </>
+                          ) : null}
+                        </div>
+                      </header>
+                      {activeScenario.description ? (
+                        <p className="scenario-detail-desc">{activeScenario.description}</p>
+                      ) : null}
+                      {activeProgress ? (
+                        activeProgress.pct === null ? (
+                          <p className="scenario-progress-empty muted small">
+                            该场景还没有关联目标，无法计算完成进度。
+                          </p>
+                        ) : (
+                          <div className="scenario-detail-progress">
+                            <span className="scenario-progress-bar" aria-hidden="true">
+                              <span style={{ width: `${activeProgress.pct}%` }} />
+                            </span>
+                            <span className="muted small">
+                              {activeProgress.done}/{activeProgress.total} 个目标达成 · 按目标进度加权
+                            </span>
+                          </div>
+                        )
+                      ) : null}
+                      <h3 className="scenario-section-title">玩家路径</h3>
+                      <ol className="scenario-step-list">
+                        {activeScenario.steps.map((step, stepIndex) => (
+                          <li key={`${step}-${stepIndex}`} className="scenario-step">
+                            <span className="scenario-step-num">{stepIndex + 1}</span>
+                            <span className="scenario-step-text">{step}</span>
+                          </li>
+                        ))}
+                        {activeScenario.steps.length === 0 ? <li className="muted small">还没有步骤。</li> : null}
+                      </ol>
+                      <div className="scenario-links">
+                        <div className="scenario-link-row">
+                          <span className="scenario-link-label">目标</span>
+                          <div className="scenario-link-values">
+                            {activeGoalIds.map((goalId) => {
+                              const goal = allGoals.find((item) => item.id === goalId);
+                              return (
+                                <RemovableEntityChip
+                                  key={goalId}
+                                  state={state}
+                                  id={goalId}
+                                  label={goal ? goalLabel(goal.name) : goalId}
+                                  kind="goal"
+                                  onNavigate={onNavigate}
+                                  onOpenSystem={onOpenSystem}
+                                  onRemove={() => removeGoalFromScenario(goalId)}
+                                />
+                              );
+                            })}
+                            {activeGoalIds.length === 0 && !writable ? <span className="muted small">—</span> : null}
+                            {writable ? <ChipAdd options={goalAddOptions} onAdd={addGoalToScenario} /> : null}
+                          </div>
+                        </div>
+                        <div className="scenario-link-row">
+                          <span className="scenario-link-label">系统</span>
+                          <div className="scenario-link-values">
+                            {activeSystemIds.map((systemId) => (
+                              <RemovableEntityChip
+                                key={systemId}
+                                state={state}
+                                id={systemId}
+                                kind="system"
+                                onNavigate={onNavigate}
+                                onOpenSystem={onOpenSystem}
+                                onRemove={() => removeSystemFromScenario(systemId)}
+                              />
+                            ))}
+                            {activeSystemIds.length === 0 && !writable ? <span className="muted small">—</span> : null}
+                            {writable ? <ChipAdd options={systemAddOptions} onAdd={addSystemToScenario} /> : null}
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="scenario-detail-empty">
+                      <p>
+                        {relatedState === 'error'
+                          ? '体验场景加载失败，点上方「重试」。'
+                          : relatedState === 'loading'
+                            ? '加载中…'
+                            : scenarios.length === 0
+                              ? '该版本暂无体验场景。'
+                              : '没有匹配的场景。'}
+                      </p>
+                      {writable && relatedReady && scenarios.length === 0 ? (
+                        <button type="button" className="primary" onClick={() => openScenarioForm()}>新增场景</button>
+                      ) : null}
+                    </div>
+                  )}
+                </section>
+              </div>
+            ) : null}
+
+            {tab === 'goals' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>版本目标</h2>
+                    <p className="muted small">
+                      目标进度按挂载事项自动计算；挂载事项决定推进范围，体验场景决定验收覆盖面。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">{goals.length} 个</span>
+                    {writable ? <button type="button" className="ghost" onClick={() => openDialog('add-goal')}>新增目标</button> : null}
+                  </div>
+                </div>
+                <div className="version-goal-list">
+                  {goals.map((goal) => {
+                    const info = resolveGoalProgress(goal.id);
+                    const value = Math.round(info.progress * 100);
+                    return (
+                      <article key={goal.id} className="version-goal">
+                        <div className="version-goal-head">
+                          <div className="version-goal-titlewrap">
+                            <EntityLink
+                              state={state}
+                              id={goal.id}
+                              label={goal.name}
+                              className="link-button strong-link version-goal-title"
+                              onNavigate={onNavigate}
+                              onOpenSystem={onOpenSystem}
+                            />
+                            <Tag tone={goal.kind === 'exploration' ? 'warn' : 'neutral'}>
+                              {goal.kind === 'exploration' ? '探索性' : '实现性'}
+                            </Tag>
+                          </div>
+                          <div className="row-actions">
+                            <span className="version-goal-pct">
+                              {value}%
+                            </span>
+                            <button
+                              type="button"
+                              className={`link-button goal-follow-link ${followedGoalIds.includes(goal.id) ? 'is-followed' : ''}`}
+                              onClick={() => {
+                                void onToggleGoalFollow(goal.id, !followedGoalIds.includes(goal.id)).catch(() => undefined);
+                              }}
+                              aria-pressed={followedGoalIds.includes(goal.id)}
+                            >
+                              {followedGoalIds.includes(goal.id) ? '★ 已跟进' : '☆ 跟进'}
+                            </button>
+                            {writable ? (
+                              <>
+                                <button type="button" className="link-button" onClick={() => openGoalDialog('edit-goal', goal)}>编辑</button>
+                                <button type="button" className="link-button" onClick={() => openGoalDialog('split-goal', goal)}>拆分</button>
+                                <button type="button" className="link-button" onClick={() => openGoalDialog('remove-goal', goal)}>移除</button>
+                              </>
+                            ) : null}
+                          </div>
+                        </div>
+                        <p className="version-goal-content">{goal.content}</p>
+                        <div className="version-goal-bar">
+                          <span style={{ width: `${value}%` }} />
+                        </div>
+                        <div className="version-goal-meta">
+                          <span>挂载事项 {goal.itemIds.filter((id) => !isDefectEntity(state.items[id])).length}</span>
+                          {goal.itemIds.some((id) => state.items[id]?.type === 'defect') ? (
+                            <span className="is-warn-text">
+                              相关缺陷 {goal.itemIds.filter((id) => state.items[id]?.type === 'defect').length}
+                            </span>
+                          ) : null}
+                          <span>{goal.systemId ? `系统：${nameOf(goal.systemId)}` : '未绑定系统'}</span>
+                          {relatedReady ? (
+                            <span className={scenarioCountOfGoal(goal.id) === 0 ? 'is-warn-text' : undefined}>
+                              场景 {scenarioCountOfGoal(goal.id)}
+                            </span>
+                          ) : null}
+                        </div>
+                      </article>
+                    );
+                  })}
+                  {goals.length === 0 ? <p className="muted small">该版本暂无目标。</p> : null}
+                </div>
+              </section>
+            ) : null}
+
+            {tab === 'items' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>实现事项</h2>
+                    <p className="muted small">
+                      版本直接拥有的事项，以及本版目标挂载的事项；其他版本直接拥有的事项不会计入。
+                    </p>
+                  </div>
+                  <div className="version-item-stats">
+                    <span><b>{itemDone}</b> 已完成</span>
+                    <span><b>{itemDoing}</b> 进行中</span>
+                    <span><b>{itemTodo}</b> 未开始</span>
+                  </div>
+                </div>
+                {crossVersionItems.length > 0 ? (
+                  <p className="version-inline-warn">
+                    有 {crossVersionItems.length} 个目标引用的事项属于其他版本，已从本版统计中排除：
+                    {crossVersionItems.map((item) => `${item.name}（${item.versionName}）`).join('、')}
+                  </p>
+                ) : null}
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead><tr><th>事项</th><th>状态</th><th>进度</th><th>来源</th><th>系统</th></tr></thead>
+                    <tbody>
+                      {visibleItems.map((node) => {
+                        const direct = versionItemIds.has(node.id);
+                        const source = direct
+                          ? '版本直接'
+                          : itemSource.get(node.id)?.join('、') || '—';
+                        return (
+                          <tr key={node.id} className="row-clickable" onClick={() => openEntity(state, node.id, { onNavigate, onOpenSystem })}>
+                            <td>{node.name}</td>
+                            <td><StatusPill status={node.status} /></td>
+                            <td><ProgressCell progress={node.progress} /></td>
+                            <td className="muted small">{source}</td>
+                            <td>{node.systemIds.map(nameOf).join('、') || '—'}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                {versionItems.length === 0 ? (
+                  <p className="muted small">该版本暂无事项。</p>
+                ) : visibleItems.length === 0 ? (
+                  <p className="muted small">没有匹配的事项。</p>
+                ) : null}
+              </section>
+            ) : null}
+
+            {tab === 'records' ? (
+              <>
+                <div className="version-record-list">
+                  {visibleRecords.map((record) => (
+                    <article key={record.id} className="version-record">
+                      <span className={`version-record-dot${record.kind === 'exploration' ? ' is-exploration' : ''}`} />
+                      <div className="version-record-body">
+                        <div className="version-record-head">
+                          <b>{record.content}</b>
+                          <Tag tone={record.kind === 'exploration' ? 'warn' : 'accent'}>
+                            {record.kind === 'exploration' ? '探索性' : '实现性'}
+                          </Tag>
+                        </div>
+                        <p className="muted small">{formatDateTime(record.createdAt)} · {entityName(state, record.nodeId)}</p>
+                        {record.cognition ? <p className="version-record-note">认知：{record.cognition}</p> : null}
+                        {record.decisions ? <p className="version-record-note">决策：{record.decisions}</p> : null}
+                      </div>
+                    </article>
+                  ))}
+                  {visibleRecords.length === 0 ? (
+                    <p className="muted small">{records.length === 0 ? '该版本还没有推进记录。' : '没有匹配的推进记录。'}</p>
+                  ) : null}
+                </div>
+              </>
+            ) : null}
+
+            {tab === 'qa' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>版本 Q&amp;A</h2>
+                    <p className="muted small">沉淀版本范围内的疑问、结论与依据；未确认的会一直保留在待办里。</p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {relatedReady ? `${qaEntries.length} 条 · 待确认 ${qaOpen ?? 0}` : '—'}
+                    </span>
+                    {writable ? (
+                      <button type="button" className="ghost" disabled={relatedBusy} onClick={() => openQaForm()}>
+                        新增 Q&amp;A
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+                <div className="version-qa-list">
+                  {visibleQa.map((entry) => (
+                    <article key={entry.id} className={`version-qa${entry.confirmed ? ' is-confirmed' : ''}`}>
+                      <div className="version-qa-head">
+                        <h3>{entry.question}</h3>
+                        <Tag tone={entry.confirmed ? 'accent' : 'warn'}>{entry.confirmed ? '已确认' : '讨论中'}</Tag>
+                      </div>
+                      <p className="version-qa-answer">{entry.answer || <span className="muted">（暂未填写结论）</span>}</p>
+                      {entry.relatedRef ? <p className="muted small">关联：{entry.relatedRef}</p> : null}
+                      {writable ? (
+                        <div className="version-qa-actions">
+                          <button type="button" className="link-button" disabled={relatedBusy} onClick={() => toggleQaConfirm(entry)}>
+                            {entry.confirmed ? '取消确认' : '标记已确认'}
+                          </button>
+                          <button type="button" className="link-button" onClick={() => openQaForm(entry)}>编辑</button>
+                          <button type="button" className="link-button" disabled={relatedBusy} onClick={() => removeQa(entry)}>删除</button>
+                        </div>
+                      ) : null}
+                    </article>
+                  ))}
+                  {visibleQa.length === 0 ? (
+                    <p className="muted small">
+                      {relatedState === 'error'
+                        ? 'Q&A 加载失败，点上方「重试」。'
+                        : relatedState === 'loading'
+                          ? '加载中…'
+                          : qaEntries.length === 0
+                            ? '该版本暂无 Q&A；重大取舍建议在这里留下结论与依据。'
+                            : '没有匹配的 Q&A。'}
+                    </p>
+                  ) : null}
+                </div>
+                {qaForm ? (
+                  <div className="qa-form version-qa-form">
+                    <h2>{qaForm.editing ? '编辑 Q&A' : '新增 Q&A'}</h2>
+                    <label className="field field-wide">
+                      <span>问题</span>
+                      <input
+                        value={qaForm.question}
+                        onChange={(event) => setQaForm({ ...qaForm, question: event.target.value })}
+                        placeholder="例如：为什么这个版本不做人工客服？"
+                      />
+                    </label>
+                    <label className="field field-wide">
+                      <span>答案 / 结论依据</span>
+                      <textarea
+                        rows={5}
+                        value={qaForm.answer}
+                        onChange={(event) => setQaForm({ ...qaForm, answer: event.target.value })}
+                        placeholder="记录结论、依据与待决事项"
+                      />
+                    </label>
+                    <div className="form-grid">
+                      <label className="field">
+                        <span>关联目标或事项</span>
+                        <input
+                          value={qaForm.relatedRef}
+                          onChange={(event) => setQaForm({ ...qaForm, relatedRef: event.target.value })}
+                          placeholder="例如：G1 或事项名称"
+                        />
+                      </label>
+                      <label className="field">
+                        <span>状态</span>
+                        <select
+                          value={qaForm.confirmed ? 'confirmed' : 'open'}
+                          onChange={(event) => setQaForm({ ...qaForm, confirmed: event.target.value === 'confirmed' })}
+                        >
+                          <option value="open">讨论中（未确认）</option>
+                          <option value="confirmed">已确认</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div className="modal-actions">
+                      <button type="button" className="ghost" onClick={() => setQaForm(null)}>取消</button>
+                      <button type="button" className="primary" disabled={relatedBusy} onClick={saveQa}>
+                        {relatedBusy ? '保存中…' : '保存'}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
+          </>
+        )}
+      </div>
+
+      {scenarioForm ? (
+        <div className="modal-backdrop" onClick={() => setScenarioForm(null)}>
+          <div
+            className="modal-card scenario-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={scenarioForm.editing ? '编辑体验场景' : '新增体验场景'}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="modal-head scenario-modal-head">
+              <div>
+                <h2>{scenarioForm.editing ? '编辑体验场景' : '新增体验场景'}</h2>
+                <p className="muted small">描述玩家从哪进入、按什么路径走完，以及由哪些目标和系统承载。</p>
+              </div>
+              <button
+                type="button"
+                className="icon-button"
+                onClick={() => setScenarioForm(null)}
+                aria-label="关闭"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="scenario-modal-body">
+              <div className="form-grid">
+                <label className="field field-wide">
+                  <span>场景标题</span>
+                  <input
+                    value={scenarioForm.title}
+                    onChange={(event) => setScenarioForm({ ...scenarioForm, title: event.target.value })}
+                    placeholder="例如：客户进入客服系统"
+                    autoFocus
+                  />
+                </label>
+                <label className="field field-wide">
+                  <span>一句话说明</span>
+                  <input
+                    value={scenarioForm.description}
+                    onChange={(event) => setScenarioForm({ ...scenarioForm, description: event.target.value })}
+                    placeholder="用户能够进入系统并开始使用客服服务"
+                  />
+                </label>
+              </div>
+
+              <div className="scenario-picker-grid">
+                <section className="scenario-picker">
+                  <div className="scenario-picker-head">
+                    <div>
+                      <b>关联目标</b>
+                      <span className="muted small">场景由哪些目标承载</span>
+                    </div>
+                    <span className="scenario-picker-count">{formGoalSelected.length}</span>
+                  </div>
+                  <div className="scenario-picker-chips">
+                    {formGoalSelected.length > 0 ? (
+                      formGoalSelected.map((item) => (
+                        <span className="scenario-picker-chip" key={item.id}>
+                          {item.label}
+                          <button
+                            type="button"
+                            aria-label="移除目标"
+                            onClick={() => setScenarioForm({
+                              ...scenarioForm,
+                              goalIds: scenarioForm.goalIds.filter((id) => id !== item.id),
+                            })}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))
+                    ) : (
+                      <span className="muted small">还没有关联目标</span>
+                    )}
+                  </div>
+                  {formGoalOptions.length > 0 ? (
+                    <ChipAdd
+                      options={formGoalOptions}
+                      summaryLabel="添加目标"
+                      onAdd={(id) => setScenarioForm({
+                        ...scenarioForm,
+                        goalIds: [...new Set([...scenarioForm.goalIds, id])],
+                      })}
+                    />
+                  ) : null}
+                </section>
+
+                <section className="scenario-picker">
+                  <div className="scenario-picker-head">
+                    <div>
+                      <b>关联系统</b>
+                      <span className="muted small">场景会触及哪些系统</span>
+                    </div>
+                    <span className="scenario-picker-count">{formSystemSelected.length}</span>
+                  </div>
+                  <div className="scenario-picker-chips">
+                    {formSystemSelected.length > 0 ? (
+                      formSystemSelected.map((item) => (
+                        <span className="scenario-picker-chip" key={item.id}>
+                          {item.label}
+                          <button
+                            type="button"
+                            aria-label="移除系统"
+                            onClick={() => setScenarioForm({
+                              ...scenarioForm,
+                              systemIds: scenarioForm.systemIds.filter((id) => id !== item.id),
+                            })}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))
+                    ) : (
+                      <span className="muted small">还没有关联系统</span>
+                    )}
+                  </div>
+                  {formSystemAddOptions.length > 0 ? (
+                    <ChipAdd
+                      options={formSystemAddOptions}
+                      summaryLabel="添加系统"
+                      onAdd={(id) => setScenarioForm({
+                        ...scenarioForm,
+                        systemIds: [...new Set([...scenarioForm.systemIds, id])],
+                      })}
+                    />
+                  ) : null}
+                </section>
+              </div>
+
+              <label className="field">
+                <span>玩家路径（每行一步）</span>
+                <textarea
+                  className="scenario-steps-input"
+                  rows={7}
+                  value={scenarioForm.steps}
+                  onChange={(event) => setScenarioForm({ ...scenarioForm, steps: event.target.value })}
+                  placeholder={'打开客服网站\n注册账号\n登录系统\n进入聊天页面'}
+                />
+              </label>
+              <p className="muted small scenario-step-hint">
+                共 {scenarioForm.steps.split('\n').map((step) => step.trim()).filter(Boolean).length} 步
+              </p>
+            </div>
+
+            {relatedError ? <p className="notice notice-warn">{relatedError}</p> : null}
+
+            <div className="modal-actions scenario-modal-footer">
+              <button type="button" className="ghost" onClick={() => setScenarioForm(null)}>取消</button>
+              <button type="button" className="primary" disabled={relatedBusy} onClick={saveScenario}>
+                {relatedBusy ? '保存中…' : '保存场景'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {dialog && dialogConfig ? (
+        <NodeDialog
+          key={dialog}
+          title={dialogConfig.title}
+          description={dialog === 'create-version' ? '版本挂在项目根节点下。' : dialog === 'add-goal' ? `目标将挂到版本「${selected?.name ?? ''}」下。` : dialog === 'split-goal' ? `父目标：${editingGoal?.name ?? ''}` : undefined}
+          fields={dialogConfig.fields}
+          submitLabel={dialogConfig.submitLabel}
+          busy={busy}
+          error={error}
+          onSubmit={submit}
+          onClose={() => { setDialog(null); setEditingGoal(null); }}
+        />
+      ) : null}
+      {editing && selected ? (
+        <VersionEditDialog
+          name={selected.name}
+          status={selected.status}
+          delivery={deliveryText}
+          busy={busy}
+          error={error}
+          onSubmit={(values) => { void submitEditVersion(values); }}
+          onClose={() => { setEditing(false); setError(null); }}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function describeError(caught: unknown): string {
+  return caught instanceof ApiError ? `${caught.code}：${caught.message}` : String(caught);
+}
+
+/** 场景目标/系统 chips：长按删除，右侧「＋」直接添加。 */
+function RemovableEntityChip({
+  state,
+  id,
+  label,
+  kind,
+  onNavigate,
+  onOpenSystem,
+  onRemove,
+}: {
+  state: PageProps['workspace']['service']['state'];
+  id: string;
+  label?: string;
+  kind: 'goal' | 'system';
+  onNavigate: PageProps['onNavigate'];
+  onOpenSystem: PageProps['onOpenSystem'];
+  onRemove: () => void;
+}) {
+  const timer = useRef<number | null>(null);
+  const longPressed = useRef(false);
+  const clearTimer = () => {
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+  };
+  useEffect(() => clearTimer, []);
+  const start = () => {
+    clearTimer();
+    longPressed.current = false;
+    timer.current = window.setTimeout(() => {
+      longPressed.current = true;
+      onRemove();
+    }, 650);
+  };
+  return (
+    <span
+      className="scenario-chip"
+      onPointerDown={start}
+      onPointerUp={clearTimer}
+      onPointerLeave={clearTimer}
+      onPointerCancel={clearTimer}
+      onClickCapture={(event) => {
+        if (longPressed.current) {
+          event.preventDefault();
+          event.stopPropagation();
+          longPressed.current = false;
+        }
+      }}
+      onContextMenu={(event) => event.preventDefault()}
+      title="点击打开，长按删除"
+    >
+      <EntityLink
+        state={state}
+        id={id}
+        label={label}
+        onNavigate={onNavigate}
+        onOpenSystem={onOpenSystem}
+        className={`entity-chip entity-chip-${kind}`}
+      />
+    </span>
+  );
+}
+
+function ChipAdd({
+  options,
+  onAdd,
+  summaryLabel = '＋',
+}: {
+  options: Array<{ id: string; label: string }>;
+  onAdd: (id: string) => void;
+  summaryLabel?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [menuStyle, setMenuStyle] = useState<CSSProperties>({});
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        (triggerRef.current?.contains(target) || menuRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    const onViewportChange = (event: Event) => {
+      if (event.target instanceof Node && menuRef.current?.contains(event.target)) return;
+      setOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('scroll', onViewportChange, true);
+    window.addEventListener('resize', onViewportChange);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('scroll', onViewportChange, true);
+      window.removeEventListener('resize', onViewportChange);
+    };
+  }, [open]);
+
+  const toggle = () => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const width = 240;
+    const below = window.innerHeight - rect.bottom - 12;
+    const above = rect.top - 12;
+    const openUp = below < 200 && above > below;
+    const maxHeight = Math.max(120, Math.min(280, openUp ? above : below));
+    const left = Math.min(Math.max(8, rect.right - width), window.innerWidth - width - 8);
+    setMenuStyle({
+      position: 'fixed',
+      left,
+      right: 'auto',
+      width,
+      maxHeight,
+      ...(openUp
+        ? { top: 'auto', bottom: window.innerHeight - rect.top + 6 }
+        : { top: rect.bottom + 6, bottom: 'auto' }),
+    });
+    setOpen(true);
+  };
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`chip-add-trigger${summaryLabel === '＋' ? '' : ' is-labeled'}`}
+        title="添加"
+        aria-label="添加"
+        aria-expanded={open}
+        onClick={toggle}
+      >
+        {summaryLabel}
+      </button>
+      {open
+        ? createPortal(
+            <div ref={menuRef} className="chip-add-menu is-portal" style={menuStyle}>
+              {options.length === 0 ? (
+                <span className="muted small chip-add-empty">已全部添加</span>
+              ) : (
+                options.map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    onClick={() => {
+                      onAdd(option.id);
+                      setOpen(false);
+                    }}
+                  >
+                    {option.label}
+                  </button>
+                ))
+              )}
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
+  );
+}
