@@ -395,3 +395,225 @@ describe('版本开工包 brief/v1', () => {
     expect('completed' in result).toBe(false);
   });
 });
+
+describe('开工包缺口检查 gaps', () => {
+  it('无版本预期：版本目标 blocking，事项目标仅 warning，设置后关闭', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+
+    const versionGap = versionBrief(svc.state, version).gaps.find(
+      (gap) => gap.code === 'missing_version_expectation',
+    );
+    expect(versionGap?.severity).toBe('blocking');
+    expect(versionGap?.entityId).toBe(version);
+
+    const item = addNode(svc, version, '事项');
+    const itemGap = brief(svc.state, item).gaps.find(
+      (gap) => gap.code === 'missing_version_expectation',
+    );
+    expect(itemGap?.severity).toBe('warning');
+    expect(itemGap?.entityId).toBe(version);
+
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '第一版预期',
+    });
+    expect(
+      versionBrief(svc.state, version).gaps.some(
+        (gap) => gap.code === 'missing_version_expectation',
+      ),
+    ).toBe(false);
+    expect(
+      brief(svc.state, item).gaps.some((gap) => gap.code === 'missing_version_expectation'),
+    ).toBe(false);
+  });
+
+  it('无挂载目标：blocking，事项与版本目标都可用目标挂载关闭', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项');
+
+    const itemGap = brief(svc.state, item).gaps.find((gap) => gap.code === 'missing_goal');
+    expect(itemGap?.severity).toBe('blocking');
+    expect(itemGap?.entityId).toBe(item);
+
+    svc.dispatch({
+      type: 'create_goal',
+      name: '事项目标',
+      content: '内容',
+      scope: 'longterm',
+      itemIds: [item],
+    });
+    expect(brief(svc.state, item).gaps.some((gap) => gap.code === 'missing_goal')).toBe(false);
+
+    const versionGap = versionBrief(svc.state, version).gaps.find(
+      (gap) => gap.code === 'missing_goal',
+    );
+    expect(versionGap?.severity).toBe('blocking');
+    expect(versionGap?.entityId).toBe(version);
+
+    svc.dispatch({
+      type: 'create_goal',
+      name: '版本目标',
+      content: '内容',
+      scope: 'version',
+      versionId: version,
+      itemIds: [item],
+    });
+    expect(
+      versionBrief(svc.state, version).gaps.some((gap) => gap.code === 'missing_goal'),
+    ).toBe(false);
+  });
+
+  it('无必要验收条件：只有可选条件时仍 blocking，补必要条件后关闭', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '可选条件',
+      required: false,
+    });
+
+    const gap = brief(svc.state, item).gaps.find(
+      (candidate) => candidate.code === 'missing_required_criterion',
+    );
+    expect(gap?.severity).toBe('blocking');
+    expect(gap?.entityId).toBe(item);
+
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '必要条件',
+      required: true,
+    });
+    expect(
+      brief(svc.state, item).gaps.some(
+        (candidate) => candidate.code === 'missing_required_criterion',
+      ),
+    ).toBe(false);
+  });
+
+  it('无系统归属：warning，关联系统后关闭', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const system = addNode(svc, version, '系统', { type: 'system' });
+    const item = addNode(svc, version, '事项');
+
+    const gap = brief(svc.state, item).gaps.find(
+      (candidate) => candidate.code === 'missing_system',
+    );
+    expect(gap?.severity).toBe('warning');
+    expect(gap?.entityId).toBe(item);
+
+    svc.dispatch({ type: 'link_system', nodeId: item, systemId: system });
+    expect(brief(svc.state, item).gaps.some((candidate) => candidate.code === 'missing_system')).toBe(
+      false,
+    );
+  });
+
+  it('被阻塞：blocking，前置完成后关闭', () => {
+    const svc = makeService();
+    const prerequisite = addNode(svc, svc.rootId, '前置', { status: 'in_progress' });
+    const item = addNode(svc, svc.rootId, '后续');
+    svc.dispatch({ type: 'add_dependency', prerequisiteId: prerequisite, dependentId: item });
+
+    const gap = brief(svc.state, item).gaps.find((candidate) => candidate.code === 'blocked');
+    expect(gap?.severity).toBe('blocking');
+    expect(gap?.message).toContain(prerequisite);
+    expect(gap?.message).toContain('前置');
+
+    submitForReview(svc, prerequisite);
+    svc.dispatch({ type: 'complete_node', nodeId: prerequisite });
+    expect(brief(svc.state, item).gaps.some((candidate) => candidate.code === 'blocked')).toBe(false);
+  });
+
+  it('进度未知：warning 且未知不等于 0，补齐进度后关闭', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+
+    const result = brief(svc.state, item);
+    expect(result.target.progress.value).toBeNull();
+    const gap = result.gaps.find((candidate) => candidate.code === 'unknown_progress');
+    expect(gap?.severity).toBe('warning');
+    expect(gap?.entityId).toBe(item);
+
+    svc.dispatch({ type: 'set_progress', nodeId: item, value: 0 });
+    expect(
+      brief(svc.state, item).gaps.some((candidate) => candidate.code === 'unknown_progress'),
+    ).toBe(false);
+  });
+
+  it('高严重度开放风险无应对措施：blocking，补 mitigation 后关闭，低严重度不报', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+    const risk = addNode(svc, svc.rootId, '高风险', {
+      type: 'risk',
+      metadata: { severity: 'high', relatedItemIds: [item] },
+    });
+    addNode(svc, svc.rootId, '低风险', {
+      type: 'risk',
+      metadata: { severity: 'low', relatedItemIds: [item] },
+    });
+
+    const gaps = brief(svc.state, item).gaps.filter(
+      (candidate) => candidate.code === 'unmitigated_high_risk',
+    );
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0]?.severity).toBe('blocking');
+    expect(gaps[0]?.entityId).toBe(risk);
+
+    svc.dispatch({
+      type: 'update_node',
+      nodeId: risk,
+      patch: {
+        metadata: {
+          severity: 'high',
+          relatedItemIds: [item],
+          mitigation: '已安排排查',
+        },
+      },
+    });
+    expect(
+      brief(svc.state, item).gaps.some(
+        (candidate) => candidate.code === 'unmitigated_high_risk',
+      ),
+    ).toBe(false);
+  });
+
+  it('缺口排序稳定：blocking 在前，同级按规则顺序，再按 entityId', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const prerequisite = addNode(svc, version, '前置', { status: 'in_progress' });
+    const item = addNode(svc, version, '事项');
+    svc.dispatch({ type: 'add_dependency', prerequisiteId: prerequisite, dependentId: item });
+    const riskA = addNode(svc, version, '风险 A', {
+      type: 'risk',
+      metadata: { severity: 'critical', relatedItemIds: [item] },
+    });
+    const riskB = addNode(svc, version, '风险 B', {
+      type: 'risk',
+      metadata: { severity: 'high', relatedItemIds: [item] },
+    });
+
+    const gaps = brief(svc.state, item).gaps;
+    expect(gaps.map((gap) => `${gap.severity}:${gap.code}`)).toEqual([
+      'blocking:missing_goal',
+      'blocking:missing_required_criterion',
+      'blocking:blocked',
+      'blocking:unmitigated_high_risk',
+      'blocking:unmitigated_high_risk',
+      'warning:missing_version_expectation',
+      'warning:missing_system',
+      'warning:unknown_progress',
+    ]);
+    expect(
+      gaps
+        .filter((gap) => gap.code === 'unmitigated_high_risk')
+        .map((gap) => gap.entityId),
+    ).toEqual([riskA, riskB].sort((a, b) => a.localeCompare(b)));
+    // 同一 revision 两次构建完全一致。
+    expect(brief(svc.state, item).gaps).toEqual(gaps);
+  });
+});

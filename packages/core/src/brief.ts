@@ -6,9 +6,10 @@ import {
   nextAdvances,
   type AdvanceSuggestion,
 } from './evolution.js';
-import { childItemIds, descendantItemIds, itemParentId } from './graph.js';
+import { childItemIds, descendantItemIds, itemParentId, systemIdsOf } from './graph.js';
 import type {
   AcceptanceResult,
+  BlockedReason,
   BlockedReasonType,
   CriterionStatus,
   Evidence,
@@ -55,6 +56,59 @@ const ACTION_ORDER: readonly BriefActionId[] = [
 export interface BriefAction {
   id: BriefActionId;
   reason: string;
+}
+
+/**
+ * 开工前事实缺口。
+ *
+ * 这是**启发式提醒**，不是领域不变量：它不阻止任何命令，也不改变事实状态；
+ * 每条缺口都必须能解释「缺了什么」并给出关闭方式。规则固定，不引入配置系统。
+ */
+export type BriefGapSeverity = 'blocking' | 'warning';
+
+/** 固定规则；顺序即同一严重度下的输出顺序。 */
+export type BriefGapCode =
+  | 'missing_version_expectation'
+  | 'missing_goal'
+  | 'missing_required_criterion'
+  | 'missing_system'
+  | 'blocked'
+  | 'unknown_progress'
+  | 'unmitigated_high_risk';
+
+export interface BriefGap {
+  code: BriefGapCode;
+  /** blocking：开工前应先补齐或显式接受；warning：可以开工，但应知晓。 */
+  severity: BriefGapSeverity;
+  /** 人读说明：缺了什么、如何关闭。 */
+  message: string;
+  /** 需要补齐或处理的实体 id（目标、版本、阻塞前置、风险等）。 */
+  entityId: string;
+}
+
+const GAP_RULE_ORDER: readonly BriefGapCode[] = [
+  'missing_version_expectation',
+  'missing_goal',
+  'missing_required_criterion',
+  'missing_system',
+  'blocked',
+  'unknown_progress',
+  'unmitigated_high_risk',
+];
+
+const GAP_SEVERITY_RANK: Record<BriefGapSeverity, number> = {
+  blocking: 0,
+  warning: 1,
+};
+
+/** 固定排序：blocking 在前，再按规则顺序，最后按 entityId。 */
+function sortGaps(gaps: BriefGap[]): BriefGap[] {
+  return gaps.sort(
+    (a, b) =>
+      GAP_SEVERITY_RANK[a.severity] - GAP_SEVERITY_RANK[b.severity] ||
+      GAP_RULE_ORDER.indexOf(a.code) - GAP_RULE_ORDER.indexOf(b.code) ||
+      a.entityId.localeCompare(b.entityId),
+  );
 }
 
 /** 目标与状态：事实字段 + 派生进度，未知进度显式为 null。 */
@@ -142,6 +196,8 @@ export interface WorkBrief {
   dependencies: BriefDependencies;
   ready: boolean;
   next: BriefNext;
+  /** 开工前事实缺口；固定规则、固定排序，空数组表示没有发现缺口。 */
+  gaps: BriefGap[];
 }
 
 export interface BuildWorkBriefOptions {
@@ -169,6 +225,211 @@ function lookupName(state: ProjectState, id: string): string | null {
   const version = state.versions[id];
   if (version && version.deletedAt === null) return version.name;
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// 缺口规则：固定、可解释、可关闭；只是启发式提醒，不是领域不变量。
+// ---------------------------------------------------------------------------
+
+/** 事项所属的版本（沿父链向上找第一个版本容器）；不在版本下时为 null。 */
+function containingVersionId(state: ProjectState, itemId: string): string | null {
+  const seen = new Set<string>([itemId]);
+  let cursor = itemParentId(state, itemId);
+  while (cursor !== null && !seen.has(cursor)) {
+    seen.add(cursor);
+    const version = state.versions[cursor];
+    if (version !== undefined) return version.deletedAt === null ? cursor : null;
+    cursor = state.items[cursor] === undefined ? null : itemParentId(state, cursor);
+  }
+  return null;
+}
+
+function mountGoalIds(state: ProjectState, scopeIds: ReadonlySet<string>): Set<string> {
+  return new Set(
+    Object.values(state.goals ?? {})
+      .filter(
+        (goal) =>
+          goal.status !== 'cancelled' && goal.itemIds.some((id) => scopeIds.has(id)),
+      )
+      .map((goal) => goal.id),
+  );
+}
+
+/** 与版本开工包同一口径的风险范围，只是把「版本子树」换成「事项子树」。 */
+function itemScopedRisks(
+  state: ProjectState,
+  calculator: ProjectCalculator,
+  itemId: string,
+): RiskView[] {
+  const scopeIds = new Set([itemId, ...descendantItemIds(state, itemId)]);
+  const goalIds = mountGoalIds(state, scopeIds);
+  return calculator.risks().filter(
+    (risk) =>
+      risk.open &&
+      (scopeIds.has(risk.id) ||
+        risk.relatedItemIds.some((id) => scopeIds.has(id)) ||
+        risk.relatedGoalIds.some((id) => goalIds.has(id))),
+  );
+}
+
+function blockerNames(state: ProjectState, blockedBy: readonly BlockedReason[]): string {
+  return blockedBy
+    .map((reason) => {
+      const name = lookupName(state, reason.prerequisiteId);
+      return name === null
+        ? reason.prerequisiteId
+        : `${name}(${reason.prerequisiteId})`;
+    })
+    .join('、');
+}
+
+function highRiskGaps(risks: readonly RiskView[]): BriefGap[] {
+  return risks
+    .filter(
+      (risk) =>
+        risk.open &&
+        risk.mitigation === null &&
+        (risk.severity === 'high' || risk.severity === 'critical'),
+    )
+    .map((risk) => ({
+      code: 'unmitigated_high_risk' as const,
+      severity: 'blocking' as const,
+      message: `高严重度开放风险无应对措施：「${risk.name}」(${risk.severity})：请补充 mitigation 或关闭风险`,
+      entityId: risk.id,
+    }));
+}
+
+function workItemGaps(
+  state: ProjectState,
+  calculator: ProjectCalculator,
+  item: ItemRecord,
+  progress: ProgressResult,
+  blockedBy: readonly BlockedReason[],
+): BriefGap[] {
+  const gaps: BriefGap[] = [];
+
+  const versionId = containingVersionId(state, item.id);
+  if (versionId !== null && findExpectation(state, 'version', versionId) === undefined) {
+    const versionName = lookupName(state, versionId) ?? versionId;
+    gaps.push({
+      code: 'missing_version_expectation',
+      severity: 'warning',
+      message: `所属版本「${versionName}」未定义预期：请用 rdhub expect <版本> <预期> 补充；事项本身仍可开工`,
+      entityId: versionId,
+    });
+  }
+
+  if (mountGoalIds(state, new Set([item.id])).size === 0) {
+    gaps.push({
+      code: 'missing_goal',
+      severity: 'blocking',
+      message:
+        '未挂载目标：请用 rdhub goal link <目标> <事项> 或 rdhub goal update <目标> --items 把事项挂到目标',
+      entityId: item.id,
+    });
+  }
+
+  if (!item.criteria.some((criterion) => criterion.required)) {
+    gaps.push({
+      code: 'missing_required_criterion',
+      severity: 'blocking',
+      message:
+        '无必要验收条件：请用 rdhub criterion add <节点> <描述> 添加至少一条必要验收条件',
+      entityId: item.id,
+    });
+  }
+
+  if (systemIdsOf(state, item.id).length === 0) {
+    gaps.push({
+      code: 'missing_system',
+      severity: 'warning',
+      message: '无系统归属：请用 rdhub link <事项> <系统> 关联系统（不阻塞开工）',
+      entityId: item.id,
+    });
+  }
+
+  if (blockedBy.length > 0) {
+    gaps.push({
+      code: 'blocked',
+      severity: 'blocking',
+      message: `被前置阻塞：${blockerNames(state, blockedBy)}`,
+      entityId: item.id,
+    });
+  }
+
+  if (progress.value === null) {
+    gaps.push({
+      code: 'unknown_progress',
+      severity: 'warning',
+      message: '进度未知：补充 measuredProgress 或评估配置；未知不等于 0',
+      entityId: item.id,
+    });
+  }
+
+  gaps.push(...highRiskGaps(itemScopedRisks(state, calculator, item.id)));
+  return sortGaps(gaps);
+}
+
+function versionBriefGaps(
+  state: ProjectState,
+  version: VersionRecord,
+  expectationDefined: boolean,
+  progress: ProgressResult,
+  risks: readonly RiskView[],
+  blockedItems: readonly BriefBlockedItem[],
+): BriefGap[] {
+  const gaps: BriefGap[] = [];
+
+  if (!expectationDefined) {
+    gaps.push({
+      code: 'missing_version_expectation',
+      severity: 'blocking',
+      message: `版本「${version.name}」未定义预期：请用 rdhub expect <版本> <预期> 补充`,
+      entityId: version.id,
+    });
+  }
+
+  const versionGoals = Object.values(state.goals ?? {}).filter(
+    (goal) =>
+      goal.status !== 'cancelled' && goal.scope === 'version' && goal.versionId === version.id,
+  );
+  if (versionGoals.length === 0) {
+    gaps.push({
+      code: 'missing_goal',
+      severity: 'blocking',
+      message:
+        '没有版本目标：请用 rdhub goal add <名称> --scope version --version <版本> 创建并挂载事项',
+      entityId: version.id,
+    });
+  }
+
+  for (const blocked of blockedItems) {
+    gaps.push({
+      code: 'blocked',
+      severity: 'blocking',
+      message: `「${blocked.name}」被前置阻塞：${blockerNames(
+        state,
+        blocked.blockedBy.map((reason) => ({
+          prerequisiteId: reason.prerequisiteId,
+          type: reason.type,
+          rootCauseId: reason.rootCauseId,
+        })),
+      )}`,
+      entityId: blocked.id,
+    });
+  }
+
+  if (progress.value === null) {
+    gaps.push({
+      code: 'unknown_progress',
+      severity: 'warning',
+      message: '版本交付进度未知：补充直接归属事项的进度；未知不等于 0',
+      entityId: version.id,
+    });
+  }
+
+  gaps.push(...highRiskGaps(risks));
+  return sortGaps(gaps);
 }
 
 /**
@@ -413,6 +674,8 @@ export function buildWorkBrief(
     blocked: blockedBy.length > 0,
   };
 
+  const gaps = workItemGaps(state, calculator, item, progress, blockedBy);
+
   return {
     schemaVersion: BRIEF_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -446,6 +709,7 @@ export function buildWorkBrief(
     dependencies,
     ready,
     next: buildNext(item, acceptance.accepted, dependencies.blocked, prerequisites),
+    gaps,
   };
 }
 
@@ -540,6 +804,8 @@ export interface VersionBrief {
   risks: RiskView[];
   /** nextAdvances(state, versionId) 原样输出。 */
   nextAdvances: AdvanceSuggestion[];
+  /** 开工前事实缺口；与事项开工包共用固定规则与排序。 */
+  gaps: BriefGap[];
 }
 
 export type Brief = WorkBrief | VersionBrief;
@@ -689,6 +955,15 @@ export function buildVersionBrief(
         risk.relatedGoalIds.some((goalId) => state.goals?.[goalId]?.versionId === version.id)),
   );
 
+  const gaps = versionBriefGaps(
+    state,
+    version,
+    expectationRecord !== undefined,
+    progress,
+    risks,
+    blockedItems,
+  );
+
   return {
     schemaVersion: BRIEF_SCHEMA_VERSION,
     targetKind: 'version',
@@ -731,5 +1006,6 @@ export function buildVersionBrief(
     blockedItems,
     risks,
     nextAdvances: nextAdvances(state, version.id),
+    gaps,
   };
 }

@@ -17,6 +17,7 @@ import {
   type NodeStatus,
   type ProjectState,
   type ItemReadModel,
+  type BriefGap,
   type VersionBrief,
   type WorkBrief,
 } from '@project-engine/core';
@@ -47,7 +48,8 @@ const HELP = `研发中台 CLI（rdhub）
   tree [--depth N] [--json]             目标树（默认文本，--json 输出读模型）
   next [--version <版本>] [--limit N] [--json] 下一步：活跃事项（按优先级/截止日）
   show <节点>                           节点详情（JSON）
-  brief <节点> [--json]                 开工包：事项给目标/验收/依赖阻塞/下一步，版本给交付/预期/目标/风险（只读）
+  brief <节点> [--json] [--check]       开工包：事项给目标/验收/依赖阻塞/下一步，版本给交付/预期/目标/风险（只读）；
+                                       --check 只列开工前缺口，有 blocking 缺口时退出码 1
   state                                 完整事实状态（JSON）
   events [--limit N]                    事件流（JSON）
   export [--out <文件>]                 导出 project-engine/v1
@@ -317,6 +319,18 @@ function renderVersionBrief(brief: VersionBrief): string {
   return lines.join('\n');
 }
 
+/** 缺口清单：--check 的唯一输出；blocking 在前、warning 在后（核心已固定排序）。 */
+function renderGaps(gaps: readonly BriefGap[]): string {
+  const blocking = gaps.filter((gap) => gap.severity === 'blocking').length;
+  const warning = gaps.length - blocking;
+  const lines = [`缺口：${gaps.length} 条（blocking ${blocking} / warning ${warning}）`];
+  if (gaps.length === 0) lines.push('  （无）');
+  for (const gap of gaps) {
+    lines.push(`  [${gap.severity}] ${gap.code}  ${gap.message}  (entity=${gap.entityId})`);
+  }
+  return lines.join('\n');
+}
+
 /** 目标已独立成表，不能再用节点树解析。 */
 function resolveGoal(state: ProjectState, ref: string) {
   const goal = listGoals(state).find((item) => item.id === ref || item.name === ref);
@@ -493,15 +507,25 @@ const handlers: Record<string, Handler> = {
   /**
    * 开工包：一条只读命令给出事实、约束与行动空间。
    * 事项与版本自动识别；generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   * --check 只输出缺口：存在 blocking 缺口时按业务错误退出 1，否则 0（warning 不影响退出码）。
    */
   async brief(ctx, args) {
     const ref = args.positionals[0];
-    if (!ref) fail('用法：rdhub brief <节点> [--json]');
+    if (!ref) fail('用法：rdhub brief <节点> [--json] [--check]');
     const { state, model } = await loadModel(ctx, args);
     const target = resolveNode(model, ref);
     const brief = buildBrief(state, target.id, {
       generatedAt: state.project.updatedAt,
     });
+    if (flagBool(args.flags, 'check')) {
+      if (flagBool(args.flags, 'json')) {
+        print(brief.gaps);
+      } else {
+        process.stdout.write(`${renderGaps(brief.gaps)}\n`);
+      }
+      if (brief.gaps.some((gap) => gap.severity === 'blocking')) process.exitCode = 1;
+      return;
+    }
     if (flagBool(args.flags, 'json')) {
       print(brief);
       return;
