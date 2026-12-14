@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import {
   ProjectCalculator,
   buildBrief,
+  containingVersionId,
   createSystemContext,
   draftPlanFor,
   listGoals,
@@ -17,6 +18,7 @@ import {
   type NodeStatus,
   type ProjectState,
   type ItemReadModel,
+  type BriefContext,
   type BriefGap,
   type VersionBrief,
   type WorkBrief,
@@ -204,6 +206,8 @@ function renderWorkBrief(brief: WorkBrief): string {
   lines.push(`  阻塞：${brief.dependencies.blocked ? '是' : '否'}`);
   lines.push('');
 
+  lines.push(...renderBriefContext(brief.context));
+
   lines.push('下一步：');
   lines.push(`  主要：${brief.next.primary ?? '（无）'}`);
   lines.push('  允许：');
@@ -219,6 +223,54 @@ function renderWorkBrief(brief: WorkBrief): string {
 
 function formatPercent(value: number | null): string {
   return value === null ? '未知' : `${Math.round(value * 100)}%`;
+}
+
+/** 决策上下文分节：关联目标 / 版本预期修订 / 最近推进记录 / 已确认 Q&A。 */
+function renderBriefContext(context: BriefContext): string[] {
+  const lines: string[] = ['上下文：'];
+  lines.push(`  所属版本：${context.versionId ?? '（无）'}`);
+
+  lines.push(`  关联目标：${context.goals.length} 个`);
+  if (context.goals.length === 0) lines.push('    （无）');
+  for (const goal of context.goals) {
+    lines.push(
+      `    · ${goal.name} (${goal.id}) [${goal.status}] 估算：${formatPercent(goal.estimatedProgress)}`,
+    );
+    if (goal.content) lines.push(`      内容：${goal.content}`);
+  }
+
+  lines.push('  版本预期修订：');
+  if (context.expectation === null) {
+    lines.push('    （无）');
+  } else {
+    lines.push(`    当前：${context.expectation.current}`);
+    if (context.expectation.history.length === 0) lines.push('    历史：（无）');
+    for (const entry of context.expectation.history) {
+      lines.push(
+        `    - ${entry.text}  (${entry.changedAt})${entry.reason ? `  原因：${entry.reason}` : ''}`,
+      );
+    }
+  }
+
+  lines.push(`  最近推进记录：${context.recentRecords.length} 条`);
+  if (context.recentRecords.length === 0) lines.push('    （无）');
+  for (const record of context.recentRecords) {
+    lines.push(`    - [${record.kind}] ${record.content}  (${record.createdAt})`);
+    if (record.outcome) lines.push(`      结果：${record.outcome}`);
+    if (record.cognition) lines.push(`      认知：${record.cognition}`);
+    if (record.decisions) lines.push(`      决策：${record.decisions}`);
+  }
+
+  lines.push(`  已确认 Q&A：${context.confirmedQa.length} 条`);
+  if (context.confirmedQa.length === 0) lines.push('    （无）');
+  for (const entry of context.confirmedQa) {
+    lines.push(`    - Q：${entry.question}`);
+    lines.push(`      A：${entry.answer}`);
+    if (entry.relatedRef) lines.push(`      关联：${entry.relatedRef}`);
+  }
+
+  lines.push('');
+  return lines;
 }
 
 /**
@@ -306,6 +358,8 @@ function renderVersionBrief(brief: VersionBrief): string {
   if (brief.notes.length === 0) lines.push('  （无）');
   for (const note of brief.notes) lines.push(`  · ${note}`);
   lines.push('');
+
+  lines.push(...renderBriefContext(brief.context));
 
   lines.push('下一步建议：');
   if (brief.nextAdvances.length === 0) lines.push('  （无）');
@@ -512,12 +566,24 @@ const handlers: Record<string, Handler> = {
   async brief(ctx, args) {
     const ref = args.positionals[0];
     if (!ref) fail('用法：rdhub brief <节点> [--json] [--check]');
-    const { state, model } = await loadModel(ctx, args);
+    const { project, state, model } = await loadModel(ctx, args);
     const target = resolveNode(model, ref);
+    const check = flagBool(args.flags, 'check');
+    // Q&A 是版本维度的事实：事项取所属版本，版本取自身；不在版本下就不注入。
+    const versionId =
+      state.versions[target.id] !== undefined
+        ? target.id
+        : containingVersionId(state, target.id);
+    // --check 只输出缺口，不读取 Q&A，避免多余的网络依赖。
+    const versionQa =
+      check || versionId === null
+        ? []
+        : await ctx.client.listVersionQa(project.id, versionId);
     const brief = buildBrief(state, target.id, {
       generatedAt: state.project.updatedAt,
+      versionQa,
     });
-    if (flagBool(args.flags, 'check')) {
+    if (check) {
       if (flagBool(args.flags, 'json')) {
         print(brief.gaps);
       } else {

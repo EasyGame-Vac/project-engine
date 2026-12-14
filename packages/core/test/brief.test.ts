@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BRIEF_CONTEXT_LIMIT,
   BRIEF_SCHEMA_VERSION,
   DomainError,
   buildBrief,
@@ -247,6 +248,13 @@ describe('版本开工包 brief/v1', () => {
     expect(result.readyItems).toEqual([]);
     expect(result.blockedItems).toEqual([]);
     expect(result.risks).toEqual([]);
+    expect(result.context).toEqual({
+      versionId: version,
+      goals: [],
+      expectation: null,
+      recentRecords: [],
+      confirmedQa: [],
+    });
   });
 
   it('目标进度未知保持 null，并列出未知子事项', () => {
@@ -615,5 +623,257 @@ describe('开工包缺口检查 gaps', () => {
     ).toEqual([riskA, riskB].sort((a, b) => a.localeCompare(b)));
     // 同一 revision 两次构建完全一致。
     expect(brief(svc.state, item).gaps).toEqual(gaps);
+  });
+});
+
+describe('开工包决策上下文 context', () => {
+  it('上下文为空：显式空数组与 null，不猜测内容', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '没有上下文');
+
+    expect(brief(svc.state, item).context).toEqual({
+      versionId: svc.state.project.rootId,
+      goals: [],
+      expectation: null,
+      recentRecords: [],
+      confirmedQa: [],
+    });
+  });
+
+  it('只带当前版本的目标、预期、推进记录与 Q&A，不跨版本泄漏', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1');
+    const v2 = addVersion(svc, 'V2');
+    const item1 = addNode(svc, v1, '事项一');
+    const item2 = addNode(svc, v2, '事项二');
+    svc.dispatch({ type: 'set_version_expectation', versionId: v1, expectation: 'V1 预期' });
+    svc.dispatch({ type: 'set_version_expectation', versionId: v2, expectation: 'V2 预期' });
+    svc.dispatch({
+      type: 'create_goal',
+      name: '目标一',
+      content: '内容一',
+      scope: 'version',
+      versionId: v1,
+      itemIds: [item1],
+    });
+    svc.dispatch({
+      type: 'create_goal',
+      name: '目标二',
+      content: '内容二',
+      scope: 'version',
+      versionId: v2,
+      itemIds: [item2],
+    });
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item1,
+      kind: 'implementation',
+      content: '推进一',
+      outcome: '结果一',
+      cognition: '认知一',
+      decisions: '决策一',
+    });
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item2,
+      kind: 'exploration',
+      content: '推进二',
+    });
+
+    const result = buildWorkBrief(svc.state, item1, {
+      generatedAt: GENERATED_AT,
+      versionQa: [
+        {
+          id: 'qa-v1',
+          versionId: v1,
+          question: 'V1 问题',
+          answer: 'V1 结论',
+          confirmed: true,
+          sortOrder: 0,
+        },
+        {
+          id: 'qa-v2',
+          versionId: v2,
+          question: 'V2 问题',
+          answer: 'V2 结论',
+          confirmed: true,
+          sortOrder: 0,
+        },
+      ],
+    });
+
+    expect(result.context.versionId).toBe(v1);
+    expect(result.context.expectation?.current).toBe('V1 预期');
+    expect(result.context.expectation?.history).toEqual([]);
+    expect(result.context.confirmedQa.map((entry) => entry.id)).toEqual(['qa-v1']);
+    expect(result.context.recentRecords.map((record) => record.content)).toEqual(['推进一']);
+    expect(result.context.recentRecords[0]).toMatchObject({
+      kind: 'implementation',
+      outcome: '结果一',
+      cognition: '认知一',
+      decisions: '决策一',
+    });
+    expect(result.context.goals.map((goal) => goal.name)).toEqual(['目标一']);
+    expect(typeof result.context.goals[0]?.estimatedProgress).toBe('number');
+  });
+
+  it('未确认 Q&A 不进入结论，也不占上限名额', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '事项');
+
+    const result = buildWorkBrief(svc.state, item, {
+      generatedAt: GENERATED_AT,
+      versionQa: [
+        {
+          id: 'qa-discussing',
+          versionId: version,
+          question: '讨论中问题',
+          answer: '当前倾向',
+          confirmed: false,
+          sortOrder: 0,
+        },
+        {
+          id: 'qa-confirmed',
+          versionId: version,
+          question: '已确认问题',
+          answer: '结论',
+          relatedRef: 'G1',
+          confirmed: true,
+          sortOrder: 1,
+        },
+      ],
+    });
+
+    expect(result.context.confirmedQa.map((entry) => entry.id)).toEqual(['qa-confirmed']);
+    expect(result.context.confirmedQa[0]?.relatedRef).toBe('G1');
+    expect(
+      result.context.confirmedQa.some((entry) => entry.question.includes('讨论中')),
+    ).toBe(false);
+  });
+
+  it('排序固定且有上限：目标按 id、记录与修订新的在前、Q&A 按 sortOrder', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '事项');
+    for (let i = 0; i < 7; i += 1) {
+      svc.dispatch({
+        type: 'create_goal',
+        name: `目标 ${i}`,
+        content: `内容 ${i}`,
+        scope: 'version',
+        versionId: version,
+        itemIds: [item],
+      });
+    }
+    for (let i = 0; i < 7; i += 1) {
+      svc.dispatch({
+        type: 'add_progress_record',
+        nodeId: item,
+        kind: i % 2 === 0 ? 'implementation' : 'exploration',
+        content: `记录 ${i}`,
+        outcome: `结果 ${i}`,
+        cognition: `认知 ${i}`,
+        decisions: `决策 ${i}`,
+      });
+    }
+    for (let i = 0; i < 8; i += 1) {
+      svc.dispatch({
+        type: 'set_version_expectation',
+        versionId: version,
+        expectation: `预期 ${i}`,
+        reason: `原因 ${i}`,
+      });
+    }
+    const qa = Array.from({ length: 10 }, (_, i) => ({
+      id: `qa-${String(i).padStart(2, '0')}`,
+      versionId: version,
+      question: `问题 ${i}`,
+      answer: `答案 ${i}`,
+      confirmed: i % 2 === 0,
+      sortOrder: i,
+    }));
+
+    const result = buildWorkBrief(svc.state, item, {
+      generatedAt: GENERATED_AT,
+      versionQa: qa,
+    });
+
+    const goalIds = listGoals(svc.state)
+      .map((goal) => goal.id)
+      .sort((a, b) => a.localeCompare(b));
+    expect(result.context.goals.map((goal) => goal.id)).toEqual(
+      goalIds.slice(0, BRIEF_CONTEXT_LIMIT),
+    );
+
+    const records = [...svc.state.progressRecords].sort(
+      (a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id),
+    );
+    expect(result.context.recentRecords.map((record) => record.id)).toEqual(
+      records.slice(0, BRIEF_CONTEXT_LIMIT).map((record) => record.id),
+    );
+
+    const history = [...svc.state.expectations[0]!.history].sort(
+      (a, b) => b.changedAt.localeCompare(a.changedAt) || a.text.localeCompare(b.text),
+    );
+    expect(result.context.expectation?.current).toBe('预期 7');
+    expect(result.context.expectation?.history.map((entry) => entry.text)).toEqual(
+      history.slice(0, BRIEF_CONTEXT_LIMIT).map((entry) => entry.text),
+    );
+
+    // 偶数序号的 Q&A 已确认；先过滤再截断，讨论中的不会挤掉结论。
+    expect(result.context.confirmedQa.map((entry) => entry.id)).toEqual([
+      'qa-00',
+      'qa-02',
+      'qa-04',
+      'qa-06',
+      'qa-08',
+    ]);
+
+    // 同一 revision + 同一注入 Q&A：输出完全稳定。
+    expect(
+      buildWorkBrief(svc.state, item, { generatedAt: GENERATED_AT, versionQa: qa }),
+    ).toEqual(result);
+  });
+
+  it('版本开工包同样带上下文：版本目标、版本内推进记录与 Q&A', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '事项');
+    svc.dispatch({
+      type: 'create_goal',
+      name: '版本目标',
+      content: '目标内容',
+      scope: 'version',
+      versionId: version,
+      itemIds: [item],
+    });
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item,
+      kind: 'implementation',
+      content: '版本内推进',
+    });
+
+    const result = buildVersionBrief(svc.state, version, {
+      generatedAt: GENERATED_AT,
+      versionQa: [
+        {
+          id: 'qa-1',
+          versionId: version,
+          question: 'Q',
+          answer: 'A',
+          confirmed: true,
+          sortOrder: 0,
+        },
+      ],
+    });
+
+    expect(result.context.versionId).toBe(version);
+    expect(result.context.goals.map((goal) => goal.content)).toEqual(['目标内容']);
+    expect(result.context.recentRecords.map((record) => record.content)).toEqual([
+      '版本内推进',
+    ]);
+    expect(result.context.confirmedQa.map((entry) => entry.id)).toEqual(['qa-1']);
   });
 });

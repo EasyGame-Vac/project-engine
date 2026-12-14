@@ -1,8 +1,10 @@
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import {
+  autoGoalProgress,
   evaluateVersion,
   findExpectation,
+  listProgressRecords,
   nextAdvances,
   type AdvanceSuggestion,
 } from './evolution.js';
@@ -14,8 +16,10 @@ import type {
   CriterionStatus,
   Evidence,
   ExpectationEntry,
+  GoalRecord,
   ItemRecord,
   LifecycleStatus,
+  ProgressRecord,
   ProgressResult,
   ProjectState,
   RiskView,
@@ -183,6 +187,82 @@ export interface BriefNext {
   forbidden: BriefAction[];
 }
 
+/**
+ * 上下文每类列表的上限：避免历史把开工包的重点淹没。
+ * 上限在过滤与排序之后生效，未确认 Q&A 不占名额。
+ */
+export const BRIEF_CONTEXT_LIMIT = 5;
+
+/**
+ * 调用方注入的版本 Q&A。
+ *
+ * core 不读数据库、不发网络请求：CLI 等调用方读取版本 Q&A 后传入，
+ * 这里只保留「已确认」且属于当前版本上下文的条目。未确认的讨论不是结论。
+ */
+export interface BriefVersionQa {
+  id: string;
+  versionId: string;
+  question: string;
+  answer: string;
+  /** 关联目标或事项标号；空串表示未关联。 */
+  relatedRef?: string;
+  /** false 表示讨论中，绝不进入开工包结论。 */
+  confirmed: boolean;
+  /** 版本内展示顺序；缺省按 0 处理。 */
+  sortOrder?: number;
+}
+
+/** 关联目标：名称 / 内容 / 状态 / 自动估算进度。 */
+export interface BriefContextGoal {
+  id: string;
+  name: string;
+  content: string;
+  status: LifecycleStatus;
+  /** autoGoalProgress：有子目标按子目标，否则按挂载事项完成度；0~1。 */
+  estimatedProgress: number;
+}
+
+/** 版本预期：当前结论 + 最近修订（新的在前，最多 BRIEF_CONTEXT_LIMIT 条）。 */
+export interface BriefContextExpectation {
+  current: string;
+  history: ExpectationEntry[];
+}
+
+/** 最近推进记录：只保留决策相关字段。 */
+export interface BriefContextRecord {
+  id: string;
+  nodeId: string;
+  kind: ProgressRecord['kind'];
+  content: string;
+  outcome: string;
+  cognition: string;
+  decisions: string;
+  createdAt: string;
+}
+
+/** 已确认的版本 Q&A；讨论中的条目不出现。 */
+export interface BriefContextQa {
+  id: string;
+  question: string;
+  answer: string;
+  relatedRef: string;
+}
+
+/**
+ * 决策上下文：开工时「之前为什么这样定」的只读投影。
+ *
+ * 与目标字段分开；空上下文用空数组 / null 显式表达，不猜测内容。
+ * 所有列表有上限、固定排序，同一 revision 输出稳定。
+ */
+export interface BriefContext {
+  /** 事项所属版本或版本自身；为 null 时没有版本预期与 Q&A。 */
+  versionId: string | null;
+  goals: BriefContextGoal[];
+  expectation: BriefContextExpectation | null;
+  recentRecords: BriefContextRecord[];
+  confirmedQa: BriefContextQa[];
+}
+
 export interface WorkBrief {
   schemaVersion: typeof BRIEF_SCHEMA_VERSION;
   /** 由调用方注入；为同一 revision 输出稳定，CLI 注入 project.updatedAt。 */
@@ -198,6 +278,8 @@ export interface WorkBrief {
   next: BriefNext;
   /** 开工前事实缺口；固定规则、固定排序，空数组表示没有发现缺口。 */
   gaps: BriefGap[];
+  /** 决策上下文：关联目标、版本预期修订、最近推进记录与已确认 Q&A。 */
+  context: BriefContext;
 }
 
 export interface BuildWorkBriefOptions {
@@ -205,6 +287,11 @@ export interface BuildWorkBriefOptions {
   generatedAt: string;
   /** 与 ProjectCalculator 相同的派生策略，保证与树/汇报口径一致。 */
   derived?: DerivedOptions;
+  /**
+   * 调用方读取并注入的版本 Q&A；core 只保留已确认且属于当前版本的条目。
+   * 不传等价于没有 Q&A，不读数据库也不发网络请求。
+   */
+  versionQa?: readonly BriefVersionQa[];
 }
 
 function toBriefEvidence(evidence: Evidence): BriefEvidence {
@@ -232,7 +319,7 @@ function lookupName(state: ProjectState, id: string): string | null {
 // ---------------------------------------------------------------------------
 
 /** 事项所属的版本（沿父链向上找第一个版本容器）；不在版本下时为 null。 */
-function containingVersionId(state: ProjectState, itemId: string): string | null {
+export function containingVersionId(state: ProjectState, itemId: string): string | null {
   const seen = new Set<string>([itemId]);
   let cursor = itemParentId(state, itemId);
   while (cursor !== null && !seen.has(cursor)) {
@@ -242,6 +329,105 @@ function containingVersionId(state: ProjectState, itemId: string): string | null
     cursor = state.items[cursor] === undefined ? null : itemParentId(state, cursor);
   }
   return null;
+}
+
+/** 上下文范围：版本、关联目标、参与匹配推进记录的事项；由调用方按目标类型收窄。 */
+interface ContextScope {
+  versionId: string | null;
+  goalIds: readonly string[];
+  itemIds: readonly string[];
+}
+
+/**
+ * 构建决策上下文：只读、纯函数，所有列表固定排序并截断到 BRIEF_CONTEXT_LIMIT。
+ *
+ * 来源口径：
+ * - 关联目标：调用方给出的目标 id（事项：挂载该事项的目标；版本：版本目标），不含已取消目标；
+ * - 版本预期：只取 context.versionId 对应版本，其他版本的历史不混入；
+ * - 推进记录：挂在范围内事项上，或 goalDeltas 指向范围内目标的记录，最近的在最前；
+ * - Q&A：只取调用方注入、已确认且 versionId 与上下文一致的条目；讨论中的永远不出现。
+ */
+function buildBriefContext(
+  state: ProjectState,
+  scope: ContextScope,
+  versionQa: readonly BriefVersionQa[] | undefined,
+): BriefContext {
+  const goalIdSet = new Set(scope.goalIds);
+  const itemIdSet = new Set(scope.itemIds);
+
+  const goals: BriefContextGoal[] = [...goalIdSet]
+    .sort((a, b) => a.localeCompare(b))
+    .map((id) => state.goals?.[id])
+    .filter((goal): goal is GoalRecord => goal !== undefined)
+    .slice(0, BRIEF_CONTEXT_LIMIT)
+    .map((goal) => ({
+      id: goal.id,
+      name: goal.name,
+      content: goal.content,
+      status: goal.status,
+      estimatedProgress: autoGoalProgress(state, goal.id).progress,
+    }));
+
+  const expectationRecord =
+    scope.versionId === null ? undefined : findExpectation(state, 'version', scope.versionId);
+  const expectation: BriefContextExpectation | null =
+    expectationRecord === undefined
+      ? null
+      : {
+          current: expectationRecord.current,
+          history: [...expectationRecord.history]
+            .sort(
+              (a, b) =>
+                b.changedAt.localeCompare(a.changedAt) || a.text.localeCompare(b.text),
+            )
+            .slice(0, BRIEF_CONTEXT_LIMIT)
+            .map((entry) => ({ ...entry })),
+        };
+
+  const recentRecords: BriefContextRecord[] = listProgressRecords(state)
+    .filter(
+      (record) =>
+        itemIdSet.has(record.nodeId) ||
+        record.goalDeltas.some((delta) => goalIdSet.has(delta.goalId)),
+    )
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
+    .slice(0, BRIEF_CONTEXT_LIMIT)
+    .map((record) => ({
+      id: record.id,
+      nodeId: record.nodeId,
+      kind: record.kind,
+      content: record.content,
+      outcome: record.outcome,
+      cognition: record.cognition,
+      decisions: record.decisions,
+      createdAt: record.createdAt,
+    }));
+
+  const confirmedQa: BriefContextQa[] = (versionQa ?? [])
+    .filter(
+      (entry) =>
+        entry.confirmed &&
+        scope.versionId !== null &&
+        entry.versionId === scope.versionId,
+    )
+    .sort(
+      (a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || a.id.localeCompare(b.id),
+    )
+    .slice(0, BRIEF_CONTEXT_LIMIT)
+    .map((entry) => ({
+      id: entry.id,
+      question: entry.question,
+      answer: entry.answer,
+      relatedRef: entry.relatedRef ?? '',
+    }));
+
+  return {
+    versionId: scope.versionId,
+    goals,
+    expectation,
+    recentRecords,
+    confirmedQa,
+  };
 }
 
 function mountGoalIds(state: ProjectState, scopeIds: ReadonlySet<string>): Set<string> {
@@ -676,6 +862,19 @@ export function buildWorkBrief(
 
   const gaps = workItemGaps(state, calculator, item, progress, blockedBy);
 
+  const contextVersionId = containingVersionId(state, item.id);
+  const context = buildBriefContext(
+    state,
+    {
+      versionId: contextVersionId,
+      goalIds: Object.values(state.goals ?? {})
+        .filter((goal) => goal.status !== 'cancelled' && goal.itemIds.includes(item.id))
+        .map((goal) => goal.id),
+      itemIds: [item.id],
+    },
+    options.versionQa,
+  );
+
   return {
     schemaVersion: BRIEF_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -710,6 +909,7 @@ export function buildWorkBrief(
     ready,
     next: buildNext(item, acceptance.accepted, dependencies.blocked, prerequisites),
     gaps,
+    context,
   };
 }
 
@@ -806,6 +1006,8 @@ export interface VersionBrief {
   nextAdvances: AdvanceSuggestion[];
   /** 开工前事实缺口；与事项开工包共用固定规则与排序。 */
   gaps: BriefGap[];
+  /** 决策上下文：版本目标内容、预期修订、最近推进记录与已确认 Q&A。 */
+  context: BriefContext;
 }
 
 export type Brief = WorkBrief | VersionBrief;
@@ -964,6 +1166,23 @@ export function buildVersionBrief(
     blockedItems,
   );
 
+  const context = buildBriefContext(
+    state,
+    {
+      versionId: version.id,
+      goalIds: Object.values(state.goals ?? {})
+        .filter(
+          (goal) =>
+            goal.status !== 'cancelled' &&
+            goal.scope === 'version' &&
+            goal.versionId === version.id,
+        )
+        .map((goal) => goal.id),
+      itemIds: descendantIds,
+    },
+    options.versionQa,
+  );
+
   return {
     schemaVersion: BRIEF_SCHEMA_VERSION,
     targetKind: 'version',
@@ -1007,5 +1226,6 @@ export function buildVersionBrief(
     risks,
     nextAdvances: nextAdvances(state, version.id),
     gaps,
+    context,
   };
 }
