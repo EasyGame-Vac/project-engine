@@ -499,6 +499,36 @@ export default function App() {
     await loadMembers();
   };
 
+  /**
+   * 顺序执行多条命令。前一条成功、后一条失败时，已写入的步骤不会自动撤销；
+   * 错误上带 applied（已成功步数），由调用页面决定是否发补偿命令并提示。
+   */
+  const onRunCommands = async (commands: readonly Command[]): Promise<void> => {
+    if (!projectId) throw new ApiError('NO_PROJECT', '还没有项目，无法执行命令', 0);
+    let applied = 0;
+    try {
+      for (const command of commands) {
+        await api.sendCommand(projectId, command);
+        applied += 1;
+      }
+      const state = await api.loadState(projectId);
+      setWorkspace(toWorkspace(state));
+      setError(null);
+      bump();
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 401) {
+        setAuthState('anonymous');
+      } else {
+        setError(describeError(caught));
+        await onReload().catch(() => undefined);
+        bump();
+      }
+      const wrapped = caught instanceof Error ? caught : new Error(String(caught));
+      (wrapped as Error & { applied?: number }).applied = applied;
+      throw wrapped;
+    }
+  };
+
   const onToggleGoalFollow = async (goalId: string, followed: boolean): Promise<void> => {
     if (!projectId) throw new ApiError('NO_PROJECT', '还没有项目，无法设置跟进目标', 0);
     try {
@@ -658,6 +688,7 @@ export default function App() {
       setDevSystemId(target.systemId);
     },
     onCommand,
+    onRunCommands,
     onImport,
     followedGoalIds,
     onToggleGoalFollow,

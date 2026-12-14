@@ -1,11 +1,44 @@
 import { useState } from 'react';
-import { evaluateVersion, type ItemReadModel } from '@project-engine/core';
+import {
+  RISK_SEVERITIES,
+  evaluateVersion,
+  type ItemReadModel,
+  type RiskView,
+} from '@project-engine/core';
 import { openEntity } from '../components/EntityLink';
+import { NodeDialog } from '../components/NodeDialog';
 import { PageHeader } from '../components/PageHeader';
 import { Person, StatusPill, Tag } from '../components/Pills';
 import { eventLabel, actorName, eventNodeName } from '../lib/events';
 import { formatDateTime, percent } from '../lib/format';
-import { isDefectEntity, matches, type PageProps } from './shared';
+import {
+  buildRiskCreateSpec,
+  canWrite,
+  entityName,
+  isDefectEntity,
+  matches,
+  nodeOptions,
+  riskCloseCommands,
+  riskCloseError,
+  riskFormError,
+  riskFormFromValues,
+  riskGoalLinkCommands,
+  type PageProps,
+} from './shared';
+
+const RISK_SEVERITY_LABEL: Record<string, string> = {
+  low: '低',
+  medium: '中',
+  high: '高',
+  critical: '严重',
+};
+
+function severityTone(severity: RiskView['severity']): 'danger' | 'warn' | 'neutral' | 'muted' {
+  if (severity === 'critical' || severity === 'high') return 'danger';
+  if (severity === 'medium') return 'warn';
+  if (severity === 'low') return 'neutral';
+  return 'muted';
+}
 
 function flatten(node: ItemReadModel): ItemReadModel[] {
   return [node, ...node.children.flatMap(flatten)];
@@ -41,10 +74,17 @@ export function OverviewPage({
   onOpen,
   onNavigate,
   onOpenSystem,
+  onCreateNode,
+  onRunCommands,
 }: PageProps) {
   const [tab, setTab] = useState<'global' | 'time'>('global');
   const [rangeDays, setRangeDays] = useState(7);
   const [selectedSystem, setSelectedSystem] = useState<string>('all');
+  const [riskDialog, setRiskDialog] = useState<
+    { kind: 'create' } | { kind: 'close'; risk: RiskView } | null
+  >(null);
+  const [riskBusy, setRiskBusy] = useState(false);
+  const [riskError, setRiskError] = useState<string | null>(null);
   const { service } = workspace;
   const state = service.state;
   // 新项目或「我的第一个项目」这类还没有版本的工程，不能按当前版本读模型渲染。
@@ -111,9 +151,24 @@ export function OverviewPage({
   const myTodo = open
     .filter((node) => node.owner === me.id && matches(query, node.name, node.goal))
     .sort((a, b) => (a.plannedEnd ?? '9999').localeCompare(b.plannedEnd ?? '9999'));
-  const risks = all.filter(
-    (node) => node.blockedBy.length > 0 && node.status !== 'completed' && node.status !== 'cancelled',
-  );
+  // 风险是独立的事项类型（type='risk'），不再把「阻塞」当作风险列表。
+  // 阻塞派生仍保留在「阻塞根因」面板，二者口径不同、互不替代。
+  const riskViews = service.calculator().risks();
+  const openRisks = riskViews.filter((risk) => risk.open);
+  const closedRisks = riskViews.filter((risk) => !risk.open);
+  const editable = canWrite(me.role);
+  const riskItemOptions = nodeOptions(
+    root,
+    (node) =>
+      node.id !== service.rootId &&
+      node.type !== 'system' &&
+      node.type !== 'risk' &&
+      !isDefectEntity(node) &&
+      node.status !== 'cancelled',
+  ).map((option) => ({ value: option.id, label: option.label }));
+  const riskGoalOptions = Object.values(state.goals ?? {})
+    .filter((goal) => goal.status !== 'cancelled')
+    .map((goal) => ({ value: goal.id, label: goal.name }));
   const recent = [...service.state.events].slice(-7).reverse();
 
   const rank = (node: ItemReadModel) => {
@@ -171,6 +226,81 @@ export function OverviewPage({
     selectedSystem === 'all'
       ? '全部系统'
       : service.state.systems[selectedSystem]?.name ?? selectedSystem;
+
+  const openRiskDialog = (next: { kind: 'create' } | { kind: 'close'; risk: RiskView }) => {
+    setRiskError(null);
+    setRiskDialog(next);
+  };
+
+  const submitRisk = (values: Record<string, string>) => {
+    const form = riskFormFromValues(values);
+    const invalid = riskFormError(form);
+    if (invalid) {
+      setRiskError(invalid);
+      return;
+    }
+    setRiskBusy(true);
+    setRiskError(null);
+    void (async () => {
+      try {
+        const riskId = await onCreateNode(buildRiskCreateSpec(form, service.rootId));
+        if (form.relatedGoalIds.length > 0) {
+          await onRunCommands(
+            riskGoalLinkCommands(riskId, form.relatedGoalIds, state.goals ?? {}),
+          );
+        }
+        setRiskDialog(null);
+      } catch (caught) {
+        setRiskError(caught instanceof Error ? caught.message : String(caught));
+      } finally {
+        setRiskBusy(false);
+      }
+    })();
+  };
+
+  const submitRiskClose = (risk: RiskView, values: Record<string, string>) => {
+    const conclusion = values['conclusion']?.trim() ?? '';
+    const invalid = riskCloseError(risk.evidenceCount, conclusion);
+    if (invalid) {
+      setRiskError(invalid);
+      return;
+    }
+    const previous = risk.status;
+    setRiskBusy(true);
+    setRiskError(null);
+    void (async () => {
+      try {
+        await onRunCommands(riskCloseCommands(risk.id, conclusion));
+        setRiskDialog(null);
+      } catch (caught) {
+        let message = caught instanceof Error ? caught.message : String(caught);
+        const applied = (caught as { applied?: number }).applied ?? 0;
+        // 第一步（review）已写入时，尽量把状态回滚到关闭前，避免风险卡在待验收。
+        if (applied > 0 && previous !== 'review') {
+          try {
+            await onRunCommands([
+              {
+                type: 'change_status',
+                nodeId: risk.id,
+                to: previous,
+                reason: '风险关闭失败，回滚状态',
+              },
+            ]);
+            message = `关闭失败，已回滚到「${previous}」：${message}`;
+          } catch (rollback) {
+            message = `关闭失败且回滚失败：${message}；回滚错误：${
+              rollback instanceof Error ? rollback.message : String(rollback)
+            }`;
+          }
+        }
+        setRiskError(message);
+      } finally {
+        setRiskBusy(false);
+      }
+    })();
+  };
+
+  const closingRisk = riskDialog?.kind === 'close' ? riskDialog.risk : null;
 
   return (
     <>
@@ -555,26 +685,80 @@ export function OverviewPage({
 
           <section className="panel">
             <div className="panel-head">
-              <h2>风险（{risks.length}）</h2>
+              <h2>
+                风险（{openRisks.length} 开放 / {riskViews.length} 总计）
+              </h2>
+              {editable ? (
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => openRiskDialog({ kind: 'create' })}
+                >
+                  登记风险
+                </button>
+              ) : (
+                <Tag tone="neutral">只读</Tag>
+              )}
             </div>
-            {risks.length === 0 ? (
-              <p className="muted small">没有阻塞</p>
+            {riskError ? <p className="notice notice-warn">{riskError}</p> : null}
+            {riskViews.length === 0 ? (
+              <p className="muted small">还没有登记风险</p>
             ) : (
               <ul className="risk-list">
-                {risks.map((node) => (
-                  <li key={node.id}>
-                    <button type="button" className="risk-row" onClick={() => onOpen(node.id)}>
-                      <Tag tone="danger">阻塞</Tag>
-                      <span className="risk-main">
-                        <span>{node.name}</span>
+                {[...openRisks, ...closedRisks].map((risk) => (
+                  <li key={risk.id} className={risk.open ? undefined : 'risk-item-closed'}>
+                    <div className="risk-row">
+                      <Tag tone={risk.open ? severityTone(risk.severity) : 'muted'}>
+                        {risk.open
+                          ? risk.severity
+                            ? RISK_SEVERITY_LABEL[risk.severity] ?? risk.severity
+                            : '未分级'
+                          : '已关闭'}
+                      </Tag>
+                      <div className="risk-main">
+                        <button
+                          type="button"
+                          className="risk-name"
+                          onClick={() => onOpen(risk.id)}
+                        >
+                          {risk.name}
+                        </button>
                         <span className="muted small">
-                          等待{' '}
-                          {node.blockedBy
-                            .map((reason) => service.state.items[reason.prerequisiteId]?.name ?? '未知')
-                            .join('、')}
+                          {risk.goal || '未填写风险描述'}
+                          {risk.relatedItemIds.length > 0
+                            ? ` · 关联事项：${risk.relatedItemIds
+                                .map((id) => entityName(state, id))
+                                .join('、')}`
+                            : ''}
+                          {risk.relatedGoalIds.length > 0
+                            ? ` · 关联目标 ${risk.relatedGoalIds.length} 个`
+                            : ''}
+                          {risk.evidenceCount > 0 ? ` · 证据 ${risk.evidenceCount}` : ''}
+                          {risk.mitigation ? ` · 应对：${risk.mitigation}` : ''}
                         </span>
-                      </span>
-                    </button>
+                      </div>
+                      <div className="risk-actions">
+                        {risk.relatedGoalIds.map((goalId) => (
+                          <button
+                            key={goalId}
+                            type="button"
+                            className="link-button"
+                            onClick={() => onNavigate('goalDetail', goalId)}
+                          >
+                            {state.goals?.[goalId]?.name ?? goalId}
+                          </button>
+                        ))}
+                        {risk.open && editable ? (
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() => openRiskDialog({ kind: 'close', risk })}
+                          >
+                            关闭
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
                   </li>
                 ))}
               </ul>
@@ -668,6 +852,85 @@ export function OverviewPage({
           </div>
         )}
       </div>
+
+      {riskDialog?.kind === 'create' ? (
+        <NodeDialog
+          title="登记风险"
+          description="风险挂在项目根下；关联事项写入 metadata，关联目标写入 GoalRecord.itemIds。"
+          submitLabel="登记"
+          busy={riskBusy}
+          error={riskError}
+          onClose={() => setRiskDialog(null)}
+          onSubmit={submitRisk}
+          fields={[
+            {
+              key: 'name',
+              label: '风险名称',
+              required: true,
+              placeholder: '例如：第三方依赖不可用',
+            },
+            {
+              key: 'description',
+              label: '风险描述',
+              type: 'textarea',
+              placeholder: '触发条件、影响范围、可能后果…',
+            },
+            {
+              key: 'severity',
+              label: '严重度',
+              type: 'select',
+              options: RISK_SEVERITIES.map((severity) => ({
+                value: severity,
+                label: RISK_SEVERITY_LABEL[severity] ?? severity,
+              })),
+            },
+            {
+              key: 'mitigation',
+              label: '应对措施',
+              type: 'textarea',
+              placeholder: '准备降级方案 / 负责人 / 观察指标…',
+            },
+            { key: 'owner', label: '负责人', placeholder: '成员 id（可选）' },
+            {
+              key: 'relatedItemIds',
+              label: '关联事项',
+              type: 'multi',
+              options: riskItemOptions,
+            },
+            {
+              key: 'relatedGoalIds',
+              label: '关联目标',
+              type: 'multi',
+              options: riskGoalOptions,
+            },
+          ]}
+        />
+      ) : null}
+
+      {closingRisk ? (
+        <NodeDialog
+          title={`关闭风险：${closingRisk.name}`}
+          description="先提交验收（review），再以结论完成；任一步失败会提示并尽量回滚状态。"
+          submitLabel="关闭风险"
+          busy={riskBusy}
+          error={riskError}
+          onClose={() => setRiskDialog(null)}
+          onSubmit={(values) => submitRiskClose(closingRisk, values)}
+          fields={[
+            {
+              key: 'conclusion',
+              label: '关闭结论',
+              type: 'textarea',
+              required: closingRisk.evidenceCount === 0,
+              placeholder: '例如：评估后接受风险，影响可控',
+              hint:
+                closingRisk.evidenceCount > 0
+                  ? `已有 ${closingRisk.evidenceCount} 份证据，结论可留空`
+                  : '当前没有证据，必须填写明确结论',
+            },
+          ]}
+        />
+      ) : null}
     </>
   );
 }

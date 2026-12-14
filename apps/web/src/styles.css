@@ -1884,8 +1884,13 @@ tbody tr.row-clickable:hover {
   border-bottom: none;
 }
 
+.risk-item-closed {
+  opacity: 0.62;
+}
+
 .risk-main {
   display: flex;
+  flex: 1;
   flex-direction: column;
   min-width: 0;
 }
@@ -1894,6 +1899,43 @@ tbody tr.row-clickable:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.risk-name {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-weight: 500;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.risk-name:hover {
+  color: var(--accent);
+}
+
+.risk-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.risk-actions .link-button {
+  font-size: 12px;
+}
+
+.risk-actions .ghost.small {
+  padding: 3px 8px;
+  font-size: 12px;
 }
 
 .event-list li {
