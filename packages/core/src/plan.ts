@@ -1,7 +1,13 @@
 import { execute, type Command } from './commands.js';
 import { findStructuralDeadlock } from './dependencies.js';
 import { DomainError, type ErrorCode } from './errors.js';
-import { ancestorItemIds, childItemIds, itemParentId, systemIdsOf } from './graph.js';
+import {
+  ancestorItemIds,
+  childItemIds,
+  descendantItemIds,
+  itemParentId,
+  systemIdsOf,
+} from './graph.js';
 import type { CommandContext } from './runtime.js';
 import { RISK_ITEM_TYPE } from './types.js';
 import type { DependencyEdge, ProjectState, SystemLink } from './types.js';
@@ -440,6 +446,543 @@ export function simulatePlan(
     diff: diffProjectState(state, current),
     state: current,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 变更集审查：启发式规则 + 预演事实
+// ---------------------------------------------------------------------------
+
+/** 单个计划的命令上限，与批量命令 API 一致。 */
+export const PLAN_COMMAND_LIMIT = 50;
+
+export type PlanCheckSeverity = 'blocking' | 'warning';
+
+/** 固定规则；顺序即同一严重度下的输出顺序。 */
+export type PlanCheckCode =
+  | 'empty_plan'
+  | 'too_many_commands'
+  | 'simulation_failed'
+  | 'baseline_missing'
+  | 'baseline_stale'
+  | 'duplicate_plan_id'
+  | 'plan_reason_missing'
+  | 'todo_placeholder'
+  | 'irreversible_command'
+  | 'out_of_scope';
+
+const PLAN_CHECK_RULE_ORDER: readonly PlanCheckCode[] = [
+  'empty_plan',
+  'too_many_commands',
+  'simulation_failed',
+  'baseline_missing',
+  'baseline_stale',
+  'duplicate_plan_id',
+  'plan_reason_missing',
+  'todo_placeholder',
+  'irreversible_command',
+  'out_of_scope',
+];
+
+export interface PlanCheckFinding {
+  code: PlanCheckCode;
+  /** blocking：应用前应处理；warning：可以应用，但应知晓。 */
+  severity: PlanCheckSeverity;
+  /** 人读说明：哪条规则、定位到哪里。 */
+  message: string;
+  /** 0 开始的命令下标；计划级问题为 null。 */
+  commandIndex: number | null;
+  /** 相关实体或记录 id（如 nodeId / planId）；无法定位时为 null。 */
+  entityId: string | null;
+}
+
+export interface PlanCheckOptions {
+  /** 实体 id 或唯一名称；传入时才检查变更是否越出目标范围。 */
+  target?: string;
+  /** 计划声明的基线 revision；未声明与过期都会报告。 */
+  expectedRevision?: number;
+}
+
+const IRREVERSIBLE_COMMANDS: ReadonlySet<Command['type']> = new Set([
+  'complete_node',
+  'cancel_node',
+  'delete_node',
+]);
+
+const DETAIL_ENTITY_KEYS = [
+  'nodeId',
+  'itemId',
+  'goalId',
+  'systemId',
+  'versionId',
+  'parentId',
+  'newParentId',
+  'criterionId',
+  'planId',
+] as const;
+
+function makeFinding(
+  code: PlanCheckCode,
+  severity: PlanCheckSeverity,
+  message: string,
+  commandIndex: number | null = null,
+  entityId: string | null = null,
+): PlanCheckFinding {
+  return { code, severity, message, commandIndex, entityId };
+}
+
+/** null 排在数字之后：有定位的 finding 优先。 */
+function compareNullableNumber(a: number | null, b: number | null): number {
+  if (a === b) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return a - b;
+}
+
+const RULE_INDEX = new Map(PLAN_CHECK_RULE_ORDER.map((code, index) => [code, index]));
+
+/** 固定排序：blocking 在前，再按规则顺序，最后按命令下标 / 实体 id。 */
+function compareFindings(a: PlanCheckFinding, b: PlanCheckFinding): number {
+  const severity = (finding: PlanCheckFinding): number =>
+    finding.severity === 'blocking' ? 0 : 1;
+  return (
+    severity(a) - severity(b) ||
+    (RULE_INDEX.get(a.code) ?? 0) - (RULE_INDEX.get(b.code) ?? 0) ||
+    compareNullableNumber(a.commandIndex, b.commandIndex) ||
+    compareText(a.entityId ?? '', b.entityId ?? '')
+  );
+}
+
+/** 深度优先找第一处 `TODO:` 字符串占位；只用于提醒，不修改命令。 */
+function findTodo(value: unknown, path: string): { path: string; text: string } | null {
+  if (typeof value === 'string') {
+    return value.trim().startsWith('TODO:') ? { path: path || '(字符串)', text: value } : null;
+  }
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const found = findTodo(value[index], `${path}[${index}]`);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+  if (value !== null && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      const found = findTodo(child, path.length === 0 ? key : `${path}.${key}`);
+      if (found !== null) return found;
+    }
+  }
+  return null;
+}
+
+/** 命令显式引用的实体 id，按主次顺序；用于定位 finding 与映射 diff 条目。 */
+function commandEntityIds(command: Command): string[] {
+  const record = command as unknown as Record<string, unknown>;
+  const keys = [
+    'nodeId',
+    'parentId',
+    'newParentId',
+    'goalId',
+    'systemId',
+    'versionId',
+    'fromSystemId',
+    'toSystemId',
+    'prerequisiteId',
+    'dependentId',
+  ];
+  const ids = keys
+    .map((key) => record[key])
+    .filter((value): value is string => typeof value === 'string' && value.length > 0);
+  if (command.type === 'create_goal') ids.push(...(command.itemIds ?? []));
+  if (command.type === 'update_goal') ids.push(...(command.patch.itemIds ?? []));
+  return ids;
+}
+
+function commandEntityId(command: Command): string | null {
+  return commandEntityIds(command)[0] ?? null;
+}
+
+function entityFromDetails(details: Record<string, unknown>): string | null {
+  for (const key of DETAIL_ENTITY_KEYS) {
+    const value = details[key];
+    if (typeof value === 'string' && value.length > 0) return value;
+  }
+  return null;
+}
+
+/** 事项所属的版本（沿父链向上找第一个版本容器）；不在版本下时为 null。 */
+function versionOfItem(state: ProjectState, itemId: string): string | null {
+  const seen = new Set<string>([itemId]);
+  let cursor = itemParentId(state, itemId);
+  while (cursor !== null && !seen.has(cursor)) {
+    seen.add(cursor);
+    if (state.versions[cursor] !== undefined) return cursor;
+    cursor = state.items[cursor] === undefined ? null : itemParentId(state, cursor);
+  }
+  return null;
+}
+
+function collectVersionItemIds(state: ProjectState, versionId: string): string[] {
+  const out: string[] = [];
+  const stack = [...childItemIds(state, versionId)];
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (id === undefined) break;
+    out.push(id);
+    stack.push(...childItemIds(state, id));
+  }
+  return out;
+}
+
+function metadataStringIds(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+}
+
+/** 与开工包风险范围同口径：风险自身、metadata.relatedItemIds 或挂载目标命中范围。 */
+function riskIdsForScope(
+  state: ProjectState,
+  itemIds: ReadonlySet<string>,
+  goalIds: ReadonlySet<string>,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const item of Object.values(state.items)) {
+    if (item.deletedAt !== null || item.type !== RISK_ITEM_TYPE) continue;
+    if (itemIds.has(item.id)) {
+      ids.add(item.id);
+      continue;
+    }
+    if (metadataStringIds(item.metadata['relatedItemIds']).some((id) => itemIds.has(id))) {
+      ids.add(item.id);
+      continue;
+    }
+    const mounted = Object.values(state.goals).some(
+      (goal) =>
+        goal.status !== 'cancelled' &&
+        goal.itemIds.includes(item.id) &&
+        goalIds.has(goal.id),
+    );
+    if (mounted) ids.add(item.id);
+  }
+  return ids;
+}
+
+function goalIdsForItems(state: ProjectState, itemIds: ReadonlySet<string>): Set<string> {
+  const ids = new Set<string>();
+  for (const goal of Object.values(state.goals)) {
+    if (goal.itemIds.some((id) => itemIds.has(id))) ids.add(goal.id);
+  }
+  return ids;
+}
+
+function systemIdsForItems(state: ProjectState, itemIds: ReadonlySet<string>): Set<string> {
+  const ids = new Set<string>();
+  for (const link of state.systemLinks) {
+    if (itemIds.has(link.itemId) && state.systems[link.systemId]?.deletedAt === null) {
+      ids.add(link.systemId);
+    }
+  }
+  return ids;
+}
+
+function addItemScope(state: ProjectState, itemId: string, ids: Set<string>): void {
+  const itemIds = new Set([itemId, ...descendantItemIds(state, itemId)]);
+  for (const id of itemIds) ids.add(id);
+  const versionId = versionOfItem(state, itemId);
+  if (versionId !== null) ids.add(versionId);
+  const goalIds = goalIdsForItems(state, itemIds);
+  for (const id of goalIds) ids.add(id);
+  for (const id of systemIdsForItems(state, itemIds)) ids.add(id);
+  for (const id of riskIdsForScope(state, itemIds, goalIds)) ids.add(id);
+}
+
+function addVersionScope(state: ProjectState, versionId: string, ids: Set<string>): void {
+  ids.add(versionId);
+  const itemIds = new Set(collectVersionItemIds(state, versionId));
+  for (const id of itemIds) ids.add(id);
+  const goalIds = goalIdsForItems(state, itemIds);
+  for (const goal of Object.values(state.goals)) {
+    if (goal.versionId === versionId) goalIds.add(goal.id);
+  }
+  for (const id of goalIds) ids.add(id);
+  for (const id of systemIdsForItems(state, itemIds)) ids.add(id);
+  for (const id of riskIdsForScope(state, itemIds, goalIds)) ids.add(id);
+}
+
+function addSystemScope(state: ProjectState, systemId: string, ids: Set<string>): void {
+  ids.add(systemId);
+  const itemIds = new Set(
+    state.systemLinks.filter((link) => link.systemId === systemId).map((link) => link.itemId),
+  );
+  for (const id of itemIds) {
+    ids.add(id);
+    const versionId = versionOfItem(state, id);
+    if (versionId !== null) ids.add(versionId);
+  }
+  const goalIds = goalIdsForItems(state, itemIds);
+  for (const goal of Object.values(state.goals)) {
+    if (goal.systemId === systemId) goalIds.add(goal.id);
+  }
+  for (const id of goalIds) ids.add(id);
+  for (const id of riskIdsForScope(state, itemIds, goalIds)) ids.add(id);
+}
+
+interface PlanScope {
+  target: PlanTarget;
+  ids: Set<string>;
+}
+
+/**
+ * 目标范围：对前后状态各算一次再取并集，
+ * 新建、删除与移动都不会因为「只在其中一个状态存在」而误报越界。
+ */
+function buildScope(states: readonly ProjectState[], targetRef: string): PlanScope {
+  const target = resolvePlanTarget(states[0]!, targetRef);
+  const ids = new Set<string>();
+  for (const state of states) {
+    if (target.kind === 'item') addItemScope(state, target.id, ids);
+    else if (target.kind === 'version') addVersionScope(state, target.id, ids);
+    else addSystemScope(state, target.id, ids);
+  }
+  return { target, ids };
+}
+
+/** diff 条目涉及的实体 id；边为两端。 */
+function diffEntryIds(entry: PlanDiffEntry): string[] {
+  if (entry.collection === 'dependencies' || entry.collection === 'systemLinks') {
+    return entry.id.split('->');
+  }
+  return [entry.id];
+}
+
+function commandIndexOf(
+  commands: readonly Command[],
+  steps: readonly PlanStep[],
+  entry: PlanDiffEntry,
+): number | null {
+  if (entry.collection === 'dependencies') {
+    const [prerequisiteId, dependentId] = entry.id.split('->');
+    const index = commands.findIndex(
+      (command) =>
+        (command.type === 'add_dependency' || command.type === 'remove_dependency') &&
+        command.prerequisiteId === prerequisiteId &&
+        command.dependentId === dependentId,
+    );
+    return index === -1 ? null : index;
+  }
+  if (entry.collection === 'systemLinks') {
+    const [itemId, systemId] = entry.id.split('->');
+    const index = commands.findIndex(
+      (command) =>
+        (command.type === 'link_system' || command.type === 'unlink_system') &&
+        command.nodeId === itemId &&
+        command.systemId === systemId,
+    );
+    return index === -1 ? null : index;
+  }
+  for (const step of steps) {
+    if (step.events.some((event) => event.nodeId === entry.id)) return step.index;
+  }
+  const index = commands.findIndex((command) => commandEntityIds(command).includes(entry.id));
+  return index === -1 ? null : index;
+}
+
+/**
+ * 越界严重度：事项 / 版本是明确的结构边界，直接 blocking；
+ * 系统、目标、风险与关系边是共享维度或可能有意跨范围，保守给 warning。
+ */
+function outOfScopeSeverity(
+  collection: PlanDiffCollection,
+  outsideIds: readonly string[],
+  state: ProjectState,
+): PlanCheckSeverity {
+  if (collection === 'dependencies' || collection === 'systemLinks') return 'warning';
+  const id = outsideIds[0]!;
+  if (state.systems[id] !== undefined) return 'warning';
+  if (state.goals[id] !== undefined) return 'warning';
+  if (state.items[id]?.type === RISK_ITEM_TYPE) return 'warning';
+  return 'blocking';
+}
+
+function outOfScopeMessage(
+  target: PlanTarget,
+  entry: PlanDiffEntry,
+  commandIndex: number | null,
+): string {
+  const where = commandIndex === null ? '' : `（第 ${commandIndex + 1} 条命令）`;
+  if (entry.collection === 'dependencies') {
+    return `依赖关系越出目标「${target.name}」范围：${entry.id}${where}`;
+  }
+  if (entry.collection === 'systemLinks') {
+    return `系统归属越出目标「${target.name}」范围：${entry.id}${where}`;
+  }
+  const kind =
+    entry.collection === 'items'
+      ? '事项'
+      : entry.collection === 'systems'
+        ? '系统'
+        : entry.collection === 'versions'
+          ? '版本'
+          : '目标';
+  return `${kind}越出目标「${target.name}」范围：${entry.id}${where}`;
+}
+
+/**
+ * 变更集审查：先收集固定规则的 finding，再按固定顺序排序。
+ *
+ * 只调用 `simulatePlan` 取得「能不能预演」与事实 diff，不复制它的校验；
+ * 审查是启发式提醒，不改变命令语义，也不是新的领域不变量。
+ * 纯函数：不写回 state，不产生事件，不改 revision（预演只消耗传入 ctx 的 id / 时钟）。
+ */
+export function checkPlan(
+  state: ProjectState,
+  commands: readonly Command[],
+  ctx: CommandContext,
+  options: PlanCheckOptions = {},
+): PlanCheckFinding[] {
+  const findings: PlanCheckFinding[] = [];
+  const plan = ctx.plan ?? null;
+
+  if (commands.length === 0) {
+    findings.push(makeFinding('empty_plan', 'blocking', '计划为空：没有可应用的命令'));
+  }
+  if (commands.length > PLAN_COMMAND_LIMIT) {
+    findings.push(
+      makeFinding(
+        'too_many_commands',
+        'blocking',
+        `计划包含 ${commands.length} 条命令，超过上限 ${PLAN_COMMAND_LIMIT}`,
+      ),
+    );
+  }
+
+  if (options.expectedRevision === undefined) {
+    findings.push(
+      makeFinding(
+        'baseline_missing',
+        'warning',
+        `计划未声明基线 revision（expectedRevision）；预演基于当前 revision ${state.project.revision}`,
+      ),
+    );
+  } else if (options.expectedRevision !== state.project.revision) {
+    findings.push(
+      makeFinding(
+        'baseline_stale',
+        'blocking',
+        `计划基线 revision ${options.expectedRevision} 已过期：当前为 ${state.project.revision}`,
+      ),
+    );
+  }
+
+  const duplicatePlanId =
+    plan !== null && state.events.some((event) => planMetaOfEvent(event)?.id === plan.id);
+
+  let simulation: PlanSimulation | null = null;
+  try {
+    simulation = simulatePlan(state, commands, ctx);
+  } catch (error) {
+    if (!(error instanceof DomainError)) throw error;
+    // 重复 planId 由 simulatePlan 在执行前拒绝；这里归入专门规则，不当成命令预演失败。
+    if (!(duplicatePlanId && error.code === 'DUPLICATE')) {
+      findings.push(
+        makeFinding(
+          'simulation_failed',
+          'blocking',
+          `预演失败（${error.code}）：${error.message}`,
+          null,
+          entityFromDetails(error.details),
+        ),
+      );
+    }
+  }
+
+  if (simulation !== null && !simulation.ok) {
+    const failure = simulation.failure!;
+    findings.push(
+      makeFinding(
+        'simulation_failed',
+        'blocking',
+        `第 ${failure.index + 1} 条命令 ${failure.type} 预演失败（${failure.code}）：${failure.message}`,
+        failure.index,
+        entityFromDetails(failure.details) ??
+          commandEntityId(commands[failure.index]!),
+      ),
+    );
+  }
+
+  if (duplicatePlanId) {
+    findings.push(
+      makeFinding(
+        'duplicate_plan_id',
+        'blocking',
+        `变更集 id 已存在：${plan!.id}`,
+        null,
+        plan!.id,
+      ),
+    );
+  }
+
+  if (plan !== null && (plan.reason === null || plan.reason.trim().length === 0)) {
+    findings.push(
+      makeFinding(
+        'plan_reason_missing',
+        'warning',
+        `变更集 ${plan.id} 没有说明原因（reason）`,
+        null,
+        plan.id,
+      ),
+    );
+  }
+
+  for (let index = 0; index < commands.length; index += 1) {
+    const command = commands[index]!;
+    const todo = findTodo(command, '');
+    if (todo !== null) {
+      findings.push(
+        makeFinding(
+          'todo_placeholder',
+          'blocking',
+          `第 ${index + 1} 条命令含 TODO: 占位（${todo.path}）`,
+          index,
+          commandEntityId(command),
+        ),
+      );
+    }
+    if (IRREVERSIBLE_COMMANDS.has(command.type)) {
+      const entityId = commandEntityId(command);
+      findings.push(
+        makeFinding(
+          'irreversible_command',
+          'blocking',
+          `第 ${index + 1} 条命令是不可逆操作：${command.type}${entityId ? `（${entityId}）` : ''}`,
+          index,
+          entityId,
+        ),
+      );
+    }
+  }
+
+  // 范围只在显式给出 target 且预演成功时检查：失败时没有可信的最终状态。
+  if (options.target !== undefined && simulation !== null && simulation.ok) {
+    const scope = buildScope([state, simulation.state], options.target);
+    for (const group of simulation.diff.groups) {
+      for (const entry of [...group.added, ...group.updated, ...group.removed]) {
+        const outsideIds = diffEntryIds(entry).filter((id) => !scope.ids.has(id));
+        if (outsideIds.length === 0) continue;
+        const commandIndex = commandIndexOf(commands, simulation.steps, entry);
+        findings.push(
+          makeFinding(
+            'out_of_scope',
+            outOfScopeSeverity(group.collection, outsideIds, simulation.state),
+            outOfScopeMessage(scope.target, entry, commandIndex),
+            commandIndex,
+            entry.id,
+          ),
+        );
+      }
+    }
+  }
+
+  return findings.sort(compareFindings);
 }
 
 // ---------------------------------------------------------------------------

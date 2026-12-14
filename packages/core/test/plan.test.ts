@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  checkPlan,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
   draftPlanFor,
   simulatePlan,
   type Command,
+  type PlanCheckFinding,
   type PlanDiff,
   type PlanDiffCollection,
   type PlanDiffEntry,
@@ -362,6 +364,262 @@ describe('变更集审计元信息', () => {
     );
     expect(error.code).toBe('DUPLICATE');
     expect(error.details.planId).toBe('p-dup');
+  });
+});
+
+describe('checkPlan 变更集审查', () => {
+  function checkContext(plan?: { id: string; reason: string | null }) {
+    return createSystemContext({
+      ids: createSequentialIds(100),
+      clock: createSteppingClock(FIXED_START),
+      actor: { id: 'checker', type: 'agent' },
+      ...(plan ? { plan } : {}),
+    });
+  }
+
+  function codes(findings: readonly PlanCheckFinding[]): string[] {
+    return findings.map((finding) => finding.code);
+  }
+
+  it('干净计划没有 finding', () => {
+    const svc = makeService();
+    const target = addNode(svc, svc.rootId, '目标事项');
+
+    const findings = checkPlan(
+      svc.state,
+      [
+        { type: 'create_node', parentId: target, input: { name: '子事项' } },
+        { type: 'add_criterion', nodeId: target, description: '可度量' },
+      ],
+      checkContext(),
+      { target, expectedRevision: svc.state.project.revision },
+    );
+
+    expect(findings).toEqual([]);
+  });
+
+  it('空计划报告 empty_plan', () => {
+    const svc = makeService();
+    const findings = checkPlan(svc.state, [], checkContext(), {
+      expectedRevision: svc.state.project.revision,
+    });
+
+    expect(codes(findings)).toEqual(['empty_plan']);
+    expect(findings[0]!.severity).toBe('blocking');
+  });
+
+  it('超过 50 条报告 too_many_commands', () => {
+    const svc = makeService();
+    const commands: Command[] = Array.from(
+      { length: 51 },
+      (_, index): Command => ({
+        type: 'create_node',
+        parentId: svc.rootId,
+        input: { name: `批量 ${index}` },
+      }),
+    );
+
+    const findings = checkPlan(svc.state, commands, checkContext(), {
+      expectedRevision: svc.state.project.revision,
+    });
+
+    expect(codes(findings)).toEqual(['too_many_commands']);
+  });
+
+  it('预演失败带第 N 条与错误码', () => {
+    const svc = makeService();
+    const findings = checkPlan(
+      svc.state,
+      [
+        { type: 'create_node', parentId: svc.rootId, input: { name: '第一条' } },
+        { type: 'set_progress', nodeId: 'missing-item', value: 0.5 },
+      ],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision },
+    );
+
+    expect(findings).toHaveLength(1);
+    const finding = findings[0]!;
+    expect(finding.code).toBe('simulation_failed');
+    expect(finding.severity).toBe('blocking');
+    expect(finding.commandIndex).toBe(1);
+    expect(finding.message).toContain('第 2 条');
+    expect(finding.message).toContain('NODE_NOT_FOUND');
+  });
+
+  it('未声明基线是 warning，过期基线是 blocking', () => {
+    const svc = makeService();
+    const command: Command = {
+      type: 'create_node',
+      parentId: svc.rootId,
+      input: { name: '新增' },
+    };
+
+    const missing = checkPlan(svc.state, [command], checkContext());
+    expect(codes(missing)).toEqual(['baseline_missing']);
+    expect(missing[0]!.severity).toBe('warning');
+
+    const stale = checkPlan(svc.state, [command], checkContext(), {
+      expectedRevision: svc.state.project.revision + 1,
+    });
+    expect(codes(stale)).toEqual(['baseline_stale']);
+    expect(stale[0]!.severity).toBe('blocking');
+  });
+
+  it('已存在的 planId 报告 duplicate_plan_id，不重复报预演失败', () => {
+    const svc = makeService();
+    const first = simulatePlan(
+      svc.state,
+      [{ type: 'create_node', parentId: svc.rootId, input: { name: '第一次' } }],
+      checkContext({ id: 'p-dup', reason: '第一次应用' }),
+    );
+
+    const findings = checkPlan(
+      first.state,
+      [{ type: 'create_node', parentId: svc.rootId, input: { name: '第二次' } }],
+      checkContext({ id: 'p-dup', reason: '重复应用' }),
+      { expectedRevision: first.state.project.revision },
+    );
+
+    expect(codes(findings)).toEqual(['duplicate_plan_id']);
+  });
+
+  it('有 planId 没 reason 报告 plan_reason_missing', () => {
+    const svc = makeService();
+    const findings = checkPlan(
+      svc.state,
+      [{ type: 'create_node', parentId: svc.rootId, input: { name: '新增' } }],
+      checkContext({ id: 'p-no-reason', reason: null }),
+      { expectedRevision: svc.state.project.revision },
+    );
+
+    expect(codes(findings)).toEqual(['plan_reason_missing']);
+    expect(findings[0]!.severity).toBe('warning');
+  });
+
+  it('TODO: 占位报告 todo_placeholder', () => {
+    const svc = makeService();
+    const findings = checkPlan(
+      svc.state,
+      [
+        {
+          type: 'create_node',
+          parentId: svc.rootId,
+          input: { name: 'TODO: 事项名称', metadata: { todo: true } },
+        },
+      ],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision },
+    );
+
+    expect(codes(findings)).toEqual(['todo_placeholder']);
+    expect(findings[0]!.commandIndex).toBe(0);
+  });
+
+  it('不可逆命令报告 irreversible_command', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '要取消的事项');
+
+    const findings = checkPlan(
+      svc.state,
+      [{ type: 'cancel_node', nodeId: item, reason: '方向调整' }],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision },
+    );
+
+    expect(codes(findings)).toEqual(['irreversible_command']);
+    expect(findings[0]!.entityId).toBe(item);
+  });
+
+  it('越界只在给定 target 时报告', () => {
+    const svc = makeService();
+    const target = addNode(svc, svc.rootId, '目标事项');
+    const other = addNode(svc, svc.rootId, '无关事项');
+    const commands: Command[] = [
+      { type: 'update_node', nodeId: other, patch: { name: '无关事项改名' } },
+    ];
+
+    const withoutTarget = checkPlan(svc.state, commands, checkContext(), {
+      expectedRevision: svc.state.project.revision,
+    });
+    expect(withoutTarget).toEqual([]);
+
+    const withTarget = checkPlan(svc.state, commands, checkContext(), {
+      target,
+      expectedRevision: svc.state.project.revision,
+    });
+    expect(codes(withTarget)).toEqual(['out_of_scope']);
+    expect(withTarget[0]!.entityId).toBe(other);
+    expect(withTarget[0]!.severity).toBe('blocking');
+  });
+
+  it('目标后代与关联系统不算越界', () => {
+    const svc = makeService();
+    const target = addNode(svc, svc.rootId, '目标事项');
+    const child = addNode(svc, target, '子事项');
+    svc.dispatch({
+      type: 'create_node',
+      parentId: svc.rootId,
+      input: { name: '支付系统', type: 'system' },
+    });
+    const system = Object.values(svc.state.systems).find((record) => record.name === '支付系统')!;
+    svc.dispatch({ type: 'link_system', nodeId: child, systemId: system.id });
+
+    const findings = checkPlan(
+      svc.state,
+      [
+        { type: 'update_node', nodeId: child, patch: { name: '子事项改名' } },
+        { type: 'update_node', nodeId: system.id, patch: { name: '支付系统改名' } },
+      ],
+      checkContext(),
+      { target, expectedRevision: svc.state.project.revision },
+    );
+
+    expect(findings).toEqual([]);
+  });
+
+  it('共享维度越界给 warning 而不是 blocking', () => {
+    const svc = makeService();
+    const target = addNode(svc, svc.rootId, '目标事项');
+    svc.dispatch({
+      type: 'create_goal',
+      name: '版本目标',
+      content: '版本目标内容',
+      scope: 'version',
+      versionId: svc.rootId,
+    });
+    const goalId = Object.keys(svc.state.goals)[0]!;
+
+    const findings = checkPlan(
+      svc.state,
+      [{ type: 'update_goal', goalId, patch: { name: '版本目标改名' } }],
+      checkContext(),
+      { target, expectedRevision: svc.state.project.revision },
+    );
+
+    expect(codes(findings)).toEqual(['out_of_scope']);
+    expect(findings[0]!.severity).toBe('warning');
+  });
+
+  it('blocking 在前，同一严重度按规则顺序', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '要取消的事项');
+
+    const findings = checkPlan(
+      svc.state,
+      [
+        { type: 'cancel_node', nodeId: item, reason: '方向调整' },
+        { type: 'create_node', parentId: svc.rootId, input: { name: 'TODO: 后一条' } },
+      ],
+      checkContext({ id: 'p-order', reason: null }),
+      { expectedRevision: svc.state.project.revision },
+    );
+
+    expect(codes(findings)).toEqual([
+      'todo_placeholder',
+      'irreversible_command',
+      'plan_reason_missing',
+    ]);
   });
 });
 

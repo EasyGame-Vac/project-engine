@@ -1,8 +1,10 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import {
+  DomainError,
   ProjectCalculator,
   buildBrief,
   buildWorkEpisode,
+  checkPlan,
   containingVersionId,
   createSystemContext,
   draftPlanFor,
@@ -17,6 +19,7 @@ import {
   simulatePlan,
   type Command,
   type NodeStatus,
+  type PlanCheckFinding,
   type ProjectState,
   type ItemReadModel,
   type BriefChanges,
@@ -84,6 +87,8 @@ const HELP = `研发中台 CLI（rdhub）
                                         批量命令：预演或原子应用（文件内 commands 1–50 条）
   plan init <节点|版本> [--out <文件>] [--dry-run]
                                         从当前状态生成可预演的变更集骨架（默认 stdout）
+  plan check <文件> [--target <节点>] [--json] [--id <id>] [--reason <原因>]
+                                        审查变更集：预演、基线、范围、TODO、不可逆命令、planId（只读，不落库）
   plan log [--limit N]                  按变更集 id 聚合事件流（只读审计，不支持回滚）
   move <节点> <新父节点>                移动节点到新父节点（保留历史与验收条件）
   progress <节点> <0-100>               人工进度（仅叶节点）
@@ -1150,6 +1155,88 @@ const handlers: Record<string, Handler> = {
       return;
     }
     print(plan);
+  },
+
+  /**
+   * 变更集审查：只读取当前状态并在本地预演，不发送命令、不落库。
+   * 有 blocking finding 时退出码 1，否则 0；warning 不影响退出码。
+   */
+  async 'plan check'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub plan check <文件> [--target <节点>] [--json]');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取计划文件：${error instanceof Error ? error.message : String(error)}`);
+    }
+    // 与 apply 一致：{ commands: [...] } 或裸命令数组。
+    const candidate = Array.isArray(parsed) ? { commands: parsed } : parsed;
+    if (
+      candidate === null ||
+      typeof candidate !== 'object' ||
+      !Array.isArray((candidate as { commands?: unknown }).commands)
+    ) {
+      fail('计划文件必须是 { "commands": [...] }，可选 expectedRevision / planId / reason');
+    }
+    const plan = candidate as {
+      commands: Command[];
+      expectedRevision?: number;
+      planId?: string;
+      reason?: string;
+    };
+    if (plan.expectedRevision !== undefined && !Number.isInteger(plan.expectedRevision)) {
+      fail('expectedRevision 必须是整数');
+    }
+
+    const { state, model } = await loadModel(ctx, args);
+    const targetRef = flagString(args.flags, 'target');
+    const target = targetRef ? resolveNode(model, targetRef) : null;
+    const planId = flagString(args.flags, 'id') ?? plan.planId;
+    const reason = flagString(args.flags, 'reason') ?? plan.reason;
+    if (reason !== undefined && planId === undefined) fail('--reason 需要与 --id 一起使用');
+
+    const context = createSystemContext({
+      actor: { id: 'plan-check', type: 'agent' },
+      ...(planId === undefined ? {} : { plan: { id: planId, reason: reason ?? null } }),
+    });
+
+    let findings: PlanCheckFinding[];
+    try {
+      findings = checkPlan(state, plan.commands, context, {
+        ...(target ? { target: target.id } : {}),
+        ...(plan.expectedRevision === undefined
+          ? {}
+          : { expectedRevision: plan.expectedRevision }),
+      });
+    } catch (error) {
+      if (error instanceof DomainError) fail(`目标无效：${error.message}`);
+      throw error;
+    }
+
+    const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
+    const warning = findings.length - blocking;
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: blocking === 0,
+        target: target ? { id: target.id, name: target.name } : null,
+        commands: plan.commands.length,
+        blocking,
+        warning,
+        findings,
+      });
+    } else {
+      const lines = [
+        `计划审查：${plan.commands.length} 条命令${target ? `，目标 ${target.name} (${target.id})` : ''}  blocking ${blocking} / warning ${warning}`,
+      ];
+      if (findings.length === 0) lines.push('  （无 finding）');
+      for (const finding of findings) {
+        const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+        lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+      }
+      process.stdout.write(`${lines.join('\n')}\n`);
+    }
+    if (blocking > 0) process.exitCode = 1;
   },
 
   /**
