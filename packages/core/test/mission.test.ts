@@ -5,6 +5,12 @@ import {
   MISSION_SECTIONS,
   buildMissionBoard,
   buildVersionBrief,
+  checkPlan,
+  createSequentialIds,
+  createSystemContext,
+  draftMissionPlan,
+  simulatePlan,
+  type Command,
   type MissionBoard,
 } from '../src/index.js';
 import { addNode, catchDomainError, makeService } from './helpers.js';
@@ -548,5 +554,191 @@ describe('版本任务台 mission/v1', () => {
       'blocking',
       'warning',
     ]);
+  });
+});
+
+describe('draftMissionPlan 任务台变更集', () => {
+  const forbidden = new Set(['complete_node', 'cancel_node', 'delete_node']);
+
+  function addSystem(svc: ReturnType<typeof makeService>, name: string): string {
+    svc.dispatch({
+      type: 'create_node',
+      parentId: svc.rootId,
+      input: { name, type: 'system' },
+    });
+    const system = Object.values(svc.state.systems).find((record) => record.name === name);
+    if (!system) throw new Error(`系统未创建：${name}`);
+    return system.id;
+  }
+
+  /** 模拟人补全 TODO：所有以 TODO: 开头的字符串替换成可读内容。 */
+  function fillTodo(value: unknown): unknown {
+    if (typeof value === 'string') {
+      return value.startsWith('TODO:') ? value.replace(/^TODO:.*/, '已补全') : value;
+    }
+    if (Array.isArray(value)) return value.map((entry) => fillTodo(entry));
+    if (value !== null && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
+          key,
+          fillTodo(entry),
+        ]),
+      );
+    }
+    return value;
+  }
+
+  function planContext() {
+    return createSystemContext({
+      ids: createSequentialIds(),
+      clock: () => '2026-12-01T00:00:00.000Z',
+      actor: { id: 'tester', type: 'user' },
+      plan: { id: 'mission:test', reason: '测试任务台变更集' },
+    });
+  }
+
+  it('空版本也能产出合法骨架：含 TODO、可预演且不含不可逆命令', () => {
+    const svc = makeService();
+    const version = addVersion(svc, '空版本');
+
+    const commands = draftMissionPlan(svc.state, version);
+    expect(commands.length).toBeGreaterThan(0);
+    expect(commands.every((command) => !forbidden.has(command.type))).toBe(true);
+    expect(commands.some((command) => command.type === 'set_version_expectation')).toBe(true);
+    expect(JSON.stringify(commands)).toContain('TODO:');
+
+    // 内部已预演；这里显式再预演一次，确认返回的骨架一定可应用。
+    const result = simulatePlan(svc.state, commands, planContext());
+    expect(result.ok).toBe(true);
+  });
+
+  it('填完 TODO 后可被 plan check 通过；基线 revision 过期则阻塞', () => {
+    const svc = makeService();
+    const version = addVersion(svc, '空版本');
+    const commands = fillTodo(draftMissionPlan(svc.state, version)) as Command[];
+
+    const findings = checkPlan(svc.state, commands, planContext(), {
+      target: version,
+      expectedRevision: svc.state.project.revision,
+    });
+    expect(findings.filter((finding) => finding.severity === 'blocking')).toEqual([]);
+
+    const stale = checkPlan(svc.state, commands, planContext(), {
+      target: version,
+      expectedRevision: svc.state.project.revision - 1,
+    });
+    expect(stale.some((finding) => finding.code === 'baseline_stale')).toBe(true);
+    expect(
+      stale.find((finding) => finding.code === 'baseline_stale')?.severity,
+    ).toBe('blocking');
+  });
+
+  it('绝不生成 complete / cancel / delete，即使有已完成缺证据与高风险', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const item = addNode(svc, version, '已完成事项', { status: 'in_progress' });
+    svc.dispatch({ type: 'set_progress', nodeId: item, value: 1 });
+    svc.dispatch({ type: 'change_status', nodeId: item, to: 'review' });
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '必要条件',
+      required: true,
+    });
+    addNode(svc, version, '高风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+
+    const commands = draftMissionPlan(svc.state, version);
+    expect(commands.every((command) => !forbidden.has(command.type))).toBe(true);
+    expect(commands.some((command) => command.type === 'submit_evidence')).toBe(true);
+    expect(commands.some((command) => command.type === 'update_node')).toBe(true);
+  });
+
+  it('唯一系统才自动关联，多个系统不猜', () => {
+    const one = makeService();
+    const oneVersion = addVersion(one, 'V');
+    one.dispatch({
+      type: 'set_version_expectation',
+      versionId: oneVersion,
+      expectation: '预期',
+    });
+    const system = addSystem(one, '唯一系统');
+    addNode(one, oneVersion, '事项', { status: 'in_progress' });
+    const oneCommands = draftMissionPlan(one.state, oneVersion);
+    expect(
+      oneCommands.some(
+        (command) => command.type === 'link_system' && command.systemId === system,
+      ),
+    ).toBe(true);
+
+    const many = makeService();
+    const manyVersion = addVersion(many, 'V');
+    many.dispatch({
+      type: 'set_version_expectation',
+      versionId: manyVersion,
+      expectation: '预期',
+    });
+    addSystem(many, '系统 A');
+    addSystem(many, '系统 B');
+    addNode(many, manyVersion, '事项', { status: 'in_progress' });
+    const manyCommands = draftMissionPlan(many.state, manyVersion);
+    expect(manyCommands.some((command) => command.type === 'link_system')).toBe(false);
+  });
+
+  it('唯一目标才挂载，多个候选目标不猜', () => {
+    const one = makeService();
+    const oneVersion = addVersion(one, 'V');
+    one.dispatch({
+      type: 'set_version_expectation',
+      versionId: oneVersion,
+      expectation: '预期',
+    });
+    const item = addNode(one, oneVersion, '事项', { status: 'in_progress' });
+    one.dispatch({
+      type: 'create_goal',
+      name: '唯一目标',
+      content: '内容',
+      scope: 'version',
+      versionId: oneVersion,
+    });
+    const goal = Object.values(one.state.goals).find((record) => record.name === '唯一目标')!;
+    const oneCommands = draftMissionPlan(one.state, oneVersion);
+    expect(
+      oneCommands.some(
+        (command) =>
+          command.type === 'link_goal_item' &&
+          command.goalId === goal.id &&
+          command.nodeId === item,
+      ),
+    ).toBe(true);
+
+    const many = makeService();
+    const manyVersion = addVersion(many, 'V');
+    many.dispatch({
+      type: 'set_version_expectation',
+      versionId: manyVersion,
+      expectation: '预期',
+    });
+    addNode(many, manyVersion, '事项', { status: 'in_progress' });
+    for (const name of ['目标 A', '目标 B']) {
+      many.dispatch({
+        type: 'create_goal',
+        name,
+        content: '内容',
+        scope: 'version',
+        versionId: manyVersion,
+      });
+    }
+    const manyCommands = draftMissionPlan(many.state, manyVersion);
+    expect(manyCommands.some((command) => command.type === 'link_goal_item')).toBe(false);
+    expect(manyCommands.some((command) => command.type === 'create_goal')).toBe(false);
   });
 });

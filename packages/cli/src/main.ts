@@ -8,6 +8,7 @@ import {
   checkPlan,
   containingVersionId,
   createSystemContext,
+  draftMissionPlan,
   draftPlanFor,
   draftWorkVerdictPlan,
   listGoals,
@@ -66,6 +67,8 @@ const HELP = `研发中台 CLI（rdhub）
                                        --since 按变更集对照该 revision 以来的相关事件
   mission <版本> [--json] [--check]     版本任务台：焦点 + 固定分节（交付/预期/目标/进度/工作/风险/下一步，只读）；
                                        --check 只列对齐发现，有 blocking 时退出码 1
+  mission plan <版本> [--out <文件>] [--dry-run] [--json]
+                                       把对齐发现转成可审查的变更集骨架（带基线 revision；TODO 需先补全）
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--dry-run] [--json]
@@ -840,6 +843,66 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderMission(board)}\n`);
+  },
+
+  /**
+   * 任务台变更集：把对齐发现转成可审查、可应用的变更集骨架。
+   * 只生成可逆命令；唯一安全动作自动填充，需要业务判断的字段保留 TODO。
+   * 计划文件带 expectedRevision 基线；默认 stdout，--out 写文件，--dry-run 只输出不落盘。
+   */
+  async 'mission plan'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub mission plan <版本> [--out <文件>] [--dry-run] [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.versions[target.id] === undefined) fail(`mission plan 只支持版本：${target.name}`);
+
+    let commands: Command[];
+    try {
+      commands = draftMissionPlan(state, target.id);
+    } catch (error) {
+      if (error instanceof DomainError) fail(error.message);
+      throw error;
+    }
+
+    const plan = { expectedRevision: state.project.revision, commands };
+    const out = flagString(args.flags, 'out');
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const json = flagBool(args.flags, 'json');
+
+    if (out && !dryRun) {
+      writeFileSync(out, `${JSON.stringify(plan, null, 2)}\n`, 'utf8');
+      if (json) {
+        print({
+          ok: true,
+          out,
+          target: { id: target.id, name: target.name },
+          expectedRevision: plan.expectedRevision,
+          commands: commands.length,
+        });
+      } else {
+        process.stdout.write(
+          `已写入任务台变更集：${out}\n版本：${target.name}（${target.id}）\n基线 revision：${plan.expectedRevision}\n命令：${commands.length} 条\n`,
+        );
+      }
+      return;
+    }
+
+    if (json) {
+      print(plan);
+      return;
+    }
+
+    const lines = [
+      `任务台变更集：${target.name}（${target.id}）${dryRun ? '（预演，不落盘）' : ''}`,
+      `基线 revision：${plan.expectedRevision}`,
+      `命令：${commands.length} 条`,
+    ];
+    for (let index = 0; index < commands.length; index += 1) {
+      lines.push(`  ${index + 1}. ${commands[index]!.type}`);
+    }
+    lines.push('提示：含 TODO: 的命令需先补全，再运行 rdhub plan check <文件>');
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
   /**
@@ -2307,6 +2370,8 @@ async function main(): Promise<void> {
   }
   // work 默认是单段命令（work <事项>）；只有 work close 才是裁决子命令。
   if (first === 'work' && second === 'close') key = 'work close';
+  // mission 默认是单段命令（mission <版本>）；只有 mission plan 才是变更集子命令。
+  if (first === 'mission' && second === 'plan') key = 'mission plan';
   // active <事项> on|off 的第二个参数是事项名，只有 active system 才是双段命令。
   if (first === 'active' && second === 'system') key = 'active system';
   if (first === 'local' && second === 'docs' && ['add', 'rm', 'scan', 'import'].includes(third ?? '')) {

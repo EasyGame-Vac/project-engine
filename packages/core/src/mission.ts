@@ -5,10 +5,13 @@ import {
   type BuildWorkBriefOptions,
   type VersionBrief,
 } from './brief.js';
+import type { Command } from './commands.js';
 import { ProjectCalculator } from './derived.js';
+import { DomainError } from './errors.js';
 import { isItemActive } from './evolution.js';
-import { descendantItemIds } from './graph.js';
-import { planMetaOfEvent } from './plan.js';
+import { descendantItemIds, systemIdsOf } from './graph.js';
+import { planMetaOfEvent, simulatePlan } from './plan.js';
+import { createSequentialIds, createSystemContext } from './runtime.js';
 import { RISK_ITEM_TYPE, type DomainEvent, type ProjectState } from './types.js';
 
 /**
@@ -493,4 +496,192 @@ export function buildMissionBoard(
     findings: missionFindings(state, contract, options.versionQa),
     mounts: [],
   };
+}
+
+// ---------------------------------------------------------------------------
+// 任务台变更集：发现 → 可逆命令骨架
+// ---------------------------------------------------------------------------
+
+/** 占位内容统一以 TODO 开头：plan check 会把它当成 blocking，直到人补全业务判断。 */
+const TODO_PREFIX = 'TODO: ';
+
+function todoText(value: string): string {
+  return `${TODO_PREFIX}${value}`;
+}
+
+/**
+ * 从任务台发现生成变更集骨架。
+ *
+ * 约束：
+ * - 只生成可逆命令，绝不生成 complete_node / cancel_node / delete_node；
+ * - 能从 state 唯一确定的字段直接填（实体 id、验收条件 id、唯一系统归属），
+ *   需要业务判断的字段写 `TODO:` 占位（预期内容、目标名称、证据链接、应对措施…）；
+ * - 多个候选目标或系统时不猜：宁可少一条命令，也不替人做选择；
+ * - 生成后立即 simulatePlan 预演；失败时抛错，调用方拿不到半成品。
+ *
+ * 纯函数：不写回 state；预演只消耗本地注入的 id / 时钟。
+ */
+export function draftMissionPlan(state: ProjectState, versionId: string): Command[] {
+  const board = buildMissionBoard(state, versionId, {
+    generatedAt: state.project.updatedAt,
+  });
+  const version = board.contract.target;
+  const commands: Command[] = [];
+  const goals = Object.values(state.goals ?? {}).filter(
+    (goal) =>
+      goal.status !== 'cancelled' &&
+      goal.status !== 'completed' &&
+      goal.versionId === version.id,
+  );
+  const systems = Object.values(state.systems ?? {}).filter(
+    (system) => system.deletedAt === null,
+  );
+
+  for (const finding of board.findings) {
+    switch (finding.code) {
+      case 'expectation_missing':
+      case 'expectation_stale': {
+        commands.push({
+          type: 'set_version_expectation',
+          versionId: version.id,
+          expectation: todoText(`${version.name} 的版本预期`),
+          reason: todoText('为什么修订预期'),
+        });
+        break;
+      }
+
+      case 'active_item_without_goal': {
+        const item = state.items[finding.entityId];
+        if (item === undefined || item.deletedAt !== null) break;
+
+        // 目标：恰好一个候选才挂载；没有目标时建一个 TODO 目标；多个候选不猜。
+        if (goals.length === 1) {
+          commands.push({
+            type: 'link_goal_item',
+            goalId: goals[0]!.id,
+            nodeId: item.id,
+          });
+        } else if (goals.length === 0) {
+          commands.push({
+            type: 'create_goal',
+            scope: 'version',
+            versionId: version.id,
+            name: todoText('目标名称'),
+            content: todoText('目标内容'),
+            kind: 'implementation',
+            itemIds: [item.id],
+          });
+        }
+
+        // 系统：恰好一个未归属候选才关联；多个候选不猜。
+        const linked = new Set(systemIdsOf(state, item.id));
+        const systemCandidates = systems.filter((system) => !linked.has(system.id));
+        if (systemCandidates.length === 1) {
+          commands.push({
+            type: 'link_system',
+            nodeId: item.id,
+            systemId: systemCandidates[0]!.id,
+          });
+        }
+        break;
+      }
+
+      case 'goal_without_active_item': {
+        const goal = state.goals?.[finding.entityId];
+        if (goal === undefined) break;
+        if (goal.itemIds.length === 1) {
+          // 目标下只有一个事项：激活它是唯一候选动作，但是否该激活仍需人确认。
+          commands.push({
+            type: 'set_item_active',
+            nodeId: goal.itemIds[0]!,
+            active: true,
+            reason: todoText('确认该事项应激活'),
+          });
+        } else if (goal.itemIds.length === 0) {
+          commands.push({
+            type: 'create_node',
+            parentId: version.id,
+            input: {
+              name: todoText(`承载「${goal.name}」的事项`),
+              goal: todoText('一句话目标'),
+              metadata: { todo: true },
+            },
+          });
+        }
+        // 多个候选事项：不猜。
+        break;
+      }
+
+      case 'completed_without_required_evidence': {
+        const item = state.items[finding.entityId];
+        if (item === undefined || item.deletedAt !== null) break;
+        // 验收条件 id 是唯一确定的；证据链接与说明必须由人提供。
+        const criterionIds = item.criteria
+          .filter((criterion) => criterion.required && criterion.evidenceIds.length === 0)
+          .map((criterion) => criterion.id);
+        commands.push({
+          type: 'submit_evidence',
+          nodeId: item.id,
+          uri: todoText('证据链接或路径'),
+          description: todoText('证据说明'),
+          ...(criterionIds.length === 0 ? {} : { criterionIds }),
+        });
+        break;
+      }
+
+      case 'unmitigated_high_risk': {
+        const risk = state.items[finding.entityId];
+        if (risk === undefined || risk.deletedAt !== null) break;
+        // metadata 是整体替换：保留原字段，只把应对措施留成 TODO。
+        commands.push({
+          type: 'update_node',
+          nodeId: risk.id,
+          patch: {
+            metadata: {
+              ...risk.metadata,
+              mitigation: todoText('应对措施'),
+            },
+          },
+        });
+        break;
+      }
+
+      // no_ready_item / unknown_progress / unconfirmed_qa 没有唯一安全且可逆的命令模板：
+      // 需要人决定移除哪条依赖、填什么进度、如何确认 Q&A，交给任务台提示而不是猜。
+      default:
+        break;
+    }
+  }
+
+  // 没有可落地命令时也给一个合法的 TODO 骨架，保证后续 plan check 不是空计划。
+  if (commands.length === 0) {
+    commands.push({
+      type: 'create_goal',
+      scope: 'version',
+      versionId: version.id,
+      name: todoText('目标名称'),
+      content: todoText('目标内容'),
+      kind: 'implementation',
+    });
+  }
+
+  // 预演：失败不输出（fail fast），避免把不可应用的半成品交给 plan check / apply。
+  const simulation = simulatePlan(
+    state,
+    commands,
+    createSystemContext({
+      ids: createSequentialIds(),
+      clock: () => state.project.updatedAt,
+      actor: { id: 'mission-plan', type: 'agent' },
+    }),
+  );
+  if (!simulation.ok) {
+    const failure = simulation.failure!;
+    throw new DomainError(
+      'INVARIANT_VIOLATION',
+      `任务台变更集预演失败：第 ${failure.index + 1} 条 ${failure.type}（${failure.code}）${failure.message}`,
+      { versionId: version.id, failure },
+    );
+  }
+  return commands;
 }
