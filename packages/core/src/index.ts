@@ -15,3 +15,4 @@ export * from './service.js';
 export * from './plan.js';
 export * from './brief.js';
 export * from './work.js';
+export * from './mission.js';

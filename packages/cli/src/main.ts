@@ -3,6 +3,7 @@ import {
   DomainError,
   ProjectCalculator,
   buildBrief,
+  buildMissionBoard,
   buildWorkEpisode,
   checkPlan,
   containingVersionId,
@@ -26,6 +27,7 @@ import {
   type BriefChanges,
   type BriefContext,
   type BriefGap,
+  type MissionBoard,
   type VersionBrief,
   type WorkBrief,
   type WorkEpisode,
@@ -61,6 +63,7 @@ const HELP = `研发中台 CLI（rdhub）
                                        开工包：事项给目标/验收/依赖阻塞/下一步，版本给交付/预期/目标/风险（只读）；
                                        --check 只列开工前缺口，有 blocking 缺口时退出码 1；
                                        --since 按变更集对照该 revision 以来的相关事件
+  mission <版本> [--json]               版本任务台：焦点 + 固定分节（交付/预期/目标/进度/工作/风险/下一步，只读）
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--dry-run] [--json]
@@ -539,6 +542,24 @@ function renderVersionBrief(brief: VersionBrief): string {
   return lines.join('\n');
 }
 
+/**
+ * 版本任务台的人读分节：先给焦点与挂载点，合同分节直接复用版本开工包。
+ * 不在这里重算进度、目标或风险，避免任务台变成第二套开工包。
+ */
+function renderMission(board: MissionBoard): string {
+  const lines: string[] = [];
+  const focusEntity = board.focus.entityId ? ` · ${board.focus.entityId}` : '';
+  lines.push(`任务台：${board.contract.target.name}  (${board.schemaVersion})`);
+  lines.push(`  焦点：${board.focus.section}${focusEntity}`);
+  lines.push(`  理由：${board.focus.reason}`);
+  lines.push(`后续挂载点：${board.mounts.length} 个`);
+  if (board.mounts.length === 0) lines.push('  （无）');
+  for (const mount of board.mounts) lines.push(`  - ${mount.kind}`);
+  lines.push('');
+  lines.push(renderVersionBrief(board.contract));
+  return lines.join('\n');
+}
+
 /** 缺口清单：--check 的唯一输出；blocking 在前、warning 在后（核心已固定排序）。 */
 function renderGaps(gaps: readonly BriefGap[]): string {
   const blocking = gaps.filter((gap) => gap.severity === 'blocking').length;
@@ -767,6 +788,29 @@ const handlers: Record<string, Handler> = {
     process.stdout.write(
       `${'targetKind' in brief ? renderVersionBrief(brief) : renderWorkBrief(brief)}\n`,
     );
+  },
+
+  /**
+   * 版本任务台：固定分节的只读投影。
+   * 合同分节复用版本开工包；焦点与后续挂载点是任务台新增的协议位。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async mission(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub mission <版本> [--json]');
+    const { project, state } = await loadModel(ctx, args);
+    const generatedAt = state.project.updatedAt;
+    const base = buildMissionBoard(state, ref, { generatedAt });
+    const versionQa = await ctx.client.listVersionQa(project.id, base.contract.target.id);
+    const board =
+      versionQa.length === 0
+        ? base
+        : buildMissionBoard(state, ref, { generatedAt, versionQa });
+    if (flagBool(args.flags, 'json')) {
+      print(board);
+      return;
+    }
+    process.stdout.write(`${renderMission(board)}\n`);
   },
 
   /**
