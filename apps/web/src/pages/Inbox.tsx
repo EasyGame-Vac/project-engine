@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   DomainError,
   INBOX_ENTRY_TYPES,
@@ -21,6 +21,7 @@ import {
 import { EntityLink } from '../components/EntityLink';
 import { PageHeader } from '../components/PageHeader';
 import { Tag } from '../components/Pills';
+import { api, type VersionQa } from '../lib/api';
 import { formatDateTime } from '../lib/format';
 import {
   allVersionViews,
@@ -570,6 +571,28 @@ export function InboxPage({
   const [dialog, setDialog] = useState<InboxDialog | null>(null);
   const writable = canWrite(me.role);
 
+  // 版本 Q&A 是独立于项目状态的数据：一次取全量，由核心按版本与年龄过滤。
+  const projectId = state.project.id;
+  const [versionQa, setVersionQa] = useState<VersionQa[]>([]);
+  const [qaError, setQaError] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setQaError(null);
+    void api
+      .listVersionQa(projectId)
+      .then((rows) => {
+        if (!cancelled) setVersionQa(rows);
+      })
+      .catch((caught) => {
+        if (cancelled) return;
+        setVersionQa([]);
+        setQaError(inboxErrorText(caught));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
+
   const result = useMemo<InboxResult>(() => {
     try {
       return {
@@ -577,13 +600,14 @@ export function InboxPage({
         inbox: buildInbox(state, {
           // 与 CLI 一致：注入 project.updatedAt，同一 revision 输出稳定。
           generatedAt: state.project.updatedAt,
+          ...(versionQa.length === 0 ? {} : { versionQa }),
           ...(versionId.length === 0 ? {} : { version: versionId }),
         }),
       };
     } catch (caught) {
       return { kind: 'error', message: inboxErrorText(caught) };
     }
-  }, [state, versionId]);
+  }, [state, versionId, versionQa]);
 
   const inbox = result.kind === 'ready' ? result.inbox : null;
   const groups = useMemo(() => (inbox ? groupInboxEntries(inbox.entries) : []), [inbox]);
@@ -617,6 +641,7 @@ export function InboxPage({
       />
 
       <div className="page-body inbox-page">
+        {qaError ? <p className="notice notice-warn">版本 Q&A 读取失败：{qaError}</p> : null}
         {versions.length === 0 ? (
           <section className="mission-empty">
             <h2>还没有版本</h2>

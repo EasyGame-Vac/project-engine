@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  INBOX_QA_AGE_DAYS,
   INBOX_RESOLVED_LIMIT,
   INBOX_SCHEMA_VERSION,
   buildInbox,
@@ -17,6 +18,11 @@ import {
 import { addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
+
+/** 相对 GENERATED_AT 的固定时间点：不依赖系统时钟。 */
+function daysBefore(days: number): string {
+  return new Date(Date.parse(GENERATED_AT) - days * 86_400_000).toISOString();
+}
 
 type Service = ReturnType<typeof makeService>;
 
@@ -470,17 +476,28 @@ describe('判断队列 inbox/v1', () => {
     expect(badGeneratedAt.entries.every((candidate) => candidate.ageDays === null)).toBe(true);
   });
 
-  it('注入的版本 Q&A 与 mission 的 unconfirmed_qa 发现同口径', () => {
+  it(`版本 Q&A：只收未确认且超过 ${INBOX_QA_AGE_DAYS} 天的条目，closeHint 指向 qa confirm`, () => {
     const svc = makeService();
     const version = addVersion(svc, 'V0.1');
+    const old = INBOX_QA_AGE_DAYS + 1;
     const result = inbox(svc.state, {
       versionQa: [
         {
-          id: 'qa-open',
+          id: 'qa-old',
           versionId: version,
           question: '待定问题',
+          answer: '很长的讨论全文',
+          relatedRef: '事项 A',
+          confirmed: false,
+          updatedAt: daysBefore(old),
+        },
+        {
+          id: 'qa-fresh',
+          versionId: version,
+          question: '刚提出的问题',
           answer: '讨论中',
           confirmed: false,
+          updatedAt: daysBefore(INBOX_QA_AGE_DAYS),
         },
         {
           id: 'qa-ok',
@@ -488,14 +505,101 @@ describe('判断队列 inbox/v1', () => {
           question: '已定问题',
           answer: '结论',
           confirmed: true,
+          updatedAt: daysBefore(old),
         },
       ],
     });
 
-    const qa = result.entries.find((entry) => entry.entityId === 'qa-open');
-    expect(qa?.type).toBe('finding');
-    expect(qa?.sourceId).toBe('unconfirmed_qa');
-    expect(qa?.closeHint).toContain('qa confirm');
+    const qa = result.entries.find((entry) => entry.entityId === 'qa-old');
+    expect(qa).toMatchObject({
+      type: 'finding',
+      sourceId: 'unconfirmed_qa',
+      severity: 'warning',
+      versionId: version,
+      since: daysBefore(old),
+      ageDays: old,
+    });
+    expect(qa?.closeHint).toBe('rdhub qa confirm qa-old');
+    expect(qa?.message).toContain('待定问题');
+    expect(qa?.message).toContain('事项 A');
+    // 只保留问题与关联，不复制答案全文。
+    expect(qa?.message).not.toContain('很长的讨论全文');
+    // 恰好处于阈值当天不算「超过」；已确认的条目确认后消失。
+    expect(result.entries.some((entry) => entry.entityId === 'qa-fresh')).toBe(false);
     expect(result.entries.some((entry) => entry.entityId === 'qa-ok')).toBe(false);
+    expectConsistent(result);
+  });
+
+  it('不传版本 Q&A 时行为不变；同一 revision + 同一注入 Q&A 输出稳定且不写 Q&A', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    addNode(svc, version, '高风险', { type: 'risk', metadata: { severity: 'high' } });
+    const versionQa = [
+      {
+        id: 'qa-old',
+        versionId: version,
+        question: '问题',
+        answer: '答案',
+        confirmed: false,
+        updatedAt: daysBefore(INBOX_QA_AGE_DAYS + 1),
+      },
+    ];
+    const before = JSON.stringify(versionQa);
+
+    expect(inbox(svc.state, { versionQa: [] })).toEqual(inbox(svc.state));
+    const first = inbox(svc.state, { versionQa });
+    const second = inbox(svc.state, { versionQa });
+    expect(first).toEqual(second);
+    expect(JSON.stringify(first)).toBe(JSON.stringify(second));
+    expect(JSON.stringify(versionQa)).toBe(before);
+  });
+
+  it('版本 Q&A 按版本过滤：默认不遍历已取消版本，显式 --version 仍可查看', () => {
+    const svc = makeService();
+    const active = addVersion(svc, '在用版本');
+    const cancelled = addVersion(svc, '已取消版本');
+    svc.dispatch({ type: 'cancel_node', nodeId: cancelled, reason: '不再交付' });
+    const qa = (id: string, versionId: string) => ({
+      id,
+      versionId,
+      question: '问题',
+      answer: '答案',
+      confirmed: false,
+      updatedAt: daysBefore(INBOX_QA_AGE_DAYS + 1),
+    });
+
+    const aggregated = inbox(svc.state, {
+      versionQa: [qa('qa-active', active), qa('qa-cancelled', cancelled)],
+    });
+    expect(aggregated.entries.some((entry) => entry.entityId === 'qa-active')).toBe(true);
+    expect(aggregated.entries.some((entry) => entry.entityId === 'qa-cancelled')).toBe(false);
+
+    const explicit = inbox(svc.state, {
+      version: cancelled,
+      versionQa: [qa('qa-cancelled', cancelled)],
+    });
+    expect(explicit.entries.some((entry) => entry.entityId === 'qa-cancelled')).toBe(true);
+  });
+
+  it('Q&A 没有自己的时间戳时退回版本时间；都无法解析时不进入', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const qa = { id: 'qa-no-time', versionId: version, question: '问题', answer: '答案', confirmed: false };
+
+    // 版本创建于 FIXED_START，距 GENERATED_AT 只有 7 天：未超过阈值。
+    const fresh = inbox(svc.state, { versionQa: [qa] });
+    expect(fresh.entries.some((entry) => entry.entityId === 'qa-no-time')).toBe(false);
+
+    const aged = JSON.parse(JSON.stringify(svc.state)) as ProjectState;
+    aged.versions[version]!.updatedAt = daysBefore(INBOX_QA_AGE_DAYS + 1);
+    const result = inbox(aged, { versionQa: [qa] });
+    expect(result.entries.find((entry) => entry.entityId === 'qa-no-time')?.ageDays).toBe(
+      INBOX_QA_AGE_DAYS + 1,
+    );
+
+    const unparseable = JSON.parse(JSON.stringify(svc.state)) as ProjectState;
+    unparseable.versions[version]!.updatedAt = '不是时间';
+    const unknown = inbox(unparseable, { versionQa: [qa] });
+    expect(unknown.entries.some((entry) => entry.entityId === 'qa-no-time')).toBe(false);
   });
 });

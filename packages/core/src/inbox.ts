@@ -57,6 +57,14 @@ export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
 /** 默认条目上限：跨版本聚合可能很重，默认截断；--limit 可调整。 */
 export const INBOX_ENTRY_LIMIT = 20;
 
+/**
+ * 未确认版本 Q&A 进入判断队列的年龄阈值（天）。
+ *
+ * 刚提出的讨论先留在版本页；只有超过该天数仍未确认的结论才需要人判断。
+ * 阈值是产品判断而非领域不变量：导出常量便于统一调整，年龄无法解析时不进入。
+ */
+export const INBOX_QA_AGE_DAYS = 30;
+
 /** 最近处理事实的上限：只回读最近闭环记忆，不复制完整事件流。 */
 export const INBOX_RESOLVED_LIMIT = 10;
 
@@ -160,13 +168,29 @@ export interface Inbox {
   resolved: InboxResolved[];
 }
 
+/**
+ * 判断队列使用的版本 Q&A：复用 BriefVersionQa 口径，另带年龄锚点。
+ *
+ * `updatedAt` 缺省时退回所属版本的 updatedAt；两者都无法解析时不进入队列
+ * （未知年龄不等于超龄，绝不按 0 天兜底）。
+ */
+export interface InboxVersionQa extends BriefVersionQa {
+  /** 条目更新时间；CLI / Web 注入的 VersionQa 自带该字段。 */
+  updatedAt?: string;
+}
+
 export interface BuildInboxOptions {
   /** 必须显式注入，保证纯函数不读系统时钟、同 revision 可复现。 */
   generatedAt: string;
   /** 与 ProjectCalculator 相同的派生策略。 */
   derived?: DerivedOptions;
-  /** 调用方读取并注入的版本 Q&A；与 mission 的 unconfirmed_qa 发现同口径。 */
-  versionQa?: readonly BriefVersionQa[];
+  /**
+   * 调用方读取并注入的版本 Q&A。
+   *
+   * 只收「未确认」且年龄超过 INBOX_QA_AGE_DAYS 的条目；按版本过滤，
+   * 条目只保留问题与关联，不复制答案全文。不传等价于没有 Q&A。
+   */
+  versionQa?: readonly InboxVersionQa[];
   /** 只处理该版本（id 或唯一名称）；解析错误与 mission 完全一致。 */
   version?: string;
   /** 条目上限；必须是正整数，默认 INBOX_ENTRY_LIMIT。 */
@@ -401,6 +425,37 @@ function findingEntry(
 }
 
 /**
+ * 未确认且超龄的版本 Q&A：只保留问题与关联，不复制答案全文。
+ *
+ * 年龄锚点优先取条目自己的 updatedAt，缺省时退回版本 updatedAt；
+ * 无法解析或未超过 INBOX_QA_AGE_DAYS 时返回 null（不进入队列）。
+ */
+function qaEntry(
+  state: ProjectState,
+  board: MissionBoard,
+  qa: InboxVersionQa,
+): InboxEntry | null {
+  if (qa.versionId !== board.contract.target.id || qa.confirmed) return null;
+  const since = qa.updatedAt ?? state.versions[qa.versionId]?.updatedAt ?? null;
+  const ageDays = ageDaysOf(since, board.generatedAt);
+  if (ageDays === null || ageDays <= INBOX_QA_AGE_DAYS) return null;
+  const related =
+    qa.relatedRef === undefined || qa.relatedRef.length === 0 ? '' : `（关联：${qa.relatedRef}）`;
+  return {
+    entityId: qa.id,
+    type: 'finding',
+    severity: 'warning',
+    versionId: board.contract.target.id,
+    versionName: board.contract.target.name,
+    sourceId: 'unconfirmed_qa',
+    message: `版本 Q&A「${qa.question}」已 ${ageDays} 天未确认${related}：讨论中的结论不能作为交付依据`,
+    closeHint: `rdhub qa confirm ${qa.id}`,
+    since,
+    ageDays,
+  };
+}
+
+/**
  * 回合条目：无裁决（verdict 为 continue，没有最终判断）或回流待处理。
  *
  * 同一回合的两种原因合并成一条；实体是 work 变更集 id，不同回合不互相吞并。
@@ -539,6 +594,11 @@ function entriesOfBoard(
     entries.push(findingEntry(state, board, finding));
   }
 
+  for (const qa of options.versionQa ?? []) {
+    const entry = qaEntry(state, board, qa);
+    if (entry !== null) entries.push(entry);
+  }
+
   for (const round of board.rounds) {
     if (round.verdict !== 'continue' && round.handoff !== 'pending') continue;
     entries.push(roundEntry(state, board, round));
@@ -612,7 +672,8 @@ function countEntries(entries: readonly InboxEntry[]): InboxCounts {
  *
  * 纯函数、只读：
  * - 默认遍历全部未取消版本；显式 --version 时只处理该版本，解析错误与 mission 一致；
- * - 聚合全部来自既有投影：任务台发现 / 回合 / 风险、work 验收审查、依赖阻塞；
+ * - 聚合全部来自既有投影：任务台发现 / 回合 / 风险、work 验收审查、依赖阻塞，
+ *   以及未确认且超龄的版本 Q&A（只保留问题与关联，closeHint 指向 qa confirm）；
  * - 固定严重度与类型排序，按实体去重；limit 只截断输出，counts 与 entries 一致；
  * - generatedAt 由调用方注入，年龄无法解析时为 null；
  * - resolved 只回读事件流里的裁决 / 回流 / 完成 / 重开，与 entries / counts 独立；
@@ -624,10 +685,11 @@ export function buildInbox(state: ProjectState, options: BuildInboxOptions): Inb
     throw new DomainError('INVALID_ARGUMENT', `limit 必须是正整数：${limit}`, { limit });
   }
 
+  // Q&A 由判断队列自己按年龄阈值收口，不再交给 mission 的 unconfirmed_qa 发现，
+  // 否则未超龄的讨论也会混进队列。
   const briefOptions = {
     generatedAt: options.generatedAt,
     ...(options.derived === undefined ? {} : { derived: options.derived }),
-    ...(options.versionQa === undefined ? {} : { versionQa: options.versionQa }),
   };
 
   const boards: MissionBoard[] = [];
