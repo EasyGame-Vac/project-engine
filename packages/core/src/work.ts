@@ -8,6 +8,7 @@ import {
   type BuildWorkBriefOptions,
   type WorkBrief,
 } from './brief.js';
+import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
 import type {
   AcceptanceResult,
@@ -46,6 +47,18 @@ export interface WorkVerdict {
   id: WorkVerdictId;
   /** 为什么给出这个裁决；只解释规则，不改写事实。 */
   reason: string;
+}
+
+/** 可落库的回合裁决；continue 只是只读提示，不产生命令。 */
+export type WorkVerdictAction = 'accept' | 'rework' | 'redirect';
+
+/** 裁决输入：原因必填；redirect 必须给出新目标。 */
+export interface WorkVerdictPlanInput {
+  verdict: WorkVerdictAction;
+  /** accept 作为完成说明；rework / redirect 作为推进记录内容。 */
+  reason: string;
+  /** redirect 的新目标；其它裁决忽略。 */
+  goal?: string;
 }
 
 /** 验收审查里的单条验收条件：只投影事实，不重新判定状态。 */
@@ -408,6 +421,106 @@ function buildReview(state: ProjectState, contract: WorkBrief): WorkReview {
     readyToComplete: blockingReasons.length === 0,
     blockingReasons,
   };
+}
+
+/** 裁决写进推进记录的审查摘要：固定字段与顺序，不复制完整 review。 */
+function reviewSummary(review: WorkReview): string {
+  const ids = (values: readonly string[]): string => (values.length === 0 ? '无' : values.join('、'));
+  return [
+    `验收审查：${review.readyToComplete ? '可完成' : '不可完成'}`,
+    `阻断：${review.blockingReasons.length === 0 ? '无' : review.blockingReasons.join('；')}`,
+    `过期证据：${ids(review.stale)}`,
+    `缺少证据：${ids(review.missingEvidence)}`,
+  ].join('；');
+}
+
+/**
+ * 回合裁决：把「接受 / 打回 / 改向」组合成已有命令，不新增命令类型。
+ *
+ * - accept：只在 `readyToComplete` 时生成 `complete_node`，绝不绕过验收门禁；
+ * - rework：review / paused 退回 in_progress，completed 先 reopen，再写推进记录；
+ * - redirect：改目标（必填）并写推进记录，保留目标变更事件。
+ *
+ * 纯函数：不写回 state、不产生事件；条件不满足时抛 DomainError 并列出阻断原因。
+ */
+export function draftWorkVerdictPlan(
+  state: ProjectState,
+  itemId: string,
+  input: WorkVerdictPlanInput,
+): Command[] {
+  const contract = buildWorkBrief(state, itemId, { generatedAt: state.project.updatedAt });
+  const item = state.items[contract.target.id];
+  if (item === undefined || item.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `事项不存在：${itemId}`, { itemId });
+  }
+
+  const reason = input.reason.trim();
+  if (reason.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', `${input.verdict} 裁决必须说明原因`, {
+      itemId: item.id,
+      verdict: input.verdict,
+    });
+  }
+
+  if (input.verdict === 'accept') {
+    const review = buildReview(state, contract);
+    if (!review.readyToComplete) {
+      throw new DomainError(
+        'ACCEPTANCE_NOT_MET',
+        `不能接受完成：${review.blockingReasons.join('；')}`,
+        {
+          itemId: item.id,
+          verdict: input.verdict,
+          blockingReasons: [...review.blockingReasons],
+          stale: [...review.stale],
+          missingEvidence: [...review.missingEvidence],
+        },
+      );
+    }
+    return [{ type: 'complete_node', nodeId: item.id, reason }];
+  }
+
+  if (input.verdict === 'rework') {
+    const review = buildReview(state, contract);
+    const commands: Command[] = [];
+    if (item.status === 'review' || item.status === 'paused') {
+      commands.push({ type: 'change_status', nodeId: item.id, to: 'in_progress', reason });
+    } else if (item.status === 'completed') {
+      commands.push({ type: 'reopen_node', nodeId: item.id, reason });
+    } else if (item.status !== 'in_progress') {
+      throw new DomainError('INVALID_TRANSITION', `不能打回：当前状态为 ${item.status}`, {
+        itemId: item.id,
+        status: item.status,
+        allowed: ['review', 'paused', 'completed', 'in_progress'],
+      });
+    }
+    commands.push({
+      type: 'add_progress_record',
+      nodeId: item.id,
+      kind: 'implementation',
+      content: reason,
+      decisions: reviewSummary(review),
+    });
+    return commands;
+  }
+
+  const goal = input.goal?.trim() ?? '';
+  if (goal.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '改向必须给出新目标（goal）', {
+      itemId: item.id,
+      verdict: input.verdict,
+    });
+  }
+  return [
+    { type: 'change_goal', nodeId: item.id, goal, reason },
+    {
+      type: 'add_progress_record',
+      nodeId: item.id,
+      kind: 'implementation',
+      content: reason,
+      decisions: `改向：${item.goal} → ${goal}`,
+    },
+  ];
 }
 
 /**

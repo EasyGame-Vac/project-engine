@@ -8,6 +8,7 @@ import {
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  draftWorkVerdictPlan,
   simulatePlan,
   type ProjectState,
   type WorkEpisode,
@@ -379,5 +380,121 @@ describe('工作回合 work/v1', () => {
     expect(withOptional.outcome.review.criteria[0]!.required).toBe(false);
     expect(withOptional.outcome.review.missingEvidence).toEqual([]);
     expect(withOptional.outcome.review.readyToComplete).toBe(true);
+  });
+
+  it('裁决 accept：readyToComplete 时生成 complete_node；不满足时拒绝并列出阻断原因', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '可接受');
+    submitForReview(svc, item);
+
+    const commands = draftWorkVerdictPlan(svc.state, item, {
+      verdict: 'accept',
+      reason: '验收通过',
+    });
+    expect(commands).toEqual([{ type: 'complete_node', nodeId: item, reason: '验收通过' }]);
+    const applied = simulatePlan(svc.state, commands, planContext(svc.state, 'W-accept'));
+    expect(applied.ok).toBe(true);
+    expect(applied.state.items[item]!.status).toBe('completed');
+
+    const noReason = catchDomainError(() =>
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '  ' }),
+    );
+    expect(noReason.code).toBe('INVALID_ARGUMENT');
+
+    const blocked = addNode(svc, svc.rootId, '验收未过');
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: blocked,
+      description: '必须补证据',
+      required: true,
+    });
+    submitForReview(svc, blocked);
+    const rejected = catchDomainError(() =>
+      draftWorkVerdictPlan(svc.state, blocked, { verdict: 'accept', reason: '想直接完成' }),
+    );
+    expect(rejected).toBeInstanceOf(DomainError);
+    expect(rejected.code).toBe('ACCEPTANCE_NOT_MET');
+    expect(rejected.message).toContain('必须补证据');
+    expect(rejected.details['blockingReasons'] as string[]).not.toHaveLength(0);
+  });
+
+  it('裁决 rework：review 退回进行中，completed 先重开，各写一条推进记录', () => {
+    const svc = makeService();
+    const review = addNode(svc, svc.rootId, '待返工');
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: review,
+      description: '未满足',
+      required: true,
+    });
+    submitForReview(svc, review);
+
+    const fromReview = draftWorkVerdictPlan(svc.state, review, {
+      verdict: 'rework',
+      reason: '证据不足',
+    });
+    expect(fromReview.map((command) => command.type)).toEqual([
+      'change_status',
+      'add_progress_record',
+    ]);
+    expect(fromReview[0]).toMatchObject({
+      type: 'change_status',
+      nodeId: review,
+      to: 'in_progress',
+    });
+    const appliedReview = simulatePlan(svc.state, fromReview, planContext(svc.state, 'W-rework-1'));
+    expect(appliedReview.ok).toBe(true);
+    expect(appliedReview.state.items[review]!.status).toBe('in_progress');
+    const reviewRecord = appliedReview.state.progressRecords.at(-1)!;
+    expect(reviewRecord.content).toBe('证据不足');
+    expect(reviewRecord.decisions).toContain('验收审查');
+
+    const completed = addNode(svc, svc.rootId, '已完成返工');
+    submitForReview(svc, completed);
+    svc.dispatch({ type: 'complete_node', nodeId: completed });
+
+    const fromCompleted = draftWorkVerdictPlan(svc.state, completed, {
+      verdict: 'rework',
+      reason: '验收发现遗漏',
+    });
+    expect(fromCompleted.map((command) => command.type)).toEqual([
+      'reopen_node',
+      'add_progress_record',
+    ]);
+    const appliedCompleted = simulatePlan(
+      svc.state,
+      fromCompleted,
+      planContext(svc.state, 'W-rework-2'),
+    );
+    expect(appliedCompleted.ok).toBe(true);
+    expect(appliedCompleted.state.items[completed]!.status).toBe('in_progress');
+    expect(appliedCompleted.state.items[completed]!.reopenedCount).toBe(1);
+    expect(appliedCompleted.state.progressRecords.at(-1)!.content).toBe('验收发现遗漏');
+  });
+
+  it('裁决 redirect：缺新目标拒绝；生成 change_goal + 推进记录并留下目标变更事件', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '要改向', { goal: '旧目标' });
+
+    const missing = catchDomainError(() =>
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'redirect', reason: '方向调整' }),
+    );
+    expect(missing.code).toBe('INVALID_ARGUMENT');
+    expect(missing.message).toContain('新目标');
+
+    const commands = draftWorkVerdictPlan(svc.state, item, {
+      verdict: 'redirect',
+      reason: '方向调整',
+      goal: '新目标',
+    });
+    expect(commands.map((command) => command.type)).toEqual([
+      'change_goal',
+      'add_progress_record',
+    ]);
+    const applied = simulatePlan(svc.state, commands, planContext(svc.state, 'W-redirect'));
+    expect(applied.ok).toBe(true);
+    expect(applied.state.items[item]!.goal).toBe('新目标');
+    expect(applied.state.events.some((event) => event.type === 'goal.changed')).toBe(true);
+    expect(applied.state.progressRecords.at(-1)!.decisions).toContain('新目标');
   });
 });

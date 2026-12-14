@@ -8,6 +8,7 @@ import {
   containingVersionId,
   createSystemContext,
   draftPlanFor,
+  draftWorkVerdictPlan,
   listGoals,
   listProgressRecords,
   estimateGoalProgress,
@@ -62,6 +63,8 @@ const HELP = `研发中台 CLI（rdhub）
                                        --since 按变更集对照该 revision 以来的相关事件
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
+  work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--dry-run] [--json]
+                                       回合裁决：接受完成 / 打回返工 / 改向；--dry-run 只预演不落库
   state                                 完整事实状态（JSON）
   events [--limit N]                    事件流（JSON）
   export [--out <文件>]                 导出 project-engine/v1
@@ -792,6 +795,111 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderWorkEpisode(episode)}\n`);
+  },
+
+  /**
+   * 回合裁决：把「接受 / 打回 / 改向」组合成已有命令。
+   * 先在本地 simulatePlan 校验门禁与 planId，再走批量接口（dry-run 不落库）。
+   * planId 固定为 work:<itemId>:<revision>：同一回合重复应用会被拒绝。
+   */
+  async 'work close'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--dry-run] [--json]',
+      );
+    }
+    const verdict = flagString(args.flags, 'verdict');
+    if (verdict !== 'accept' && verdict !== 'rework' && verdict !== 'redirect') {
+      fail('--verdict 必须是 accept|rework|redirect');
+    }
+    const reason = flagString(args.flags, 'reason');
+    if (reason === undefined || reason.trim().length === 0) fail('--reason 不能为空');
+    const goal = flagString(args.flags, 'goal');
+    if (verdict === 'redirect' && (goal === undefined || goal.trim().length === 0)) {
+      fail('--verdict redirect 需要 --goal <新目标>');
+    }
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`work close 只支持事项：${target.name}`);
+
+    let commands: Command[];
+    try {
+      commands = draftWorkVerdictPlan(state, target.id, {
+        verdict,
+        reason,
+        ...(goal === undefined ? {} : { goal }),
+      });
+    } catch (error) {
+      if (error instanceof DomainError) fail(error.message);
+      throw error;
+    }
+
+    const planId = `work:${target.id}:${state.project.revision}`;
+    let simulation: ReturnType<typeof simulatePlan>;
+    try {
+      simulation = simulatePlan(
+        state,
+        commands,
+        createSystemContext({
+          actor: { id: 'work-close', type: 'agent' },
+          plan: { id: planId, reason },
+        }),
+      );
+    } catch (error) {
+      if (error instanceof DomainError) fail(error.message);
+      throw error;
+    }
+    if (!simulation.ok) {
+      const failure = simulation.failure!;
+      fail(
+        `裁决预演失败：第 ${failure.index + 1} 条 ${failure.type}（${failure.code}）${failure.message}`,
+      );
+    }
+
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const request = {
+      commands,
+      expectedRevision: state.project.revision,
+      dryRun,
+      planId,
+      reason,
+    };
+    const result = await ctx.client.commandBatch(project.id, request);
+
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        dryRun: result.dryRun,
+        verdict,
+        item: { id: target.id, name: target.name },
+        plan: { id: planId, reason },
+        commands: result.commands,
+        startRevision: result.startRevision,
+        revision: result.revision,
+        revisionDelta: result.revisionDelta,
+        ...(result.diff === undefined ? {} : { diff: result.diff }),
+      });
+      return;
+    }
+
+    const lines = [
+      result.dryRun
+        ? `预演：work close ${verdict}（${commands.length} 条命令，未落库）`
+        : `已裁决：work close ${verdict}（${commands.length} 条命令）`,
+      `事项：${target.name}（${target.id}）`,
+      `变更集：${planId}（${reason}）`,
+    ];
+    for (const step of result.commands) {
+      const events = step.events.map((event) => event.type).join('、') || '无事件';
+      lines.push(`  ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+    }
+    if (result.dryRun && result.diff) {
+      lines.push(...renderPlanDiff(result.diff, false));
+    }
+    lines.push(`最终 revision：${result.revision}（起始 ${result.startRevision}，+${result.revisionDelta}）`);
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
   /**
@@ -2124,6 +2232,8 @@ async function main(): Promise<void> {
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }
+  // work 默认是单段命令（work <事项>）；只有 work close 才是裁决子命令。
+  if (first === 'work' && second === 'close') key = 'work close';
   // active <事项> on|off 的第二个参数是事项名，只有 active system 才是双段命令。
   if (first === 'active' && second === 'system') key = 'active system';
   if (first === 'local' && second === 'docs' && ['add', 'rm', 'scan', 'import'].includes(third ?? '')) {
