@@ -508,6 +508,13 @@ export function ItemDetailPage({
                 placeholder: '这个节点要交付什么',
               },
               {
+                key: 'weight',
+                label: '权重',
+                type: 'number' as const,
+                placeholder: `当前 ${node.weight}`,
+                hint: '相对父容器的权重，必须大于 0；留空保持当前权重。',
+              },
+              {
                 key: 'systems',
                 label: '从属系统',
                 type: 'multi' as const,
@@ -531,6 +538,13 @@ export function ItemDetailPage({
             error={itemError}
             onClose={() => { setEditingItem(false); setItemError(null); }}
             onSubmit={(values) => {
+              const weightText = (values['weight'] ?? '').trim();
+              const weight = weightText === '' ? undefined : Number(weightText);
+              if (weight !== undefined && (!Number.isFinite(weight) || weight <= 0)) {
+                setItemError('权重必须是大于 0 的有限数');
+                return;
+              }
+              const weightChanged = weight !== undefined && weight !== node.weight;
               setItemSaving(true);
               setItemError(null);
               const parsedDocs = (values['docLinks'] ?? '')
@@ -552,6 +566,7 @@ export function ItemDetailPage({
                   name: values['name']?.trim() ?? node.name,
                   goal: values['goal']?.trim() ?? '',
                   metadata: { ...node.metadata, docLinks: parsedDocs },
+                  ...(weightChanged && weight !== undefined ? { weight } : {}),
                 });
                 for (const id of current) {
                   if (!desired.has(id)) {
@@ -566,7 +581,13 @@ export function ItemDetailPage({
                 setEditingItem(false);
               })()
                 .catch((caught: unknown) => {
-                  setItemError(caught instanceof Error ? caught.message : String(caught));
+                  const message = caught instanceof Error ? caught.message : String(caught);
+                  // App 先发 update_node 再发 set_weight：后者失败时基础字段可能已经保存。
+                  setItemError(
+                    weightChanged
+                      ? `${message}（基础信息可能已保存，但权重未确认；请重新打开编辑核对权重）`
+                      : message,
+                  );
                 })
                 .finally(() => setItemSaving(false));
             }}
