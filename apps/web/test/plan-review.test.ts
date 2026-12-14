@@ -1,0 +1,178 @@
+import { describe, expect, it } from 'vitest';
+import type { PlanDiff } from '@project-engine/core';
+import { ApiError } from '../src/lib/api';
+import {
+  describePlanFailure,
+  formatDiffValue,
+  groupPlanDiff,
+  parsePlanText,
+  summarizeBatch,
+  type ParsedPlan,
+} from '../src/pages/PlanReview';
+
+const VALID_COMMAND = { type: 'change_status', nodeId: 'item_1', to: 'in_progress' } as const;
+
+function planOf(text: string): ParsedPlan {
+  const parsed = parsePlanText(text);
+  if (!parsed.ok) throw new Error(`expected valid plan, got: ${parsed.error.message}`);
+  return parsed.plan;
+}
+
+describe('parsePlanText', () => {
+  it('接受 { commands, expectedRevision, dryRun } 并保留可选字段', () => {
+    const plan = planOf(
+      JSON.stringify({ commands: [VALID_COMMAND], expectedRevision: 7, dryRun: true }),
+    );
+    expect(plan.commands).toEqual([VALID_COMMAND]);
+    expect(plan.expectedRevision).toBe(7);
+    expect(plan.dryRun).toBe(true);
+  });
+
+  it('兼容裸命令数组（与 CLI apply 相同）', () => {
+    expect(planOf(JSON.stringify([VALID_COMMAND])).commands).toEqual([VALID_COMMAND]);
+  });
+
+  it('空文本直接提示先粘贴或上传', () => {
+    const parsed = parsePlanText('   ');
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) expect(parsed.error.kind).toBe('empty');
+  });
+
+  it('非法 JSON 保留解析器信息', () => {
+    const parsed = parsePlanText('{ "commands": [');
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) {
+      expect(parsed.error.kind).toBe('json');
+      expect(parsed.error.message).toContain('JSON 解析失败');
+    }
+  });
+
+  it('缺少 commands 数组时拒绝', () => {
+    const parsed = parsePlanText(JSON.stringify({ commands: 'nope' }));
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) expect(parsed.error.kind).toBe('shape');
+  });
+
+  it('把命令校验错误定位到第几条（0 基下标 + 1）', () => {
+    const parsed = parsePlanText(
+      JSON.stringify({
+        commands: [VALID_COMMAND, { type: 'change_status', nodeId: '', to: 'in_progress' }],
+      }),
+    );
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) {
+      expect(parsed.error.kind).toBe('command');
+      expect(parsed.error.commandIndex).toBe(1);
+      expect(parsed.error.commandType).toBe('change_status');
+      expect(parsed.error.message).toContain('第 2 条命令');
+      expect(parsed.error.message).toContain('nodeId');
+    }
+  });
+
+  it('超过 50 条时由协议上限拒绝', () => {
+    const commands = Array.from({ length: 51 }, () => VALID_COMMAND);
+    const parsed = parsePlanText(JSON.stringify({ commands }));
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) {
+      expect(parsed.error.kind).toBe('shape');
+      expect(parsed.error.message).toContain('commands');
+    }
+  });
+});
+
+describe('groupPlanDiff', () => {
+  const diff: PlanDiff = {
+    groups: [
+      {
+        collection: 'items',
+        added: [],
+        updated: [
+          {
+            collection: 'items',
+            id: 'item_1',
+            kind: 'updated',
+            label: '登录',
+            fields: [{ field: 'status', before: 'not_started', after: 'in_progress' }],
+          },
+        ],
+        removed: [],
+      },
+      {
+        collection: 'goals',
+        added: [
+          {
+            collection: 'goals',
+            id: 'goal_1',
+            kind: 'added',
+            label: '完成登录',
+            fields: [{ field: 'name', before: undefined, after: '完成登录' }],
+          },
+        ],
+        updated: [],
+        removed: [],
+      },
+    ],
+    summary: { added: 1, updated: 1, removed: 0 },
+  };
+
+  it('保留服务端固定顺序并补上中文标签与合计', () => {
+    const groups = groupPlanDiff(diff);
+    expect(groups.map((group) => group.collection)).toEqual(['items', 'goals']);
+    expect(groups.map((group) => group.label)).toEqual(['事项', '目标']);
+    expect(groups.map((group) => group.total)).toEqual([1, 1]);
+  });
+
+  it('没有 diff 时返回空数组，不伪造变更', () => {
+    expect(groupPlanDiff(undefined)).toEqual([]);
+  });
+});
+
+describe('错误与结果展示', () => {
+  it('409 冲突明确提示刷新，并带期望/实际 revision', () => {
+    const failure = describePlanFailure(
+      new ApiError('VERSION_CONFLICT', '修订号冲突', 409, { expected: 5, actual: 6 }),
+    );
+    expect(failure.conflict).toBe(true);
+    expect(failure.title).toBe('项目已被其它端修改');
+    expect(failure.message).toContain('期望 revision 5');
+    expect(failure.message).toContain('实际 6');
+    expect(failure.message).toContain('不会自动重试');
+  });
+
+  it('批量失败用 details 指出第几条命令与类型', () => {
+    const failure = describePlanFailure(
+      new ApiError('INVALID_TRANSITION', '批量命令第 2 条执行失败', 400, {
+        commandIndex: 1,
+        commandType: 'update_node',
+      }),
+    );
+    expect(failure.conflict).toBe(false);
+    expect(failure.commandIndex).toBe(1);
+    expect(failure.title).toBe('第 2 条命令（update_node）执行失败');
+  });
+
+  it('普通异常也能得到可读信息', () => {
+    const failure = describePlanFailure(new Error('网络中断'));
+    expect(failure.title).toBe('计划执行失败');
+    expect(failure.message).toBe('网络中断');
+  });
+
+  it('预演与应用的结果摘要区分是否落库', () => {
+    const base = {
+      ok: true,
+      startRevision: 3,
+      revision: 5,
+      revisionDelta: 2,
+      commands: [],
+    };
+    expect(summarizeBatch({ ...base, dryRun: true })).toContain('预演');
+    expect(summarizeBatch({ ...base, dryRun: false })).toContain('已应用');
+    expect(summarizeBatch({ ...base, dryRun: false })).toContain('revision 3 → 5（+2）');
+  });
+
+  it('diff 值稳定格式化，undefined 显示为（无）', () => {
+    expect(formatDiffValue(undefined)).toBe('（无）');
+    expect(formatDiffValue('进行中')).toBe('"进行中"');
+    expect(formatDiffValue({ b: 1, a: 2 })).toBe('{"b":1,"a":2}');
+  });
+});

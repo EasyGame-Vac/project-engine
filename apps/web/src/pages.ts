@@ -10,6 +10,7 @@ export type PageKey =
   | 'development'
   | 'items'
   | 'itemDetail'
+  | 'planReview'
   | 'systemDetail'
   | 'systems'
   | 'defects'
@@ -96,6 +97,15 @@ export const PAGES: readonly PageMeta[] = [
     title: '开发事项',
     subtitle: '跨系统查看全部事项，按状态、系统、优先级筛选',
     tint: '#3fc98a',
+    group: 'execute',
+  },
+  {
+    key: 'planReview',
+    label: '变更审阅',
+    icon: 'card',
+    title: '变更集审阅',
+    subtitle: '粘贴或上传 AI 生成的计划，预览后原子应用',
+    tint: '#0e7490',
     group: 'execute',
   },
   {
