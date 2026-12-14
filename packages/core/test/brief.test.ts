@@ -6,11 +6,22 @@ import {
   buildBrief,
   buildVersionBrief,
   buildWorkBrief,
+  createSequentialIds,
+  createSteppingClock,
+  createSystemContext,
   listGoals,
+  simulatePlan,
+  type Command,
   type VersionBrief,
   type WorkBrief,
 } from '../src/index.js';
-import { addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
+import {
+  FIXED_START,
+  addNode,
+  catchDomainError,
+  makeService,
+  submitForReview,
+} from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
@@ -875,5 +886,199 @@ describe('开工包决策上下文 context', () => {
       '版本内推进',
     ]);
     expect(result.context.confirmedQa.map((entry) => entry.id)).toEqual(['qa-1']);
+  });
+});
+
+describe('开工包变更对照 changes（--since）', () => {
+  function planContext(planId: string, reason: string | null = '测试变更集') {
+    return createSystemContext({
+      ids: createSequentialIds(1000),
+      clock: createSteppingClock(FIXED_START),
+      actor: { id: 'agent', type: 'agent' },
+      plan: { id: planId, reason },
+    });
+  }
+
+  it('带 planId 的变更集按目标子树聚合：事件数、revision 范围与事件类型', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '事项');
+    const since = svc.state.project.revision;
+    const commands: Command[] = [
+      { type: 'change_status', nodeId: item, to: 'in_progress' },
+      { type: 'set_progress', nodeId: item, value: 0.5 },
+      { type: 'add_criterion', nodeId: item, description: '验收条件' },
+    ];
+    const applied = simulatePlan(svc.state, commands, planContext('p-1', '推进事项'));
+    expect(applied.ok).toBe(true);
+
+    const result = buildWorkBrief(applied.state, item, {
+      generatedAt: GENERATED_AT,
+      sinceRevision: since,
+    });
+
+    expect(result.changes).toBeDefined();
+    const changes = result.changes!;
+    expect(changes.sinceRevision).toBe(since);
+    expect(changes.currentRevision).toBe(applied.state.project.revision);
+    expect(changes.events).toBe(3);
+    expect(changes.startRevision).toBe(since + 1);
+    expect(changes.endRevision).toBe(since + 3);
+    expect(changes.types).toEqual([
+      'criterion.updated',
+      'item.progress_changed',
+      'item.status_changed',
+    ]);
+    expect(changes.plans).toHaveLength(1);
+    expect(changes.plans[0]).toMatchObject({
+      planId: 'p-1',
+      reason: '推进事项',
+      events: 3,
+      startRevision: since + 1,
+      endRevision: since + 3,
+    });
+    expect(changes.plans[0]?.types).toEqual(changes.types);
+  });
+
+  it('没有相关事件时显式为空：plans 为空、revision 范围为 null', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+    const applied = simulatePlan(
+      svc.state,
+      [{ type: 'set_progress', nodeId: item, value: 0.2 }],
+      planContext('p-done'),
+    );
+
+    const result = buildWorkBrief(applied.state, item, {
+      generatedAt: GENERATED_AT,
+      sinceRevision: applied.state.project.revision,
+    });
+
+    expect(result.changes).toEqual({
+      sinceRevision: applied.state.project.revision,
+      currentRevision: applied.state.project.revision,
+      events: 0,
+      startRevision: null,
+      endRevision: null,
+      types: [],
+      plans: [],
+    });
+  });
+
+  it('非法 revision 直接 INVALID_ARGUMENT：负数、超过当前、非整数', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+    for (const sinceRevision of [-1, svc.state.project.revision + 1, 1.5]) {
+      const error = catchDomainError(() =>
+        buildWorkBrief(svc.state, item, { generatedAt: GENERATED_AT, sinceRevision }),
+      );
+      expect(error.code).toBe('INVALID_ARGUMENT');
+      expect(error.details['sinceRevision']).toBe(sinceRevision);
+    }
+  });
+
+  it('无关写入不进入结果；无 nodeId 的依赖事件按两端关联过滤', () => {
+    const svc = makeService();
+    const target = addNode(svc, svc.rootId, '目标事项');
+    const otherA = addNode(svc, svc.rootId, '其它 A');
+    const otherB = addNode(svc, svc.rootId, '其它 B');
+    const since = svc.state.project.revision;
+
+    const related = simulatePlan(
+      svc.state,
+      [{ type: 'add_dependency', prerequisiteId: otherA, dependentId: target }],
+      planContext('p-related'),
+    );
+    // 依赖事件 nodeId 为 null，靠 payload 的 prerequisiteId / dependentId 关联。
+    const unrelated = simulatePlan(
+      related.state,
+      [{ type: 'add_dependency', prerequisiteId: otherA, dependentId: otherB }],
+      planContext('p-unrelated'),
+    );
+
+    const result = buildWorkBrief(unrelated.state, target, {
+      generatedAt: GENERATED_AT,
+      sinceRevision: since,
+    });
+
+    expect(result.changes?.plans.map((plan) => plan.planId)).toEqual(['p-related']);
+    expect(result.changes?.types).toEqual(['dependency.added']);
+    expect(result.changes?.events).toBe(1);
+  });
+
+  it('关联目标与关联风险的事件进入范围，其它目标 / 风险不进入', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+    const relatedRisk = addNode(svc, svc.rootId, '关联风险', {
+      type: 'risk',
+      metadata: { relatedItemIds: [item] },
+    });
+    const otherRisk = addNode(svc, svc.rootId, '无关风险', { type: 'risk' });
+    const since = svc.state.project.revision;
+
+    const related = simulatePlan(
+      svc.state,
+      [
+        {
+          type: 'create_goal',
+          name: '关联目标',
+          content: '内容',
+          scope: 'longterm',
+          itemIds: [item],
+        },
+        {
+          type: 'update_node',
+          nodeId: relatedRisk,
+          patch: { metadata: { severity: 'high', relatedItemIds: [item] } },
+        },
+      ],
+      planContext('p-related'),
+    );
+    const unrelated = simulatePlan(
+      related.state,
+      [
+        {
+          type: 'update_node',
+          nodeId: otherRisk,
+          patch: { metadata: { severity: 'low' } },
+        },
+      ],
+      planContext('p-other'),
+    );
+
+    const result = buildWorkBrief(unrelated.state, item, {
+      generatedAt: GENERATED_AT,
+      sinceRevision: since,
+    });
+
+    expect(result.changes?.plans.map((plan) => plan.planId)).toEqual(['p-related']);
+    expect(result.changes?.types).toEqual(['goal.created', 'item.updated']);
+  });
+
+  it('版本开工包同一口径：只取版本子树与版本目标', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const otherVersion = addVersion(svc, 'V2');
+    const inside = addNode(svc, version, '版本内事项');
+    const outside = addNode(svc, otherVersion, '版本外事项');
+    const since = svc.state.project.revision;
+
+    const applied = simulatePlan(
+      svc.state,
+      [
+        { type: 'set_progress', nodeId: inside, value: 0.4 },
+        { type: 'set_progress', nodeId: outside, value: 0.6 },
+      ],
+      planContext('p-version'),
+    );
+
+    const result = buildVersionBrief(applied.state, version, {
+      generatedAt: GENERATED_AT,
+      sinceRevision: since,
+    });
+
+    expect(result.changes?.events).toBe(1);
+    expect(result.changes?.plans.map((plan) => plan.planId)).toEqual(['p-version']);
+    expect(result.changes?.types).toEqual(['item.progress_changed']);
   });
 });

@@ -18,6 +18,7 @@ import {
   type NodeStatus,
   type ProjectState,
   type ItemReadModel,
+  type BriefChanges,
   type BriefContext,
   type BriefGap,
   type VersionBrief,
@@ -50,8 +51,10 @@ const HELP = `研发中台 CLI（rdhub）
   tree [--depth N] [--json]             目标树（默认文本，--json 输出读模型）
   next [--version <版本>] [--limit N] [--json] 下一步：活跃事项（按优先级/截止日）
   show <节点>                           节点详情（JSON）
-  brief <节点> [--json] [--check]       开工包：事项给目标/验收/依赖阻塞/下一步，版本给交付/预期/目标/风险（只读）；
-                                       --check 只列开工前缺口，有 blocking 缺口时退出码 1
+  brief <节点> [--json] [--check] [--since <revision>]
+                                       开工包：事项给目标/验收/依赖阻塞/下一步，版本给交付/预期/目标/风险（只读）；
+                                       --check 只列开工前缺口，有 blocking 缺口时退出码 1；
+                                       --since 按变更集对照该 revision 以来的相关事件
   state                                 完整事实状态（JSON）
   events [--limit N]                    事件流（JSON）
   export [--out <文件>]                 导出 project-engine/v1
@@ -207,6 +210,7 @@ function renderWorkBrief(brief: WorkBrief): string {
   lines.push('');
 
   lines.push(...renderBriefContext(brief.context));
+  if (brief.changes) lines.push(...renderBriefChanges(brief.changes));
 
   lines.push('下一步：');
   lines.push(`  主要：${brief.next.primary ?? '（无）'}`);
@@ -269,6 +273,33 @@ function renderBriefContext(context: BriefContext): string[] {
     if (entry.relatedRef) lines.push(`      关联：${entry.relatedRef}`);
   }
 
+  lines.push('');
+  return lines;
+}
+
+/** 变更对照分节：按 planId 聚合，没有相关事件时明确写「无变更」。 */
+function renderBriefChanges(changes: BriefChanges): string[] {
+  const lines: string[] = [];
+  const range =
+    changes.startRevision === null
+      ? '（无事件）'
+      : `${changes.startRevision}–${changes.endRevision}`;
+  lines.push(
+    `变更对照（自 revision ${changes.sinceRevision} 起，不含起点；当前 ${changes.currentRevision}）：`,
+  );
+  if (changes.plans.length === 0) {
+    lines.push('  无变更');
+    lines.push('');
+    return lines;
+  }
+  lines.push(`  事件 ${changes.events} 个  revision ${range}`);
+  lines.push(`  类型：${changes.types.join(', ')}`);
+  for (const plan of changes.plans) {
+    lines.push(
+      `  - ${plan.planId}${plan.reason ? `（${plan.reason}）` : ''}：事件 ${plan.events}，revision ${plan.startRevision}–${plan.endRevision}`,
+    );
+    lines.push(`      类型：${plan.types.join(', ')}`);
+  }
   lines.push('');
   return lines;
 }
@@ -360,6 +391,7 @@ function renderVersionBrief(brief: VersionBrief): string {
   lines.push('');
 
   lines.push(...renderBriefContext(brief.context));
+  if (brief.changes) lines.push(...renderBriefChanges(brief.changes));
 
   lines.push('下一步建议：');
   if (brief.nextAdvances.length === 0) lines.push('  （无）');
@@ -565,10 +597,28 @@ const handlers: Record<string, Handler> = {
    */
   async brief(ctx, args) {
     const ref = args.positionals[0];
-    if (!ref) fail('用法：rdhub brief <节点> [--json] [--check]');
+    if (!ref) fail('用法：rdhub brief <节点> [--json] [--check] [--since <revision>]');
     const { project, state, model } = await loadModel(ctx, args);
     const target = resolveNode(model, ref);
     const check = flagBool(args.flags, 'check');
+    const sinceRaw = flagString(args.flags, 'since');
+    if (args.flags['since'] !== undefined && sinceRaw === undefined) {
+      fail('--since 需要 revision');
+    }
+    const sinceRevision = sinceRaw === undefined ? undefined : Number(sinceRaw);
+    if (
+      sinceRevision !== undefined &&
+      (!Number.isInteger(sinceRevision) ||
+        sinceRevision < 0 ||
+        sinceRevision > state.project.revision)
+    ) {
+      throw new HubError(
+        'INVALID_ARGUMENT',
+        `sinceRevision 必须是 0~${state.project.revision} 之间的整数：${sinceRaw}`,
+        0,
+        { sinceRevision: sinceRaw, revision: state.project.revision },
+      );
+    }
     // Q&A 是版本维度的事实：事项取所属版本，版本取自身；不在版本下就不注入。
     const versionId =
       state.versions[target.id] !== undefined
@@ -582,6 +632,7 @@ const handlers: Record<string, Handler> = {
     const brief = buildBrief(state, target.id, {
       generatedAt: state.project.updatedAt,
       versionQa,
+      ...(sinceRevision === undefined ? {} : { sinceRevision }),
     });
     if (check) {
       if (flagBool(args.flags, 'json')) {

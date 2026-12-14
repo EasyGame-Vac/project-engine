@@ -1,5 +1,6 @@
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
+import { planMetaOfEvent } from './plan.js';
 import {
   autoGoalProgress,
   evaluateVersion,
@@ -14,6 +15,7 @@ import type {
   BlockedReason,
   BlockedReasonType,
   CriterionStatus,
+  DomainEvent,
   Evidence,
   ExpectationEntry,
   GoalRecord,
@@ -263,6 +265,40 @@ export interface BriefContext {
   confirmedQa: BriefContextQa[];
 }
 
+/** 单个变更集在开工包范围内的相关事件聚合。 */
+export interface BriefChangePlan {
+  planId: string;
+  reason: string | null;
+  /** 该变更集在范围内的相关事件数。 */
+  events: number;
+  /** 相关事件的最小 / 最大 projectRevision。 */
+  startRevision: number;
+  endRevision: number;
+  /** 事件类型去重并排序。 */
+  types: string[];
+}
+
+/**
+ * 自某个 revision 以来的变更对照：只聚合带 plan 元信息的事件。
+ *
+ * 只读审计，不重放、不提供回滚；范围按当前状态计算（见 buildBriefChanges）。
+ */
+export interface BriefChanges {
+  /** 起点（不含）：只统计 projectRevision > sinceRevision 的事件。 */
+  sinceRevision: number;
+  /** 生成开工包时的项目 revision。 */
+  currentRevision: number;
+  /** 范围内带 plan 元信息的事件总数。 */
+  events: number;
+  /** 范围内事件的最小 / 最大 revision；没有事件时为 null。 */
+  startRevision: number | null;
+  endRevision: number | null;
+  /** 范围内事件类型去重并排序。 */
+  types: string[];
+  /** 按 planId 聚合；endRevision 倒序，相同按 planId。 */
+  plans: BriefChangePlan[];
+}
+
 export interface WorkBrief {
   schemaVersion: typeof BRIEF_SCHEMA_VERSION;
   /** 由调用方注入；为同一 revision 输出稳定，CLI 注入 project.updatedAt。 */
@@ -280,6 +316,8 @@ export interface WorkBrief {
   gaps: BriefGap[];
   /** 决策上下文：关联目标、版本预期修订、最近推进记录与已确认 Q&A。 */
   context: BriefContext;
+  /** 自 sinceRevision 以来的相关变更；仅在调用方传入 sinceRevision 时出现。 */
+  changes?: BriefChanges;
 }
 
 export interface BuildWorkBriefOptions {
@@ -292,6 +330,12 @@ export interface BuildWorkBriefOptions {
    * 不传等价于没有 Q&A，不读数据库也不发网络请求。
    */
   versionQa?: readonly BriefVersionQa[];
+  /**
+   * 变更对照起点（不含）。传入时开工包新增 changes：
+   * 只聚合该 revision 之后、落在开工包范围内的带 plan 元信息事件。
+   * 负数 / 大于当前 revision / 非整数直接 INVALID_ARGUMENT。
+   */
+  sinceRevision?: number;
 }
 
 function toBriefEvidence(evidence: Evidence): BriefEvidence {
@@ -456,6 +500,207 @@ function itemScopedRisks(
         risk.relatedItemIds.some((id) => scopeIds.has(id)) ||
         risk.relatedGoalIds.some((id) => goalIds.has(id))),
   );
+}
+
+/**
+ * 范围关联的风险 id：风险自身、关联事项或关联目标命中范围。
+ * 与开工包风险分节同一口径，但不要求风险仍开放：关闭风险的事件同样要看得到。
+ */
+function riskIdsForScope(
+  calculator: ProjectCalculator,
+  scopeIds: ReadonlySet<string>,
+  goalIds: ReadonlySet<string>,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const risk of calculator.risks()) {
+    if (
+      scopeIds.has(risk.id) ||
+      risk.relatedItemIds.some((id) => scopeIds.has(id)) ||
+      risk.relatedGoalIds.some((id) => goalIds.has(id))
+    ) {
+      ids.add(risk.id);
+    }
+  }
+  return ids;
+}
+
+/**
+ * 事项开工包的变更范围：事项子树 + 与子树相交的未取消目标 + 关联风险。
+ * 与风险分节的范围一致，只是不要求风险开放。
+ */
+function itemChangeScope(
+  state: ProjectState,
+  calculator: ProjectCalculator,
+  itemId: string,
+): Set<string> {
+  const itemIds = new Set([itemId, ...descendantItemIds(state, itemId)]);
+  const goalIds = mountGoalIds(state, itemIds);
+  const riskIds = riskIdsForScope(calculator, itemIds, goalIds);
+  return new Set([...itemIds, ...goalIds, ...riskIds]);
+}
+
+/**
+ * 版本开工包的变更范围：版本自身 + 版本子树事项 + 该版本的未取消版本目标 + 关联风险。
+ * 长线目标不进入版本范围，与版本开工包的风险 / 目标口径一致。
+ */
+function versionChangeScope(
+  state: ProjectState,
+  calculator: ProjectCalculator,
+  versionId: string,
+): Set<string> {
+  const itemIds = new Set([versionId, ...descendantItemIds(state, versionId)]);
+  const goalIds = new Set(
+    Object.values(state.goals ?? {})
+      .filter(
+        (goal) =>
+          goal.status !== 'cancelled' &&
+          goal.scope === 'version' &&
+          goal.versionId === versionId,
+      )
+      .map((goal) => goal.id),
+  );
+  const riskIds = riskIdsForScope(calculator, itemIds, goalIds);
+  return new Set([...itemIds, ...goalIds, ...riskIds]);
+}
+
+/** 无 nodeId 的事件按 payload 中的显式引用键关联；plan 保留键不参与。 */
+const EVENT_REFERENCE_KEYS = new Set([
+  'prerequisiteId',
+  'dependentId',
+  'itemId',
+  'goalId',
+  'versionId',
+]);
+
+function payloadReferenceIds(payload: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const visit = (value: unknown, key: string | null): void => {
+    if (key === 'plan') return;
+    if (typeof value === 'string') {
+      if (key !== null && EVENT_REFERENCE_KEYS.has(key)) out.push(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const entry of value) visit(entry, key);
+      return;
+    }
+    if (value !== null && typeof value === 'object') {
+      for (const [childKey, childValue] of Object.entries(value)) {
+        visit(childValue, childKey);
+      }
+    }
+  };
+  visit(payload, null);
+  return out;
+}
+
+/**
+ * 事件是否落在开工包范围：
+ * - 有 nodeId：nodeId 属于范围实体（子树 / 关联目标 / 关联风险）；
+ * - 无 nodeId：payload 的显式引用键至少一个指向范围实体（如依赖边的两端）。
+ */
+function eventInBriefScope(event: DomainEvent, scopeIds: ReadonlySet<string>): boolean {
+  if (event.nodeId !== null) return scopeIds.has(event.nodeId);
+  return payloadReferenceIds(event.payload).some((id) => scopeIds.has(id));
+}
+
+/**
+ * 构建自 sinceRevision 以来的变更对照。
+ *
+ * 口径：
+ * - 只统计 projectId 与当前项目一致、projectRevision > sinceRevision 的事件；
+ * - 范围按当前状态计算（不重放历史）：目标子树、关联目标与关联风险；
+ * - 只聚合 payload 保留键 plan 存在的事件，按 planId 分组输出事件数 / revision 范围 / 事件类型；
+ *   没有 plan 元信息的事件不进入聚合（与 plan log 同口径）。
+ */
+function buildBriefChanges(
+  state: ProjectState,
+  sinceRevision: number,
+  scopeIds: ReadonlySet<string>,
+): BriefChanges {
+  if (
+    !Number.isInteger(sinceRevision) ||
+    sinceRevision < 0 ||
+    sinceRevision > state.project.revision
+  ) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `sinceRevision 必须是 0~${state.project.revision} 之间的整数：${sinceRevision}`,
+      { sinceRevision, revision: state.project.revision },
+    );
+  }
+
+  const groups = new Map<
+    string,
+    {
+      planId: string;
+      reason: string | null;
+      events: number;
+      startRevision: number;
+      endRevision: number;
+      types: Set<string>;
+    }
+  >();
+  const types = new Set<string>();
+  let events = 0;
+  let startRevision: number | null = null;
+  let endRevision: number | null = null;
+
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id) continue;
+    if (event.projectRevision <= sinceRevision) continue;
+    if (!eventInBriefScope(event, scopeIds)) continue;
+    const meta = planMetaOfEvent(event);
+    if (meta === null) continue;
+
+    events += 1;
+    startRevision =
+      startRevision === null ? event.projectRevision : Math.min(startRevision, event.projectRevision);
+    endRevision =
+      endRevision === null ? event.projectRevision : Math.max(endRevision, event.projectRevision);
+    types.add(event.type);
+
+    let group = groups.get(meta.id);
+    if (group === undefined) {
+      group = {
+        planId: meta.id,
+        reason: meta.reason,
+        events: 0,
+        startRevision: event.projectRevision,
+        endRevision: event.projectRevision,
+        types: new Set(),
+      };
+      groups.set(meta.id, group);
+    }
+    group.events += 1;
+    group.startRevision = Math.min(group.startRevision, event.projectRevision);
+    group.endRevision = Math.max(group.endRevision, event.projectRevision);
+    group.types.add(event.type);
+    if (group.reason === null && meta.reason !== null) group.reason = meta.reason;
+  }
+
+  const plans: BriefChangePlan[] = [...groups.values()]
+    .map((group) => ({
+      planId: group.planId,
+      reason: group.reason,
+      events: group.events,
+      startRevision: group.startRevision,
+      endRevision: group.endRevision,
+      types: [...group.types].sort(),
+    }))
+    .sort(
+      (a, b) => b.endRevision - a.endRevision || a.planId.localeCompare(b.planId),
+    );
+
+  return {
+    sinceRevision,
+    currentRevision: state.project.revision,
+    events,
+    startRevision,
+    endRevision,
+    types: [...types].sort(),
+    plans,
+  };
 }
 
 function blockerNames(state: ProjectState, blockedBy: readonly BlockedReason[]): string {
@@ -862,6 +1107,15 @@ export function buildWorkBrief(
 
   const gaps = workItemGaps(state, calculator, item, progress, blockedBy);
 
+  const changes =
+    options.sinceRevision === undefined
+      ? undefined
+      : buildBriefChanges(
+          state,
+          options.sinceRevision,
+          itemChangeScope(state, calculator, item.id),
+        );
+
   const contextVersionId = containingVersionId(state, item.id);
   const context = buildBriefContext(
     state,
@@ -910,6 +1164,7 @@ export function buildWorkBrief(
     next: buildNext(item, acceptance.accepted, dependencies.blocked, prerequisites),
     gaps,
     context,
+    ...(changes === undefined ? {} : { changes }),
   };
 }
 
@@ -1008,6 +1263,8 @@ export interface VersionBrief {
   gaps: BriefGap[];
   /** 决策上下文：版本目标内容、预期修订、最近推进记录与已确认 Q&A。 */
   context: BriefContext;
+  /** 自 sinceRevision 以来的相关变更；仅在调用方传入 sinceRevision 时出现。 */
+  changes?: BriefChanges;
 }
 
 export type Brief = WorkBrief | VersionBrief;
@@ -1166,6 +1423,15 @@ export function buildVersionBrief(
     blockedItems,
   );
 
+  const changes =
+    options.sinceRevision === undefined
+      ? undefined
+      : buildBriefChanges(
+          state,
+          options.sinceRevision,
+          versionChangeScope(state, calculator, version.id),
+        );
+
   const context = buildBriefContext(
     state,
     {
@@ -1227,5 +1493,6 @@ export function buildVersionBrief(
     nextAdvances: nextAdvances(state, version.id),
     gaps,
     context,
+    ...(changes === undefined ? {} : { changes }),
   };
 }
