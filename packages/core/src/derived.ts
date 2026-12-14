@@ -347,11 +347,15 @@ export class ProjectCalculator {
     }
     const incompleteChildren: string[] = [];
     const incompleteNames: string[] = [];
-    const relevantChildren = kind === 'system'
-      ? linkedItemIds(this.state, entityId)
-      : kind === 'item'
-        ? childItemIds(this.state, entityId)
-        : [];
+    // 版本只统计直接归属的事项；系统关联不能重复计入，也不递归展开子事项。
+    const relevantChildren =
+      kind === 'system'
+        ? linkedItemIds(this.state, entityId)
+        : kind === 'item'
+          ? childItemIds(this.state, entityId)
+          : kind === 'version'
+            ? versionItemIds(this.state, entityId)
+            : [];
     for (const kid of relevantChildren) {
       const child = getItem(this.state, kid);
       if (child.status === 'cancelled') continue;
