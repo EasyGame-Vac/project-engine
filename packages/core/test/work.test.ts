@@ -8,7 +8,9 @@ import {
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  draftMissionHandoff,
   draftWorkVerdictPlan,
+  missionHandoffPlanId,
   simulatePlan,
   type ProjectState,
   type WorkEpisode,
@@ -496,5 +498,167 @@ describe('工作回合 work/v1', () => {
     expect(applied.state.items[item]!.goal).toBe('新目标');
     expect(applied.state.events.some((event) => event.type === 'goal.changed')).toBe(true);
     expect(applied.state.progressRecords.at(-1)!.decisions).toContain('新目标');
+  });
+});
+
+describe('回合回流 draftMissionHandoff', () => {
+  const irreversible = new Set(['complete_node', 'cancel_node', 'delete_node']);
+
+  function addVersion(svc: ReturnType<typeof makeService>, name: string): string {
+    return addNode(svc, svc.rootId, name, { type: 'version' });
+  }
+
+  it('accept：目标事项全部终态时建议完成目标；planId 与 work 变更集独立', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项');
+    svc.dispatch({
+      type: 'create_goal',
+      name: '版本目标',
+      content: '目标内容',
+      scope: 'version',
+      versionId: version,
+      itemIds: [item],
+    });
+    const goalId = Object.values(svc.state.goals)[0]!.id;
+    submitForReview(svc, item);
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+
+    const handoff = draftMissionHandoff(svc.state, item, {
+      verdict: 'accept',
+      reason: '验收通过',
+    });
+    expect(handoff.planId).toBe(missionHandoffPlanId(item, svc.state.project.revision));
+    expect(handoff.planId).not.toBe(`work:${item}:${svc.state.project.revision}`);
+    expect(handoff.revision).toBe(svc.state.project.revision);
+    expect(handoff.applied).toBe(false);
+    expect(handoff.commands).toEqual([
+      {
+        type: 'update_goal',
+        goalId,
+        patch: { status: 'completed' },
+        reason: '回合受理，目标事项已全部终态：验收通过',
+      },
+    ]);
+    expect(handoff.commands.every((command) => !irreversible.has(command.type))).toBe(true);
+  });
+
+  it('rework：返工原因补成验收条件，有阻断原因时登记风险；全部可预演', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '待返工', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '必要条件',
+      required: true,
+    });
+
+    const handoff = draftMissionHandoff(svc.state, item, {
+      verdict: 'rework',
+      reason: '证据不足',
+    });
+    expect(handoff.commands.map((command) => command.type)).toEqual([
+      'add_criterion',
+      'create_node',
+    ]);
+    expect(handoff.commands[0]).toMatchObject({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '返工补充：证据不足',
+      required: true,
+    });
+    expect(handoff.commands.every((command) => !irreversible.has(command.type))).toBe(true);
+
+    const applied = simulatePlan(
+      svc.state,
+      handoff.commands,
+      planContext(svc.state, handoff.planId),
+    );
+    expect(applied.ok).toBe(true);
+    expect(applied.state.items[item]!.criteria.some((criterion) => criterion.description === '返工补充：证据不足')).toBe(true);
+  });
+
+  it('redirect：未落地时建议改目标、对齐挂载目标并登记方向风险', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '要改向', { goal: '旧目标' });
+    svc.dispatch({
+      type: 'create_goal',
+      name: '版本目标',
+      content: '旧方向',
+      scope: 'version',
+      versionId: version,
+      itemIds: [item],
+    });
+
+    const missing = catchDomainError(() =>
+      draftMissionHandoff(svc.state, item, { verdict: 'redirect', reason: '方向调整' }),
+    );
+    expect(missing.code).toBe('INVALID_ARGUMENT');
+
+    const handoff = draftMissionHandoff(svc.state, item, {
+      verdict: 'redirect',
+      reason: '方向调整',
+      goal: '新目标',
+    });
+    expect(handoff.commands.map((command) => command.type)).toEqual([
+      'change_goal',
+      'update_goal',
+      'create_node',
+    ]);
+    expect(handoff.commands.every((command) => !irreversible.has(command.type))).toBe(true);
+
+    const applied = simulatePlan(
+      svc.state,
+      handoff.commands,
+      planContext(svc.state, handoff.planId),
+    );
+    expect(applied.ok).toBe(true);
+    expect(applied.state.items[item]!.goal).toBe('新目标');
+  });
+
+  it('无建议时返回空命令，而不是编造一条', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '独立事项');
+    const handoff = draftMissionHandoff(svc.state, item, {
+      verdict: 'accept',
+      reason: '验收通过',
+    });
+    expect(handoff.commands).toEqual([]);
+    expect(JSON.stringify(handoff.commands)).toBe('[]');
+  });
+
+  it('同一 handoff planId 重复应用在预演阶段即被拒绝', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项');
+    svc.dispatch({
+      type: 'create_goal',
+      name: '版本目标',
+      content: '目标内容',
+      scope: 'version',
+      versionId: version,
+      itemIds: [item],
+    });
+    submitForReview(svc, item);
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+
+    const handoff = draftMissionHandoff(svc.state, item, {
+      verdict: 'accept',
+      reason: '验收通过',
+    });
+    const first = simulatePlan(
+      svc.state,
+      handoff.commands,
+      planContext(svc.state, handoff.planId),
+    );
+    expect(first.ok).toBe(true);
+
+    const duplicate = catchDomainError(() =>
+      simulatePlan(first.state, handoff.commands, planContext(first.state, handoff.planId)),
+    );
+    expect(duplicate.code).toBe('DUPLICATE');
+    expect(duplicate.details['planId']).toBe(handoff.planId);
   });
 });

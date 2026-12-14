@@ -10,12 +10,14 @@ import {
 } from './brief.js';
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
-import type {
-  AcceptanceResult,
-  CriterionStatus,
-  DomainEvent,
-  LifecycleStatus,
-  ProjectState,
+import { planMetaOfEvent } from './plan.js';
+import {
+  RISK_ITEM_TYPE,
+  type AcceptanceResult,
+  type CriterionStatus,
+  type DomainEvent,
+  type LifecycleStatus,
+  type ProjectState,
 } from './types.js';
 
 /**
@@ -521,6 +523,195 @@ export function draftWorkVerdictPlan(
       decisions: `改向：${item.goal} → ${goal}`,
     },
   ];
+}
+
+/** 回流建议输入：与裁决计划同口径；redirect 仍需给出新目标。 */
+export interface MissionHandoffInput {
+  verdict: WorkVerdictAction;
+  reason: string;
+  /** redirect 的新目标；其它裁决忽略。 */
+  goal?: string;
+}
+
+export interface MissionHandoffOptions {
+  /**
+   * 回合起始 revision；默认取当前 state 的 revision。
+   *
+   * CLI 在裁决预演后的状态上生成回流建议，但仍用裁决前的 revision 作为回合号，
+   * 这样 work 与 handoff 两个变更集能按同一回合配对。
+   */
+  revision?: number;
+}
+
+/**
+ * 一次回合回流建议。
+ *
+ * 全部字段都是派生结果：命令只是建议，绝不在这里执行；`applied` 按 planId
+ * 在事件流里是否出现计算，不新增存储字段。
+ */
+export interface MissionHandoff {
+  itemId: string;
+  /** 回合起始 revision。 */
+  revision: number;
+  /** 独立变更集 id：handoff:<itemId>:<revision>，同一回合只能应用一次。 */
+  planId: string;
+  verdict: WorkVerdictAction;
+  /** 与工作回合同口径的验收审查。 */
+  review: WorkReview;
+  /** 建议命令；空数组表示没有建议。全部可逆，绝不包含 complete / cancel / delete。 */
+  commands: Command[];
+  /** 该回流变更集是否已应用。 */
+  applied: boolean;
+}
+
+/** 回流变更集 id：与 work:<itemId>:<revision> 独立，但共用同一回合 revision。 */
+export function missionHandoffPlanId(itemId: string, revision: number): string {
+  return `handoff:${itemId}:${revision}`;
+}
+
+/** 目标是否已经终态（已完成 / 已取消 / 已删除）；缺失条目视为不再阻塞。 */
+function goalItemTerminal(state: ProjectState, itemId: string): boolean {
+  const item = state.items[itemId];
+  if (item === undefined || item.deletedAt !== null) return true;
+  return item.status === 'completed' || item.status === 'cancelled';
+}
+
+/**
+ * 回合回流：把一轮工作的结论整理成版本意图上的可逆建议。
+ *
+ * 固定规则（只建议，不应用）：
+ * - accept：挂载该事项、且全部事项都已终态的目标 → `update_goal(status=completed)`；
+ * - rework：把返工原因补成一条验收条件；有阻断原因时登记一个风险事项；
+ * - redirect：目标未落地时给出 `change_goal`，对齐挂载目标的描述，并登记方向风险。
+ *
+ * 纯函数：不写回 state、不产生事件；没有建议时返回空 `commands`，
+ * 而不是编造一条命令。是否应用由调用方走批量接口与 `plan check` 决定。
+ */
+export function draftMissionHandoff(
+  state: ProjectState,
+  itemId: string,
+  input: MissionHandoffInput,
+  options: MissionHandoffOptions = {},
+): MissionHandoff {
+  const contract = buildWorkBrief(state, itemId, { generatedAt: state.project.updatedAt });
+  const item = state.items[contract.target.id];
+  if (item === undefined || item.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `事项不存在：${itemId}`, { itemId });
+  }
+  const reason = input.reason.trim();
+  if (reason.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', `${input.verdict} 回流必须说明原因`, {
+      itemId: item.id,
+      verdict: input.verdict,
+    });
+  }
+
+  const revision = options.revision ?? state.project.revision;
+  if (!Number.isInteger(revision) || revision < 0) {
+    throw new DomainError('INVALID_ARGUMENT', `revision 必须是非负整数：${revision}`, { revision });
+  }
+  const planId = missionHandoffPlanId(item.id, revision);
+  const review = buildReview(state, contract);
+  const commands: Command[] = [];
+
+  const mountedGoals = Object.values(state.goals ?? {})
+    .filter(
+      (goal) =>
+        goal.status !== 'completed' &&
+        goal.status !== 'cancelled' &&
+        goal.itemIds.includes(item.id),
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const riskParentId = containingVersionId(state, item.id) ?? state.project.rootId;
+
+  if (input.verdict === 'accept') {
+    for (const goal of mountedGoals) {
+      if (!goal.itemIds.every((id) => goalItemTerminal(state, id))) continue;
+      commands.push({
+        type: 'update_goal',
+        goalId: goal.id,
+        patch: { status: 'completed' },
+        reason: `回合受理，目标事项已全部终态：${reason}`,
+      });
+    }
+  } else if (input.verdict === 'rework') {
+    const description = `返工补充：${reason}`;
+    if (!item.criteria.some((criterion) => criterion.description === description)) {
+      commands.push({
+        type: 'add_criterion',
+        nodeId: item.id,
+        description,
+        required: true,
+      });
+    }
+    if (review.blockingReasons.length > 0) {
+      commands.push({
+        type: 'create_node',
+        parentId: riskParentId,
+        input: {
+          name: `返工风险：${item.name}`,
+          type: RISK_ITEM_TYPE,
+          goal: review.blockingReasons.join('；'),
+          metadata: {
+            severity: 'medium',
+            relatedItemIds: [item.id],
+            source: 'work-handoff',
+          },
+        },
+      });
+    }
+  } else {
+    const goal = input.goal?.trim() ?? '';
+    if (goal.length === 0) {
+      throw new DomainError('INVALID_ARGUMENT', '改向回流必须给出新目标（goal）', {
+        itemId: item.id,
+        verdict: input.verdict,
+      });
+    }
+    // 裁决已改过目标时不再重复；独立调用（尚未裁决）仍会给出这条建议。
+    if (item.goal !== goal) {
+      commands.push({
+        type: 'change_goal',
+        nodeId: item.id,
+        goal,
+        reason: `回合改向：${reason}`,
+      });
+    }
+    for (const mounted of mountedGoals) {
+      if (mounted.content.includes(goal)) continue;
+      commands.push({
+        type: 'update_goal',
+        goalId: mounted.id,
+        patch: { content: `${mounted.content}\n改向：${goal}` },
+        reason: `回合改向，目标内容对齐新方向：${reason}`,
+      });
+    }
+    commands.push({
+      type: 'create_node',
+      parentId: riskParentId,
+      input: {
+        name: `改向风险：${item.name}`,
+        type: RISK_ITEM_TYPE,
+        goal: `方向调整为：${goal}`,
+        metadata: {
+          severity: 'medium',
+          relatedItemIds: [item.id],
+          source: 'work-handoff',
+        },
+      },
+    });
+  }
+
+  const applied = state.events.some((event) => planMetaOfEvent(event)?.id === planId);
+  return {
+    itemId: item.id,
+    revision,
+    planId,
+    verdict: input.verdict,
+    review,
+    commands,
+    applied,
+  };
 }
 
 /**

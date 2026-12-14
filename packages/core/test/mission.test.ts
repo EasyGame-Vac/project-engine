@@ -8,6 +8,7 @@ import {
   checkPlan,
   createSequentialIds,
   createSystemContext,
+  draftMissionHandoff,
   draftMissionPlan,
   simulatePlan,
   type Command,
@@ -554,6 +555,102 @@ describe('版本任务台 mission/v1', () => {
       'blocking',
       'warning',
     ]);
+  });
+});
+
+describe('任务台回合回流汇总', () => {
+  function roundContext(planId: string, state: Parameters<typeof buildMissionBoard>[0]) {
+    return createSystemContext({
+      ids: createSequentialIds(1000),
+      clock: () => state.project.updatedAt,
+      actor: { id: 'tester', type: 'user' },
+      plan: { id: planId, reason: '测试回合' },
+    });
+  }
+
+  it('按 work:<itemId>:<revision> 汇总最近回合裁决与 handoff 状态', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'create_goal',
+      name: '版本目标',
+      content: '目标内容',
+      scope: 'version',
+      versionId: version,
+      itemIds: [item],
+    });
+
+    const roundRevision = svc.state.project.revision;
+    const workPlanId = `work:${item}:${roundRevision}`;
+    const worked = simulatePlan(
+      svc.state,
+      [
+        { type: 'change_status', nodeId: item, to: 'review' },
+        { type: 'complete_node', nodeId: item },
+      ],
+      roundContext(workPlanId, svc.state),
+    );
+    expect(worked.ok).toBe(true);
+
+    const pending = mission(worked.state, version);
+    expect(pending.rounds).toHaveLength(1);
+    expect(pending.rounds[0]).toMatchObject({
+      itemId: item,
+      itemName: '事项',
+      revision: roundRevision,
+      workPlanId,
+      handoffPlanId: `handoff:${item}:${roundRevision}`,
+      verdict: 'accept',
+      handoff: 'pending',
+    });
+
+    const handoff = draftMissionHandoff(
+      worked.state,
+      item,
+      { verdict: 'accept', reason: '验收通过' },
+      { revision: roundRevision },
+    );
+    expect(handoff.commands.length).toBeGreaterThan(0);
+    const handed = simulatePlan(
+      worked.state,
+      handoff.commands,
+      roundContext(handoff.planId, worked.state),
+    );
+    expect(handed.ok).toBe(true);
+
+    const applied = mission(handed.state, version);
+    expect(applied.rounds[0]?.handoff).toBe('applied');
+    expect(applied.rounds[0]?.verdict).toBe('accept');
+  });
+
+  it('只汇总版本范围内的事项，固定按 revision 倒序并限量', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const inside = addNode(svc, version, '范围内', { status: 'in_progress' });
+    const outside = addNode(svc, svc.rootId, '范围外', { status: 'in_progress' });
+
+    let state = svc.state;
+    for (const [index, item] of [inside, outside].entries()) {
+      const planId = `work:${item}:${state.project.revision}`;
+      const applied = simulatePlan(
+        state,
+        [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: `记录 ${index}` }],
+        roundContext(planId, state),
+      );
+      expect(applied.ok).toBe(true);
+      // 用预演后的状态继续，保证 revision 递增。
+      state = applied.state;
+    }
+
+    const board = mission(state, version);
+    expect(board.rounds.map((round) => round.itemId)).toEqual([inside]);
+  });
+
+  it('没有回合事件时 rounds 为空数组', () => {
+    const svc = makeService();
+    const version = addVersion(svc, '空版本');
+    expect(mission(svc.state, version).rounds).toEqual([]);
   });
 });
 

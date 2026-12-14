@@ -13,6 +13,7 @@ import { descendantItemIds, systemIdsOf } from './graph.js';
 import { planMetaOfEvent, simulatePlan } from './plan.js';
 import { createSequentialIds, createSystemContext } from './runtime.js';
 import { RISK_ITEM_TYPE, type DomainEvent, type ProjectState } from './types.js';
+import { missionHandoffPlanId, type WorkVerdictId } from './work.js';
 
 /**
  * 版本任务台协议版本。
@@ -91,8 +92,35 @@ export interface MissionBoard {
   focus: MissionFocus;
   /** 对齐发现：可解释、可关闭的清单；固定规则与固定排序。 */
   findings: MissionFinding[];
+  /** 最近回合：按 work:<itemId>:<revision> 汇总裁决与 handoff 处理状态。 */
+  rounds: MissionRound[];
   /** 后续挂载点；mission/v1 固定为空数组，只保留协议位。 */
   mounts: MissionMount[];
+}
+
+/** 任务台最多汇总的最近回合数。 */
+export const MISSION_ROUND_LIMIT = 10;
+
+/** 回流处理状态：只按 planId 是否出现在事件流判断，不新增存储字段。 */
+export type MissionRoundHandoffStatus = 'applied' | 'pending';
+
+/**
+ * 一个工作回合的任务台摘要。
+ *
+ * 全部派生自事件流：work 变更集 id 自带事项与回合 revision，
+ * handoff 是否处理按独立变更集 id `handoff:<itemId>:<revision>` 判断。
+ */
+export interface MissionRound {
+  itemId: string;
+  itemName: string;
+  /** 回合起始 revision。 */
+  revision: number;
+  workPlanId: string;
+  handoffPlanId: string;
+  /** 从该回合事件推导的裁决；只作展示，不重新判定门禁。 */
+  verdict: WorkVerdictId;
+  /** applied：回流变更集已应用；pending：尚未应用。 */
+  handoff: MissionRoundHandoffStatus;
 }
 
 /**
@@ -470,6 +498,87 @@ function focusOf(contract: VersionBrief): MissionFocus {
   };
 }
 
+/** 从 work 变更集的事件推导裁决：只看已落库的事实，不重跑门禁。 */
+function roundVerdict(state: ProjectState, events: readonly DomainEvent[]): WorkVerdictId {
+  if (events.some((event) => event.type === 'goal.changed')) return 'redirect';
+  if (events.some((event) => event.type === 'item.completed')) return 'accept';
+  if (events.some((event) => event.type === 'item.reopened')) return 'rework';
+
+  for (const event of events) {
+    if (event.type === 'item.status_changed' && event.payload['to'] === 'in_progress') {
+      return 'rework';
+    }
+    if (event.type !== 'progress_record.added') continue;
+    const recordId = event.payload['recordId'];
+    const record = state.progressRecords.find((entry) => entry.id === recordId);
+    if (record === undefined) continue;
+    if (record.decisions.startsWith('改向：')) return 'redirect';
+    if (record.decisions.startsWith('验收审查')) return 'rework';
+  }
+  return 'continue';
+}
+
+/** 解析 work:<itemId>:<revision>；不符合口径的变更集不进入任务台。 */
+function parseWorkPlanId(planId: string): { itemId: string; revision: number } | null {
+  if (!planId.startsWith('work:')) return null;
+  const rest = planId.slice('work:'.length);
+  const at = rest.lastIndexOf(':');
+  if (at <= 0) return null;
+  const revision = Number(rest.slice(at + 1));
+  if (!Number.isInteger(revision) || revision < 0) return null;
+  return { itemId: rest.slice(0, at), revision };
+}
+
+/**
+ * 最近回合汇总：每个事项只取 revision 最大的一次 work 变更集。
+ *
+ * 固定排序：revision 倒序，再按事项 id；最多 MISSION_ROUND_LIMIT 条。
+ * 不重建历史状态，也不猜测未落库的回流建议。
+ */
+function missionRounds(state: ProjectState, versionId: string): MissionRound[] {
+  const scope = new Set(descendantItemIds(state, versionId));
+  const groups = new Map<string, DomainEvent[]>();
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id) continue;
+    const planId = planMetaOfEvent(event)?.id;
+    if (planId === undefined) continue;
+    const group = groups.get(planId);
+    if (group === undefined) groups.set(planId, [event]);
+    else group.push(event);
+  }
+
+  const latest = new Map<string, { planId: string; revision: number; events: DomainEvent[] }>();
+  for (const [planId, events] of groups) {
+    const parsed = parseWorkPlanId(planId);
+    if (parsed === null || !scope.has(parsed.itemId)) continue;
+    const current = latest.get(parsed.itemId);
+    if (current === undefined || parsed.revision > current.revision) {
+      latest.set(parsed.itemId, { planId, revision: parsed.revision, events });
+    }
+  }
+
+  const handoffPlans = new Set(
+    [...groups.keys()].filter((planId) => planId.startsWith('handoff:')),
+  );
+
+  const rounds: MissionRound[] = [];
+  for (const [itemId, round] of latest) {
+    const handoffPlanId = missionHandoffPlanId(itemId, round.revision);
+    rounds.push({
+      itemId,
+      itemName: state.items[itemId]?.name ?? itemId,
+      revision: round.revision,
+      workPlanId: round.planId,
+      handoffPlanId,
+      verdict: roundVerdict(state, round.events),
+      handoff: handoffPlans.has(handoffPlanId) ? 'applied' : 'pending',
+    });
+  }
+  return rounds
+    .sort((a, b) => b.revision - a.revision || a.itemId.localeCompare(b.itemId))
+    .slice(0, MISSION_ROUND_LIMIT);
+}
+
 /**
  * 生成版本任务台。
  *
@@ -494,6 +603,7 @@ export function buildMissionBoard(
     contract,
     focus: focusOf(contract),
     findings: missionFindings(state, contract, options.versionQa),
+    rounds: missionRounds(state, contract.target.id),
     mounts: [],
   };
 }

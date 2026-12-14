@@ -8,6 +8,7 @@ import {
   checkPlan,
   containingVersionId,
   createSystemContext,
+  draftMissionHandoff,
   draftMissionPlan,
   draftPlanFor,
   draftWorkVerdictPlan,
@@ -71,8 +72,9 @@ const HELP = `研发中台 CLI（rdhub）
                                        把对齐发现转成可审查的变更集骨架（带基线 revision；TODO 需先补全）
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
-  work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--dry-run] [--json]
-                                       回合裁决：接受完成 / 打回返工 / 改向；--dry-run 只预演不落库
+  work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
+                                       回合裁决：接受完成 / 打回返工 / 改向；--dry-run 只预演不落库；
+                                       --handoff 额外生成并应用可逆的版本意图回流建议（独立变更集）
   state                                 完整事实状态（JSON）
   events [--limit N]                    事件流（JSON）
   export [--out <文件>]                 导出 project-engine/v1
@@ -560,6 +562,13 @@ function renderMission(board: MissionBoard): string {
   lines.push(`后续挂载点：${board.mounts.length} 个`);
   if (board.mounts.length === 0) lines.push('  （无）');
   for (const mount of board.mounts) lines.push(`  - ${mount.kind}`);
+  lines.push(`最近回合：${board.rounds.length} 个`);
+  if (board.rounds.length === 0) lines.push('  （无）');
+  for (const round of board.rounds) {
+    lines.push(
+      `  - ${round.itemName} (${round.itemId}) · revision ${round.revision} · 裁决 ${round.verdict} · 回流 ${round.handoff === 'applied' ? '已应用' : '待处理'}`,
+    );
+  }
   lines.push('');
   lines.push(renderVersionBrief(board.contract));
   return lines.join('\n');
@@ -942,7 +951,7 @@ const handlers: Record<string, Handler> = {
     const ref = args.positionals[0];
     if (!ref) {
       fail(
-        '用法：rdhub work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--dry-run] [--json]',
+        '用法：rdhub work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]',
       );
     }
     const verdict = flagString(args.flags, 'verdict');
@@ -972,17 +981,17 @@ const handlers: Record<string, Handler> = {
       throw error;
     }
 
-    const planId = `work:${target.id}:${state.project.revision}`;
+    const roundRevision = state.project.revision;
+    const planId = `work:${target.id}:${roundRevision}`;
+    const verdictContext = () =>
+      createSystemContext({
+        actor: { id: 'work-close', type: 'agent' },
+        plan: { id: planId, reason },
+      });
+
     let simulation: ReturnType<typeof simulatePlan>;
     try {
-      simulation = simulatePlan(
-        state,
-        commands,
-        createSystemContext({
-          actor: { id: 'work-close', type: 'agent' },
-          plan: { id: planId, reason },
-        }),
-      );
+      simulation = simulatePlan(state, commands, verdictContext());
     } catch (error) {
       if (error instanceof DomainError) fail(error.message);
       throw error;
@@ -994,6 +1003,43 @@ const handlers: Record<string, Handler> = {
       );
     }
 
+    // 回流建议基于裁决后的状态生成；planId 仍用回合起始 revision，与 work 变更集配对。
+    const withHandoff = flagBool(args.flags, 'handoff');
+    let handoff: ReturnType<typeof draftMissionHandoff> | null = null;
+    if (withHandoff) {
+      try {
+        handoff = draftMissionHandoff(
+          simulation.state,
+          target.id,
+          { verdict, reason, ...(goal === undefined ? {} : { goal }) },
+          { revision: roundRevision },
+        );
+      } catch (error) {
+        if (error instanceof DomainError) fail(error.message);
+        throw error;
+      }
+
+      if (handoff.commands.length > 0) {
+        const handoffContext = () =>
+          createSystemContext({
+            actor: { id: 'work-handoff', type: 'agent' },
+            plan: { id: handoff!.planId, reason: `回流：${reason}` },
+          });
+        const findings = checkPlan(simulation.state, handoff.commands, handoffContext(), {
+          target: target.id,
+          expectedRevision: simulation.state.project.revision,
+        });
+        const blocking = findings.filter((finding) => finding.severity === 'blocking');
+        if (blocking.length > 0) {
+          fail(
+            `回流建议未通过 plan check：${blocking
+              .map((finding) => `${finding.code} ${finding.message}`)
+              .join('；')}`,
+          );
+        }
+      }
+    }
+
     const dryRun = flagBool(args.flags, 'dry-run');
     const request = {
       commands,
@@ -1003,6 +1049,19 @@ const handlers: Record<string, Handler> = {
       reason,
     };
     const result = await ctx.client.commandBatch(project.id, request);
+
+    // 回流是独立变更集：只有显式 --handoff 且非 dry-run 才应用，重复 planId 由批量接口拒绝。
+    let handoffResult: Awaited<ReturnType<typeof ctx.client.commandBatch>> | null = null;
+    if (handoff !== null && handoff.commands.length > 0 && !dryRun) {
+      const handoffRequest = {
+        commands: handoff.commands,
+        expectedRevision: result.revision,
+        dryRun: false,
+        planId: handoff.planId,
+        reason: `回流：${reason}`,
+      };
+      handoffResult = await ctx.client.commandBatch(project.id, handoffRequest);
+    }
 
     if (flagBool(args.flags, 'json')) {
       print({
@@ -1016,6 +1075,27 @@ const handlers: Record<string, Handler> = {
         revision: result.revision,
         revisionDelta: result.revisionDelta,
         ...(result.diff === undefined ? {} : { diff: result.diff }),
+        ...(handoff === null
+          ? {}
+          : {
+              handoff: {
+                planId: handoff.planId,
+                revision: handoff.revision,
+                empty: handoff.commands.length === 0,
+                applied: handoffResult !== null,
+                commands: handoff.commands,
+                ...(handoffResult === null
+                  ? {}
+                  : {
+                      result: {
+                        startRevision: handoffResult.startRevision,
+                        revision: handoffResult.revision,
+                        revisionDelta: handoffResult.revisionDelta,
+                        commands: handoffResult.commands,
+                      },
+                    }),
+              },
+            }),
       });
       return;
     }
@@ -1034,7 +1114,26 @@ const handlers: Record<string, Handler> = {
     if (result.dryRun && result.diff) {
       lines.push(...renderPlanDiff(result.diff, false));
     }
-    lines.push(`最终 revision：${result.revision}（起始 ${result.startRevision}，+${result.revisionDelta}）`);
+    if (handoff !== null) {
+      if (handoff.commands.length === 0) {
+        lines.push('回流建议：无（空）');
+      } else {
+        lines.push(
+          `${handoffResult === null ? '回流建议（未应用）' : '回流建议（已应用）'}：${handoff.planId}`,
+        );
+        for (let index = 0; index < handoff.commands.length; index += 1) {
+          lines.push(`  ${index + 1}. ${handoff.commands[index]!.type}`);
+        }
+        for (const step of handoffResult?.commands ?? []) {
+          const events = step.events.map((event) => event.type).join('、') || '无事件';
+          lines.push(`  ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+        }
+      }
+    }
+    const finalRevision = handoffResult?.revision ?? result.revision;
+    lines.push(
+      `最终 revision：${finalRevision}（起始 ${result.startRevision}，+${finalRevision - result.startRevision}）`,
+    );
     process.stdout.write(`${lines.join('\n')}\n`);
   },
 
