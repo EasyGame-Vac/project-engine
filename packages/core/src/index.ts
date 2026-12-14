@@ -13,3 +13,4 @@ export * from './export.js';
 export * from './report.js';
 export * from './service.js';
 export * from './plan.js';
+export * from './brief.js';

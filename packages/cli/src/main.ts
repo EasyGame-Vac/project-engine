@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import {
   ProjectCalculator,
+  buildWorkBrief,
   createSystemContext,
   draftPlanFor,
   listGoals,
@@ -16,6 +17,7 @@ import {
   type NodeStatus,
   type ProjectState,
   type ItemReadModel,
+  type WorkBrief,
 } from '@project-engine/core';
 import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/schema';
 import { flagBool, flagNumber, flagString, parseArgv, type ParsedArgs } from './args.js';
@@ -44,6 +46,7 @@ const HELP = `研发中台 CLI（rdhub）
   tree [--depth N] [--json]             目标树（默认文本，--json 输出读模型）
   next [--version <版本>] [--limit N] [--json] 下一步：活跃事项（按优先级/截止日）
   show <节点>                           节点详情（JSON）
+  brief <节点> [--json]                 开工包：目标/验收/依赖阻塞/下一步（只读）
   state                                 完整事实状态（JSON）
   events [--limit N]                    事件流（JSON）
   export [--out <文件>]                 导出 project-engine/v1
@@ -134,6 +137,81 @@ function fail(message: string): never {
 
 function print(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** 开工包的人读分节；--json 时才输出完整协议。 */
+function renderWorkBrief(brief: WorkBrief): string {
+  const lines: string[] = [];
+  const target = brief.target;
+  const progress =
+    target.progress.value === null ? '未知' : `${Math.round(target.progress.value * 100)}%`;
+
+  lines.push(`目标：${target.name}  (id=${target.id})`);
+  lines.push(
+    `  类型：${target.type}  状态：${target.status}  进度：${progress}  ready：${brief.ready ? '是' : '否'}`,
+  );
+  if (target.goal) lines.push(`  目标说明：${target.goal}`);
+  lines.push(`  父容器：${target.parentId ?? '（无）'}  叶子：${target.isLeaf ? '是' : '否'}`);
+  lines.push('');
+
+  lines.push(`验收：条件 ${brief.criteria.length} 条，证据 ${brief.evidence.length} 条`);
+  if (brief.criteria.length === 0) lines.push('  （无验收条件）');
+  for (const criterion of brief.criteria) {
+    const mark = criterion.status === 'met' ? '✓' : criterion.status === 'unmet' ? '✗' : '?';
+    lines.push(
+      `  ${mark} ${criterion.description}${criterion.required ? '（必要）' : '（可选）'}  id=${criterion.id}`,
+    );
+    for (const evidence of criterion.evidence) {
+      lines.push(
+        `      证据：${evidence.uri}${evidence.description ? ` · ${evidence.description}` : ''}`,
+      );
+    }
+  }
+  const linked = new Set(brief.criteria.flatMap((criterion) => criterion.evidenceIds));
+  for (const evidence of brief.evidence) {
+    if (!linked.has(evidence.id)) lines.push(`  · 未关联证据：${evidence.uri}`);
+  }
+  lines.push(`  验收结果：${brief.acceptance.accepted ? '通过' : '未通过'}`);
+  for (const reason of brief.acceptance.reasons) lines.push(`    - ${reason}`);
+  lines.push('');
+
+  lines.push('依赖与阻塞：');
+  if (brief.dependencies.prerequisites.length === 0) {
+    lines.push('  前置：（无）');
+  } else {
+    lines.push('  前置：');
+    for (const prerequisite of brief.dependencies.prerequisites) {
+      const status = prerequisite.status ?? '缺失';
+      const block = prerequisite.blocked
+        ? `  阻塞${prerequisite.rootCauseName ? `，根因：${prerequisite.rootCauseName}` : ''}`
+        : '  已完成';
+      lines.push(
+        `    ← ${prerequisite.name ?? prerequisite.id} (${prerequisite.id}) [${status}]${block}`,
+      );
+    }
+  }
+  if (brief.dependencies.dependents.length > 0) {
+    lines.push('  后续：');
+    for (const dependent of brief.dependencies.dependents) {
+      lines.push(
+        `    → ${dependent.name ?? dependent.id} (${dependent.id}) [${dependent.status ?? '缺失'}]`,
+      );
+    }
+  }
+  lines.push(`  阻塞：${brief.dependencies.blocked ? '是' : '否'}`);
+  lines.push('');
+
+  lines.push('下一步：');
+  lines.push(`  主要：${brief.next.primary ?? '（无）'}`);
+  lines.push('  允许：');
+  if (brief.next.allowed.length === 0) lines.push('    （无）');
+  for (const action of brief.next.allowed) lines.push(`    + ${action.id}：${action.reason}`);
+  lines.push('  禁止：');
+  if (brief.next.forbidden.length === 0) lines.push('    （无）');
+  for (const action of brief.next.forbidden) lines.push(`    - ${action.id}：${action.reason}`);
+  lines.push('');
+  lines.push(`revision：${brief.revision}（生成于 ${brief.generatedAt}）`);
+  return lines.join('\n');
 }
 
 /** 目标已独立成表，不能再用节点树解析。 */
@@ -307,6 +385,25 @@ const handlers: Record<string, Handler> = {
     if (!ref) fail('用法：rdhub show <节点>');
     const { model } = await loadModel(ctx, args);
     print(resolveNode(model, ref));
+  },
+
+  /**
+   * 开工包：一条只读命令给出事实、约束与行动空间。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async brief(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub brief <节点> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    const brief = buildWorkBrief(state, target.id, {
+      generatedAt: state.project.updatedAt,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print(brief);
+      return;
+    }
+    process.stdout.write(`${renderWorkBrief(brief)}\n`);
   },
 
   /**
