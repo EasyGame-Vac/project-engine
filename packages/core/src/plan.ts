@@ -1,6 +1,9 @@
 import { execute, type Command } from './commands.js';
+import { findStructuralDeadlock } from './dependencies.js';
 import { DomainError, type ErrorCode } from './errors.js';
+import { ancestorItemIds, childItemIds, itemParentId, systemIdsOf } from './graph.js';
 import type { CommandContext } from './runtime.js';
+import { RISK_ITEM_TYPE } from './types.js';
 import type { DependencyEdge, ProjectState, SystemLink } from './types.js';
 
 /** 单条命令的事件摘要：只保留预览需要的字段，不复制完整 payload。 */
@@ -395,4 +398,219 @@ export function simulatePlan(
     diff: diffProjectState(state, current),
     state: current,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 变更集骨架：从当前状态解析真实 ID，只生成结构性命令
+// ---------------------------------------------------------------------------
+
+export type PlanTargetKind = 'item' | 'system' | 'version';
+
+export interface PlanTarget {
+  id: string;
+  kind: PlanTargetKind;
+  name: string;
+}
+
+/**
+ * 目标引用支持 id 或唯一名称（事项 / 系统 / 版本统一查找）。
+ * 不存在与重名都在这里 fail fast，绝不回退到猜测。
+ */
+export function resolvePlanTarget(state: ProjectState, ref: string): PlanTarget {
+  const target = ref.trim();
+  if (target.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '目标不能为空', {});
+  }
+
+  const byId: PlanTarget[] = [];
+  const item = state.items[target];
+  if (item) byId.push({ id: item.id, kind: 'item', name: item.name });
+  const system = state.systems[target];
+  if (system) byId.push({ id: system.id, kind: 'system', name: system.name });
+  const version = state.versions[target];
+  if (version) byId.push({ id: version.id, kind: 'version', name: version.name });
+  if (byId.length > 1) {
+    throw new DomainError('DUPLICATE', `目标 id 不唯一：「${target}」`, {
+      target,
+      candidates: byId,
+    });
+  }
+  if (byId.length === 1) {
+    const found = byId[0]!;
+    const record =
+      found.kind === 'item'
+        ? state.items[found.id]
+        : found.kind === 'system'
+          ? state.systems[found.id]
+          : state.versions[found.id];
+    if (record?.deletedAt != null) {
+      throw new DomainError('NODE_NOT_FOUND', `目标已删除：「${target}」`, { target });
+    }
+    return found;
+  }
+
+  const matches: PlanTarget[] = [
+    ...Object.values(state.items)
+      .filter((record) => record.deletedAt === null && record.name === target)
+      .map((record) => ({ id: record.id, kind: 'item' as const, name: record.name })),
+    ...Object.values(state.systems)
+      .filter((record) => record.deletedAt === null && record.name === target)
+      .map((record) => ({ id: record.id, kind: 'system' as const, name: record.name })),
+    ...Object.values(state.versions)
+      .filter((record) => record.deletedAt === null && record.name === target)
+      .map((record) => ({ id: record.id, kind: 'version' as const, name: record.name })),
+  ];
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    throw new DomainError('DUPLICATE', `目标名称不唯一：「${target}」`, {
+      target,
+      candidates: matches,
+    });
+  }
+  throw new DomainError('NODE_NOT_FOUND', `目标不存在：「${target}」`, { target });
+}
+
+/** 骨架里所有占位内容都以 TODO 开头，避免看起来像已经做出的业务决定。 */
+const TODO_PREFIX = 'TODO: ';
+
+function todoRiskCommand(state: ProjectState): Command {
+  return {
+    type: 'create_node',
+    parentId: state.project.rootId,
+    input: {
+      name: `${TODO_PREFIX}风险名称`,
+      type: RISK_ITEM_TYPE,
+      goal: `${TODO_PREFIX}风险描述`,
+      metadata: {
+        severity: 'medium',
+        mitigation: `${TODO_PREFIX}应对措施`,
+        todo: true,
+      },
+    },
+  };
+}
+
+function todoItemCommand(
+  parentId: string,
+  name: string,
+  extra: { type?: string; goal?: string } = {},
+): Command {
+  return {
+    type: 'create_node',
+    parentId,
+    input: {
+      name: `${TODO_PREFIX}${name}`,
+      ...(extra.type ? { type: extra.type } : {}),
+      ...(extra.goal ? { goal: `${TODO_PREFIX}${extra.goal}` } : {}),
+      metadata: { todo: true },
+    },
+  };
+}
+
+function versionDraft(state: ProjectState, versionId: string): Command[] {
+  return [
+    todoItemCommand(versionId, '事项名称', { goal: '一句话目标' }),
+    todoItemCommand(versionId, '里程碑名称', { type: 'milestone', goal: '达成标准' }),
+    {
+      type: 'create_goal',
+      scope: 'version',
+      versionId,
+      name: `${TODO_PREFIX}版本目标`,
+      content: `${TODO_PREFIX}本版本要达成的结果`,
+      kind: 'implementation',
+    },
+    todoRiskCommand(state),
+  ];
+}
+
+function itemDraft(state: ProjectState, itemId: string): Command[] {
+  const item = state.items[itemId]!;
+  const commands: Command[] = [
+    {
+      type: 'add_criterion',
+      nodeId: item.id,
+      description: `${TODO_PREFIX}验收条件（可度量）`,
+    },
+  ];
+
+  const versionId = ancestorItemIds(state, item.id).find((id) => state.versions[id] !== undefined);
+  commands.push({
+    type: 'create_goal',
+    ...(versionId
+      ? { scope: 'version' as const, versionId }
+      : { scope: 'longterm' as const }),
+    name: `${TODO_PREFIX}目标名称`,
+    content: `${TODO_PREFIX}目标内容`,
+    kind: 'implementation',
+    itemIds: [item.id],
+  });
+
+  // 只有在没有歧义时才挂系统：多个系统时交给用户选择，不猜。
+  const systems = Object.values(state.systems).filter((record) => record.deletedAt === null);
+  const linkedSystems = new Set(systemIdsOf(state, item.id));
+  if (systems.length === 1 && !linkedSystems.has(systems[0]!.id)) {
+    commands.push({ type: 'link_system', nodeId: item.id, systemId: systems[0]!.id });
+  }
+
+  // 依赖只连接同级的相邻前序事项；若会成环或死锁则跳过，保证骨架一定能预演。
+  const parentId = itemParentId(state, item.id) ?? state.project.rootId;
+  const siblings = childItemIds(state, parentId);
+  const index = siblings.indexOf(item.id);
+  const previousId = index > 0 ? siblings[index - 1] : undefined;
+  if (previousId !== undefined) {
+    const edge: DependencyEdge = { prerequisiteId: previousId, dependentId: item.id };
+    const exists = state.dependencies.some(
+      (current) =>
+        current.prerequisiteId === edge.prerequisiteId &&
+        current.dependentId === edge.dependentId,
+    );
+    const deadlock = findStructuralDeadlock({
+      ...state,
+      dependencies: [...state.dependencies, edge],
+    });
+    if (!exists && deadlock === null) commands.push({ type: 'add_dependency', ...edge });
+  }
+
+  commands.push(todoRiskCommand(state));
+  return commands;
+}
+
+function systemDraft(state: ProjectState, systemId: string): Command[] {
+  return [
+    {
+      type: 'add_criterion',
+      nodeId: systemId,
+      description: `${TODO_PREFIX}验收条件（可度量）`,
+    },
+    {
+      type: 'create_goal',
+      scope: 'longterm',
+      systemId,
+      name: `${TODO_PREFIX}目标名称`,
+      content: `${TODO_PREFIX}目标内容`,
+      kind: 'implementation',
+    },
+    todoRiskCommand(state),
+  ];
+}
+
+/**
+ * 从当前状态生成变更集骨架：
+ * - 版本：补事项 / 里程碑、版本目标、风险；
+ * - 事项：补验收条件、目标、唯一可确定的系统归属、同级前序依赖、风险；
+ * - 系统：补验收条件、长线目标、风险。
+ *
+ * 只生成结构性命令，绝不生成 complete / cancel / delete 这类不可逆操作。
+ * 所有引用的实体 ID 都从 state 解析；无法唯一确定的关系宁可不生成。
+ */
+export function draftPlanFor(state: ProjectState, target: string): Command[] {
+  const resolved = resolvePlanTarget(state, target);
+  switch (resolved.kind) {
+    case 'version':
+      return versionDraft(state, resolved.id);
+    case 'item':
+      return itemDraft(state, resolved.id);
+    case 'system':
+      return systemDraft(state, resolved.id);
+  }
 }

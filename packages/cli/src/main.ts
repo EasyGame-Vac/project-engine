@@ -1,6 +1,8 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import {
   ProjectCalculator,
+  createSystemContext,
+  draftPlanFor,
   listGoals,
   listProgressRecords,
   estimateGoalProgress,
@@ -8,6 +10,7 @@ import {
   findExpectation,
   isItemActive,
   nextAdvances,
+  simulatePlan,
   type Command,
   type NodeStatus,
   type ProjectState,
@@ -62,6 +65,8 @@ const HELP = `研发中台 CLI（rdhub）
   update <节点> [--goal <目标>] [--due YYYY-MM-DD] [--priority P0|P1|P2|P3|off]
                 [--owner <人>] [--name <名称>] [--sort <n>] [--doc-link <链接>] [--doc-link-rm <链接>] [--doc-title <标题>]
   apply <文件> [--dry-run] [--json] [--verbose]  批量命令：预演或原子应用（文件内 commands 1–50 条）
+  plan init <节点|版本> [--out <文件>] [--dry-run]
+                                        从当前状态生成可预演的变更集骨架（默认 stdout）
   move <节点> <新父节点>                移动节点到新父节点（保留历史与验收条件）
   progress <节点> <0-100>               人工进度（仅叶节点）
   status <节点> <状态>                  状态：not_started/in_progress/review/paused
@@ -646,6 +651,39 @@ const handlers: Record<string, Handler> = {
       `注意：批量内每条命令各自提交，revision 增加命令条数（+${result.revisionDelta}），不是 +1。`,
     );
     process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 从现状生成变更集骨架：默认 stdout，--out 写文件，--dry-run 只输出不落盘。
+   * 生成后先在本地预演一遍，保证输出一定可应用（失败 fail fast，不输出半成品）。
+   */
+  async 'plan init'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub plan init <节点|版本> [--out <文件>] [--dry-run]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    const commands = draftPlanFor(state, target.id);
+    const simulation = simulatePlan(
+      state,
+      commands,
+      createSystemContext({ actor: { id: 'plan-init', type: 'agent' } }),
+    );
+    if (!simulation.ok) {
+      fail(
+        `骨架预演失败：第 ${simulation.failure!.index + 1} 条 ${simulation.failure!.type} ` +
+          `${simulation.failure!.message}`,
+      );
+    }
+
+    const out = flagString(args.flags, 'out');
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const plan = { commands };
+    if (out && !dryRun) {
+      writeFileSync(out, `${JSON.stringify(plan, null, 2)}\n`, 'utf8');
+      print({ ok: true, out, target: target.name, commands: commands.length });
+      return;
+    }
+    print(plan);
   },
 
   async move(ctx, args) {
@@ -1433,7 +1471,7 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }
