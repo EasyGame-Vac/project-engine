@@ -31,6 +31,22 @@ export interface ClientOptions {
   cookie?: string;
 }
 
+export interface CommandBatchStep {
+  index: number;
+  type: string;
+  revision: number;
+  events: Array<{ type: string; nodeId: string | null; projectRevision: number }>;
+}
+
+export interface CommandBatchResult {
+  ok: boolean;
+  dryRun: boolean;
+  startRevision: number;
+  revision: number;
+  revisionDelta: number;
+  commands: CommandBatchStep[];
+}
+
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   body?: unknown;
@@ -144,6 +160,16 @@ export class HubClient {
       method: 'POST',
       body: { command, ...(expectedRevision === undefined ? {} : { expectedRevision }) },
     }).then((r) => r.data as { revision: number; events: unknown[] });
+  }
+
+  async commandBatch(
+    id: string,
+    body: { commands: Command[]; expectedRevision?: number; dryRun?: boolean },
+  ): Promise<CommandBatchResult> {
+    return this.request<CommandBatchResult>(`/v1/projects/${id}/commands/batch`, {
+      method: 'POST',
+      body,
+    }).then((r) => r.data);
   }
 
   async exportProject(id: string): Promise<unknown> {

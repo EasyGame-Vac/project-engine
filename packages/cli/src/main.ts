@@ -61,6 +61,7 @@ const HELP = `研发中台 CLI（rdhub）
   add <名称> [--parent <节点>] [--type <类型>] [--weight <w>] [--owner <人>] [--due YYYY-MM-DD] [--goal <目标>] [--system <系统>]
   update <节点> [--goal <目标>] [--due YYYY-MM-DD] [--priority P0|P1|P2|P3|off]
                 [--owner <人>] [--name <名称>] [--sort <n>] [--doc-link <链接>] [--doc-link-rm <链接>] [--doc-title <标题>]
+  apply <文件> [--dry-run] [--json]     批量命令：预演或原子应用（文件内 commands 1–50 条）
   move <节点> <新父节点>                移动节点到新父节点（保留历史与验收条件）
   progress <节点> <0-100>               人工进度（仅叶节点）
   status <节点> <状态>                  状态：not_started/in_progress/review/paused
@@ -589,6 +590,58 @@ const handlers: Record<string, Handler> = {
       patch,
     });
     print({ ok: true, node: node.name, changed: Object.keys(patch), revision: result.revision });
+  },
+
+  async apply(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub apply <文件> [--dry-run] [--json]');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取计划文件：${error instanceof Error ? error.message : String(error)}`);
+    }
+    // 兼容两种写法：{ "commands": [...] } 或直接是命令数组。
+    const candidate = Array.isArray(parsed) ? { commands: parsed } : parsed;
+    if (
+      candidate === null ||
+      typeof candidate !== 'object' ||
+      !Array.isArray((candidate as { commands?: unknown }).commands)
+    ) {
+      fail('计划文件必须是 { "commands": [...] }，可选 expectedRevision / dryRun');
+    }
+    const plan = candidate as {
+      commands: Command[];
+      expectedRevision?: number;
+      dryRun?: boolean;
+    };
+    const { project, state } = await loadModel(ctx, args);
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: plan.commands,
+      // 文件未声明基线时用刚读到的 revision，保证预演基于当前状态；并发变化由服务端乐观锁兜底。
+      expectedRevision: plan.expectedRevision ?? state.project.revision,
+      dryRun: flagBool(args.flags, 'dry-run') || plan.dryRun === true,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print(result);
+      return;
+    }
+    const lines = [
+      result.dryRun
+        ? `预演：${result.commands.length} 条命令（未落库）`
+        : `已应用：${result.commands.length} 条命令`,
+    ];
+    for (const step of result.commands) {
+      const events = step.events.map((event) => event.type).join('、') || '无事件';
+      lines.push(`  ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+    }
+    lines.push(
+      `最终 revision：${result.revision}（起始 ${result.startRevision}，+${result.revisionDelta}）`,
+    );
+    lines.push(
+      `注意：批量内每条命令各自提交，revision 增加命令条数（+${result.revisionDelta}），不是 +1。`,
+    );
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
   async move(ctx, args) {

@@ -287,6 +287,17 @@ export const commandRequestSchema = z
   })
   .strict();
 
+/** 批量命令：一次提交 1–50 条，可预演；真实执行要么全部成功，要么不落库。 */
+export const commandBatchRequestSchema = z
+  .object({
+    commands: z.array(commandSchema).min(1).max(50),
+    expectedRevision: z.number().int().min(0).optional(),
+    dryRun: z.boolean().optional(),
+  })
+  .strict();
+
+export type CommandBatchRequest = z.infer<typeof commandBatchRequestSchema>;
+
 export const updateProjectSchema = z
   .object({
     name: z.string().min(1).max(200).optional(),
