@@ -12,8 +12,9 @@ import { isItemActive } from './evolution.js';
 import { descendantItemIds, systemIdsOf } from './graph.js';
 import { planMetaOfEvent, simulatePlan } from './plan.js';
 import { createSequentialIds, createSystemContext } from './runtime.js';
+import { buildThreadRounds } from './thread.js';
 import { RISK_ITEM_TYPE, type DomainEvent, type ProjectState } from './types.js';
-import { missionHandoffPlanId, type WorkVerdictId } from './work.js';
+import type { WorkVerdictId } from './work.js';
 
 /**
  * 版本任务台协议版本。
@@ -498,80 +499,27 @@ function focusOf(contract: VersionBrief): MissionFocus {
   };
 }
 
-/** 从 work 变更集的事件推导裁决：只看已落库的事实，不重跑门禁。 */
-function roundVerdict(state: ProjectState, events: readonly DomainEvent[]): WorkVerdictId {
-  if (events.some((event) => event.type === 'goal.changed')) return 'redirect';
-  if (events.some((event) => event.type === 'item.completed')) return 'accept';
-  if (events.some((event) => event.type === 'item.reopened')) return 'rework';
-
-  for (const event of events) {
-    if (event.type === 'item.status_changed' && event.payload['to'] === 'in_progress') {
-      return 'rework';
-    }
-    if (event.type !== 'progress_record.added') continue;
-    const recordId = event.payload['recordId'];
-    const record = state.progressRecords.find((entry) => entry.id === recordId);
-    if (record === undefined) continue;
-    if (record.decisions.startsWith('改向：')) return 'redirect';
-    if (record.decisions.startsWith('验收审查')) return 'rework';
-  }
-  return 'continue';
-}
-
-/** 解析 work:<itemId>:<revision>；不符合口径的变更集不进入任务台。 */
-function parseWorkPlanId(planId: string): { itemId: string; revision: number } | null {
-  if (!planId.startsWith('work:')) return null;
-  const rest = planId.slice('work:'.length);
-  const at = rest.lastIndexOf(':');
-  if (at <= 0) return null;
-  const revision = Number(rest.slice(at + 1));
-  if (!Number.isInteger(revision) || revision < 0) return null;
-  return { itemId: rest.slice(0, at), revision };
-}
-
 /**
  * 最近回合汇总：每个事项只取 revision 最大的一次 work 变更集。
  *
+ * 回合聚合、planId 解析、裁决与回流状态全部复用 thread，避免两套口径。
  * 固定排序：revision 倒序，再按事项 id；最多 MISSION_ROUND_LIMIT 条。
  * 不重建历史状态，也不猜测未落库的回流建议。
  */
 function missionRounds(state: ProjectState, versionId: string): MissionRound[] {
   const scope = new Set(descendantItemIds(state, versionId));
-  const groups = new Map<string, DomainEvent[]>();
-  for (const event of state.events) {
-    if (event.projectId !== state.project.id) continue;
-    const planId = planMetaOfEvent(event)?.id;
-    if (planId === undefined) continue;
-    const group = groups.get(planId);
-    if (group === undefined) groups.set(planId, [event]);
-    else group.push(event);
-  }
-
-  const latest = new Map<string, { planId: string; revision: number; events: DomainEvent[] }>();
-  for (const [planId, events] of groups) {
-    const parsed = parseWorkPlanId(planId);
-    if (parsed === null || !scope.has(parsed.itemId)) continue;
-    const current = latest.get(parsed.itemId);
-    if (current === undefined || parsed.revision > current.revision) {
-      latest.set(parsed.itemId, { planId, revision: parsed.revision, events });
-    }
-  }
-
-  const handoffPlans = new Set(
-    [...groups.keys()].filter((planId) => planId.startsWith('handoff:')),
-  );
-
   const rounds: MissionRound[] = [];
-  for (const [itemId, round] of latest) {
-    const handoffPlanId = missionHandoffPlanId(itemId, round.revision);
+  for (const [itemId, threadRounds] of buildThreadRounds(state, scope)) {
+    const latest = threadRounds[0];
+    if (latest === undefined) continue;
     rounds.push({
       itemId,
       itemName: state.items[itemId]?.name ?? itemId,
-      revision: round.revision,
-      workPlanId: round.planId,
-      handoffPlanId,
-      verdict: roundVerdict(state, round.events),
-      handoff: handoffPlans.has(handoffPlanId) ? 'applied' : 'pending',
+      revision: latest.revision,
+      workPlanId: latest.workPlanId,
+      handoffPlanId: latest.handoffPlanId,
+      verdict: latest.verdict,
+      handoff: latest.handoff,
     });
   }
   return rounds

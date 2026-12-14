@@ -5,6 +5,7 @@ import {
   buildBrief,
   buildMissionBoard,
   buildWorkEpisode,
+  buildWorkThread,
   checkPlan,
   containingVersionId,
   createSystemContext,
@@ -34,6 +35,7 @@ import {
   type VersionBrief,
   type WorkBrief,
   type WorkEpisode,
+  type WorkThread,
 } from '@project-engine/core';
 import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/schema';
 import { flagBool, flagNumber, flagString, parseArgv, type ParsedArgs } from './args.js';
@@ -75,6 +77,7 @@ const HELP = `研发中台 CLI（rdhub）
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
                                        回合裁决：接受完成 / 打回返工 / 改向；--dry-run 只预演不落库；
                                        --handoff 额外生成并应用可逆的版本意图回流建议（独立变更集）
+  thread <事项> [--json]               工作线程：全部回合（裁决/回流/命令/产出）+ 未决清单（只读）
   state                                 完整事实状态（JSON）
   events [--limit N]                    事件流（JSON）
   export [--out <文件>]                 导出 project-engine/v1
@@ -445,6 +448,65 @@ function renderWorkEpisode(episode: WorkEpisode): string {
   }
   lines.push('');
   lines.push(`revision：${episode.revision}（生成于 ${episode.generatedAt}）`);
+  return lines.join('\n');
+}
+
+function formatThreadValue(value: unknown): string {
+  if (value === null || value === undefined) return '（无）';
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+/**
+ * 工作线程的人读分节：历史回合 + 当前未决。
+ * 不在这里重算裁决或回流状态，全部来自核心 thread/v1。
+ */
+function renderThread(thread: WorkThread): string {
+  const lines: string[] = [];
+  lines.push(`线程：${thread.target.name}  (id=${thread.target.id})`);
+  lines.push(
+    `  类型：${thread.target.type}  状态：${thread.target.status}  进度：${formatPercent(thread.progress)}`,
+  );
+  lines.push('');
+
+  lines.push(`回合：${thread.rounds.length} 个（revision 倒序）`);
+  if (thread.rounds.length === 0) {
+    lines.push('  （无回合：还没有 work:<事项>:<revision> 变更集）');
+  }
+  for (const round of thread.rounds) {
+    lines.push(
+      `  - revision ${round.revision} · 裁决 ${round.verdict} · 回流 ${
+        round.handoff === 'applied' ? '已应用' : '待处理'
+      }`,
+    );
+    lines.push(`      变更集：${round.workPlanId}`);
+    lines.push(`      回流：${round.handoffPlanId}`);
+    lines.push(
+      `      命令：${round.commandTypes.length === 0 ? '（无）' : round.commandTypes.join('、')}`,
+    );
+    const outputs = round.outputs;
+    lines.push(
+      `      产出：记录 ${outputs.recordIds.length} 条、证据 ${outputs.evidenceIds.length} 条、目标变更 ${outputs.goalChanges.length} 处、新建风险 ${outputs.newRiskIds.length} 个`,
+    );
+    for (const recordId of outputs.recordIds) lines.push(`      · 记录 ${recordId}`);
+    for (const evidenceId of outputs.evidenceIds) lines.push(`      · 证据 ${evidenceId}`);
+    for (const change of outputs.goalChanges) {
+      lines.push(
+        `      · 目标 ${change.goalId} ${change.field}：${formatThreadValue(change.before)} → ${formatThreadValue(change.after)}`,
+      );
+    }
+    for (const riskId of outputs.newRiskIds) lines.push(`      · 风险 ${riskId}`);
+  }
+  lines.push('');
+
+  lines.push(`未决：${thread.pending.length} 条`);
+  if (thread.pending.length === 0) {
+    lines.push('  （无未决：没有未满足条件、缺证据、开放风险、待处理回流或依赖阻塞）');
+  }
+  for (const entry of thread.pending) {
+    lines.push(`  [${entry.source}] ${entry.message}  (entity=${entry.entityId})`);
+  }
+  lines.push('');
+  lines.push(`revision：${thread.revision}（生成于 ${thread.generatedAt}）`);
   return lines.join('\n');
 }
 
@@ -940,6 +1002,33 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderWorkEpisode(episode)}\n`);
+  },
+
+  /**
+   * 工作线程：一个事项的全部回合 + 当前未决，复用核心 thread/v1。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async thread(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub thread <事项> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    let thread: WorkThread;
+    try {
+      thread = buildWorkThread(state, target.id, {
+        generatedAt: state.project.updatedAt,
+      });
+    } catch (error) {
+      if (error instanceof DomainError) {
+        throw new HubError(error.code, error.message, 1, error.details);
+      }
+      throw error;
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(thread);
+      return;
+    }
+    process.stdout.write(`${renderThread(thread)}\n`);
   },
 
   /**
