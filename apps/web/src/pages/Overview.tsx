@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   RISK_SEVERITIES,
   evaluateVersion,
+  findExpectation,
   type ItemReadModel,
   type RiskView,
 } from '@project-engine/core';
@@ -94,6 +95,50 @@ export function OverviewPage({
   const versionProgress = version ? evaluateVersion(service.state, version.id).estimatedProgress : null;
   const root = service.itemTree();
   const all = flatten(root);
+
+  // 项目名片：方向、版本预期和关键计数都从事实里读，不额外存字段。
+  const direction = findExpectation(state, 'project', state.project.id)?.current ?? null;
+  const allSystems = Object.values(state.systems).filter(
+    (system) => system.deletedAt === null && system.status !== 'cancelled',
+  );
+  const deliverableLeaves = all.filter(
+    (node) =>
+      node.children.length === 0 &&
+      node.type !== 'system' &&
+      node.type !== 'defect_group' &&
+      node.status !== 'cancelled',
+  );
+  const deliverableDone = deliverableLeaves.filter((node) => node.status === 'completed').length;
+  const versionRows = Object.values(state.versions)
+    .filter((entry) => entry.deletedAt === null && entry.status !== 'cancelled')
+    .sort((a, b) => a.sortOrder - b.sortOrder)
+    .map((entry) => {
+      const model = service.versionReadModel(entry.id);
+      const estimate = evaluateVersion(state, entry.id).estimatedProgress;
+      const items = model.itemIds
+        .map((id) => state.items[id])
+        .filter((node): node is ItemReadModel => !!node && node.status !== 'cancelled');
+      return {
+        id: entry.id,
+        name: entry.name,
+        status: entry.status,
+        expectation: model.expectation,
+        progress: estimate,
+        done: items.filter((node) => node.status === 'completed').length,
+        total: items.length,
+      };
+    });
+  const capabilityChips = all
+    .filter(
+      (node) =>
+        node.status === 'completed' &&
+        node.type !== 'system' &&
+        node.type !== 'defect_group' &&
+        node.type !== 'version',
+    )
+    .sort((a, b) => (b.completedAt ?? '').localeCompare(a.completedAt ?? ''))
+    .slice(0, 8)
+    .map((node) => node.name);
 
   // 版本目标没有全部估算时，概览卡片同样按事项完成度兜底，避免只显示「—」。
   const versionGoalItemIds = new Set(
@@ -323,6 +368,52 @@ export function OverviewPage({
       />
 
       <div className="page-body">
+        <section className="panel panel-wide project-card">
+          <div className="project-card-head">
+            <div className="project-card-title">
+              <h2>{state.project.name}</h2>
+              <p className={direction ? 'project-direction' : 'project-direction muted'}>
+                {direction ?? '还没有项目方向：在「演化」里写下一句话定位。'}
+              </p>
+            </div>
+            <span className="muted small">revision {state.project.revision}</span>
+          </div>
+          <div className="project-stats">
+            <div>
+              <strong>{versionRows.length}</strong>
+              <span>版本</span>
+            </div>
+            <div>
+              <strong>{allSystems.length}</strong>
+              <span>系统</span>
+            </div>
+            <div>
+              <strong>
+                {deliverableDone}/{deliverableLeaves.length}
+              </strong>
+              <span>事项完成</span>
+            </div>
+            <div>
+              <strong>{openRisks.length}</strong>
+              <span>开放风险</span>
+            </div>
+            <div>
+              <strong>{blockedItems.length}</strong>
+              <span>被阻塞</span>
+            </div>
+          </div>
+          {capabilityChips.length > 0 ? (
+            <div className="project-capabilities">
+              <span className="muted small">已具备能力</span>
+              {capabilityChips.map((name) => (
+                <Tag key={name} tone="neutral">
+                  {name}
+                </Tag>
+              ))}
+            </div>
+          ) : null}
+        </section>
+
         <div className="overview-tabs" role="tablist">
           <button
             type="button"
@@ -341,6 +432,54 @@ export function OverviewPage({
         </div>
         {tab === 'global' ? (
           <>
+        <section className="panel panel-wide">
+          <div className="panel-head">
+            <h2>交付地图</h2>
+            <div className="row-actions">
+              <span className="muted small">每个版本交付什么 · 点一行进入版本管理</span>
+              <button type="button" className="link-button" onClick={() => onNavigate('versions')}>
+                版本管理 →
+              </button>
+            </div>
+          </div>
+          {versionRows.length === 0 ? (
+            <p className="muted small">还没有版本。先创建一个版本，目标、事项和汇报都会挂到版本上。</p>
+          ) : (
+            <div className="deliver-map">
+              {versionRows.map((row) => {
+                const pct = row.progress === null ? null : Math.round(row.progress * 100);
+                return (
+                  <button
+                    type="button"
+                    className="deliver-row"
+                    key={row.id}
+                    onClick={() => onNavigate('versions')}
+                  >
+                    <span className="deliver-main">
+                      <span className="deliver-name">
+                        {row.name}
+                        <StatusPill status={row.status} />
+                      </span>
+                      <span className="muted small">
+                        {row.expectation ?? '未定义版本预期'}
+                      </span>
+                    </span>
+                    <span className="deliver-progress">
+                      <div className="bar">
+                        <div className="bar-fill" style={{ width: `${pct ?? 0}%` }} />
+                      </div>
+                      <span className="muted small">{pct === null ? '—' : `${pct}%`}</span>
+                    </span>
+                    <span className="muted small deliver-count">
+                      {row.done}/{row.total}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
         <section className="panel panel-wide">
           <div className="panel-head">
             <h2>现在该做什么</h2>
