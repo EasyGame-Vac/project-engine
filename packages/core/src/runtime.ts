@@ -1,3 +1,4 @@
+import type { PlanMeta } from './plan.js';
 import type { Actor } from './types.js';
 
 /** 时间与 ID 都通过注入获得，保证核心逻辑可测试、可重放。 */
@@ -12,6 +13,11 @@ export interface CommandContext {
   clock: Clock;
   actor: Actor;
   correlationId: string | null;
+  /**
+   * 变更集元信息：批量命令携带时，事件 payload 写入保留键 `plan`，
+   * correlationId 改为 `plan:<id>`；单命令不设置，保持原行为。
+   */
+  plan?: PlanMeta | null;
 }
 
 /** 确定性自增 ID：node-1、event-1 …（每个前缀独立计数），测试和演示都用它。 */
@@ -56,5 +62,6 @@ export function createSystemContext(overrides: Partial<CommandContext> = {}): Co
     clock: overrides.clock ?? (() => new Date().toISOString()),
     actor: overrides.actor ?? { id: 'system', type: 'system' },
     correlationId: overrides.correlationId ?? null,
+    ...(overrides.plan ? { plan: overrides.plan } : {}),
   };
 }

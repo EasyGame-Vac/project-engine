@@ -6,6 +6,42 @@ import type { CommandContext } from './runtime.js';
 import { RISK_ITEM_TYPE } from './types.js';
 import type { DependencyEdge, ProjectState, SystemLink } from './types.js';
 
+/**
+ * 变更集元信息：标识一组事件来自同一个变更集。
+ * 只用于审计聚合，不是事件溯源主键，也不提供回滚。
+ */
+export interface PlanMeta {
+  /** 客户端提供的变更集 id；写入事件保留键 `plan`，并成为 correlationId 的前缀。 */
+  id: string;
+  /** 为什么提交这组变更；可读原因，可为空。 */
+  reason: string | null;
+}
+
+/** 从事件 payload 的保留键 `plan` 读取变更集元信息；非变更集事件返回 null。 */
+export function planMetaOfEvent(event: {
+  payload: Record<string, unknown>;
+}): PlanMeta | null {
+  const value = event.payload['plan'];
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const id = record['id'];
+  if (typeof id !== 'string' || id.length === 0) return null;
+  const reason = record['reason'];
+  return { id, reason: typeof reason === 'string' ? reason : null };
+}
+
+/** 同一 planId 只能应用一次；重复提交必须在执行任何命令前拒绝。 */
+function assertPlanNotApplied(state: ProjectState, plan: PlanMeta | null): void {
+  if (plan === null) return;
+  const existing = state.events.find((event) => planMetaOfEvent(event)?.id === plan.id);
+  if (existing) {
+    throw new DomainError('DUPLICATE', `变更集 id 已存在：${plan.id}`, {
+      planId: plan.id,
+      existingRevision: existing.projectRevision,
+    });
+  }
+}
+
 /** 单条命令的事件摘要：只保留预览需要的字段，不复制完整 payload。 */
 export interface PlanEventSummary {
   type: string;
@@ -323,6 +359,8 @@ export function diffProjectState(before: ProjectState, after: ProjectState): Pla
 
 export interface PlanSimulation {
   ok: boolean;
+  /** 本次预演所属的变更集元信息；未携带 plan 的单命令 / 预演为 null。 */
+  plan: PlanMeta | null;
   startRevision: number;
   /** 成功命令全部提交后的 revision；失败时是失败前已提交命令的 revision。 */
   finalRevision: number;
@@ -350,6 +388,8 @@ export function simulatePlan(
   commands: readonly Command[],
   ctx: CommandContext,
 ): PlanSimulation {
+  const plan = ctx.plan ?? null;
+  assertPlanNotApplied(state, plan);
   let current = state;
   const steps: PlanStep[] = [];
 
@@ -373,6 +413,7 @@ export function simulatePlan(
       if (!(error instanceof DomainError)) throw error;
       return {
         ok: false,
+        plan,
         startRevision: state.project.revision,
         finalRevision: current.project.revision,
         steps,
@@ -391,6 +432,7 @@ export function simulatePlan(
 
   return {
     ok: true,
+    plan,
     startRevision: state.project.revision,
     finalRevision: current.project.revision,
     steps,

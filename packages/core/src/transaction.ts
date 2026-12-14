@@ -34,9 +34,30 @@ export function draftEvent(
   return { type, nodeId, payload, reason };
 }
 
+/** 把变更集元信息写入 payload 的保留键；命令 payload 已占用时 fail fast。 */
+function planPayload(
+  payload: Record<string, unknown>,
+  plan: CommandContext['plan'],
+  eventType: DomainEventType,
+): Record<string, unknown> {
+  if (!plan) return payload;
+  if (Object.prototype.hasOwnProperty.call(payload, 'plan')) {
+    throw new DomainError('INVALID_ARGUMENT', '事件 payload 使用了保留键 plan', {
+      planId: plan.id,
+      eventType,
+    });
+  }
+  return { ...payload, plan: { id: plan.id, reason: plan.reason } };
+}
+
 /**
  * 提交：修订号 +1，把 draft 事件编号后追加到事件流。
  * 一次命令只加一次修订号，保证同一事务内的事件可被识别为同一批。
+ *
+ * 携带 `ctx.plan` 时：
+ * - 每条事件的 payload 增加保留键 `plan: { id, reason }`；
+ * - correlationId 使用 `plan:<id>`，覆盖 HTTP request id，便于按变更集聚合。
+ * 命令自己的 payload 不允许占用 `plan` 键；冲突时 fail fast，绝不静默覆盖。
  */
 export function commit(
   state: ProjectState,
@@ -45,20 +66,25 @@ export function commit(
 ): CommandResult {
   const revision = state.project.revision + 1;
   const now = ctx.clock();
+  const plan = ctx.plan ?? null;
+  const correlationId = plan === null ? ctx.correlationId : `plan:${plan.id}`;
 
-  const events: DomainEvent[] = drafts.map((draft) => ({
-    eventId: ctx.ids.next('event'),
-    projectId: state.project.id,
-    nodeId: draft.nodeId,
-    actorId: ctx.actor.id,
-    actorType: ctx.actor.type,
-    type: draft.type,
-    projectRevision: revision,
-    occurredAt: now,
-    payload: draft.payload,
-    correlationId: ctx.correlationId,
-    reason: draft.reason,
-  }));
+  const events: DomainEvent[] = drafts.map((draft) => {
+    const payload = planPayload(draft.payload, plan, draft.type);
+    return {
+      eventId: ctx.ids.next('event'),
+      projectId: state.project.id,
+      nodeId: draft.nodeId,
+      actorId: ctx.actor.id,
+      actorType: ctx.actor.type,
+      type: draft.type,
+      projectRevision: revision,
+      occurredAt: now,
+      payload,
+      correlationId,
+      reason: draft.reason,
+    };
+  });
 
   return {
     state: {

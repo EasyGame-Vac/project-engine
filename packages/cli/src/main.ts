@@ -10,6 +10,7 @@ import {
   findExpectation,
   isItemActive,
   nextAdvances,
+  planMetaOfEvent,
   simulatePlan,
   type Command,
   type NodeStatus,
@@ -64,9 +65,11 @@ const HELP = `研发中台 CLI（rdhub）
   add <名称> [--parent <节点>] [--type <类型>] [--weight <w>] [--owner <人>] [--due YYYY-MM-DD] [--goal <目标>] [--system <系统>]
   update <节点> [--goal <目标>] [--due YYYY-MM-DD] [--priority P0|P1|P2|P3|off]
                 [--owner <人>] [--name <名称>] [--sort <n>] [--doc-link <链接>] [--doc-link-rm <链接>] [--doc-title <标题>]
-  apply <文件> [--dry-run] [--json] [--verbose]  批量命令：预演或原子应用（文件内 commands 1–50 条）
+  apply <文件> [--dry-run] [--json] [--verbose] [--id <id>] [--reason <原因>]
+                                        批量命令：预演或原子应用（文件内 commands 1–50 条）
   plan init <节点|版本> [--out <文件>] [--dry-run]
                                         从当前状态生成可预演的变更集骨架（默认 stdout）
+  plan log [--limit N]                  按变更集 id 聚合事件流（只读审计，不支持回滚）
   move <节点> <新父节点>                移动节点到新父节点（保留历史与验收条件）
   progress <节点> <0-100>               人工进度（仅叶节点）
   status <节点> <状态>                  状态：not_started/in_progress/review/paused
@@ -599,7 +602,7 @@ const handlers: Record<string, Handler> = {
 
   async apply(ctx, args) {
     const file = args.positionals[0];
-    if (!file) fail('用法：rdhub apply <文件> [--dry-run] [--json]');
+    if (!file) fail('用法：rdhub apply <文件> [--dry-run] [--json] [--id <id>] [--reason <原因>]');
     let parsed: unknown;
     try {
       parsed = JSON.parse(readFileSync(file, 'utf8'));
@@ -621,14 +624,25 @@ const handlers: Record<string, Handler> = {
       dryRun?: boolean;
     };
     const { project, state } = await loadModel(ctx, args);
+    const planId = flagString(args.flags, 'id');
+    const planReason = flagString(args.flags, 'reason');
+    if (planReason !== undefined && planId === undefined) {
+      fail('--reason 需要与 --id 一起使用');
+    }
     const result = await ctx.client.commandBatch(project.id, {
       commands: plan.commands,
       // 文件未声明基线时用刚读到的 revision，保证预演基于当前状态；并发变化由服务端乐观锁兜底。
       expectedRevision: plan.expectedRevision ?? state.project.revision,
       dryRun: flagBool(args.flags, 'dry-run') || plan.dryRun === true,
+      ...(planId ? { planId } : {}),
+      ...(planReason ? { reason: planReason } : {}),
     });
     if (flagBool(args.flags, 'json')) {
-      print(result);
+      print(
+        planId
+          ? { ...result, plan: { id: planId, reason: planReason ?? null } }
+          : result,
+      );
       return;
     }
     const lines = [
@@ -636,6 +650,9 @@ const handlers: Record<string, Handler> = {
         ? `预演：${result.commands.length} 条命令（未落库）`
         : `已应用：${result.commands.length} 条命令`,
     ];
+    if (planId) {
+      lines.push(`变更集：${planId}${planReason ? `（${planReason}）` : ''}`);
+    }
     for (const step of result.commands) {
       const events = step.events.map((event) => event.type).join('、') || '无事件';
       lines.push(`  ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
@@ -684,6 +701,71 @@ const handlers: Record<string, Handler> = {
       return;
     }
     print(plan);
+  },
+
+  /**
+   * 按变更集 id 聚合事件流：只读审计，不重放、不回滚。
+   * 只统计 payload 保留键 plan 存在的事件；不带 plan 元信息的单命令事件不进入聚合。
+   */
+  async 'plan log'(ctx, args) {
+    const { project } = await loadModel(ctx, args);
+    const limit = flagNumber(args.flags, 'limit') ?? 200;
+    const events = (await ctx.client.events(project.id, limit)) as Array<{
+      type?: string;
+      projectRevision?: number;
+      occurredAt?: string;
+      payload?: Record<string, unknown>;
+    }>;
+    const groups = new Map<
+      string,
+      {
+        planId: string;
+        reason: string | null;
+        events: number;
+        startRevision: number;
+        endRevision: number;
+        firstAt: string | null;
+        lastAt: string | null;
+        types: Set<string>;
+      }
+    >();
+
+    for (const event of events) {
+      const meta = planMetaOfEvent({ payload: event.payload ?? {} });
+      if (!meta) continue;
+      const revision = typeof event.projectRevision === 'number' ? event.projectRevision : 0;
+      const occurredAt = typeof event.occurredAt === 'string' ? event.occurredAt : null;
+      let group = groups.get(meta.id);
+      if (!group) {
+        group = {
+          planId: meta.id,
+          reason: meta.reason,
+          events: 0,
+          startRevision: revision,
+          endRevision: revision,
+          firstAt: occurredAt,
+          lastAt: occurredAt,
+          types: new Set(),
+        };
+        groups.set(meta.id, group);
+      }
+      group.events += 1;
+      group.startRevision = Math.min(group.startRevision, revision);
+      group.endRevision = Math.max(group.endRevision, revision);
+      if (occurredAt !== null) {
+        group.firstAt =
+          group.firstAt === null || occurredAt < group.firstAt ? occurredAt : group.firstAt;
+        group.lastAt =
+          group.lastAt === null || occurredAt > group.lastAt ? occurredAt : group.lastAt;
+      }
+      if (typeof event.type === 'string') group.types.add(event.type);
+      if (group.reason === null && meta.reason !== null) group.reason = meta.reason;
+    }
+
+    const output = [...groups.values()]
+      .map(({ types, ...group }) => ({ ...group, types: [...types].sort() }))
+      .sort((a, b) => b.endRevision - a.endRevision);
+    print(output);
   },
 
   async move(ctx, args) {

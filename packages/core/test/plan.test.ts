@@ -286,6 +286,85 @@ describe('变更集 diff', () => {
   });
 });
 
+describe('变更集审计元信息', () => {
+  function planContextWith(
+    plan: { id: string; reason: string | null },
+    correlationId = 'req-1',
+  ) {
+    return createSystemContext({
+      ids: createSequentialIds(100),
+      clock: createSteppingClock(FIXED_START),
+      actor: { id: 'planner', type: 'agent' },
+      correlationId,
+      plan,
+    });
+  }
+
+  it('plan 元信息写入每条事件的 payload 保留键，并把 correlationId 改为 plan:<id>', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '已有事项');
+    const plan = { id: 'p-1', reason: '推进事项' };
+    const result = simulatePlan(
+      svc.state,
+      [
+        { type: 'change_status', nodeId: itemId, to: 'in_progress' },
+        { type: 'set_progress', nodeId: itemId, value: 0.5 },
+      ],
+      planContextWith(plan),
+    );
+
+    expect(result.plan).toEqual(plan);
+    const generated = result.state.events.slice(svc.state.events.length);
+    expect(generated.length).toBeGreaterThan(0);
+    for (const event of generated) {
+      expect(event.payload.plan).toEqual(plan);
+      expect(event.correlationId).toBe('plan:p-1');
+    }
+    // 同一变更集内多条命令共用 planId，不会被当成重复。
+    expect(new Set(generated.map((event) => (event.payload.plan as { id: string }).id))).toEqual(
+      new Set(['p-1']),
+    );
+  });
+
+  it('不带 plan 元信息时保持原 correlationId 与 payload', () => {
+    const svc = makeService();
+    const result = simulatePlan(
+      svc.state,
+      [{ type: 'create_node', parentId: svc.rootId, input: { name: '普通命令' } }],
+      createSystemContext({
+        ids: createSequentialIds(100),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'tester', type: 'user' },
+        correlationId: 'req-9',
+      }),
+    );
+
+    expect(result.plan).toBeNull();
+    const event = result.state.events.at(-1)!;
+    expect(event.correlationId).toBe('req-9');
+    expect('plan' in event.payload).toBe(false);
+  });
+
+  it('重复 planId 在执行任何命令前被明确拒绝', () => {
+    const svc = makeService();
+    const first = simulatePlan(
+      svc.state,
+      [{ type: 'create_node', parentId: svc.rootId, input: { name: '第一次' } }],
+      planContextWith({ id: 'p-dup', reason: '第一次应用' }),
+    );
+
+    const error = catchDomainError(() =>
+      simulatePlan(
+        first.state,
+        [{ type: 'create_node', parentId: svc.rootId, input: { name: '第二次' } }],
+        planContextWith({ id: 'p-dup', reason: '重复应用' }),
+      ),
+    );
+    expect(error.code).toBe('DUPLICATE');
+    expect(error.details.planId).toBe('p-dup');
+  });
+});
+
 describe('draftPlanFor 变更集骨架', () => {
   const forbidden = new Set(['complete_node', 'cancel_node', 'delete_node']);
 

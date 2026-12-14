@@ -259,7 +259,15 @@ export class ProjectsService {
       });
     }
 
-    const ctx = createSystemContext({ actor, correlationId });
+    // 变更集元信息只影响事件审计字段；单命令端点不传 plan，行为保持不变。
+    const plan = input.planId
+      ? { id: input.planId, reason: input.reason ?? null }
+      : undefined;
+    const ctx = createSystemContext({
+      actor,
+      correlationId,
+      ...(plan ? { plan } : {}),
+    });
     const simulation = simulatePlan(state, input.commands, ctx);
     if (!simulation.ok && simulation.failure) {
       const failure = simulation.failure;

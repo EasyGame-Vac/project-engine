@@ -287,14 +287,37 @@ export const commandRequestSchema = z
   })
   .strict();
 
+/** 变更集 id 会进入 correlationId（`plan:<id>`）与事件 payload，限制长度与字符。 */
+export const planIdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9._:-]+$/, 'planId 只能包含字母、数字、点、下划线、冒号和连字符');
+
+/** 变更集原因与单命令 reason 保持同样的长度上限。 */
+export const planReasonSchema = z.string().min(1).max(500);
+
 /** 批量命令：一次提交 1–50 条，可预演；真实执行要么全部成功，要么不落库。 */
 export const commandBatchRequestSchema = z
   .object({
     commands: z.array(commandSchema).min(1).max(50),
     expectedRevision: z.number().int().min(0).optional(),
     dryRun: z.boolean().optional(),
+    /** 变更集 id：携带时事件 payload 写保留键 plan，correlationId 改为 plan:<id>。 */
+    planId: planIdSchema.optional(),
+    /** 变更集原因：必须与 planId 一起使用。 */
+    reason: planReasonSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.reason !== undefined && value.planId === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['reason'],
+        message: 'reason 需要与 planId 一起使用',
+      });
+    }
+  });
 
 export type CommandBatchRequest = z.infer<typeof commandBatchRequestSchema>;
 
