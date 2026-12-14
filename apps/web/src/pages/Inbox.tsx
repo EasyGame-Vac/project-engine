@@ -4,7 +4,10 @@ import {
   INBOX_ENTRY_TYPES,
   INBOX_SEVERITIES,
   buildInbox,
+  buildWorkEpisode,
+  draftWorkVerdictPlan,
   parseWorkPlanId,
+  type Command,
   type Inbox,
   type InboxEntry,
   type InboxEntryType,
@@ -12,18 +15,28 @@ import {
   type InboxResolvedKind,
   type InboxSeverity,
   type ProjectState,
+  type WorkReview,
+  type WorkVerdictAction,
 } from '@project-engine/core';
 import { EntityLink } from '../components/EntityLink';
 import { PageHeader } from '../components/PageHeader';
 import { Tag } from '../components/Pills';
 import { formatDateTime } from '../lib/format';
-import { allVersionViews, type PageProps } from './shared';
+import {
+  allVersionViews,
+  canWrite,
+  riskCloseCommands,
+  riskCloseError,
+  type PageProps,
+} from './shared';
 
 /**
- * 判断台：跨版本待判断事实的统一只读入口。
+ * 判断台：跨版本待判断事实的统一入口。
  *
  * 数据全部来自 packages/core 的 buildInbox（与 CLI inbox 同一函数）：
- * 页面只负责版本筛选、严重度分组、计数与跳转，不在这里重算 mission / work / 依赖规则。
+ * 页面只负责版本筛选、严重度分组、计数、跳转与就地关闭，不在这里重算 mission / work / 依赖规则。
+ * 关闭动作只调用 core 的纯函数生成命令（draftWorkVerdictPlan / riskCloseCommands），
+ * 再经 onRunCommands 写入；页面不直接改 state。
  * 版本筛选只是把同一函数收窄到一个版本，不改变任何条目字段。
  */
 
@@ -73,12 +86,66 @@ export function inboxRoundItemId(entry: InboxEntry): string | null {
   return parseWorkPlanId(entry.sourceId)?.itemId ?? null;
 }
 
-function inboxErrorText(caught: unknown): string {
-  if (caught instanceof DomainError) return `${caught.code}：${caught.message}`;
-  return caught instanceof Error ? caught.message : String(caught);
+/**
+ * 统一错误文案：DomainError / ApiError 都带 code，批量命令失败还带 applied。
+ *
+ * 阻断原因来自 DomainError.details.blockingReasons；已经出现在 message 里的不重复拼接。
+ * 页面只展示错误，不据此修改任何状态。
+ */
+export function inboxErrorText(caught: unknown): string {
+  const message = caught instanceof Error ? caught.message : String(caught);
+  const record = caught as { code?: unknown; applied?: unknown } | null;
+  const code = caught instanceof DomainError ? caught.code : record?.code;
+  const details = caught instanceof DomainError ? caught.details : undefined;
+  const blockers = Array.isArray(details?.['blockingReasons'])
+    ? (details['blockingReasons'] as unknown[]).map(String)
+    : [];
+  const missing = blockers.filter((reason) => !message.includes(reason));
+  const applied = record?.applied;
+
+  let text = typeof code === 'string' && code.length > 0 ? `${code}：${message}` : message;
+  if (missing.length > 0) text += `；阻断原因：${missing.join('；')}`;
+  if (typeof applied === 'number' && applied > 0) text += `（已执行 ${applied} 步）`;
+  return text;
+}
+
+/** 裁决对话框的表单值；与 core 的 WorkVerdictPlanInput 同口径。 */
+export interface InboxVerdictForm {
+  verdict: WorkVerdictAction;
+  reason: string;
+  goal: string;
+}
+
+/**
+ * 裁决对话框的输入校验：只提前给出可读错误，最终仍由 draftWorkVerdictPlan 校验。
+ *
+ * - 原因必填；
+ * - 改向必须给出新目标；
+ * - 接受只在 readyToComplete 时可用，并列出阻断原因。
+ */
+export function verdictFormError(
+  form: InboxVerdictForm,
+  readyToComplete: boolean,
+  blockingReasons: readonly string[] = [],
+): string | null {
+  if (form.reason.trim().length === 0) return 'INVALID_ARGUMENT：必须说明裁决原因';
+  if (form.verdict === 'redirect' && form.goal.trim().length === 0) {
+    return 'INVALID_ARGUMENT：改向必须给出新目标（goal）';
+  }
+  if (form.verdict === 'accept' && !readyToComplete) {
+    return `ACCEPTANCE_NOT_MET：验收审查未通过${
+      blockingReasons.length === 0
+        ? '（存在未知阻断）'
+        : `；阻断原因：${blockingReasons.join('；')}`
+    }`;
+  }
+  return null;
 }
 
 type InboxResult = { kind: 'ready'; inbox: Inbox } | { kind: 'error'; message: string };
+
+/** 判断台就地关闭动作：工作裁决或风险关闭。 */
+type InboxDialog = { kind: 'verdict'; itemId: string } | { kind: 'risk'; riskId: string };
 
 function severityTone(severity: InboxSeverity): 'danger' | 'warn' | 'neutral' {
   if (severity === 'blocking') return 'danger';
@@ -86,19 +153,30 @@ function severityTone(severity: InboxSeverity): 'danger' | 'warn' | 'neutral' {
   return 'neutral';
 }
 
-/** 单条事实：只展示 entry 已有字段，并给出实体 / 版本 / 回合跳转。 */
+/** 单条事实：只展示 entry 已有字段，并给出实体 / 版本 / 回合跳转与就地关闭动作。 */
 function InboxEntryRow({
   entry,
   state,
+  writable,
   onNavigate,
   onOpenSystem,
+  onVerdict,
+  onCloseRisk,
 }: {
   entry: InboxEntry;
   state: ProjectState;
+  writable: boolean;
   onNavigate: PageProps['onNavigate'];
   onOpenSystem: PageProps['onOpenSystem'];
+  onVerdict: (itemId: string) => void;
+  onCloseRisk: (riskId: string) => void;
 }) {
   const roundItemId = inboxRoundItemId(entry);
+  // 只有能落到真实事项的回合 / 验收条目才提供裁决；风险条目提供关闭。
+  const verdictItemId =
+    entry.type === 'review' ? entry.entityId : entry.type === 'round' ? roundItemId : null;
+  const canVerdict = verdictItemId !== null && state.items[verdictItemId] !== undefined;
+  const canCloseRisk = entry.type === 'risk' && state.items[entry.entityId] !== undefined;
   return (
     <li className={`inbox-entry is-${entry.severity}`}>
       <div className="inbox-entry-head">
@@ -135,6 +213,21 @@ function InboxEntryRow({
       </div>
 
       <p className="inbox-entry-hint">关闭：{entry.closeHint}</p>
+
+      {writable && (canVerdict || canCloseRisk) ? (
+        <div className="inbox-entry-actions">
+          {canVerdict ? (
+            <button type="button" className="primary" onClick={() => onVerdict(verdictItemId)}>
+              裁决
+            </button>
+          ) : null}
+          {canCloseRisk ? (
+            <button type="button" className="ghost" onClick={() => onCloseRisk(entry.entityId)}>
+              关闭风险
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="inbox-entry-meta muted small">
         <code>{entry.sourceId}</code>
@@ -185,7 +278,288 @@ function InboxResolvedRow({
   );
 }
 
-export function InboxPage({ workspace, query, onQuery, onNavigate, onOpenSystem }: PageProps) {
+const VERDICT_LABEL: Record<WorkVerdictAction, string> = {
+  accept: '接受',
+  rework: '打回',
+  redirect: '改向',
+};
+
+const VERDICT_ORDER: readonly WorkVerdictAction[] = ['accept', 'rework', 'redirect'];
+
+/**
+ * 工作裁决对话框：输入裁决 / 原因 /（改向的）新目标。
+ *
+ * 命令全部由 core 的 draftWorkVerdictPlan 生成，经 onRunCommands 写入；
+ * 页面只负责输入、错误展示与提交，不直接改 state。
+ */
+function VerdictDialog({
+  state,
+  itemId,
+  onClose,
+  onRunCommands,
+}: {
+  state: ProjectState;
+  itemId: string;
+  onClose: () => void;
+  onRunCommands: PageProps['onRunCommands'];
+}) {
+  const item = state.items[itemId];
+  const reviewResult = useMemo<
+    { kind: 'ready'; review: WorkReview } | { kind: 'error'; message: string }
+  >(() => {
+    try {
+      const episode = buildWorkEpisode(state, itemId, { generatedAt: state.project.updatedAt });
+      return { kind: 'ready', review: episode.outcome.review };
+    } catch (caught) {
+      return { kind: 'error', message: inboxErrorText(caught) };
+    }
+  }, [state, itemId]);
+
+  const review = reviewResult.kind === 'ready' ? reviewResult.review : null;
+  const ready = review?.readyToComplete === true;
+  const blockingReasons = review?.blockingReasons ?? [];
+
+  const [verdict, setVerdict] = useState<WorkVerdictAction>(ready ? 'accept' : 'rework');
+  const [reason, setReason] = useState('');
+  const [goal, setGoal] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(
+    reviewResult.kind === 'error' ? reviewResult.message : null,
+  );
+
+  const submit = () => {
+    if (busy || reviewResult.kind === 'error') return;
+    const form: InboxVerdictForm = { verdict, reason, goal };
+    const invalid = verdictFormError(form, ready, blockingReasons);
+    if (invalid !== null) {
+      setError(invalid);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    void (async () => {
+      try {
+        const commands: Command[] = draftWorkVerdictPlan(state, itemId, {
+          verdict,
+          reason,
+          ...(verdict === 'redirect' ? { goal } : {}),
+        });
+        await onRunCommands(commands);
+        onClose();
+      } catch (caught) {
+        setError(inboxErrorText(caught));
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <form
+        className="modal-card modal-card-wide"
+        onClick={(event) => event.stopPropagation()}
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
+        }}
+      >
+        <div className="modal-head">
+          <h2>裁决：{item?.name ?? itemId}</h2>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="关闭">
+            ×
+          </button>
+        </div>
+        <p className="muted small inbox-dialog-note">
+          命令由 core 的 draftWorkVerdictPlan 生成，经 onRunCommands 写入。
+        </p>
+
+        {reviewResult.kind === 'error' ? (
+          <p className="notice notice-warn">{reviewResult.message}</p>
+        ) : (
+          <p className={ready ? 'notice notice-ok' : 'notice notice-warn'}>
+            {ready
+              ? '验收审查可完成：接受会提交 complete_node。'
+              : `验收审查未通过：${
+                  blockingReasons.length === 0 ? '存在未知阻断' : blockingReasons.join('；')
+                }`}
+          </p>
+        )}
+
+        <div className="form-grid">
+          <div className="field field-wide">
+            <span>裁决</span>
+            <div className="inbox-verdict-options">
+              {VERDICT_ORDER.map((value) => (
+                <label key={value} className="inbox-verdict-option">
+                  <input
+                    type="radio"
+                    name="inbox-verdict"
+                    value={value}
+                    checked={verdict === value}
+                    disabled={value === 'accept' && !ready}
+                    onChange={() => {
+                      setVerdict(value);
+                      setError(null);
+                    }}
+                  />
+                  <span>{VERDICT_LABEL[value]}</span>
+                  {value === 'accept' && !ready ? (
+                    <span className="muted small">（仅 readyToComplete 时可用）</span>
+                  ) : null}
+                </label>
+              ))}
+            </div>
+          </div>
+          <label className="field field-wide">
+            <span>
+              原因<em className="required">必填</em>
+            </span>
+            <textarea
+              rows={3}
+              value={reason}
+              placeholder="为什么接受 / 打回 / 改向…"
+              onChange={(event) => setReason(event.target.value)}
+            />
+          </label>
+          {verdict === 'redirect' ? (
+            <label className="field field-wide">
+              <span>
+                新目标<em className="required">必填</em>
+              </span>
+              <input
+                type="text"
+                value={goal}
+                placeholder="改向后的目标"
+                onChange={(event) => setGoal(event.target.value)}
+              />
+            </label>
+          ) : null}
+        </div>
+
+        {error ? <p className="notice notice-warn">{error}</p> : null}
+
+        <div className="modal-actions">
+          <button type="button" onClick={onClose}>
+            取消
+          </button>
+          <button
+            type="submit"
+            className="primary"
+            disabled={busy || reviewResult.kind === 'error'}
+          >
+            {busy ? '提交中…' : `提交${VERDICT_LABEL[verdict]}`}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+/**
+ * 风险关闭对话框：复用 shared 的 riskCloseError / riskCloseCommands。
+ *
+ * 固定先提交验收（review）再 complete_node；失败时展示 code 与已执行步数。
+ */
+function RiskCloseDialog({
+  state,
+  riskId,
+  onClose,
+  onRunCommands,
+}: {
+  state: ProjectState;
+  riskId: string;
+  onClose: () => void;
+  onRunCommands: PageProps['onRunCommands'];
+}) {
+  const risk = state.items[riskId];
+  const evidenceCount = risk?.evidence.length ?? 0;
+  const [conclusion, setConclusion] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = () => {
+    if (busy) return;
+    const invalid = riskCloseError(evidenceCount, conclusion);
+    if (invalid !== null) {
+      setError(invalid);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    void (async () => {
+      try {
+        await onRunCommands(riskCloseCommands(riskId, conclusion));
+        onClose();
+      } catch (caught) {
+        setError(inboxErrorText(caught));
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <form
+        className="modal-card modal-card-wide"
+        onClick={(event) => event.stopPropagation()}
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
+        }}
+      >
+        <div className="modal-head">
+          <h2>关闭风险：{risk?.name ?? riskId}</h2>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="关闭">
+            ×
+          </button>
+        </div>
+        <p className="muted small inbox-dialog-note">
+          先提交验收（review），再以结论完成；任一步失败会保留错误上的已执行步数。
+        </p>
+        <div className="form-grid">
+          <label className="field field-wide">
+            <span>
+              关闭结论
+              {evidenceCount === 0 ? <em className="required">必填</em> : null}
+            </span>
+            <textarea
+              rows={3}
+              value={conclusion}
+              placeholder="例如：评估后接受风险，影响可控"
+              onChange={(event) => setConclusion(event.target.value)}
+            />
+            <span className="field-hint">
+              {evidenceCount > 0
+                ? `已有 ${evidenceCount} 份证据，结论可留空`
+                : '当前没有证据，必须填写明确结论'}
+            </span>
+          </label>
+        </div>
+        {error ? <p className="notice notice-warn">{error}</p> : null}
+        <div className="modal-actions">
+          <button type="button" onClick={onClose}>
+            取消
+          </button>
+          <button type="submit" className="primary" disabled={busy}>
+            {busy ? '提交中…' : '关闭风险'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+export function InboxPage({
+  workspace,
+  me,
+  query,
+  onQuery,
+  onNavigate,
+  onOpenSystem,
+  onRunCommands,
+}: PageProps) {
   const state = workspace.service.state;
   // 与 buildInbox 的默认范围一致：项目锚点版本只是历史容器，不作为交付版本筛选。
   const versions = useMemo(
@@ -193,6 +567,8 @@ export function InboxPage({ workspace, query, onQuery, onNavigate, onOpenSystem 
     [workspace, state.project.rootId],
   );
   const [versionId, setVersionId] = useState('');
+  const [dialog, setDialog] = useState<InboxDialog | null>(null);
+  const writable = canWrite(me.role);
 
   const result = useMemo<InboxResult>(() => {
     try {
@@ -297,8 +673,11 @@ export function InboxPage({ workspace, query, onQuery, onNavigate, onOpenSystem 
                           key={entry.entityId}
                           entry={entry}
                           state={state}
+                          writable={writable}
                           onNavigate={onNavigate}
                           onOpenSystem={onOpenSystem}
+                          onVerdict={(itemId) => setDialog({ kind: 'verdict', itemId })}
+                          onCloseRisk={(riskId) => setDialog({ kind: 'risk', riskId })}
                         />
                       ))}
                     </ul>
@@ -335,6 +714,23 @@ export function InboxPage({ workspace, query, onQuery, onNavigate, onOpenSystem 
           </>
         ) : null}
       </div>
+
+      {dialog?.kind === 'verdict' ? (
+        <VerdictDialog
+          state={state}
+          itemId={dialog.itemId}
+          onClose={() => setDialog(null)}
+          onRunCommands={onRunCommands}
+        />
+      ) : null}
+      {dialog?.kind === 'risk' ? (
+        <RiskCloseDialog
+          state={state}
+          riskId={dialog.riskId}
+          onClose={() => setDialog(null)}
+          onRunCommands={onRunCommands}
+        />
+      ) : null}
     </>
   );
 }
