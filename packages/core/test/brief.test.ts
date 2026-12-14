@@ -2,15 +2,30 @@ import { describe, expect, it } from 'vitest';
 import {
   BRIEF_SCHEMA_VERSION,
   DomainError,
+  buildBrief,
+  buildVersionBrief,
   buildWorkBrief,
+  listGoals,
+  type VersionBrief,
   type WorkBrief,
 } from '../src/index.js';
-import { addNode, catchDomainError, makeService } from './helpers.js';
+import { addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
 function brief(state: Parameters<typeof buildWorkBrief>[0], target: string): WorkBrief {
   return buildWorkBrief(state, target, { generatedAt: GENERATED_AT });
+}
+
+function versionBrief(
+  state: Parameters<typeof buildVersionBrief>[0],
+  target: string,
+): VersionBrief {
+  return buildVersionBrief(state, target, { generatedAt: GENERATED_AT });
+}
+
+function addVersion(svc: ReturnType<typeof makeService>, name: string): string {
+  return addNode(svc, svc.state.project.rootId, name, { type: 'version' });
 }
 
 function actionIds(actions: WorkBrief['next']['allowed']): string[] {
@@ -163,5 +178,220 @@ describe('开工包 brief/v1', () => {
     expect(blockedBrief.next.primary).toBe('wait');
     expect(actionIds(blockedBrief.next.allowed)).toContain('wait');
     expect(actionIds(blockedBrief.next.forbidden)).toContain('start');
+  });
+});
+
+describe('版本开工包 brief/v1', () => {
+  it('版本按 id / 唯一名称解析；不存在与重名都 fail fast，分派器自动识别事项 / 版本', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    expect(versionBrief(svc.state, version).target.id).toBe(version);
+    expect(versionBrief(svc.state, 'V0.1').target.id).toBe(version);
+
+    const missing = catchDomainError(() => versionBrief(svc.state, '不存在的版本'));
+    expect(missing).toBeInstanceOf(DomainError);
+    expect(missing.code).toBe('NODE_NOT_FOUND');
+
+    addVersion(svc, '重名版本');
+    const second = addVersion(svc, '重名版本');
+    const duplicate = catchDomainError(() => versionBrief(svc.state, '重名版本'));
+    expect(duplicate.code).toBe('DUPLICATE');
+    const candidates = duplicate.details['candidates'] as Array<{ id: string; name: string }>;
+    expect(candidates.map((candidate) => candidate.id)).toContain(second);
+    expect(versionBrief(svc.state, second).target.name).toBe('重名版本');
+
+    // 分派器：版本带 targetKind，事项保持原有 WorkBrief 形状。
+    const versionDispatch = buildBrief(svc.state, version, { generatedAt: GENERATED_AT });
+    expect('targetKind' in versionDispatch && versionDispatch.targetKind).toBe('version');
+    const item = addNode(svc, version, '事项');
+    const itemDispatch = buildBrief(svc.state, item, { generatedAt: GENERATED_AT });
+    expect('targetKind' in itemDispatch).toBe(false);
+  });
+
+  it('无预期时显式为 null，设置后输出当前预期与修订历史', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+
+    const empty = versionBrief(svc.state, version);
+    expect(empty.expectation).toBeNull();
+    expect(empty.notes.some((note) => note.includes('版本预期未定义'))).toBe(true);
+    expect(empty.estimatedProgress).toBeNull();
+    expect(empty.progressComplete).toBe(false);
+
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '第一版预期',
+    });
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '第二版预期',
+      reason: '原型反馈',
+    });
+    const updated = versionBrief(svc.state, version);
+    expect(updated.expectation?.current).toBe('第二版预期');
+    expect(updated.expectation?.history.map((entry) => entry.text)).toEqual(['第一版预期']);
+    expect(updated.expectation?.history[0]?.reason).toBe('原型反馈');
+  });
+
+  it('空版本：进度未知为 null，分节为空而不是 0', () => {
+    const svc = makeService();
+    const version = addVersion(svc, '空版本');
+    const result = versionBrief(svc.state, version);
+
+    expect(result.progress.value).toBeNull();
+    expect(result.progress.value).not.toBe(0);
+    expect(result.goals).toEqual([]);
+    expect(result.estimatedProgress).toBeNull();
+    expect(result.readyItems).toEqual([]);
+    expect(result.blockedItems).toEqual([]);
+    expect(result.risks).toEqual([]);
+  });
+
+  it('目标进度未知保持 null，并列出未知子事项', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const unknown = addNode(svc, version, '未知进度事项');
+
+    const result = versionBrief(svc.state, version);
+    expect(result.progress.value).toBeNull();
+    expect(result.progress.value).not.toBe(0);
+    expect(result.progress.unknownChildren).toContain(unknown);
+  });
+
+  it('可开工 / 被阻塞只取版本子树，并与 ProjectCalculator 同口径', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const otherVersion = addVersion(svc, 'V0.2');
+    const ready = addNode(svc, version, '可开工', { status: 'in_progress' });
+    const prerequisite = addNode(svc, version, '未完成前置', { status: 'in_progress' });
+    const blocked = addNode(svc, version, '被阻塞', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_dependency',
+      prerequisiteId: prerequisite,
+      dependentId: blocked,
+    });
+    const outside = addNode(svc, otherVersion, '版本外可开工', { status: 'in_progress' });
+
+    const result = versionBrief(svc.state, version);
+    const calculator = svc.calculator();
+    expect(result.readyItems.map((item) => item.id)).toContain(ready);
+    expect(result.readyItems.map((item) => item.id)).not.toContain(outside);
+    expect(result.blockedItems.map((item) => item.id)).toEqual([blocked]);
+    expect(result.blockedItems[0]?.blockedBy[0]?.rootCauseId).toBe(prerequisite);
+    expect(calculator.isReady(ready)).toBe(true);
+    expect(calculator.blockedBy(blocked).length > 0).toBe(true);
+  });
+
+  it('开放风险只取版本范围：版本子树、关联事项与关联目标，长线目标不混入', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const otherVersion = addVersion(svc, 'V0.2');
+    const itemInVersion = addNode(svc, version, '版本内事项');
+
+    const inSubtree = addNode(svc, version, '版本内风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    const linkedByItem = addNode(svc, otherVersion, '关联版本内事项的风险', {
+      type: 'risk',
+      metadata: { relatedItemIds: [itemInVersion] },
+    });
+    const outside = addNode(svc, otherVersion, '版本外风险', {
+      type: 'risk',
+      metadata: { severity: 'critical' },
+    });
+    const closed = addNode(svc, version, '已关闭风险', { type: 'risk' });
+    submitForReview(svc, closed);
+    svc.dispatch({ type: 'complete_node', nodeId: closed, reason: '已处理' });
+
+    svc.dispatch({
+      type: 'create_goal',
+      name: '版本目标',
+      content: '版本范围',
+      scope: 'version',
+      versionId: version,
+    });
+    const versionGoalId = listGoals(svc.state).find((goal) => goal.versionId === version)!.id;
+    const linkedByGoal = addNode(svc, otherVersion, '关联版本目标的风险', { type: 'risk' });
+    svc.dispatch({
+      type: 'update_goal',
+      goalId: versionGoalId,
+      patch: { itemIds: [linkedByGoal] },
+    });
+    // 长线目标也关联同一风险，但不能把版本范围扩大到版本外。
+    svc.dispatch({
+      type: 'create_goal',
+      name: '长线目标',
+      content: '不进入版本目标',
+      scope: 'longterm',
+      itemIds: [linkedByGoal],
+    });
+
+    const result = versionBrief(svc.state, version);
+    expect(result.risks.map((risk) => risk.id).sort()).toEqual(
+      [inSubtree, linkedByItem, linkedByGoal].sort(),
+    );
+    expect(result.risks.map((risk) => risk.id)).not.toContain(outside);
+    expect(result.risks.map((risk) => risk.id)).not.toContain(closed);
+  });
+
+  it('同一 revision 输出完全稳定，只读且不产生事件', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    svc.dispatch({
+      type: 'create_goal',
+      name: '目标',
+      content: '内容',
+      scope: 'version',
+      versionId: version,
+      itemIds: [item],
+    });
+
+    const before = JSON.stringify(svc.state);
+    const eventsBefore = svc.state.events.length;
+    const first = versionBrief(svc.state, version);
+    const second = versionBrief(svc.state, version);
+    expect(first).toEqual(second);
+    expect(JSON.stringify(first)).toBe(JSON.stringify(second));
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(svc.state.events.length).toBe(eventsBefore);
+    expect(first.schemaVersion).toBe(BRIEF_SCHEMA_VERSION);
+    expect(first.generatedAt).toBe(GENERATED_AT);
+    expect(first.revision).toBe(svc.state.project.revision);
+  });
+
+  it('版本目标全达终点只是数字门槛，不等于版本完成', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    svc.dispatch({
+      type: 'create_goal',
+      name: '目标',
+      content: '内容',
+      scope: 'version',
+      versionId: version,
+      itemIds: [item],
+    });
+    submitForReview(svc, item);
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+
+    const result = versionBrief(svc.state, version);
+    expect(result.progressComplete).toBe(true);
+    expect(result.notes.some((note) => note.includes('仍需回归版本预期'))).toBe(true);
+    // 协议里没有「版本完成」字段：100% 只代表可进入语义评估。
+    expect('completed' in result).toBe(false);
   });
 });

@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import {
   ProjectCalculator,
-  buildWorkBrief,
+  buildBrief,
   createSystemContext,
   draftPlanFor,
   listGoals,
@@ -17,6 +17,7 @@ import {
   type NodeStatus,
   type ProjectState,
   type ItemReadModel,
+  type VersionBrief,
   type WorkBrief,
 } from '@project-engine/core';
 import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/schema';
@@ -46,7 +47,7 @@ const HELP = `研发中台 CLI（rdhub）
   tree [--depth N] [--json]             目标树（默认文本，--json 输出读模型）
   next [--version <版本>] [--limit N] [--json] 下一步：活跃事项（按优先级/截止日）
   show <节点>                           节点详情（JSON）
-  brief <节点> [--json]                 开工包：目标/验收/依赖阻塞/下一步（只读）
+  brief <节点> [--json]                 开工包：事项给目标/验收/依赖阻塞/下一步，版本给交付/预期/目标/风险（只读）
   state                                 完整事实状态（JSON）
   events [--limit N]                    事件流（JSON）
   export [--out <文件>]                 导出 project-engine/v1
@@ -209,6 +210,108 @@ function renderWorkBrief(brief: WorkBrief): string {
   lines.push('  禁止：');
   if (brief.next.forbidden.length === 0) lines.push('    （无）');
   for (const action of brief.next.forbidden) lines.push(`    - ${action.id}：${action.reason}`);
+  lines.push('');
+  lines.push(`revision：${brief.revision}（生成于 ${brief.generatedAt}）`);
+  return lines.join('\n');
+}
+
+function formatPercent(value: number | null): string {
+  return value === null ? '未知' : `${Math.round(value * 100)}%`;
+}
+
+/**
+ * 版本开工包的人读分节。
+ * 100% 只写「数字门槛已达终点」，并显式说明不代表版本完成。
+ */
+function renderVersionBrief(brief: VersionBrief): string {
+  const lines: string[] = [];
+  const target = brief.target;
+
+  lines.push(`版本：${target.name}  (id=${target.id})`);
+  lines.push(
+    `  状态：${target.status}  交付进度：${formatPercent(brief.progress.value)}  验收：${brief.progress.accepted ? '已满足' : '未满足'}`,
+  );
+  lines.push(`  交付：${target.description || '（未填写）'}`);
+  lines.push('');
+
+  lines.push('版本预期：');
+  if (brief.expectation === null) {
+    lines.push('  （未定义）');
+  } else {
+    lines.push(`  当前：${brief.expectation.current}`);
+    if (brief.expectation.history.length === 0) {
+      lines.push('  修订历史：（无）');
+    } else {
+      lines.push('  修订历史：');
+      for (const entry of brief.expectation.history) {
+        lines.push(
+          `    - ${entry.text}  (${entry.changedAt})${entry.reason ? `  原因：${entry.reason}` : ''}`,
+        );
+      }
+    }
+  }
+  lines.push('');
+
+  lines.push(
+    `版本目标：${brief.goals.length} 个  估算进度：${formatPercent(brief.estimatedProgress)}`,
+  );
+  lines.push(
+    `  数字门槛：${brief.progressComplete ? '已达终点（仅表示可进入语义评估，不代表版本完成）' : '未达终点'}`,
+  );
+  if (brief.goals.length === 0) lines.push('  （无版本目标）');
+  for (const goal of brief.goals) {
+    lines.push(
+      `  - ${goal.name} (${goal.id}) [${goal.status}] 进度：${formatPercent(goal.progress)}  活跃事项：${goal.activeItemCount}/${goal.itemIds.length}`,
+    );
+    if (goal.itemIds.length > 0) lines.push(`      事项：${goal.itemIds.join(', ')}`);
+  }
+  lines.push('');
+
+  lines.push(`可开工事项：${brief.readyItems.length} 个`);
+  if (brief.readyItems.length === 0) lines.push('  （无）');
+  for (const item of brief.readyItems) {
+    lines.push(
+      `  + ${item.name} (${item.id}) [${item.status}] 进度：${formatPercent(item.progress)}`,
+    );
+  }
+  lines.push(`被阻塞事项：${brief.blockedItems.length} 个`);
+  if (brief.blockedItems.length === 0) lines.push('  （无）');
+  for (const item of brief.blockedItems) {
+    const blockers = item.blockedBy
+      .map(
+        (reason) =>
+          `${reason.prerequisiteId}${reason.rootCauseName ? `→根因 ${reason.rootCauseName}` : ''}`,
+      )
+      .join('、');
+    lines.push(
+      `  - ${item.name} (${item.id}) [${item.status}] 进度：${formatPercent(item.progress)}  阻塞：${blockers}`,
+    );
+  }
+  lines.push('');
+
+  lines.push(`开放风险：${brief.risks.length} 条`);
+  if (brief.risks.length === 0) lines.push('  （无）');
+  for (const risk of brief.risks) {
+    lines.push(
+      `  ! ${risk.name} (${risk.id}) [${risk.status}] 严重度：${risk.severity ?? '未分级'}${risk.mitigation ? `  应对：${risk.mitigation}` : ''}`,
+    );
+    if (risk.relatedItemIds.length > 0) lines.push(`      关联事项：${risk.relatedItemIds.join(', ')}`);
+    if (risk.relatedGoalIds.length > 0) lines.push(`      关联目标：${risk.relatedGoalIds.join(', ')}`);
+  }
+  lines.push('');
+
+  lines.push('评估 notes：');
+  if (brief.notes.length === 0) lines.push('  （无）');
+  for (const note of brief.notes) lines.push(`  · ${note}`);
+  lines.push('');
+
+  lines.push('下一步建议：');
+  if (brief.nextAdvances.length === 0) lines.push('  （无）');
+  for (const suggestion of brief.nextAdvances) {
+    lines.push(
+      `  [${suggestion.kind}] ${suggestion.reason}${suggestion.nodeId ? ` → ${suggestion.nodeId}` : ''}`,
+    );
+  }
   lines.push('');
   lines.push(`revision：${brief.revision}（生成于 ${brief.generatedAt}）`);
   return lines.join('\n');
@@ -389,21 +492,23 @@ const handlers: Record<string, Handler> = {
 
   /**
    * 开工包：一条只读命令给出事实、约束与行动空间。
-   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   * 事项与版本自动识别；generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
    */
   async brief(ctx, args) {
     const ref = args.positionals[0];
     if (!ref) fail('用法：rdhub brief <节点> [--json]');
     const { state, model } = await loadModel(ctx, args);
     const target = resolveNode(model, ref);
-    const brief = buildWorkBrief(state, target.id, {
+    const brief = buildBrief(state, target.id, {
       generatedAt: state.project.updatedAt,
     });
     if (flagBool(args.flags, 'json')) {
       print(brief);
       return;
     }
-    process.stdout.write(`${renderWorkBrief(brief)}\n`);
+    process.stdout.write(
+      `${'targetKind' in brief ? renderVersionBrief(brief) : renderWorkBrief(brief)}\n`,
+    );
   },
 
   /**

@@ -1,16 +1,26 @@
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
-import { childItemIds, itemParentId } from './graph.js';
+import {
+  evaluateVersion,
+  findExpectation,
+  nextAdvances,
+  type AdvanceSuggestion,
+} from './evolution.js';
+import { childItemIds, descendantItemIds, itemParentId } from './graph.js';
 import type {
   AcceptanceResult,
   BlockedReasonType,
   CriterionStatus,
   Evidence,
+  ExpectationEntry,
   ItemRecord,
   LifecycleStatus,
   ProgressResult,
   ProjectState,
+  RiskView,
+  VersionRecord,
 } from './types.js';
+import { RISK_ITEM_TYPE } from './types.js';
 
 /**
  * 开工包协议版本。
@@ -436,5 +446,290 @@ export function buildWorkBrief(
     dependencies,
     ready,
     next: buildNext(item, acceptance.accepted, dependencies.blocked, prerequisites),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 版本开工包：版本是交付单位，先把「交付什么 / 怎么算达成 / 谁承载 / 风险 / 下一步」放在一起。
+// ---------------------------------------------------------------------------
+
+/** 版本目标：交付描述与预期是「做什么、怎么算达成」的入口。 */
+export interface BriefVersionTarget {
+  id: string;
+  name: string;
+  status: LifecycleStatus;
+  /** 一句话版本交付：这一版交付什么。 */
+  description: string;
+}
+
+/** 版本预期及修订历史；未设置时整个字段为 null，不猜测内容。 */
+export interface BriefExpectation {
+  current: string;
+  history: ExpectationEntry[];
+}
+
+/** 版本目标：进度由 evaluateVersion 自动计算，不读人工 progress 字段。 */
+export interface BriefVersionGoal {
+  id: string;
+  name: string;
+  status: LifecycleStatus;
+  /** 目标自动进度；未知保持 null，绝不按 0 兜底。 */
+  progress: number | null;
+  itemIds: string[];
+  activeItems: string[];
+  activeItemCount: number;
+}
+
+/** 版本子树内的事项；进度是派生值，未知保持 null。 */
+export interface BriefScopedItem {
+  id: string;
+  name: string;
+  type: string;
+  status: LifecycleStatus;
+  progress: number | null;
+}
+
+/** 被阻塞事项额外给出前置与根因，口径与 ProjectCalculator.blockedBy 一致。 */
+export interface BriefBlockedItem extends BriefScopedItem {
+  blockedBy: Array<{
+    prerequisiteId: string;
+    type: BlockedReasonType;
+    rootCauseId: string | null;
+    rootCauseName: string | null;
+  }>;
+}
+
+/**
+ * 版本级开工包。
+ *
+ * 与事项开工包共用 brief/v1 协议版本，但字段是新增的一组，不改动 WorkBrief。
+ * 只读投影：不写回派生值、不产生事件，同一 revision 输出稳定。
+ */
+export interface VersionBrief {
+  schemaVersion: typeof BRIEF_SCHEMA_VERSION;
+  /** 判别字段：事项开工包没有这个字段，保持向后兼容。 */
+  targetKind: 'version';
+  generatedAt: string;
+  projectId: string;
+  revision: number;
+  target: BriefVersionTarget;
+  /** 版本交付进度（直接归属事项加权聚合）；无事项或未知时为 null。 */
+  progress: {
+    value: number | null;
+    accepted: boolean;
+    strategyVersion: string;
+    unknownChildren: string[];
+    source: ProgressResult['source'];
+  };
+  expectation: BriefExpectation | null;
+  goals: BriefVersionGoal[];
+  /** 版本目标进度的平均值；没有版本目标时为 null。 */
+  estimatedProgress: number | null;
+  /**
+   * 数字门槛：全部版本目标到达终点。
+   * 只代表可以进入语义评估，**不代表版本完成**；是否交付仍要回归版本预期判断。
+   */
+  progressComplete: boolean;
+  /** evaluateVersion 的 notes 原样输出，不在这里重复规则。 */
+  notes: string[];
+  /** 版本子树内可开工的事项（不含风险与终态事项）。 */
+  readyItems: BriefScopedItem[];
+  /** 版本子树内被前置阻塞的事项（不含风险与终态事项）。 */
+  blockedItems: BriefBlockedItem[];
+  /** 版本范围内的开放风险（版本子树、关联事项或关联目标属于该版本）。 */
+  risks: RiskView[];
+  /** nextAdvances(state, versionId) 原样输出。 */
+  nextAdvances: AdvanceSuggestion[];
+}
+
+export type Brief = WorkBrief | VersionBrief;
+
+/**
+ * 版本解析：先按 id，再按唯一名称。
+ * 不存在 → NODE_NOT_FOUND；重名 → DUPLICATE 并列出候选，绝不猜一个。
+ */
+function resolveVersion(state: ProjectState, target: string): VersionRecord {
+  const byId = state.versions[target];
+  if (byId) {
+    if (byId.deletedAt === null) return byId;
+    throw new DomainError('NODE_NOT_FOUND', `版本已删除：${target}`, {
+      target,
+      deleted: true,
+    });
+  }
+
+  const matches = Object.values(state.versions)
+    .filter((version) => version.deletedAt === null && version.name === target)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (matches.length === 1) return matches[0] as VersionRecord;
+  if (matches.length > 1) {
+    throw new DomainError(
+      'DUPLICATE',
+      `有 ${matches.length} 个版本叫「${target}」，请用 id 指定`,
+      {
+        target,
+        candidates: matches.map((version) => ({ id: version.id, name: version.name })),
+      },
+    );
+  }
+  throw new DomainError('NODE_NOT_FOUND', `版本不存在：${target}`, { target });
+}
+
+/** 事项 / 版本自动识别；id 优先，名称重名时 fail fast。 */
+function resolveBriefKind(state: ProjectState, target: string): 'item' | 'version' {
+  // id 命中直接交给对应构建器；已删除实体由构建器给出更精确的错误。
+  if (state.items[target] !== undefined) return 'item';
+  if (state.versions[target] !== undefined) return 'version';
+
+  const itemMatches = Object.values(state.items)
+    .filter((item) => item.deletedAt === null && item.name === target)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const versionMatches = Object.values(state.versions)
+    .filter((version) => version.deletedAt === null && version.name === target)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const total = itemMatches.length + versionMatches.length;
+  if (total === 1) return itemMatches.length === 1 ? 'item' : 'version';
+  if (total > 1) {
+    throw new DomainError('DUPLICATE', `有 ${total} 个目标叫「${target}」，请用 id 指定`, {
+      target,
+      candidates: [
+        ...itemMatches.map((item) => ({ id: item.id, name: item.name, kind: 'item' })),
+        ...versionMatches.map((version) => ({
+          id: version.id,
+          name: version.name,
+          kind: 'version',
+        })),
+      ].sort((a, b) => a.id.localeCompare(b.id)),
+    });
+  }
+  throw new DomainError('NODE_NOT_FOUND', `目标不存在：${target}`, { target });
+}
+
+/** 事项 / 版本自动分派；返回类型用 targetKind 区分。 */
+export function buildBrief(
+  state: ProjectState,
+  target: string,
+  options: BuildWorkBriefOptions,
+): Brief {
+  return resolveBriefKind(state, target) === 'version'
+    ? buildVersionBrief(state, target, options)
+    : buildWorkBrief(state, target, options);
+}
+
+/**
+ * 生成版本级开工包。
+ *
+ * 纯函数、只读：
+ * - 目标按 id / 唯一名称解析，失败即抛错；
+ * - 交付进度复用 ProjectCalculator，目标与评估复用 evaluateVersion，建议复用 nextAdvances；
+ * - 版本范围只取该版本子树；长线目标不混入版本目标，风险按版本子树 / 关联事项 / 关联目标过滤；
+ * - 未知进度保持 null，100% 只是进入语义评估的门槛，绝不显示成「版本完成」；
+ * - generatedAt 由调用方注入，所有列表固定排序。
+ */
+export function buildVersionBrief(
+  state: ProjectState,
+  target: string,
+  options: BuildWorkBriefOptions,
+): VersionBrief {
+  const version = resolveVersion(state, target);
+  const calculator = new ProjectCalculator(state, options.derived);
+  const progress = calculator.progress(version.id);
+  const readiness = evaluateVersion(state, version.id);
+  const expectationRecord = findExpectation(state, 'version', version.id);
+
+  const descendantIds = descendantItemIds(state, version.id);
+  const scopeIds = new Set([version.id, ...descendantIds]);
+
+  const readyItems: BriefScopedItem[] = [];
+  const blockedItems: BriefBlockedItem[] = [];
+  for (const id of descendantIds) {
+    const item = state.items[id];
+    if (!item || item.deletedAt !== null) continue;
+    // 风险在独立分节登记，不混进「可开工 / 被阻塞」事项。
+    if (item.type === RISK_ITEM_TYPE) continue;
+    if (item.status === 'completed' || item.status === 'cancelled') continue;
+    const itemProgress = calculator.progress(id).value;
+    const blockedBy = calculator.blockedBy(id);
+    if (blockedBy.length > 0) {
+      blockedItems.push({
+        id,
+        name: item.name,
+        type: item.type,
+        status: item.status,
+        progress: itemProgress,
+        blockedBy: blockedBy
+          .map((reason) => ({
+            prerequisiteId: reason.prerequisiteId,
+            type: reason.type,
+            rootCauseId: reason.rootCauseId,
+            rootCauseName:
+              reason.rootCauseId === null ? null : lookupName(state, reason.rootCauseId),
+          }))
+          .sort((a, b) => a.prerequisiteId.localeCompare(b.prerequisiteId)),
+      });
+    } else if (calculator.isReady(id)) {
+      readyItems.push({
+        id,
+        name: item.name,
+        type: item.type,
+        status: item.status,
+        progress: itemProgress,
+      });
+    }
+  }
+  readyItems.sort((a, b) => a.id.localeCompare(b.id));
+  blockedItems.sort((a, b) => a.id.localeCompare(b.id));
+
+  // 与 nextAdvances 的版本过滤同一口径：风险本身、关联事项或关联目标落在版本范围内。
+  const risks = calculator.risks().filter(
+    (risk) =>
+      risk.open &&
+      (scopeIds.has(risk.id) ||
+        risk.relatedItemIds.some((id) => scopeIds.has(id)) ||
+        risk.relatedGoalIds.some((goalId) => state.goals?.[goalId]?.versionId === version.id)),
+  );
+
+  return {
+    schemaVersion: BRIEF_SCHEMA_VERSION,
+    targetKind: 'version',
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    target: {
+      id: version.id,
+      name: version.name,
+      status: version.status,
+      description: version.description,
+    },
+    progress: {
+      value: progress.value,
+      accepted: progress.accepted,
+      strategyVersion: progress.strategyVersion,
+      unknownChildren: [...progress.unknownChildren],
+      source: progress.source,
+    },
+    expectation:
+      expectationRecord === undefined
+        ? null
+        : {
+            current: expectationRecord.current,
+            history: expectationRecord.history.map((entry) => ({ ...entry })),
+          },
+    goals: readiness.goals.map((goal) => ({
+      id: goal.id,
+      name: goal.name,
+      status: goal.status,
+      progress: goal.progress,
+      itemIds: [...goal.itemIds],
+      activeItems: [...goal.activeItems],
+      activeItemCount: goal.activeItems.length,
+    })),
+    estimatedProgress: readiness.estimatedProgress,
+    progressComplete: readiness.progressComplete,
+    notes: [...readiness.notes],
+    readyItems,
+    blockedItems,
+    risks,
+    nextAdvances: nextAdvances(state, version.id),
   };
 }
