@@ -1,0 +1,20 @@
+name: 功能建议
+description: 提出新能力或改进
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决什么问题
+      description: 描述场景与当前的卡点，而不只是功能名称
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议的做法
+      description: 如果涉及命令、数据模型或界面，请说明影响范围
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 考虑过的替代方案

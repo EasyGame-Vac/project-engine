@@ -1,0 +1,36 @@
+name: Bug 报告
+description: 报告可复现的问题
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 实际行为与预期行为
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 提交
+      description: 例如 main@05350b2，或你部署的版本
+  - type: textarea
+    id: env
+    attributes:
+      label: 环境
+      description: 操作系统、Node、pnpm、MySQL 版本，以及是 Web、API 还是 rdhub
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 截图
+      description: 请先删除 token、密码、数据库地址等敏感信息
