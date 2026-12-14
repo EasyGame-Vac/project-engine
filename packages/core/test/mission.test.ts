@@ -172,6 +172,7 @@ describe('版本任务台 mission/v1', () => {
       expectation: null,
       recentRecords: [],
       confirmedQa: [],
+      thread: { previousRound: null, pendingHandoffs: [], pending: { count: 0, ids: [] } },
     });
     // 焦点取开工包固定排序后的第一条缺口：版本预期未定义。
     expect(board.focus.section).toBe('expectation');

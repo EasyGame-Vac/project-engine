@@ -478,7 +478,7 @@ const PENDING_RANK = new Map(
 );
 
 /** 未决清单：固定来源顺序，再按 id / 说明；全部来自当前事实。 */
-function pendingEntries(
+export function pendingEntries(
   state: ProjectState,
   contract: WorkBrief,
   rounds: readonly ThreadRound[],
@@ -590,16 +590,17 @@ export function buildWorkThread(
 }
 
 /**
- * 汇总一个工作线程：上一回合、待处理回流、未决条数与 id。
+ * 汇总回合与未决清单：上一回合、待处理回流、未决条数与 id。
  *
- * 纯函数、只读：
- * - 全部取自 buildWorkThread 的结果，不重算裁决或未决；
- * - 固定排序：上一回合取 revision 最大的回合，待处理回流按 revision 倒序；
- * - 不写回、不产生事件，同一 revision 输出稳定。
+ * 与 summarizeWorkThread 同一实现，供开工包在构建过程中复用：
+ * brief 不能反过来调用 buildWorkThread，否则会递归。
  */
-export function summarizeWorkThread(thread: WorkThread): WorkThreadSummary {
-  const previous = thread.rounds[0];
-  const pendingHandoffs = thread.pending
+export function summarizeThreadEntries(
+  rounds: readonly ThreadRound[],
+  pending: readonly ThreadPendingEntry[],
+): WorkThreadSummary {
+  const previous = rounds[0];
+  const pendingHandoffs = pending
     .filter((entry) => entry.source === 'handoff')
     .map((entry) => entry.id)
     .sort((a, b) => {
@@ -624,8 +625,20 @@ export function summarizeWorkThread(thread: WorkThread): WorkThreadSummary {
           },
     pendingHandoffs,
     pending: {
-      count: thread.pending.length,
-      ids: thread.pending.map((entry) => entry.id),
+      count: pending.length,
+      ids: pending.map((entry) => entry.id),
     },
   };
+}
+
+/**
+ * 汇总一个工作线程：上一回合、待处理回流、未决条数与 id。
+ *
+ * 纯函数、只读：
+ * - 全部取自 buildWorkThread 的结果，不重算裁决或未决；
+ * - 固定排序：上一回合取 revision 最大的回合，待处理回流按 revision 倒序；
+ * - 不写回、不产生事件，同一 revision 输出稳定。
+ */
+export function summarizeWorkThread(thread: WorkThread): WorkThreadSummary {
+  return summarizeThreadEntries(thread.rounds, thread.pending);
 }

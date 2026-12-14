@@ -10,6 +10,13 @@ import {
   type AdvanceSuggestion,
 } from './evolution.js';
 import { childItemIds, descendantItemIds, itemParentId, systemIdsOf } from './graph.js';
+import {
+  buildThreadRounds,
+  pendingEntries,
+  summarizeThreadEntries,
+  type ThreadPendingEntry,
+  type WorkThreadSummary,
+} from './thread.js';
 import type {
   AcceptanceResult,
   BlockedReason,
@@ -263,6 +270,13 @@ export interface BriefContext {
   expectation: BriefContextExpectation | null;
   recentRecords: BriefContextRecord[];
   confirmedQa: BriefContextQa[];
+  /**
+   * 线程上下文：上一回合裁决 / 回流、待处理回流与未决条数。
+   *
+   * 复用 thread/v1 投影，与 thread 命令同口径；无回合时显式为 null / 空数组。
+   * 事项开工包取该事项的线程；版本开工包只聚合版本子树内的回合，不跨版本混入。
+   */
+  thread: WorkThreadSummary;
 }
 
 /** 单个变更集在开工包范围内的相关事件聚合。 */
@@ -471,6 +485,52 @@ function buildBriefContext(
     expectation,
     recentRecords,
     confirmedQa,
+    thread: emptyThreadSummary(),
+  };
+}
+
+/** 空线程：没有回合时显式 null / 空数组，不猜测内容。 */
+function emptyThreadSummary(): WorkThreadSummary {
+  return { previousRound: null, pendingHandoffs: [], pending: { count: 0, ids: [] } };
+}
+
+/** 事项线程摘要：回合与未决全部复用 thread 投影，与 thread 命令同口径。 */
+function itemThreadSummary(state: ProjectState, contract: WorkBrief): WorkThreadSummary {
+  const rounds =
+    buildThreadRounds(state, new Set([contract.target.id])).get(contract.target.id) ?? [];
+  return summarizeThreadEntries(rounds, pendingEntries(state, contract, rounds));
+}
+
+/**
+ * 版本线程摘要：只聚合版本子树内的回合，其他版本不混入。
+ *
+ * 版本没有单一合同，未决只统计待处理回流；验收 / 风险 / 阻塞仍由版本开工包自身分节给出，
+ * 不替各事项猜测未决状态。
+ */
+function versionThreadSummary(
+  state: ProjectState,
+  itemIds: readonly string[],
+): WorkThreadSummary {
+  const rounds = [...buildThreadRounds(state, new Set(itemIds)).values()]
+    .flat()
+    .sort(
+      (a, b) =>
+        b.revision - a.revision ||
+        a.itemId.localeCompare(b.itemId) ||
+        a.workPlanId.localeCompare(b.workPlanId),
+    );
+  const pending: ThreadPendingEntry[] = rounds
+    .filter((round) => round.handoff === 'pending')
+    .map((round) => ({
+      source: 'handoff',
+      id: round.handoffPlanId,
+      entityId: round.handoffPlanId,
+      message: `回合 revision ${round.revision} 的回流待处理：${round.handoffPlanId}`,
+    }));
+  const summary = summarizeThreadEntries(rounds, pending);
+  return {
+    ...summary,
+    pending: { count: summary.pendingHandoffs.length, ids: [...summary.pendingHandoffs] },
   };
 }
 
@@ -1129,7 +1189,7 @@ export function buildWorkBrief(
     options.versionQa,
   );
 
-  return {
+  const brief: WorkBrief = {
     schemaVersion: BRIEF_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
     projectId: state.project.id,
@@ -1166,6 +1226,9 @@ export function buildWorkBrief(
     context,
     ...(changes === undefined ? {} : { changes }),
   };
+  // 未决清单依赖已构建的合同（验收条件 / 依赖 / 风险范围），最后再回填线程摘要。
+  brief.context.thread = itemThreadSummary(state, brief);
+  return brief;
 }
 
 // ---------------------------------------------------------------------------
@@ -1448,6 +1511,8 @@ export function buildVersionBrief(
     },
     options.versionQa,
   );
+  // 版本线程只聚合版本子树内的回合，其他版本不混入。
+  context.thread = versionThreadSummary(state, descendantIds);
 
   return {
     schemaVersion: BRIEF_SCHEMA_VERSION,

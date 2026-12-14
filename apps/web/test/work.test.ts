@@ -58,6 +58,7 @@ function workBrief(overrides: Partial<WorkBrief> = {}): WorkBrief {
       expectation: null,
       recentRecords: [],
       confirmedQa: [],
+      thread: { previousRound: null, pendingHandoffs: [], pending: { count: 0, ids: [] } },
     },
     ...overrides,
   };

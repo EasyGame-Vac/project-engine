@@ -6,12 +6,15 @@ import {
   buildBrief,
   buildVersionBrief,
   buildWorkBrief,
+  buildWorkThread,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
   listGoals,
   simulatePlan,
+  summarizeWorkThread,
   type Command,
+  type ProjectState,
   type VersionBrief,
   type WorkBrief,
 } from '../src/index.js';
@@ -34,6 +37,27 @@ function versionBrief(
   target: string,
 ): VersionBrief {
   return buildVersionBrief(state, target, { generatedAt: GENERATED_AT });
+}
+
+/** 回合变更集：与 thread 测试同一口径的 plan 上下文。 */
+function roundContext(planId: string, idStart = 1000) {
+  return createSystemContext({
+    ids: createSequentialIds(idStart),
+    clock: createSteppingClock(FIXED_START),
+    actor: { id: 'agent', type: 'agent' },
+    plan: { id: planId, reason: '测试回合' },
+  });
+}
+
+function applyRound(
+  state: ProjectState,
+  commands: Command[],
+  planId: string,
+  idStart = 1000,
+): ProjectState {
+  const result = simulatePlan(state, commands, roundContext(planId, idStart));
+  expect(result.ok).toBe(true);
+  return result.state;
 }
 
 function addVersion(svc: ReturnType<typeof makeService>, name: string): string {
@@ -265,6 +289,7 @@ describe('版本开工包 brief/v1', () => {
       expectation: null,
       recentRecords: [],
       confirmedQa: [],
+      thread: { previousRound: null, pendingHandoffs: [], pending: { count: 0, ids: [] } },
     });
   });
 
@@ -648,6 +673,7 @@ describe('开工包决策上下文 context', () => {
       expectation: null,
       recentRecords: [],
       confirmedQa: [],
+      thread: { previousRound: null, pendingHandoffs: [], pending: { count: 0, ids: [] } },
     });
   });
 
@@ -886,6 +912,104 @@ describe('开工包决策上下文 context', () => {
       '版本内推进',
     ]);
     expect(result.context.confirmedQa.map((entry) => entry.id)).toEqual(['qa-1']);
+  });
+
+  it('事项开工包注入线程摘要：上一回合裁决 / 回流、待处理回流与未决条数', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '线程事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '必要条件',
+      required: true,
+    });
+    const firstRevision = svc.state.project.revision;
+    let state = applyRound(
+      svc.state,
+      [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: '第一回合' }],
+      `work:${item}:${firstRevision}`,
+    );
+    const secondRevision = state.project.revision;
+    state = applyRound(
+      state,
+      [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: '第二回合' }],
+      `work:${item}:${secondRevision}`,
+      1200,
+    );
+
+    const result = buildWorkBrief(state, item, { generatedAt: GENERATED_AT });
+    // 与 thread 命令同一投影：摘要不重算裁决或未决。
+    const expected = summarizeWorkThread(
+      buildWorkThread(state, item, { generatedAt: GENERATED_AT }),
+    );
+    expect(result.context.thread).toEqual(expected);
+    expect(result.context.thread.previousRound).toMatchObject({
+      revision: secondRevision,
+      workPlanId: `work:${item}:${secondRevision}`,
+      handoffPlanId: `handoff:${item}:${secondRevision}`,
+      verdict: 'continue',
+      handoff: 'pending',
+    });
+    expect(result.context.thread.pendingHandoffs).toEqual([
+      `handoff:${item}:${secondRevision}`,
+      `handoff:${item}:${firstRevision}`,
+    ]);
+    expect(result.context.thread.pending.count).toBeGreaterThan(0);
+    expect(result.context.thread.pending.ids).toEqual(
+      buildWorkThread(state, item, { generatedAt: GENERATED_AT }).pending.map(
+        (entry) => entry.id,
+      ),
+    );
+    // 同一 revision 稳定。
+    expect(buildWorkBrief(state, item, { generatedAt: GENERATED_AT })).toEqual(result);
+
+    // 回流处理后不再待处理；上一回合状态同步为 applied。
+    state = applyRound(
+      state,
+      [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: '回流' }],
+      `handoff:${item}:${secondRevision}`,
+      1400,
+    );
+    const applied = buildWorkBrief(state, item, { generatedAt: GENERATED_AT });
+    expect(applied.context.thread.previousRound?.handoff).toBe('applied');
+    expect(applied.context.thread.pendingHandoffs).toEqual([
+      `handoff:${item}:${firstRevision}`,
+    ]);
+  });
+
+  it('版本开工包只汇总版本子树回合，不混入其他版本', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1');
+    const v2 = addVersion(svc, 'V2');
+    const item1 = addNode(svc, v1, '事项一', { status: 'in_progress' });
+    const item2 = addNode(svc, v2, '事项二', { status: 'in_progress' });
+    const v1Revision = svc.state.project.revision;
+    let state = applyRound(
+      svc.state,
+      [{ type: 'add_progress_record', nodeId: item1, kind: 'implementation', content: 'V1 回合' }],
+      `work:${item1}:${v1Revision}`,
+    );
+    const v2Revision = state.project.revision;
+    state = applyRound(
+      state,
+      [{ type: 'add_progress_record', nodeId: item2, kind: 'implementation', content: 'V2 回合' }],
+      `work:${item2}:${v2Revision}`,
+      1200,
+    );
+
+    // V2 回合 revision 更晚：若不做范围过滤就会串版本。
+    const result = buildVersionBrief(state, v1, { generatedAt: GENERATED_AT });
+    expect(result.context.thread.previousRound?.workPlanId).toBe(
+      `work:${item1}:${v1Revision}`,
+    );
+    expect(result.context.thread.pendingHandoffs).toEqual([`handoff:${item1}:${v1Revision}`]);
+    expect(result.context.thread.pending).toEqual({
+      count: 1,
+      ids: [`handoff:${item1}:${v1Revision}`],
+    });
+    expect(JSON.stringify(result.context.thread)).not.toContain(item2);
+    // 同一 revision 稳定。
+    expect(buildVersionBrief(state, v1, { generatedAt: GENERATED_AT })).toEqual(result);
   });
 });
 

@@ -321,6 +321,27 @@ function renderBriefContext(context: BriefContext): string[] {
     if (entry.relatedRef) lines.push(`      关联：${entry.relatedRef}`);
   }
 
+  const thread = context.thread;
+  lines.push('  线程：');
+  if (thread.previousRound === null) {
+    lines.push('    上一回合：（无）');
+  } else {
+    const round = thread.previousRound;
+    lines.push(
+      `    上一回合：revision ${round.revision} · 裁决 ${round.verdict} · 回流 ${round.handoff === 'applied' ? '已处理' : '待处理'}`,
+    );
+    lines.push(`      变更集：${round.workPlanId}`);
+    lines.push(`      回流：${round.handoffPlanId}`);
+  }
+  lines.push(
+    `    待处理回流：${thread.pendingHandoffs.length === 0 ? '（无）' : thread.pendingHandoffs.join('、')}`,
+  );
+  lines.push(
+    `    未决：${thread.pending.count} 条${
+      thread.pending.count === 0 ? '' : `（${thread.pending.ids.join('、')}）`
+    }`,
+  );
+
   lines.push('');
   return lines;
 }
