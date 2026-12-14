@@ -33,6 +33,7 @@ import {
   type BriefContext,
   type BriefGap,
   type Inbox,
+  type InboxResolvedKind,
   type MissionBoard,
   type MissionFinding,
   type VersionBrief,
@@ -717,6 +718,35 @@ const INBOX_SEVERITY_LABEL: Record<(typeof INBOX_SEVERITIES)[number], string> = 
   info: '提示（info）',
 };
 
+const INBOX_RESOLVED_LABEL: Record<InboxResolvedKind, string> = {
+  verdict: '裁决',
+  handoff: '回流',
+  completed: '完成',
+  reopened: '重开',
+};
+
+/** 最近处理分节：只展示核心已归类、已限量的事实，不在 CLI 里重推。 */
+function renderResolved(resolved: Inbox['resolved']): string[] {
+  const lines = ['', `最近处理：${resolved.length} 条（revision 倒序）`];
+  if (resolved.length === 0) {
+    lines.push('  （无：事件流里还没有裁决 / 回流 / 完成 / 重开事实）');
+    return lines;
+  }
+  for (const entry of resolved) {
+    const verdict = entry.verdict === null ? '' : ` · ${entry.verdict}`;
+    lines.push(
+      `  - [${INBOX_RESOLVED_LABEL[entry.kind]}${verdict}] revision ${entry.revision} · ${entry.message}`,
+    );
+    const meta = [
+      entry.planId === null ? null : `变更集=${entry.planId}`,
+      entry.entityId === null ? null : `实体=${entry.entityId}`,
+      entry.occurredAt,
+    ].filter((part): part is string => part !== null);
+    lines.push(`      ${meta.join('  ')}`);
+  }
+  return lines;
+}
+
 /** 判断队列的人读分节：按固定严重度顺序，条目的类型顺序由核心固定。 */
 function renderInbox(inbox: Inbox): string {
   const lines: string[] = [];
@@ -733,21 +763,21 @@ function renderInbox(inbox: Inbox): string {
   if (inbox.entries.length === 0) {
     lines.push('');
     lines.push('（队列为空：没有需要判断的事实）');
-    return lines.join('\n');
-  }
-
-  for (const severity of INBOX_SEVERITIES) {
-    const group = inbox.entries.filter((entry) => entry.severity === severity);
-    if (group.length === 0) continue;
-    lines.push('');
-    lines.push(`${INBOX_SEVERITY_LABEL[severity]}：${group.length} 条`);
-    for (const entry of group) {
-      const age = entry.ageDays === null ? '年龄未知' : `${entry.ageDays} 天`;
-      lines.push(`  - [${entry.type}] ${entry.versionName} · ${entry.message}`);
-      lines.push(`      entity=${entry.entityId}  年龄=${age}`);
-      lines.push(`      关闭：${entry.closeHint}`);
+  } else {
+    for (const severity of INBOX_SEVERITIES) {
+      const group = inbox.entries.filter((entry) => entry.severity === severity);
+      if (group.length === 0) continue;
+      lines.push('');
+      lines.push(`${INBOX_SEVERITY_LABEL[severity]}：${group.length} 条`);
+      for (const entry of group) {
+        const age = entry.ageDays === null ? '年龄未知' : `${entry.ageDays} 天`;
+        lines.push(`  - [${entry.type}] ${entry.versionName} · ${entry.message}`);
+        lines.push(`      entity=${entry.entityId}  年龄=${age}`);
+        lines.push(`      关闭：${entry.closeHint}`);
+      }
     }
   }
+  lines.push(...renderResolved(inbox.resolved));
   return lines.join('\n');
 }
 

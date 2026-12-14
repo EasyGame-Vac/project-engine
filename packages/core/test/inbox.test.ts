@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  INBOX_RESOLVED_LIMIT,
   INBOX_SCHEMA_VERSION,
   buildInbox,
   buildMissionBoard,
   createSequentialIds,
   createSystemContext,
+  draftMissionHandoff,
+  draftWorkVerdictPlan,
+  missionHandoffPlanId,
   simulatePlan,
   type BuildInboxOptions,
   type Inbox,
@@ -79,8 +83,12 @@ describe('判断队列 inbox/v1', () => {
       bySeverity: { blocking: 0, warning: 0, info: 0 },
       byType: { finding: 0, round: 0, risk: 0, review: 0, blocked: 0 },
     });
+    // 没有可归类的闭环事件时是显式空数组。
+    expect(result.resolved).toEqual([]);
+    expect(inbox({ ...svc.state, events: [] }).resolved).toEqual([]);
     // JSON 里的空占位是显式的空数组，而不是省略字段。
     expect(JSON.stringify(result)).toContain('"entries":[]');
+    expect(JSON.stringify(result)).toContain('"resolved":[]');
   });
 
   it('版本按 id / 唯一名称过滤；未知、重名与已删除与 mission 同口径报错', () => {
@@ -231,7 +239,123 @@ describe('判断队列 inbox/v1', () => {
     expect(roundEntries[0]?.closeHint).toContain('work close');
     expect(roundEntries[0]?.since).not.toBeNull();
     expect(roundEntries[0]?.ageDays).not.toBeNull();
+    // 没有最终裁决的回合不算「已处理」。
+    expect(result.resolved.some((entry) => entry.kind === 'verdict')).toBe(false);
     expectConsistent(result);
+  });
+
+  it('最近处理：work 回合的明确裁决只记一条，完成事件不重复归类', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '待裁决事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    submitForReview(svc, item);
+
+    const planId = `work:${item}:${svc.state.project.revision}`;
+    const commands = draftWorkVerdictPlan(svc.state, item, {
+      verdict: 'accept',
+      reason: '验收通过',
+    });
+    const applied = simulatePlan(svc.state, commands, roundContext(svc.state, planId, 1000));
+    expect(applied.ok).toBe(true);
+
+    const result = inbox(applied.state);
+    expect(result.resolved).toHaveLength(1);
+    expect(result.resolved[0]).toMatchObject({
+      kind: 'verdict',
+      planId,
+      entityId: item,
+      entityName: '待裁决事项',
+      verdict: 'accept',
+    });
+    expect(result.resolved[0]?.revision).toBe(applied.state.project.revision);
+    expect(result.resolved[0]?.message).toContain('受理');
+    // item.completed 已被裁决吸收，不再单独出现。
+    expect(result.resolved.some((entry) => entry.kind === 'completed')).toBe(false);
+    expectConsistent(result);
+  });
+
+  it('最近处理：回流变更集记为 handoff，内部命令不单独进入记忆', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '待返工事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '必要条件',
+      required: true,
+    });
+
+    const handoff = draftMissionHandoff(svc.state, item, {
+      verdict: 'rework',
+      reason: '证据不足',
+    });
+    expect(handoff.planId).toBe(missionHandoffPlanId(item, svc.state.project.revision));
+    const applied = simulatePlan(
+      svc.state,
+      handoff.commands,
+      roundContext(svc.state, handoff.planId, 2000),
+    );
+    expect(applied.ok).toBe(true);
+
+    const result = inbox(applied.state);
+    expect(result.resolved).toHaveLength(1);
+    expect(result.resolved[0]).toMatchObject({
+      kind: 'handoff',
+      planId: handoff.planId,
+      entityId: item,
+      entityName: '待返工事项',
+      verdict: null,
+    });
+    expect(result.resolved[0]?.message).toContain('回流已应用');
+  });
+
+  it('最近处理：独立完成 / 重开按 revision 倒序，且不改变 entries 与 counts', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '循环事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    submitForReview(svc, item);
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+    svc.dispatch({ type: 'reopen_node', nodeId: item, reason: '返工' });
+
+    const result = inbox(svc.state);
+    expect(result.resolved.map((entry) => entry.kind)).toEqual(['reopened', 'completed']);
+    expect(result.resolved.every((entry) => entry.entityId === item)).toBe(true);
+    expect(result.resolved.every((entry) => entry.planId === null)).toBe(true);
+    const revisions = result.resolved.map((entry) => entry.revision);
+    expect([...revisions].sort((a, b) => b - a)).toEqual(revisions);
+
+    // 移除这两类生命周期事件后：resolved 清空，entries / counts 完全不变。
+    const withoutLifecycle = JSON.parse(JSON.stringify(svc.state)) as ProjectState;
+    withoutLifecycle.events = withoutLifecycle.events.filter(
+      (event) => event.type !== 'item.completed' && event.type !== 'item.reopened',
+    );
+    const stripped = inbox(withoutLifecycle);
+    expect(stripped.resolved).toEqual([]);
+    expect(stripped.entries).toEqual(result.entries);
+    expect(stripped.counts).toEqual(result.counts);
+  });
+
+  it(`最近处理最多保留 INBOX_RESOLVED_LIMIT 条，revision 倒序`, () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '多轮事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    for (let index = 0; index < INBOX_RESOLVED_LIMIT; index += 1) {
+      submitForReview(svc, item);
+      svc.dispatch({ type: 'complete_node', nodeId: item });
+      svc.dispatch({ type: 'reopen_node', nodeId: item, reason: `返工 ${index}` });
+    }
+
+    const result = inbox(svc.state);
+    expect(result.resolved).toHaveLength(INBOX_RESOLVED_LIMIT);
+    const revisions = result.resolved.map((entry) => entry.revision);
+    expect([...revisions].sort((a, b) => b - a)).toEqual(revisions);
+    expect(revisions[0]).toBe(svc.state.project.revision);
+    // 同一 revision 连续两次输出完全一致。
+    expect(inbox(svc.state)).toEqual(result);
   });
 
   it('review 事项复用验收审查：可完成是 warning，不可完成是 blocking', () => {

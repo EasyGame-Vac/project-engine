@@ -8,6 +8,8 @@ import {
   type Inbox,
   type InboxEntry,
   type InboxEntryType,
+  type InboxResolved,
+  type InboxResolvedKind,
   type InboxSeverity,
   type ProjectState,
 } from '@project-engine/core';
@@ -43,6 +45,13 @@ const TYPE_LABEL: Record<InboxEntryType, string> = {
   risk: '开放风险',
   review: '验收审查',
   blocked: '依赖阻塞',
+};
+
+const RESOLVED_LABEL: Record<InboxResolvedKind, string> = {
+  verdict: '裁决',
+  handoff: '回流',
+  completed: '完成',
+  reopened: '重开',
 };
 
 export interface InboxGroup {
@@ -130,6 +139,47 @@ function InboxEntryRow({
       <div className="inbox-entry-meta muted small">
         <code>{entry.sourceId}</code>
         {entry.since === null ? <span>无时间锚点</span> : <span>起始：{formatDateTime(entry.since)}</span>}
+      </div>
+    </li>
+  );
+}
+
+/** 一条最近处理事实：只展示核心已归类的字段与实体跳转。 */
+function InboxResolvedRow({
+  entry,
+  state,
+  onNavigate,
+  onOpenSystem,
+}: {
+  entry: InboxResolved;
+  state: ProjectState;
+  onNavigate: PageProps['onNavigate'];
+  onOpenSystem: PageProps['onOpenSystem'];
+}) {
+  return (
+    <li className={`inbox-resolved-entry is-${entry.kind}`}>
+      <div className="inbox-resolved-head">
+        <Tag tone="muted">{RESOLVED_LABEL[entry.kind]}</Tag>
+        {entry.verdict === null ? null : <Tag tone="neutral">{entry.verdict}</Tag>}
+        <span className="muted small">revision {entry.revision}</span>
+        <span className="muted small">{formatDateTime(entry.occurredAt)}</span>
+      </div>
+      <p className="inbox-resolved-message">{entry.message}</p>
+      <div className="inbox-entry-links">
+        {entry.entityId === null ? (
+          <span className="muted small">无关联实体</span>
+        ) : (
+          <>
+            <span className="muted small">实体：</span>
+            <EntityLink
+              state={state}
+              id={entry.entityId}
+              onNavigate={onNavigate}
+              onOpenSystem={onOpenSystem}
+            />
+          </>
+        )}
+        {entry.planId === null ? null : <code>{entry.planId}</code>}
       </div>
     </li>
   );
@@ -256,6 +306,32 @@ export function InboxPage({ workspace, query, onQuery, onNavigate, onOpenSystem 
                 </section>
               ))
             )}
+
+            <section className="inbox-group inbox-resolved">
+              <header className="inbox-group-head">
+                <h2>最近处理</h2>
+                <span className="muted small">
+                  {inbox.resolved.length} 条 · revision 倒序 · 从事件流回读
+                </span>
+              </header>
+              {inbox.resolved.length === 0 ? (
+                <p className="mission-empty-line">
+                  （无：事件流里还没有裁决 / 回流 / 完成 / 重开事实）
+                </p>
+              ) : (
+                <ul className="inbox-resolved-list">
+                  {inbox.resolved.map((entry) => (
+                    <InboxResolvedRow
+                      key={`${entry.kind}:${entry.eventId}`}
+                      entry={entry}
+                      state={state}
+                      onNavigate={onNavigate}
+                      onOpenSystem={onOpenSystem}
+                    />
+                  ))}
+                </ul>
+              )}
+            </section>
           </>
         ) : null}
       </div>

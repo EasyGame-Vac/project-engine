@@ -8996,6 +8996,38 @@ input[type='range'] {
   font-size: 11.5px;
 }
 
+/* 最近处理：已闭环的事实，只用中性样式，不再重复严重度。 */
+.inbox-resolved-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inbox-resolved-entry {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+
+.inbox-resolved-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inbox-resolved-message {
+  margin: 6px 0 0;
+}
+
+.inbox-resolved-entry code {
+  font-size: 11.5px;
+}
+
 @media (max-width: 640px) {
   .inbox-group {
     padding: 14px;

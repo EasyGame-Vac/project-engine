@@ -9,8 +9,9 @@ import {
   type MissionRound,
 } from './mission.js';
 import { planMetaOfEvent } from './plan.js';
+import { parseHandoffPlanId, parseWorkPlanId, roundVerdict } from './thread.js';
 import { RISK_ITEM_TYPE, type DomainEvent, type ProjectState, type RiskView } from './types.js';
-import { buildWorkEpisode } from './work.js';
+import { buildWorkEpisode, type WorkVerdictId } from './work.js';
 
 /**
  * 判断队列协议版本。
@@ -55,6 +56,52 @@ export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
 
 /** 默认条目上限：跨版本聚合可能很重，默认截断；--limit 可调整。 */
 export const INBOX_ENTRY_LIMIT = 20;
+
+/** 最近处理事实的上限：只回读最近闭环记忆，不复制完整事件流。 */
+export const INBOX_RESOLVED_LIMIT = 10;
+
+/**
+ * 最近处理事实的来源；固定规则见 collectResolved。
+ *
+ * - verdict：work:<事项>:<revision> 变更集里的明确裁决（accept / rework / redirect）；
+ * - handoff：handoff:<事项>:<revision> 回流变更集已应用；
+ * - completed：未被上述变更集吸收的完成事件；
+ * - reopened：未被上述变更集吸收的重开事件。
+ */
+export type InboxResolvedKind = 'verdict' | 'handoff' | 'completed' | 'reopened';
+
+/** 固定类型顺序：同一 revision 下的稳定排序。 */
+export const INBOX_RESOLVED_KINDS: readonly InboxResolvedKind[] = [
+  'verdict',
+  'handoff',
+  'completed',
+  'reopened',
+];
+
+/**
+ * 一条最近处理事实。
+ *
+ * 全部从事件流回读：不新增存储、不写回状态；无法归类的事件不进入。
+ */
+export interface InboxResolved {
+  kind: InboxResolvedKind;
+  /** 锚点事件的 revision；列表按它倒序。 */
+  revision: number;
+  /** 锚点事件 id：同一 revision 的稳定排序键。 */
+  eventId: string;
+  /** 锚点事件时间。 */
+  occurredAt: string;
+  /** 变更集 id；独立完成 / 重开事件为 null。 */
+  planId: string | null;
+  /** 相关实体（事项 / 风险 / 目标 / 版本）；无法确定时为 null。 */
+  entityId: string | null;
+  /** 实体当前名称；实体不存在时为 null。 */
+  entityName: string | null;
+  /** 只有 verdict 有值：work 回合的固定裁决（continue 不进入）。 */
+  verdict: WorkVerdictId | null;
+  /** 人读说明：哪条事实已经处理完。 */
+  message: string;
+}
 
 /**
  * 一条待判断事实。
@@ -105,6 +152,12 @@ export interface Inbox {
   /** 固定排序并截断后的条目；counts 就是这些条目的统计。 */
   entries: InboxEntry[];
   counts: InboxCounts;
+  /**
+   * 最近处理：从事件流回读的裁决 / 回流 / 完成 / 重开事实。
+   *
+   * revision 倒序、最多 INBOX_RESOLVED_LIMIT 条；与 entries / counts 完全独立。
+   */
+  resolved: InboxResolved[];
 }
 
 export interface BuildInboxOptions {
@@ -189,6 +242,143 @@ function roundTime(state: ProjectState, planId: string): string | null {
   }
   return latest?.occurredAt ?? null;
 }
+
+/** 两个事件里较晚的一个：先比 revision，再比 eventId，不依赖数组顺序。 */
+function laterEvent(a: DomainEvent, b: DomainEvent): DomainEvent {
+  if (a.projectRevision !== b.projectRevision) {
+    return a.projectRevision > b.projectRevision ? a : b;
+  }
+  return a.eventId >= b.eventId ? a : b;
+}
+
+/** 实体当前名称；不存在时为 null（已删除实体仍保留名称）。 */
+function entityNameOf(state: ProjectState, entityId: string | null): string | null {
+  if (entityId === null) return null;
+  return (
+    state.items[entityId]?.name ??
+    state.goals?.[entityId]?.name ??
+    state.versions[entityId]?.name ??
+    state.systems[entityId]?.name ??
+    null
+  );
+}
+
+const RESOLVED_VERDICT_LABEL: Record<WorkVerdictId, string> = {
+  accept: '受理',
+  rework: '打回',
+  redirect: '改向',
+  continue: '继续',
+};
+
+const RESOLVED_KIND_RANK: Record<InboxResolvedKind, number> = {
+  verdict: 0,
+  handoff: 1,
+  completed: 2,
+  reopened: 3,
+};
+
+function resolvedEntry(
+  state: ProjectState,
+  kind: InboxResolvedKind,
+  anchor: DomainEvent,
+  planId: string | null,
+  entityId: string | null,
+  verdict: WorkVerdictId | null,
+): InboxResolved {
+  const entityName = entityNameOf(state, entityId);
+  const entity = entityName ?? entityId ?? '未知实体';
+  const plan = planId === null ? '' : `（${planId}）`;
+  const message =
+    kind === 'verdict'
+      ? `回合裁决 ${verdict === null ? '未知' : RESOLVED_VERDICT_LABEL[verdict]}：${entity}${plan}`
+      : kind === 'handoff'
+        ? `回流已应用：${entity}${plan}`
+        : kind === 'completed'
+          ? `完成：${entity}`
+          : `重开：${entity}`;
+  return {
+    kind,
+    revision: anchor.projectRevision,
+    eventId: anchor.eventId,
+    occurredAt: anchor.occurredAt,
+    planId,
+    entityId,
+    entityName,
+    verdict,
+    message,
+  };
+}
+
+/** 最近处理固定排序：revision 倒序，再按类型 / 变更集稳定收尾。 */
+function compareResolved(a: InboxResolved, b: InboxResolved): number {
+  return (
+    b.revision - a.revision ||
+    b.eventId.localeCompare(a.eventId) ||
+    RESOLVED_KIND_RANK[a.kind] - RESOLVED_KIND_RANK[b.kind] ||
+    (a.planId ?? '').localeCompare(b.planId ?? '') ||
+    (a.entityId ?? '').localeCompare(b.entityId ?? '')
+  );
+}
+
+/**
+ * 最近处理：从事件流回读闭环事实。
+ *
+ * 固定规则（按优先级）：
+ * 1. `handoff:<事项>:<revision>` 变更集 → 一条 handoff（锚点取该变更集最后一条事件）；
+ * 2. `work:<事项>:<revision>` 变更集 → 复用 roundVerdict；continue 表示还没有裁决，不进入；
+ * 3. 其余事件里只认 `item.completed` / `item.reopened`；
+ * 4. 其它事件一律不进入，不猜测「已处理」。
+ *
+ * 同一变更集只产生一条；revision 倒序，最多 INBOX_RESOLVED_LIMIT。
+ * 只读事件流：不改变 entries、counts 或任何存储字段。
+ */
+function collectResolved(state: ProjectState): InboxResolved[] {
+  const groups = new Map<string, DomainEvent[]>();
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id) continue;
+    const planId = planMetaOfEvent(event)?.id;
+    if (planId === undefined) continue;
+    const group = groups.get(planId);
+    if (group === undefined) groups.set(planId, [event]);
+    else group.push(event);
+  }
+
+  const resolved: InboxResolved[] = [];
+  const claimed = new Set<string>();
+  for (const [planId, events] of groups) {
+    const anchor = events.reduce(laterEvent);
+    const handoff = parseHandoffPlanId(planId);
+    if (handoff !== null) {
+      resolved.push(resolvedEntry(state, 'handoff', anchor, planId, handoff.itemId, null));
+      for (const event of events) claimed.add(event.eventId);
+      continue;
+    }
+    const work = parseWorkPlanId(planId);
+    if (work === null) continue;
+    const verdict = roundVerdict(state, events);
+    if (verdict === 'continue') continue;
+    resolved.push(resolvedEntry(state, 'verdict', anchor, planId, work.itemId, verdict));
+    for (const event of events) claimed.add(event.eventId);
+  }
+
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id || claimed.has(event.eventId)) continue;
+    if (event.type !== 'item.completed' && event.type !== 'item.reopened') continue;
+    resolved.push(
+      resolvedEntry(
+        state,
+        event.type === 'item.completed' ? 'completed' : 'reopened',
+        event,
+        null,
+        event.nodeId,
+        null,
+      ),
+    );
+  }
+
+  return resolved.sort(compareResolved).slice(0, INBOX_RESOLVED_LIMIT);
+}
+
 
 function findingEntry(
   state: ProjectState,
@@ -425,6 +615,7 @@ function countEntries(entries: readonly InboxEntry[]): InboxCounts {
  * - 聚合全部来自既有投影：任务台发现 / 回合 / 风险、work 验收审查、依赖阻塞；
  * - 固定严重度与类型排序，按实体去重；limit 只截断输出，counts 与 entries 一致；
  * - generatedAt 由调用方注入，年龄无法解析时为 null；
+ * - resolved 只回读事件流里的裁决 / 回流 / 完成 / 重开，与 entries / counts 独立；
  * - 不产生事件、不改 revision。
  */
 export function buildInbox(state: ProjectState, options: BuildInboxOptions): Inbox {
@@ -468,5 +659,6 @@ export function buildInbox(state: ProjectState, options: BuildInboxOptions): Inb
     truncated: limited.length < deduped.length,
     entries: limited,
     counts: countEntries(limited),
+    resolved: collectResolved(state),
   };
 }
