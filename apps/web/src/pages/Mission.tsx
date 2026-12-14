@@ -6,6 +6,7 @@ import {
   type Command,
   type MissionBoard,
   type MissionSectionId,
+  type WorkVerdictId,
 } from '@project-engine/core';
 import { EntityLink } from '../components/EntityLink';
 import { PageHeader } from '../components/PageHeader';
@@ -38,6 +39,14 @@ const SECTION_LABEL: Record<MissionSectionId, string> = {
 const SEVERITY_LABEL: Record<'blocking' | 'warning', string> = {
   blocking: '阻塞',
   warning: '提醒',
+};
+
+/** 回合裁决的中文标签；与工作回合页保持同一词表。 */
+const ROUND_VERDICT_LABEL: Record<WorkVerdictId, string> = {
+  accept: '接受',
+  rework: '打回',
+  continue: '继续',
+  redirect: '改向',
 };
 
 function pct(value: number | null): string {
@@ -361,6 +370,43 @@ export function MissionPage({
                       </div>
                       <p>{finding.message}</p>
                       <p className="mission-close-hint">关闭：{finding.closeHint}</p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </MissionSection>
+
+            <MissionSection
+              title="最近回合"
+              note={
+                board.rounds.length === 0
+                  ? '0 个'
+                  : `${board.rounds.length} 个 · 待处理回流 ${
+                      board.rounds.filter((round) => round.handoff === 'pending').length
+                    }`
+              }
+            >
+              {board.rounds.length === 0 ? (
+                <EmptyLine>（还没有工作回合：在事项上开始一轮工作后，这里会汇总裁决与回流状态）</EmptyLine>
+              ) : (
+                <ul className="mission-rounds">
+                  {board.rounds.map((round) => (
+                    <li
+                      key={round.workPlanId}
+                      className={`mission-round${round.handoff === 'pending' ? ' is-pending' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className="link-button mission-round-item"
+                        onClick={() => onNavigate('work', round.itemId)}
+                      >
+                        {round.itemName}
+                      </button>
+                      <span className="muted small">revision {round.revision}</span>
+                      <Tag tone="neutral">裁决 {ROUND_VERDICT_LABEL[round.verdict]}</Tag>
+                      <Tag tone={round.handoff === 'pending' ? 'warn' : 'ok'}>
+                        {round.handoff === 'pending' ? '回流待处理' : '回流已应用'}
+                      </Tag>
                     </li>
                   ))}
                 </ul>
