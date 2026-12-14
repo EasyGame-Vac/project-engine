@@ -289,4 +289,264 @@ describe('版本任务台 mission/v1', () => {
     expect(board.contract.changes?.sinceRevision).toBe(sinceRevision);
     expect(board.contract.changes?.currentRevision).toBe(svc.state.project.revision);
   });
+
+  it('对齐发现：空版本先报预期缺失，blocking 在前且每条都可关闭', () => {
+    const svc = makeService();
+    const version = addVersion(svc, '空版本');
+    const findings = mission(svc.state, version).findings;
+
+    expect(findings.map((finding) => finding.code)).toEqual(['expectation_missing']);
+    expect(findings[0]?.severity).toBe('blocking');
+    expect(findings[0]?.entityId).toBe(version);
+    expect(findings[0]?.message).toContain('未定义预期');
+    expect(findings[0]?.closeHint).toContain('rdhub expect');
+  });
+
+  it('expectation_stale 基于事件 revision，不依赖当前时间；再修订预期后关闭', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '第一版预期',
+    });
+    const item = addNode(svc, version, '事项', {
+      status: 'in_progress',
+      measuredProgress: 0.2,
+    });
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item,
+      kind: 'implementation',
+      content: '推进记录',
+    });
+
+    const board = mission(svc.state, version);
+    const stale = board.findings.find((finding) => finding.code === 'expectation_stale');
+    expect(stale).toBeDefined();
+    expect(stale?.severity).toBe('warning');
+    expect(stale?.entityId).toBe(version);
+    expect(stale?.message).toContain('revision');
+
+    // 同一 revision 下换一个 generatedAt，发现完全一致：不读当前时间。
+    const otherTime = buildMissionBoard(svc.state, version, {
+      generatedAt: '1999-01-01T00:00:00.000Z',
+    });
+    expect(otherTime.findings).toEqual(board.findings);
+
+    // 复核后修订预期：锚点后移到最新 revision，不再报过期。
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '第二版预期',
+      reason: '复核',
+    });
+    expect(
+      mission(svc.state, version).findings.some(
+        (finding) => finding.code === 'expectation_stale',
+      ),
+    ).toBe(false);
+  });
+
+  it('goal_without_active_item：版本目标没有活跃事项承载', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    svc.dispatch({
+      type: 'create_goal',
+      name: '空目标',
+      content: '内容',
+      scope: 'version',
+      versionId: version,
+      itemIds: [],
+    });
+    const goalId = Object.values(svc.state.goals).find((goal) => goal.name === '空目标')!.id;
+
+    const finding = mission(svc.state, version).findings.find(
+      (entry) => entry.code === 'goal_without_active_item',
+    );
+    expect(finding?.entityId).toBe(goalId);
+    expect(finding?.severity).toBe('warning');
+    expect(finding?.closeHint).toContain('goal update');
+  });
+
+  it('active_item_without_goal：活跃事项未挂载目标；挂载后关闭', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const item = addNode(svc, version, '孤立事项', { status: 'in_progress' });
+
+    const finding = mission(svc.state, version).findings.find(
+      (entry) => entry.code === 'active_item_without_goal',
+    );
+    expect(finding?.entityId).toBe(item);
+
+    svc.dispatch({
+      type: 'create_goal',
+      name: '承载目标',
+      content: '内容',
+      scope: 'version',
+      versionId: version,
+      itemIds: [item],
+    });
+    expect(
+      mission(svc.state, version).findings.some(
+        (entry) => entry.code === 'active_item_without_goal',
+      ),
+    ).toBe(false);
+  });
+
+  it('completed_without_required_evidence：已完成但必要条件缺证据是 blocking', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const item = addNode(svc, version, '已完成事项', { status: 'in_progress' });
+    svc.dispatch({ type: 'set_progress', nodeId: item, value: 1 });
+    svc.dispatch({ type: 'change_status', nodeId: item, to: 'review' });
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+    // 完成之后再补一条必要验收条件：完成状态保留，但没有证据。
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '缺少证据的条件',
+      required: true,
+    });
+
+    const finding = mission(svc.state, version).findings.find(
+      (entry) => entry.code === 'completed_without_required_evidence',
+    );
+    expect(finding?.severity).toBe('blocking');
+    expect(finding?.entityId).toBe(item);
+    expect(finding?.message).toContain('没有证据');
+    expect(finding?.closeHint).toContain('rdhub evidence');
+  });
+
+  it('unmitigated_high_risk：高严重度开放风险无应对措施；有 mitigation 不报', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const risk = addNode(svc, version, '高风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    addNode(svc, version, '已应对风险', {
+      type: 'risk',
+      metadata: { severity: 'critical', mitigation: '已有方案' },
+    });
+
+    const findings = mission(svc.state, version).findings.filter(
+      (entry) => entry.code === 'unmitigated_high_risk',
+    );
+    expect(findings.map((entry) => entry.entityId)).toEqual([risk]);
+    expect(findings[0]?.severity).toBe('blocking');
+  });
+
+  it('no_ready_item：有未完成事项但没有可开工事项', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    addNode(svc, version, '草稿事项', { status: 'draft' });
+
+    const finding = mission(svc.state, version).findings.find(
+      (entry) => entry.code === 'no_ready_item',
+    );
+    expect(finding?.entityId).toBe(version);
+    expect(finding?.severity).toBe('warning');
+  });
+
+  it('unknown_progress：有未完成事项但版本进度未知，显式为未知而不是 0', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    addNode(svc, version, '未测进度事项', { status: 'in_progress' });
+
+    const board = mission(svc.state, version);
+    expect(board.contract.progress.value).toBeNull();
+    const finding = board.findings.find((entry) => entry.code === 'unknown_progress');
+    expect(finding?.entityId).toBe(version);
+    expect(finding?.message).toContain('未知不等于 0');
+  });
+
+  it('unconfirmed_qa：只报未确认的版本 Q&A，已确认的不占名额', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const board = buildMissionBoard(svc.state, version, {
+      generatedAt: GENERATED_AT,
+      versionQa: [
+        {
+          id: 'qa-open',
+          versionId: version,
+          question: '待定问题',
+          answer: '讨论中',
+          confirmed: false,
+        },
+        {
+          id: 'qa-ok',
+          versionId: version,
+          question: '已定问题',
+          answer: '结论',
+          confirmed: true,
+        },
+      ],
+    });
+    const findings = board.findings.filter((entry) => entry.code === 'unconfirmed_qa');
+    expect(findings.map((entry) => entry.entityId)).toEqual(['qa-open']);
+    expect(findings[0]?.closeHint).toContain('rdhub qa confirm');
+  });
+
+  it('固定排序：blocking 按规则顺序在前，warning 在后', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    addNode(svc, version, '高风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    const board = buildMissionBoard(svc.state, version, {
+      generatedAt: GENERATED_AT,
+      versionQa: [
+        {
+          id: 'qa-open',
+          versionId: version,
+          question: '待定问题',
+          answer: '讨论中',
+          confirmed: false,
+        },
+      ],
+    });
+
+    expect(board.findings.map((entry) => entry.code)).toEqual([
+      'expectation_missing',
+      'unmitigated_high_risk',
+      'unconfirmed_qa',
+    ]);
+    expect(board.findings.map((entry) => entry.severity)).toEqual([
+      'blocking',
+      'blocking',
+      'warning',
+    ]);
+  });
 });

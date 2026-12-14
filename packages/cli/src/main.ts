@@ -28,6 +28,7 @@ import {
   type BriefContext,
   type BriefGap,
   type MissionBoard,
+  type MissionFinding,
   type VersionBrief,
   type WorkBrief,
   type WorkEpisode,
@@ -63,7 +64,8 @@ const HELP = `研发中台 CLI（rdhub）
                                        开工包：事项给目标/验收/依赖阻塞/下一步，版本给交付/预期/目标/风险（只读）；
                                        --check 只列开工前缺口，有 blocking 缺口时退出码 1；
                                        --since 按变更集对照该 revision 以来的相关事件
-  mission <版本> [--json]               版本任务台：焦点 + 固定分节（交付/预期/目标/进度/工作/风险/下一步，只读）
+  mission <版本> [--json] [--check]     版本任务台：焦点 + 固定分节（交付/预期/目标/进度/工作/风险/下一步，只读）；
+                                       --check 只列对齐发现，有 blocking 时退出码 1
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--dry-run] [--json]
@@ -572,6 +574,21 @@ function renderGaps(gaps: readonly BriefGap[]): string {
   return lines.join('\n');
 }
 
+/** 对齐发现清单：mission --check 的唯一输出；blocking 在前（核心已固定排序）。 */
+function renderFindings(findings: readonly MissionFinding[]): string {
+  const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
+  const warning = findings.length - blocking;
+  const lines = [`发现：${findings.length} 条（blocking ${blocking} / warning ${warning}）`];
+  if (findings.length === 0) lines.push('  （无）');
+  for (const finding of findings) {
+    lines.push(
+      `  [${finding.severity}] ${finding.code}  ${finding.message}  (entity=${finding.entityId})`,
+    );
+    lines.push(`      关闭：${finding.closeHint}`);
+  }
+  return lines.join('\n');
+}
+
 /** 目标已独立成表，不能再用节点树解析。 */
 function resolveGoal(state: ProjectState, ref: string) {
   const goal = listGoals(state).find((item) => item.id === ref || item.name === ref);
@@ -792,12 +809,13 @@ const handlers: Record<string, Handler> = {
 
   /**
    * 版本任务台：固定分节的只读投影。
-   * 合同分节复用版本开工包；焦点与后续挂载点是任务台新增的协议位。
+   * 合同分节复用版本开工包；焦点、对齐发现与后续挂载点是任务台新增的协议位。
    * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   * --check 只输出对齐发现：存在 blocking 时退出码 1，但不阻止任何命令。
    */
   async mission(ctx, args) {
     const ref = args.positionals[0];
-    if (!ref) fail('用法：rdhub mission <版本> [--json]');
+    if (!ref) fail('用法：rdhub mission <版本> [--json] [--check]');
     const { project, state } = await loadModel(ctx, args);
     const generatedAt = state.project.updatedAt;
     const base = buildMissionBoard(state, ref, { generatedAt });
@@ -806,6 +824,17 @@ const handlers: Record<string, Handler> = {
       versionQa.length === 0
         ? base
         : buildMissionBoard(state, ref, { generatedAt, versionQa });
+    if (flagBool(args.flags, 'check')) {
+      if (flagBool(args.flags, 'json')) {
+        print(board.findings);
+      } else {
+        process.stdout.write(`${renderFindings(board.findings)}\n`);
+      }
+      if (board.findings.some((finding) => finding.severity === 'blocking')) {
+        process.exitCode = 1;
+      }
+      return;
+    }
     if (flagBool(args.flags, 'json')) {
       print(board);
       return;
