@@ -8127,3 +8127,111 @@ input[type='range'] {
   margin-right: 5px;
   color: var(--muted);
 }
+
+/* ---------------- 开工包审阅：分节、空态与复制 ---------------- */
+.brief-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.brief-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.brief-picker select {
+  min-width: 220px;
+  max-width: 360px;
+}
+
+.brief-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.brief-meta span {
+  white-space: nowrap;
+}
+
+.brief-section {
+  margin-top: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+}
+
+.brief-section h2 {
+  margin: 0 0 10px;
+  font-size: 15px;
+}
+
+.brief-section .markdown-body {
+  font-size: 13px;
+}
+
+.brief-collapse {
+  border-top: 1px dashed var(--line-strong);
+  padding-top: 10px;
+}
+
+.brief-collapse summary {
+  cursor: pointer;
+  color: var(--accent-text);
+  font-size: 12.5px;
+}
+
+.brief-collapse[open] summary {
+  margin-bottom: 10px;
+}
+
+.brief-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 48px 24px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 14px;
+  background: var(--panel);
+  text-align: center;
+}
+
+.brief-empty h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.brief-empty p {
+  margin: 0;
+  max-width: 520px;
+}
+
+@media (max-width: 640px) {
+  .brief-actions,
+  .brief-picker {
+    width: 100%;
+  }
+
+  .brief-picker select {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .brief-section {
+    padding: 14px;
+  }
+}

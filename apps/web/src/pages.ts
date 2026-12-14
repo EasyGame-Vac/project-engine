@@ -10,6 +10,7 @@ export type PageKey =
   | 'development'
   | 'items'
   | 'itemDetail'
+  | 'brief'
   | 'planReview'
   | 'systemDetail'
   | 'systems'
@@ -97,6 +98,15 @@ export const PAGES: readonly PageMeta[] = [
     title: '开发事项',
     subtitle: '跨系统查看全部事项，按状态、系统、优先级筛选',
     tint: '#3fc98a',
+    group: 'execute',
+  },
+  {
+    key: 'brief',
+    label: '开工包',
+    icon: 'card',
+    title: '开工包审阅',
+    subtitle: '选择事项或版本，查看与 CLI 同源的开工包并复制 Markdown',
+    tint: '#0e7490',
     group: 'execute',
   },
   {
