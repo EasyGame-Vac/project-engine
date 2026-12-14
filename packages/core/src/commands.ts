@@ -1,4 +1,5 @@
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
+import { CHECK_OUTPUT_LIMIT } from './checks.js';
 import { ProjectCalculator } from './derived.js';
 import { findExpectation, requireGoal, requireVersion } from './evolution.js';
 import { DomainError } from './errors.js';
@@ -125,6 +126,19 @@ export type Command =
       criterionId: string;
       description?: string;
       required?: boolean;
+    }
+  | {
+      type: 'record_check';
+      nodeId: string;
+      criterionId: string;
+      /** 实际执行的命令文本；只作为可复核事实保存，不在服务端重跑。 */
+      command: string;
+      /** 进程退出码；0 视为通过。 */
+      exitCode: number;
+      /** 截断后的输出尾部；不传表示不记录输出。 */
+      output?: string;
+      timedOut?: boolean;
+      durationMs?: number;
     }
   | {
       type: 'create_goal';
@@ -1181,6 +1195,74 @@ export function execute(
             description,
             required: command.required ?? criterion.required,
             resetStatus: changedText,
+          }),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_check': {
+      const entity = requireActiveEntity(state, command.nodeId);
+      const kind = kindOf(state, entity.id);
+      if (kind === 'version') {
+        throw new DomainError('INVALID_ARGUMENT', '版本没有验收条件', { nodeId: entity.id });
+      }
+      const criteria =
+        kind === 'item' ? getItem(state, entity.id).criteria : getSystem(state, entity.id).criteria;
+      const criterion = criteria.find((entry) => entry.id === command.criterionId);
+      if (!criterion) {
+        throw new DomainError('NODE_NOT_FOUND', `验收条件不存在：${command.criterionId}`, {
+          nodeId: entity.id,
+          criterionId: command.criterionId,
+        });
+      }
+      const checkCommand = command.command.trim();
+      if (checkCommand.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '检查命令不能为空', {
+          nodeId: entity.id,
+          criterionId: criterion.id,
+        });
+      }
+      if (!Number.isInteger(command.exitCode)) {
+        throw new DomainError('INVALID_ARGUMENT', `检查退出码必须是整数：${command.exitCode}`, {
+          nodeId: entity.id,
+          criterionId: criterion.id,
+          exitCode: command.exitCode,
+        });
+      }
+      if (command.output !== undefined && command.output.length > CHECK_OUTPUT_LIMIT) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `检查输出不能超过 ${CHECK_OUTPUT_LIMIT} 字符（CLI 只保留尾部；--no-output 可关闭）`,
+          {
+            nodeId: entity.id,
+            criterionId: criterion.id,
+            length: command.output.length,
+            limit: CHECK_OUTPUT_LIMIT,
+          },
+        );
+      }
+      if (
+        command.durationMs !== undefined &&
+        (!Number.isInteger(command.durationMs) || command.durationMs < 0)
+      ) {
+        throw new DomainError('INVALID_ARGUMENT', `检查耗时必须是非负整数：${command.durationMs}`, {
+          nodeId: entity.id,
+          criterionId: criterion.id,
+          durationMs: command.durationMs,
+        });
+      }
+      return commit(
+        state,
+        [
+          draftEvent('criterion.checked', entity.id, {
+            criterionId: criterion.id,
+            command: checkCommand,
+            exitCode: command.exitCode,
+            passed: command.exitCode === 0,
+            output: command.output ?? null,
+            timedOut: command.timedOut === true,
+            durationMs: command.durationMs ?? null,
           }),
         ],
         ctx,

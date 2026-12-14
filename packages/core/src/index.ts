@@ -5,6 +5,7 @@ export * from './graph.js';
 export * from './state.js';
 export * from './dependencies.js';
 export * from './derived.js';
+export * from './checks.js';
 export * from './transaction.js';
 export * from './project.js';
 export * from './commands.js';

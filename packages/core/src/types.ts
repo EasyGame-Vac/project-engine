@@ -244,6 +244,7 @@ export type DomainEventType =
   | 'dependency.removed'
   | 'evidence.submitted'
   | 'criterion.updated'
+  | 'criterion.checked'
   | 'item.system_linked'
   | 'item.system_unlinked'
   | 'system.relation_added'

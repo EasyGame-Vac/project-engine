@@ -1,5 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import {
+  CHECK_OUTPUT_LIMIT,
   DomainError,
   INBOX_SEVERITIES,
   ProjectCalculator,
@@ -128,6 +130,8 @@ const HELP = `研发中台 CLI（rdhub）
   criterion update <节点> <条件 id> <描述> [--optional|--required]  修改验收条件；改描述会退回未判定
   criterion met <节点> <条件 id>            标记条件已满足
   criterion unset <节点> <条件 id>          把条件恢复为未判定（静态证据不等于验收）
+  check <节点> --criterion <id|描述> [--timeout ms] [--no-output] [--json] -- <命令...>
+                                        本地执行检查并记录退出码与输出尾部；失败也记录，退出码 0/1
   note <节点> <内容>                        追加一条旧式推进笔记（metadata.progressNotes）
   record <节点> <内容> [--kind implementation|exploration]   结构化推进记录
          [--outcome <结果>] [--cognition <认知>] [--decision <决策>] [--delta <目标>=<0-100>]
@@ -2130,6 +2134,123 @@ const handlers: Record<string, Handler> = {
       status: 'unknown',
     });
     print({ ok: true, node: node.name, criterionId, status: 'unknown', revision: result.revision });
+  },
+
+  /**
+   * 本地执行检查命令，把「命令 + 退出码 + 输出尾部」作为事实记录到验收条件。
+   *
+   * 检查失败也记录（不吞事实），退出码 0/1 只表示检查是否通过；
+   * 输出默认只存尾部 CHECK_OUTPUT_LIMIT 字符，--no-output 完全不写输出。
+   */
+  async check(ctx, args) {
+    const ref = args.positionals[0];
+    const commandParts = args.positionals.slice(1);
+    if (!ref || commandParts.length === 0) {
+      fail(
+        '用法：rdhub check <节点> --criterion <id|描述> [--timeout ms] [--no-output] [--json] -- <命令...>',
+      );
+    }
+    const criterionRef = flagString(args.flags, 'criterion');
+    if (!criterionRef) fail('rdhub check 需要 --criterion <id|描述>');
+    const timeoutRaw = flagString(args.flags, 'timeout');
+    if (args.flags['timeout'] !== undefined && timeoutRaw === undefined) {
+      fail('--timeout 需要毫秒数');
+    }
+    const timeout = timeoutRaw === undefined ? undefined : Number(timeoutRaw);
+    if (timeout !== undefined && (!Number.isInteger(timeout) || timeout < 1)) {
+      fail(`--timeout 必须是正整数毫秒：${timeoutRaw}`);
+    }
+    const recordOutput = !flagBool(args.flags, 'no-output');
+
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const criteria = node.criteria ?? [];
+    const byId = criteria.find((criterion) => criterion.id === criterionRef);
+    const byDescription = criteria.filter((criterion) => criterion.description === criterionRef);
+    if (byId === undefined && byDescription.length > 1) {
+      fail(
+        `验收条件描述不唯一「${criterionRef}」，请用 id：${byDescription
+          .map((criterion) => criterion.id)
+          .join(', ')}`,
+      );
+    }
+    const criterion = byId ?? byDescription[0];
+    if (criterion === undefined) {
+      fail(`节点「${node.name}」没有验收条件「${criterionRef}」`);
+    }
+
+    const [executable, ...execArgs] = commandParts;
+    const started = Date.now();
+    const result = spawnSync(executable!, execArgs, {
+      encoding: 'utf8',
+      ...(timeout === undefined ? {} : { timeout }),
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    const durationMs = Date.now() - started;
+
+    const timedOut =
+      (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' ||
+      result.signal === 'SIGTERM';
+    const stdout = result.stdout ?? '';
+    const stderr = result.stderr ?? '';
+    const rawOutput = [stdout, stderr]
+      .filter((part) => part.length > 0)
+      .join(stdout.length > 0 && stderr.length > 0 ? '\n' : '');
+    const errorText =
+      result.error !== undefined && !timedOut ? `${result.error.message}\n` : '';
+    const fullOutput = `${errorText}${rawOutput}`;
+    const exitCode =
+      typeof result.status === 'number' ? result.status : timedOut ? 124 : 1;
+    const truncated = fullOutput.length > CHECK_OUTPUT_LIMIT;
+    const tail = truncated ? fullOutput.slice(-CHECK_OUTPUT_LIMIT) : fullOutput;
+    const output = recordOutput && tail.length > 0 ? tail : undefined;
+    const commandText = commandParts.join(' ');
+
+    const recorded = await sendCommand(ctx, project.id, {
+      type: 'record_check',
+      nodeId: node.id,
+      criterionId: criterion.id,
+      command: commandText,
+      exitCode,
+      ...(output === undefined ? {} : { output }),
+      timedOut,
+      durationMs,
+    });
+
+    const passed = exitCode === 0;
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        passed,
+        node: { id: node.id, name: node.name },
+        criterion: { id: criterion.id, description: criterion.description },
+        command: commandText,
+        exitCode,
+        timedOut,
+        durationMs,
+        truncated,
+        output: output ?? null,
+        revision: recorded.revision,
+      });
+    } else {
+      const lines = [
+        `检查：${criterion.description}（${criterion.id}）`,
+        `节点：${node.name}（${node.id}）`,
+        `命令：${commandText}`,
+        `退出码：${exitCode}（${passed ? '通过' : timedOut ? '超时' : '未通过'}）  耗时：${durationMs}ms`,
+      ];
+      if (output === undefined) {
+        lines.push('输出：（未记录）');
+      } else {
+        lines.push(
+          truncated ? `输出（只保留尾部 ${CHECK_OUTPUT_LIMIT} 字符）：` : '输出：',
+        );
+        lines.push(output);
+      }
+      lines.push(`revision：${recorded.revision}`);
+      process.stdout.write(`${lines.join('\n')}\n`);
+    }
+    if (!passed) process.exitCode = 1;
   },
 
   async note(ctx, args) {

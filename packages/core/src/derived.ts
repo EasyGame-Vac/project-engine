@@ -11,6 +11,7 @@ import {
   versionItemIds,
 } from './graph.js';
 import { findExpectation } from './evolution.js';
+import { projectChecks } from './checks.js';
 import type {
   AcceptanceResult,
   BlockedReason,
@@ -345,6 +346,25 @@ export class ProjectCalculator {
         unmetDescriptions.push(criterion.description);
       }
     }
+    // 检查是追加事实：没有检查记录的条件完全沿用原有状态口径。
+    const checked = kind === 'item' || kind === 'system' ? projectChecks(this.state, entityId) : [];
+    const checkById = new Map(checked.map((entry) => [entry.criterionId, entry]));
+    const failedCheckDescriptions: string[] = [];
+    const staleCheckDescriptions: string[] = [];
+    for (const criterion of criteria) {
+      if (!criterion.required) continue;
+      const check = checkById.get(criterion.id);
+      if (check === undefined) continue;
+      const descriptions =
+        check.outcome === 'fail'
+          ? failedCheckDescriptions
+          : check.outcome === 'stale'
+            ? staleCheckDescriptions
+            : null;
+      if (descriptions === null) continue;
+      descriptions.push(criterion.description);
+      if (!unmetRequiredCriteria.includes(criterion.id)) unmetRequiredCriteria.push(criterion.id);
+    }
     const incompleteChildren: string[] = [];
     const incompleteNames: string[] = [];
     // 版本只统计直接归属的事项；系统关联不能重复计入，也不递归展开子事项。
@@ -370,6 +390,12 @@ export class ProjectCalculator {
     }
     if (incompleteNames.length > 0) {
       reasons.push(`必要子目标未完成：${incompleteNames.join('、')}`);
+    }
+    if (failedCheckDescriptions.length > 0) {
+      reasons.push(`必要验收条件的检查未通过：${failedCheckDescriptions.join('、')}`);
+    }
+    if (staleCheckDescriptions.length > 0) {
+      reasons.push(`必要验收条件的检查已过期：${staleCheckDescriptions.join('、')}`);
     }
     const result: AcceptanceResult = {
       accepted: reasons.length === 0,

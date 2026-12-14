@@ -176,6 +176,17 @@ export const commandSchema = z.discriminatedUnion('type', [
     description: z.string().min(1).max(500).optional(),
     required: z.boolean().optional(),
   }),
+  z.object({
+    type: z.literal('record_check'),
+    nodeId: z.string().min(1),
+    criterionId: z.string().min(1),
+    command: z.string().min(1).max(4000),
+    exitCode: z.number().int(),
+    // 与 core 的 CHECK_OUTPUT_LIMIT 一致：只接受截断后的尾部，超限由命令层拒绝。
+    output: z.string().max(2000).optional(),
+    timedOut: z.boolean().optional(),
+    durationMs: z.number().int().min(0).optional(),
+  }),
   // 演化式项目管理
   z.object({
     type: z.literal('create_goal'),
