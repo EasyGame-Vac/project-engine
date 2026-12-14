@@ -177,7 +177,7 @@ export function DevelopmentPage({
     <NodeDialog
       title={dialog.kind === 'system' ? '新建系统' : '新增事项'}
       fields={[
-        { key: 'name', label: dialog.kind === 'system' ? '系统 / 模块名称' : '事项名称', required: true, placeholder: dialog.kind === 'system' ? '如 修仙核心系统' : '如 御剑术·技能逻辑' },
+        { key: 'name', label: dialog.kind === 'system' ? '系统 / 模块名称' : '事项名称', required: true, placeholder: dialog.kind === 'system' ? '如 订单系统' : '如 订单系统·创建订单' },
         { key: 'goal', label: '目标说明', type: 'textarea' },
         ...(dialog.kind === 'system'
           ? [{ key: 'tags', label: '归属标签', type: 'tags' as const, options: tagOptions.map((tag) => ({ value: tag, label: tag })), placeholder: '如 养成, 角色' }]

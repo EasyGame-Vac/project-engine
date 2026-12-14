@@ -243,7 +243,7 @@ export function SystemsPage({
           title="新建系统"
           description="系统挂在版本下，之后再把事项关联到它。"
           fields={[
-            { key: 'name', label: '系统 / 模块名称', required: true, placeholder: '如 修仙核心系统' },
+            { key: 'name', label: '系统 / 模块名称', required: true, placeholder: '如 订单系统' },
             { key: 'goal', label: '目标说明', type: 'textarea' },
             { key: 'tags', label: '归属标签', type: 'tags', placeholder: '如 养成, 角色' },
             { key: 'priority', label: '优先级', type: 'select', options: PRIORITIES.map((item) => ({ value: item, label: item })) },

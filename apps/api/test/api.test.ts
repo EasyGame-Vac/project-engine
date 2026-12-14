@@ -14,7 +14,7 @@ const TOKEN = 'test-token-0123456789abcdef';
 const config: ApiConfig = {
   host: '127.0.0.1',
   port: 0,
-  databaseUrl: 'mysql://unused@127.0.0.1:23306/unused',
+  databaseUrl: 'mysql://unused@127.0.0.1:3306/unused',
   apiToken: TOKEN,
   corsOrigins: true,
   logLevel: 'silent',

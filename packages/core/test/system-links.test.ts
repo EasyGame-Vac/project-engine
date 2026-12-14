@@ -99,7 +99,7 @@ describe('事项 ↔ 系统 多对多归属', () => {
     const events = svc.dispatch({
       type: 'create_node',
       parentId: versionId,
-      input: { name: '技能逻辑', systemIds: [systemA, systemB] },
+      input: { name: '创建订单', systemIds: [systemA, systemB] },
     });
     const itemId = events.find((event) => event.type === 'item.created')?.nodeId;
     expect(itemId).toBeTruthy();
@@ -123,7 +123,7 @@ describe('事项 ↔ 系统 多对多归属', () => {
     const created = svc.dispatch({
       type: 'create_node',
       parentId: versionId,
-      input: { name: '技能逻辑' },
+      input: { name: '创建订单' },
     });
     const itemId = created.find((event) => event.type === 'item.created')?.nodeId;
     if (!itemId) throw new Error('创建事项失败');
@@ -145,7 +145,7 @@ describe('事项 ↔ 系统 多对多归属', () => {
     const item = svc.dispatch({
       type: 'create_node',
       parentId: versionId,
-      input: { name: '技能逻辑', systemIds: [systemA] },
+      input: { name: '创建订单', systemIds: [systemA] },
     });
     const itemId = item.find((event) => event.type === 'item.created')?.nodeId;
     if (!itemId) throw new Error('创建事项失败');
@@ -176,7 +176,7 @@ describe('事项 ↔ 系统 多对多归属', () => {
     const created = svc.dispatch({
       type: 'create_node',
       parentId: versionId,
-      input: { name: '技能逻辑', systemIds: [systemA], status: 'draft' },
+      input: { name: '创建订单', systemIds: [systemA], status: 'draft' },
     });
     const itemId = created.find((event) => event.type === 'item.created')?.nodeId;
     if (!itemId) throw new Error('创建事项失败');
@@ -190,7 +190,7 @@ describe('事项 ↔ 系统 多对多归属', () => {
     const created = svc.dispatch({
       type: 'create_node',
       parentId: versionId,
-      input: { name: '技能逻辑', systemIds: [systemA] },
+      input: { name: '创建订单', systemIds: [systemA] },
     });
     const itemId = created.find((event) => event.type === 'item.created')?.nodeId;
     if (!itemId) throw new Error('创建事项失败');
