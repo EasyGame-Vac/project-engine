@@ -8,6 +8,7 @@ import {
   type BuildWorkBriefOptions,
   type WorkBrief,
 } from './brief.js';
+import { projectChecks, type CriterionCheck } from './checks.js';
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
 import { planMetaOfEvent } from './plan.js';
@@ -75,10 +76,10 @@ export interface WorkReviewCriterion {
 }
 
 /**
- * 验收审查：证据时效 + 可完成判断。
+ * 验收审查：证据时效 + 检查结论 + 可完成判断。
  *
  * 这是提示，不是验收门禁：它不改变 `complete_node` 的校验，也不写回任何状态。
- * `stale` / `missingEvidence` 都按验收条件 id 列出，顺序固定。
+ * `stale` / `missingEvidence` / `checkFailed` / `checkStale` 都按验收条件 id 列出，顺序固定。
  */
 export interface WorkReview {
   /** 每条验收条件（必要 / 状态 / 证据），顺序与契约一致。 */
@@ -93,7 +94,17 @@ export interface WorkReview {
   stale: string[];
   /** 没有任何证据的必要验收条件 id。 */
   missingEvidence: string[];
-  /** review + 验收通过 + 必要条件证据齐全且不 stale；与 complete_node 门禁无关。 */
+  /**
+   * 检查投影：每条验收条件的最新检查与时效结论，顺序与 `projectChecks` 一致。
+   *
+   * 直接复用 checks.ts 的投影，不在 work 里重新判定 pass / fail / stale。
+   */
+  checks: CriterionCheck[];
+  /** 检查未通过的验收条件 id；顺序与 checks 一致。 */
+  checkFailed: string[];
+  /** 检查已过期的验收条件 id；顺序与 checks 一致。 */
+  checkStale: string[];
+  /** review + 验收通过 + 必要条件证据齐全且不 stale + 必要检查通过且不过期；与 complete_node 门禁无关。 */
   readyToComplete: boolean;
   /** 不能完成的固定原因；readyToComplete 为 true 时为空数组。 */
   blockingReasons: string[];
@@ -112,9 +123,9 @@ export interface WorkOutcome {
   review: WorkReview;
 }
 
-/** 待决问题：只来自 blocking 缺口与未满足的必要验收条件。 */
+/** 待决问题：只来自 blocking 缺口、未满足的必要验收条件与必要检查。 */
 export interface WorkOpenQuestion {
-  source: 'gap' | 'criterion';
+  source: 'gap' | 'criterion' | 'check';
   /** 缺口 code 或验收条件 id。 */
   id: string;
   /** 需要处理的实体 id。 */
@@ -320,8 +331,8 @@ function verdictOf(contract: WorkBrief): WorkVerdict {
   return { id: 'continue', reason: '仍在推进：继续完成剩余工作' };
 }
 
-/** 待决问题只来自固定的两类来源，顺序即缺口排序 + 条件顺序。 */
-function openQuestionsOf(contract: WorkBrief): WorkOpenQuestion[] {
+/** 待决问题只来自固定的三类来源，顺序即缺口排序 + 条件顺序 + 检查顺序。 */
+function openQuestionsOf(contract: WorkBrief, review: WorkReview): WorkOpenQuestion[] {
   const questions: WorkOpenQuestion[] = [];
   for (const gap of contract.gaps) {
     if (gap.severity !== 'blocking') continue;
@@ -341,6 +352,28 @@ function openQuestionsOf(contract: WorkBrief): WorkOpenQuestion[] {
       question: `必要验收条件未满足（${criterion.status}）：${criterion.description}`,
     });
   }
+  const criterionById = new Map(
+    review.criteria.map((criterion) => [criterion.id, criterion] as const),
+  );
+  for (const check of review.checks) {
+    if (check.outcome !== 'fail' && check.outcome !== 'stale') continue;
+    const criterion = criterionById.get(check.criterionId);
+    // 检查是追加事实：只有必要条件的检查会进入阻断问题，可选检查仍保留在 review.checks。
+    if (criterion === undefined || !criterion.required) continue;
+    const outcomeText = check.outcome === 'fail' ? '检查未通过' : '检查已过期';
+    questions.push({
+      source: 'check',
+      id: check.criterionId,
+      entityId: contract.target.id,
+      question: `必要验收条件的${outcomeText}${
+        check.exitCode === null ? '' : `（退出码 ${check.exitCode}）`
+      }：${criterion.description}${
+        check.command === null
+          ? ''
+          : `；重跑：rdhub check ${contract.target.name} --criterion ${check.criterionId} -- ${check.command}`
+      }`,
+    });
+  }
   return questions;
 }
 
@@ -352,6 +385,7 @@ function openQuestionsOf(contract: WorkBrief): WorkOpenQuestion[] {
  *   中带 `resetStatus` / `created` 的事件，两者取更晚者；
  * - 条件是否 stale 以「最新一条证据」为准：重提新证据即可恢复，旧证据仍保留在事实里；
  * - 没有锚点事件时绝不把历史证据全判 stale；
+ * - 检查结论直接来自 checks.ts 的 `projectChecks`：work 只决定是否阻断，不重新判定 pass / fail / stale；
  * - `readyToComplete` 只回答提示层面的可完成性，`complete_node` 仍按原门禁校验。
  */
 function buildReview(state: ProjectState, contract: WorkBrief): WorkReview {
@@ -393,6 +427,15 @@ function buildReview(state: ProjectState, contract: WorkBrief): WorkReview {
   stale.sort((a, b) => a.localeCompare(b));
   missingEvidence.sort((a, b) => a.localeCompare(b));
 
+  // 检查结论只取 T1 投影；这里不复制时效规则。
+  const checks = projectChecks(state, contract.target.id);
+  const checkFailed = checks
+    .filter((check) => check.outcome === 'fail')
+    .map((check) => check.criterionId);
+  const checkStale = checks
+    .filter((check) => check.outcome === 'stale')
+    .map((check) => check.criterionId);
+
   const byId = new Map(criteria.map((criterion) => [criterion.id, criterion]));
   const describe = (ids: readonly string[]): string =>
     ids
@@ -422,11 +465,22 @@ function buildReview(state: ProjectState, contract: WorkBrief): WorkReview {
   if (missingEvidence.length > 0) {
     blockingReasons.push(`必要条件缺少证据：${describe(missingEvidence)}`);
   }
+  const failedRequired = checkFailed.filter((id) => byId.get(id)?.required === true);
+  if (failedRequired.length > 0) {
+    blockingReasons.push(`必要条件的检查未通过：${describe(failedRequired)}`);
+  }
+  const staleCheckRequired = checkStale.filter((id) => byId.get(id)?.required === true);
+  if (staleCheckRequired.length > 0) {
+    blockingReasons.push(`必要条件的检查已过期：${describe(staleCheckRequired)}`);
+  }
 
   return {
     criteria,
     stale,
     missingEvidence,
+    checks,
+    checkFailed,
+    checkStale,
     readyToComplete: blockingReasons.length === 0,
     blockingReasons,
   };
@@ -440,6 +494,8 @@ function reviewSummary(review: WorkReview): string {
     `阻断：${review.blockingReasons.length === 0 ? '无' : review.blockingReasons.join('；')}`,
     `过期证据：${ids(review.stale)}`,
     `缺少证据：${ids(review.missingEvidence)}`,
+    ...(review.checkFailed.length === 0 ? [] : [`检查未通过：${ids(review.checkFailed)}`]),
+    ...(review.checkStale.length === 0 ? [] : [`检查已过期：${ids(review.checkStale)}`]),
   ].join('；');
 }
 
@@ -754,13 +810,14 @@ export function buildWorkEpisode(
     .slice(0, limit);
 
   const versionId = containingVersionId(state, contract.target.id);
+  const review = buildReview(state, contract);
   const outcome: WorkOutcome = {
     status: contract.target.status,
     acceptance: contract.acceptance,
     progress: contract.target.progress.value,
     ready: contract.ready,
     versionId,
-    review: buildReview(state, contract),
+    review,
   };
 
   // 与 thread 命令同一实现：摘要不重算裁决 / 未决，只做压缩。
@@ -789,7 +846,7 @@ export function buildWorkEpisode(
     evidence,
     outcome,
     verdict: verdictOf(contract),
-    openQuestions: openQuestionsOf(contract),
+    openQuestions: openQuestionsOf(contract, review),
     thread,
   };
 }

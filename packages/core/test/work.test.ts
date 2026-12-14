@@ -12,6 +12,7 @@ import {
   draftMissionHandoff,
   draftWorkVerdictPlan,
   missionHandoffPlanId,
+  projectChecks,
   simulatePlan,
   summarizeWorkThread,
   type ProjectState,
@@ -397,6 +398,148 @@ describe('工作回合 work/v1', () => {
     expect(reset.outcome.review.stale).toEqual([criterionId]);
     expect(reset.outcome.review.readyToComplete).toBe(false);
     expect(reset.outcome.acceptance.accepted).toBe(false);
+  });
+
+  it('检查失败纳入验收审查：readyToComplete=false，accept 拒绝并列出阻断原因', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '检查失败', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '测试必须通过',
+      required: true,
+    });
+    const criterionId = svc.state.items[item]!.criteria[0]!.id;
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'repo://check.txt',
+      criterionIds: [criterionId],
+    });
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 1,
+    });
+    submitForReview(svc, item);
+
+    const result = episode(svc.state, item);
+    const review = result.outcome.review;
+    // 结论与 T1 投影完全一致，work 不重新判定。
+    expect(review.checks).toEqual(projectChecks(svc.state, item));
+    expect(review.checkFailed).toEqual([criterionId]);
+    expect(review.checkStale).toEqual([]);
+    expect(review.readyToComplete).toBe(false);
+    expect(review.blockingReasons.join('\n')).toContain('检查未通过');
+    expect(
+      result.openQuestions
+        .filter((entry) => entry.source === 'check')
+        .map((entry) => entry.id),
+    ).toEqual([criterionId]);
+
+    const rejected = catchDomainError(() =>
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '想接受' }),
+    );
+    expect(rejected.code).toBe('ACCEPTANCE_NOT_MET');
+    expect(rejected.details['blockingReasons']).toEqual(review.blockingReasons);
+
+    // 重跑通过后恢复。
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+    const passed = episode(svc.state, item);
+    expect(passed.outcome.review.checks).toEqual(projectChecks(svc.state, item));
+    expect(passed.outcome.review.checkFailed).toEqual([]);
+    expect(passed.outcome.review.readyToComplete).toBe(true);
+    expect(passed.openQuestions.filter((entry) => entry.source === 'check')).toEqual([]);
+    expect(
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '检查通过' }),
+    ).toEqual([{ type: 'complete_node', nodeId: item, reason: '检查通过' }]);
+  });
+
+  it('检查过期（条件重置）同样阻断 accept：只复用 projectChecks 的 stale 结论', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '检查过期', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '测试通过',
+      required: true,
+    });
+    const criterionId = svc.state.items[item]!.criteria[0]!.id;
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'repo://a.txt',
+      criterionIds: [criterionId],
+    });
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+    expect(episode(svc.state, item).outcome.review.checkStale).toEqual([]);
+
+    svc.dispatch({
+      type: 'update_criterion',
+      nodeId: item,
+      criterionId,
+      description: '新口径',
+    });
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'repo://b.txt',
+      criterionIds: [criterionId],
+    });
+    submitForReview(svc, item);
+
+    const result = episode(svc.state, item);
+    expect(result.outcome.review.checks).toEqual(projectChecks(svc.state, item));
+    expect(result.outcome.review.checkStale).toEqual([criterionId]);
+    expect(result.outcome.review.readyToComplete).toBe(false);
+    expect(result.outcome.review.blockingReasons.join('\n')).toContain('检查已过期');
+    const rejected = catchDomainError(() =>
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '接受' }),
+    );
+    expect(rejected.code).toBe('ACCEPTANCE_NOT_MET');
+    expect(rejected.message).toContain('检查已过期');
+  });
+
+  it('没有检查时验收审查保持原样：checks 全为 none，不新增阻断或待决问题', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '无检查', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '条件',
+      required: true,
+    });
+    const criterionId = svc.state.items[item]!.criteria[0]!.id;
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'repo://ok.txt',
+      criterionIds: [criterionId],
+    });
+    submitForReview(svc, item);
+
+    const result = episode(svc.state, item);
+    expect(result.outcome.review.checks).toEqual(projectChecks(svc.state, item));
+    expect(result.outcome.review.checks.map((check) => check.outcome)).toEqual(['none']);
+    expect(result.outcome.review.checkFailed).toEqual([]);
+    expect(result.outcome.review.checkStale).toEqual([]);
+    expect(result.outcome.review.readyToComplete).toBe(true);
+    expect(result.outcome.review.blockingReasons).toEqual([]);
+    expect(result.openQuestions.filter((entry) => entry.source === 'check')).toEqual([]);
   });
 
   it('无条件 / 可选条件：不误报缺证据，也不阻塞可完成', () => {

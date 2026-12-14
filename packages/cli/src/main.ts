@@ -466,6 +466,9 @@ function renderWorkEpisode(episode: WorkEpisode): string {
   const review = episode.outcome.review;
   const stale = new Set(review.stale);
   const missing = new Set(review.missingEvidence);
+  const checkFailed = new Set(review.checkFailed);
+  const checkStale = new Set(review.checkStale);
+  const checkById = new Map(review.checks.map((check) => [check.criterionId, check]));
   lines.push('验收审查：');
   lines.push(`  现在可完成：${review.readyToComplete ? '是' : '否'}`);
   if (review.blockingReasons.length === 0) lines.push('  阻塞原因：（无）');
@@ -474,13 +477,30 @@ function renderWorkEpisode(episode: WorkEpisode): string {
   lines.push(
     `  缺少证据的必要条件：${review.missingEvidence.length === 0 ? '（无）' : review.missingEvidence.join(', ')}`,
   );
+  const checked = review.checks.filter((check) => check.outcome !== 'none');
+  if (checked.length > 0) {
+    const count = (outcome: (typeof checked)[number]['outcome']): number =>
+      checked.filter((check) => check.outcome === outcome).length;
+    lines.push(
+      `  检查结论：通过 ${count('pass')}  未通过 ${count('fail')}  过期 ${count('stale')}`,
+    );
+  }
+  if (review.checkFailed.length > 0) {
+    lines.push(`  检查未通过的条件：${review.checkFailed.join(', ')}`);
+  }
+  if (review.checkStale.length > 0) {
+    lines.push(`  检查过期的条件：${review.checkStale.join(', ')}`);
+  }
   if (review.criteria.length === 0) lines.push('  （无验收条件）');
   for (const criterion of review.criteria) {
     const mark = criterion.status === 'met' ? '✓' : criterion.status === 'unmet' ? '✗' : '?';
+    const check = checkById.get(criterion.id);
     const flags = [
       criterion.required ? '必要' : '可选',
       ...(stale.has(criterion.id) ? ['证据过期'] : []),
       ...(missing.has(criterion.id) ? ['缺证据'] : []),
+      ...(checkFailed.has(criterion.id) ? ['检查未通过'] : []),
+      ...(checkStale.has(criterion.id) ? ['检查过期'] : []),
     ];
     lines.push(
       `  ${mark} ${criterion.description}（${flags.join(' / ')}）  id=${criterion.id}`,
@@ -490,6 +510,23 @@ function renderWorkEpisode(episode: WorkEpisode): string {
       lines.push(
         `      证据：${evidence.uri}${evidence.description ? ` · ${evidence.description}` : ''}  (${evidence.createdAt})${expired}`,
       );
+    }
+    if (check !== undefined && check.outcome !== 'none') {
+      const conclusion =
+        check.outcome === 'pass' ? '通过' : check.outcome === 'fail' ? '未通过' : '已过期';
+      const details = [
+        `退出码 ${check.exitCode}`,
+        ...(check.timedOut ? ['超时'] : []),
+        ...(check.durationMs === null ? [] : [`耗时 ${check.durationMs}ms`]),
+        ...(check.revision === null ? [] : [`revision ${check.revision}`]),
+        ...(check.occurredAt === null ? [] : [check.occurredAt]),
+      ].join('，');
+      lines.push(`      检查：${conclusion}（${details}）`);
+      if (check.command !== null) {
+        lines.push(
+          `      重跑：rdhub check ${episode.target.name} --criterion ${criterion.id} -- ${check.command}`,
+        );
+      }
     }
   }
   lines.push('');
