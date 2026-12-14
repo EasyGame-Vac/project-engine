@@ -110,7 +110,7 @@ export function OverviewPage({
   );
   const deliverableDone = deliverableLeaves.filter((node) => node.status === 'completed').length;
   const versionRows = Object.values(state.versions)
-    .filter((entry) => entry.deletedAt === null && entry.status !== 'cancelled')
+    .filter((entry) => entry.deletedAt === null && entry.status !== 'cancelled' && entry.id !== state.project.rootId)
     .sort((a, b) => a.sortOrder - b.sortOrder)
     .map((entry) => {
       const model = service.versionReadModel(entry.id);
