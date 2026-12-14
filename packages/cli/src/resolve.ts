@@ -27,7 +27,7 @@ export function collect(node: ItemReadModel): ItemReadModel[] {
   return out;
 }
 
-/** id → 路径（如「v0.4 内测/战斗/技能逻辑」），用于报错与展示。 */
+/** id → 路径（如「v1.0/战斗/创建订单」），用于报错与展示。 */
 export function buildPaths(root: ItemReadModel): Map<string, string> {
   const paths = new Map<string, string>();
   const walk = (node: ItemReadModel, prefix: string) => {
@@ -61,8 +61,8 @@ export function resolveProject(projects: readonly ProjectListItem[], ref: string
 /**
  * 节点引用支持三种写法：
  * - 节点 id
- * - 完整路径 `v0.4 内测/战斗/技能逻辑`
- * - 唯一名称 `技能逻辑`
+ * - 完整路径 `v1.0/战斗/创建订单`
+ * - 唯一名称 `创建订单`
  */
 export function resolveNode(root: ItemReadModel, ref: string): ItemReadModel {
   const flat = collect(root);

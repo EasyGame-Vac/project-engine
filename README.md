@@ -44,7 +44,7 @@ pnpm install
 # 1. 配置后端
 cp apps/api/.env.example apps/api/.env
 # 编辑 apps/api/.env，至少填写 DATABASE_URL 和 API_TOKEN
-# 例：mysql://engine_app:password@127.0.0.1:3306/project_engine
+# 例：mysql://project_engine:password@127.0.0.1:3306/project_engine
 
 # 2. 建表
 pnpm --filter @project-engine/api prisma:migrate
@@ -80,7 +80,7 @@ node packages/cli/bin/rdhub.mjs status <节点> review
 node packages/cli/bin/rdhub.mjs complete <节点> --reason "验收通过"
 ```
 
-节点可以用 **id / 唯一名称 / 路径** 引用；重名会返回 `AMBIGUOUS_NODE` 和候选路径。完整命令见 [命令行说明](docs/命令行说明.md)。
+节点可以用 **id / 唯一名称 / 路径** 引用；重名会返回 `AMBIGUOUS_NODE` 和候选路径。完整命令见 `pnpm rdhub --help` 或 `packages/cli`。
 
 ## 目录结构
 
@@ -93,7 +93,7 @@ project-engine/
 ├── apps/
 │   ├── web/        # React + Vite 前端
 │   └── api/        # NestJS + Prisma + MySQL 后端
-├── docs/           # 产品定位、技术方案、数据模型、AI 工作流
+├── docs/           # 产品定位、架构、数据模型与使用文档
 └── .github/        # CI
 ```
 
@@ -109,11 +109,11 @@ project-engine/
 ## 文档
 
 - [产品定位](docs/产品定位.md)
-- [技术方案](docs/技术方案.md)
+- [架构设计](docs/架构设计.md)
 - [数据结构说明](docs/数据结构说明.md)
+- [系统与事项](docs/系统与事项.md)
 - [演化式项目管理](docs/演化式项目管理.md)
-- [AI 推进开发工作流](docs/AI推进开发工作流.md)
-- [命令行说明](docs/命令行说明.md)
+- [Q&A](docs/Q&A.md)
 - [项目管理能力差距](docs/项目管理能力差距.md)
 
 ## 状态
