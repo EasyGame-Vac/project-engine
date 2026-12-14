@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import {
   ProjectCalculator,
   buildBrief,
+  buildWorkEpisode,
   containingVersionId,
   createSystemContext,
   draftPlanFor,
@@ -23,6 +24,7 @@ import {
   type BriefGap,
   type VersionBrief,
   type WorkBrief,
+  type WorkEpisode,
 } from '@project-engine/core';
 import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/schema';
 import { flagBool, flagNumber, flagString, parseArgv, type ParsedArgs } from './args.js';
@@ -55,6 +57,8 @@ const HELP = `研发中台 CLI（rdhub）
                                        开工包：事项给目标/验收/依赖阻塞/下一步，版本给交付/预期/目标/风险（只读）；
                                        --check 只列开工前缺口，有 blocking 缺口时退出码 1；
                                        --since 按变更集对照该 revision 以来的相关事件
+  work <事项> [--since <revision>] [--json]
+                                       工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
   state                                 完整事实状态（JSON）
   events [--limit N]                    事件流（JSON）
   export [--out <文件>]                 导出 project-engine/v1
@@ -141,6 +145,29 @@ interface Ctx {
 
 function fail(message: string): never {
   throw new HubError('USAGE', message);
+}
+
+/** brief / work 共用 --since 解析：必须是 0~当前 revision 的整数，与核心同一口径。 */
+function parseSinceRevision(state: ProjectState, args: ParsedArgs): number | undefined {
+  const sinceRaw = flagString(args.flags, 'since');
+  if (args.flags['since'] !== undefined && sinceRaw === undefined) {
+    fail('--since 需要 revision');
+  }
+  if (sinceRaw === undefined) return undefined;
+  const sinceRevision = Number(sinceRaw);
+  if (
+    !Number.isInteger(sinceRevision) ||
+    sinceRevision < 0 ||
+    sinceRevision > state.project.revision
+  ) {
+    throw new HubError(
+      'INVALID_ARGUMENT',
+      `sinceRevision 必须是 0~${state.project.revision} 之间的整数：${sinceRaw}`,
+      0,
+      { sinceRevision: sinceRaw, revision: state.project.revision },
+    );
+  }
+  return sinceRevision;
 }
 
 function print(value: unknown): void {
@@ -302,6 +329,74 @@ function renderBriefChanges(changes: BriefChanges): string[] {
   }
   lines.push('');
   return lines;
+}
+
+/** 工作回合的人读分节；--json 时才输出完整协议。 */
+function renderWorkEpisode(episode: WorkEpisode): string {
+  const lines: string[] = [];
+  const contract = episode.contract;
+  const required = contract.criteria.filter((criterion) => criterion.required).length;
+
+  lines.push(`工作：${episode.target.name}  (id=${episode.target.id})`);
+  lines.push(
+    `  类型：${episode.target.type}  状态：${episode.outcome.status}  ready：${episode.outcome.ready ? '是' : '否'}`,
+  );
+  lines.push(
+    `  进度：${formatPercent(episode.outcome.progress)}  所属版本：${episode.outcome.versionId ?? '（无）'}`,
+  );
+  lines.push('');
+
+  lines.push('契约摘要：');
+  lines.push(
+    `  验收条件 ${contract.criteria.length} 条（必要 ${required}）  证据 ${contract.evidence.length} 条  缺口 ${contract.gaps.length} 条`,
+  );
+  lines.push(`  验收结果：${contract.acceptance.accepted ? '通过' : '未通过'}`);
+  for (const reason of contract.acceptance.reasons) lines.push(`    - ${reason}`);
+  lines.push(`  依赖阻塞：${contract.dependencies.blocked ? '是' : '否'}`);
+  lines.push(`  下一步：${contract.next.primary ?? '（无）'}`);
+  lines.push('');
+
+  if (episode.changes === null) {
+    lines.push('变更对照：（未提供 --since）');
+    lines.push('');
+  } else {
+    lines.push(...renderBriefChanges(episode.changes));
+  }
+
+  lines.push(`推进记录（区间内 ${episode.records.length} 条）：`);
+  if (episode.records.length === 0) lines.push('  （无）');
+  for (const record of episode.records) {
+    lines.push(`  - [${record.kind}] ${record.content}  (${record.createdAt})`);
+    if (record.outcome) lines.push(`      结果：${record.outcome}`);
+    if (record.cognition) lines.push(`      认知：${record.cognition}`);
+    if (record.decisions) lines.push(`      决策：${record.decisions}`);
+  }
+  lines.push('');
+
+  lines.push(`证据（区间内 ${episode.evidence.length} 条）：`);
+  if (episode.evidence.length === 0) lines.push('  （无）');
+  for (const evidence of episode.evidence) {
+    lines.push(
+      `  · ${evidence.uri}${evidence.description ? ` · ${evidence.description}` : ''}  (${evidence.createdAt})`,
+    );
+  }
+  lines.push('');
+
+  lines.push('当前结论：');
+  lines.push(
+    `  状态：${episode.outcome.status}  验收：${episode.outcome.acceptance.accepted ? '通过' : '未通过'}  进度：${formatPercent(episode.outcome.progress)}`,
+  );
+  lines.push(`  裁决：${episode.verdict.id} · ${episode.verdict.reason}`);
+  lines.push('');
+
+  lines.push(`待决问题：${episode.openQuestions.length} 条`);
+  if (episode.openQuestions.length === 0) lines.push('  （无）');
+  for (const entry of episode.openQuestions) {
+    lines.push(`  ? [${entry.source}] ${entry.question}  (entity=${entry.entityId})`);
+  }
+  lines.push('');
+  lines.push(`revision：${episode.revision}（生成于 ${episode.generatedAt}）`);
+  return lines.join('\n');
 }
 
 /**
@@ -601,24 +696,7 @@ const handlers: Record<string, Handler> = {
     const { project, state, model } = await loadModel(ctx, args);
     const target = resolveNode(model, ref);
     const check = flagBool(args.flags, 'check');
-    const sinceRaw = flagString(args.flags, 'since');
-    if (args.flags['since'] !== undefined && sinceRaw === undefined) {
-      fail('--since 需要 revision');
-    }
-    const sinceRevision = sinceRaw === undefined ? undefined : Number(sinceRaw);
-    if (
-      sinceRevision !== undefined &&
-      (!Number.isInteger(sinceRevision) ||
-        sinceRevision < 0 ||
-        sinceRevision > state.project.revision)
-    ) {
-      throw new HubError(
-        'INVALID_ARGUMENT',
-        `sinceRevision 必须是 0~${state.project.revision} 之间的整数：${sinceRaw}`,
-        0,
-        { sinceRevision: sinceRaw, revision: state.project.revision },
-      );
-    }
+    const sinceRevision = parseSinceRevision(state, args);
     // Q&A 是版本维度的事实：事项取所属版本，版本取自身；不在版本下就不注入。
     const versionId =
       state.versions[target.id] !== undefined
@@ -650,6 +728,34 @@ const handlers: Record<string, Handler> = {
     process.stdout.write(
       `${'targetKind' in brief ? renderVersionBrief(brief) : renderWorkBrief(brief)}\n`,
     );
+  },
+
+  /**
+   * 工作回合：把「一次工作」从现有事实里拼出来。
+   * 只读投影：契约复用 brief，--since 复用同一事件范围 / 聚合规则；
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async work(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub work <事项> [--since <revision>] [--json]');
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    const sinceRevision = parseSinceRevision(state, args);
+    // Q&A 是版本维度的事实；T1 只支持事项，版本目标交给核心显式拒绝。
+    const versionId =
+      state.items[target.id] === undefined ? null : containingVersionId(state, target.id);
+    const versionQa =
+      versionId === null ? [] : await ctx.client.listVersionQa(project.id, versionId);
+    const episode = buildWorkEpisode(state, target.id, {
+      generatedAt: state.project.updatedAt,
+      versionQa,
+      ...(sinceRevision === undefined ? {} : { sinceRevision }),
+    });
+    if (flagBool(args.flags, 'json')) {
+      print(episode);
+      return;
+    }
+    process.stdout.write(`${renderWorkEpisode(episode)}\n`);
   },
 
   /**

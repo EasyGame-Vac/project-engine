@@ -1,0 +1,310 @@
+import {
+  buildWorkBrief,
+  containingVersionId,
+  type BriefChangePlan,
+  type BriefChanges,
+  type BriefContextRecord,
+  type BriefEvidence,
+  type BuildWorkBriefOptions,
+  type WorkBrief,
+} from './brief.js';
+import { DomainError } from './errors.js';
+import type { AcceptanceResult, LifecycleStatus, ProjectState } from './types.js';
+
+/**
+ * 工作回合协议版本。
+ *
+ * 只读投影：字段一旦发布就向后兼容，只能新增；破坏性变更才升级版本号。
+ * 这里不写回任何派生值，也不产生事件。
+ */
+export const WORK_SCHEMA_VERSION = 'work/v1' as const;
+
+/** records / evidence 每类默认上限：区间再长也只保留最近的条目。 */
+export const WORK_ENTRY_LIMIT = 10;
+
+/** 裁决词表；固定规则顺序见 WORK_VERDICT_ORDER。 */
+export type WorkVerdictId = 'accept' | 'rework' | 'continue' | 'redirect';
+
+/**
+ * 固定裁决规则顺序：先匹配先返回。
+ * redirect（终态）→ rework（验收未过）→ accept（验收通过）→ continue（其余）。
+ */
+export const WORK_VERDICT_ORDER: readonly WorkVerdictId[] = [
+  'redirect',
+  'rework',
+  'accept',
+  'continue',
+];
+
+export interface WorkVerdict {
+  id: WorkVerdictId;
+  /** 为什么给出这个裁决；只解释规则，不改写事实。 */
+  reason: string;
+}
+
+/** 当前结论：事实字段 + 派生结果，未知进度显式为 null。 */
+export interface WorkOutcome {
+  status: LifecycleStatus;
+  acceptance: AcceptanceResult;
+  /** 派生进度；未知保持 null，绝不按 0 兜底。 */
+  progress: number | null;
+  ready: boolean;
+  /** 所属版本（沿父链向上找第一个版本容器）；不在版本下为 null。 */
+  versionId: string | null;
+}
+
+/** 待决问题：只来自 blocking 缺口与未满足的必要验收条件。 */
+export interface WorkOpenQuestion {
+  source: 'gap' | 'criterion';
+  /** 缺口 code 或验收条件 id。 */
+  id: string;
+  /** 需要处理的实体 id。 */
+  entityId: string;
+  /** 人读问题：缺了什么、怎么关闭。 */
+  question: string;
+}
+
+/**
+ * 一次工作的只读投影。
+ *
+ * 与开工包共用 brief/v1 的契约，不重复实现事件范围 / 聚合规则：
+ * contract 就是 buildWorkBrief 的结果，plans / changes 只是它的切片。
+ */
+export interface WorkEpisode {
+  schemaVersion: typeof WORK_SCHEMA_VERSION;
+  /** 由调用方注入；同一 revision 输出稳定。 */
+  generatedAt: string;
+  projectId: string;
+  revision: number;
+  target: {
+    id: string;
+    name: string;
+    type: string;
+    status: LifecycleStatus;
+  };
+  /** 完整开工包契约：目标、验收、依赖、缺口、上下文，以及 --since 时的变更对照。 */
+  contract: WorkBrief;
+  /** 区间内按变更集聚合；无 --since 时为空数组。 */
+  plans: BriefChangePlan[];
+  /** 区间总体；无 --since 时为 null。 */
+  changes: BriefChanges | null;
+  /** 区间起始时刻之后的推进记录（固定排序、限量）。 */
+  records: BriefContextRecord[];
+  /** 区间起始时刻之后的证据（固定排序、限量）。 */
+  evidence: BriefEvidence[];
+  outcome: WorkOutcome;
+  verdict: WorkVerdict;
+  openQuestions: WorkOpenQuestion[];
+}
+
+export interface BuildWorkEpisodeOptions extends BuildWorkBriefOptions {
+  /** records / evidence 的上限；必须是正整数，默认 WORK_ENTRY_LIMIT。 */
+  limit?: number;
+}
+
+/**
+ * 目标只解析事项：版本目标在 T1 明确报「暂只支持事项」，而不是按名称猜一个事项。
+ *
+ * 有事项候选时交给 buildWorkBrief 处理（它已实现 id → 唯一名称与重名候选）；
+ * 这里只补「目标是版本」这一条更精确的错误。
+ */
+function assertItemTarget(state: ProjectState, target: string): void {
+  const itemById = state.items[target];
+  if (itemById !== undefined) return;
+
+  const versionById = state.versions[target];
+  if (versionById !== undefined && versionById.deletedAt === null) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `work/v1 暂只支持事项目标：${target} 是版本`,
+      { target, kind: 'version', versionId: versionById.id },
+    );
+  }
+
+  const itemNameMatches = Object.values(state.items).filter(
+    (item) => item.deletedAt === null && item.name === target,
+  );
+  if (itemNameMatches.length > 0) return;
+
+  const versionNameMatches = Object.values(state.versions)
+    .filter((version) => version.deletedAt === null && version.name === target)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (versionNameMatches.length > 0) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `work/v1 暂只支持事项目标：「${target}」是版本`,
+      {
+        target,
+        kind: 'version',
+        candidates: versionNameMatches.map((version) => ({
+          id: version.id,
+          name: version.name,
+        })),
+      },
+    );
+  }
+}
+
+function timeOf(value: string): number | null {
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+/**
+ * 区间起始时刻：项目内 projectRevision <= sinceRevision 的最后一个事件时间。
+ *
+ * revision 是项目全局序号，因此这里看全部项目事件，不只是开工包范围；
+ * 没有 --since 或没有更早事件时返回 null（等价于全部历史）。
+ */
+function intervalStartTime(state: ProjectState, sinceRevision: number | undefined): number | null {
+  if (sinceRevision === undefined) return null;
+  let boundary: number | null = null;
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id) continue;
+    if (event.projectRevision > sinceRevision) continue;
+    const at = timeOf(event.occurredAt);
+    if (at === null) continue;
+    boundary = boundary === null ? at : Math.max(boundary, at);
+  }
+  return boundary;
+}
+
+/** 只保留区间起始时刻之后的条目；时间无法解析时不丢事实。 */
+function afterIntervalStart<T extends { createdAt: string }>(
+  entries: readonly T[],
+  boundary: number | null,
+): T[] {
+  if (boundary === null) return [...entries];
+  return entries.filter((entry) => {
+    const at = timeOf(entry.createdAt);
+    return at === null || at > boundary;
+  });
+}
+
+/** 固定排序：最近的在前，同一时刻按 id。 */
+function byRecentThenId<T extends { id: string; createdAt: string }>(a: T, b: T): number {
+  const at = timeOf(a.createdAt) ?? 0;
+  const bt = timeOf(b.createdAt) ?? 0;
+  return bt - at || a.id.localeCompare(b.id);
+}
+
+/** 固定规则：先匹配先返回，顺序与 WORK_VERDICT_ORDER 一致。 */
+function verdictOf(contract: WorkBrief): WorkVerdict {
+  const status = contract.target.status;
+  const accepted = contract.acceptance.accepted;
+
+  if (status === 'cancelled') {
+    return { id: 'redirect', reason: '事项已取消：停止推进，转向其它工作' };
+  }
+  if (status === 'paused') {
+    return { id: 'redirect', reason: '事项已暂停：先决定恢复还是转向' };
+  }
+  if (!accepted && (status === 'review' || status === 'completed')) {
+    return {
+      id: 'rework',
+      reason:
+        status === 'completed'
+          ? '已完成但验收条件不再满足：重开并补齐必要条件或证据'
+          : '验收未通过：补齐必要验收条件或证据后重新提交',
+    };
+  }
+  if (accepted && (status === 'review' || status === 'completed')) {
+    return {
+      id: 'accept',
+      reason: status === 'completed' ? '已完成且验收满足：可接受' : '验收已满足：可接受并完成',
+    };
+  }
+  if (contract.dependencies.blocked) {
+    return { id: 'continue', reason: '被前置阻塞：等待前置完成，或先处理阻塞根因' };
+  }
+  return { id: 'continue', reason: '仍在推进：继续完成剩余工作' };
+}
+
+/** 待决问题只来自固定的两类来源，顺序即缺口排序 + 条件顺序。 */
+function openQuestionsOf(contract: WorkBrief): WorkOpenQuestion[] {
+  const questions: WorkOpenQuestion[] = [];
+  for (const gap of contract.gaps) {
+    if (gap.severity !== 'blocking') continue;
+    questions.push({
+      source: 'gap',
+      id: gap.code,
+      entityId: gap.entityId,
+      question: gap.message,
+    });
+  }
+  for (const criterion of contract.criteria) {
+    if (!criterion.required || criterion.status === 'met') continue;
+    questions.push({
+      source: 'criterion',
+      id: criterion.id,
+      entityId: contract.target.id,
+      question: `必要验收条件未满足（${criterion.status}）：${criterion.description}`,
+    });
+  }
+  return questions;
+}
+
+/**
+ * 生成一次工作的只读投影。
+ *
+ * 纯函数、只读：
+ * - 目标只解析事项；版本目标显式拒绝；
+ * - 契约直接复用 buildWorkBrief，不重写验收 / 依赖 / 缺口 / --since 规则；
+ * - plans / changes 只是契约里变更对照的切片；
+ * - records / evidence 按区间起始时刻过滤并限量，未知进度保持 null；
+ * - generatedAt 由调用方注入，所有列表固定排序。
+ */
+export function buildWorkEpisode(
+  state: ProjectState,
+  targetRef: string,
+  options: BuildWorkEpisodeOptions,
+): WorkEpisode {
+  const limit = options.limit ?? WORK_ENTRY_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new DomainError('INVALID_ARGUMENT', `limit 必须是正整数：${limit}`, { limit });
+  }
+
+  assertItemTarget(state, targetRef);
+  const contract = buildWorkBrief(state, targetRef, options);
+  const boundary = intervalStartTime(state, options.sinceRevision);
+
+  const records = afterIntervalStart(contract.context.recentRecords, boundary)
+    .sort(byRecentThenId)
+    .slice(0, limit);
+  const evidence = afterIntervalStart(contract.evidence, boundary)
+    .sort(byRecentThenId)
+    .slice(0, limit);
+
+  const versionId = containingVersionId(state, contract.target.id);
+  const outcome: WorkOutcome = {
+    status: contract.target.status,
+    acceptance: contract.acceptance,
+    progress: contract.target.progress.value,
+    ready: contract.ready,
+    versionId,
+  };
+
+  return {
+    schemaVersion: WORK_SCHEMA_VERSION,
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    target: {
+      id: contract.target.id,
+      name: contract.target.name,
+      type: contract.target.type,
+      status: contract.target.status,
+    },
+    contract,
+    plans: contract.changes === undefined ? [] : contract.changes.plans.map((plan) => ({
+      ...plan,
+      types: [...plan.types],
+    })),
+    changes: contract.changes ?? null,
+    records,
+    evidence,
+    outcome,
+    verdict: verdictOf(contract),
+    openQuestions: openQuestionsOf(contract),
+  };
+}
