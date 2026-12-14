@@ -9,7 +9,13 @@ import {
   type WorkBrief,
 } from './brief.js';
 import { DomainError } from './errors.js';
-import type { AcceptanceResult, LifecycleStatus, ProjectState } from './types.js';
+import type {
+  AcceptanceResult,
+  CriterionStatus,
+  DomainEvent,
+  LifecycleStatus,
+  ProjectState,
+} from './types.js';
 
 /**
  * 工作回合协议版本。
@@ -42,6 +48,41 @@ export interface WorkVerdict {
   reason: string;
 }
 
+/** 验收审查里的单条验收条件：只投影事实，不重新判定状态。 */
+export interface WorkReviewCriterion {
+  id: string;
+  description: string;
+  required: boolean;
+  status: CriterionStatus;
+  /** 已解析的证据；悬空 id 与契约一样被忽略。 */
+  evidence: BriefEvidence[];
+}
+
+/**
+ * 验收审查：证据时效 + 可完成判断。
+ *
+ * 这是提示，不是验收门禁：它不改变 `complete_node` 的校验，也不写回任何状态。
+ * `stale` / `missingEvidence` 都按验收条件 id 列出，顺序固定。
+ */
+export interface WorkReview {
+  /** 每条验收条件（必要 / 状态 / 证据），顺序与契约一致。 */
+  criteria: WorkReviewCriterion[];
+  /**
+   * 证据已过期的验收条件 id。
+   *
+   * 口径：取该条件最新一条证据的时间，早于最近一次 `item.reopened`，
+   * 或早于该条件最近一次带 `resetStatus` / `created` 的 `criterion.updated`。
+   * 没有证据、没有锚点事件或时间无法解析时都不判过期。
+   */
+  stale: string[];
+  /** 没有任何证据的必要验收条件 id。 */
+  missingEvidence: string[];
+  /** review + 验收通过 + 必要条件证据齐全且不 stale；与 complete_node 门禁无关。 */
+  readyToComplete: boolean;
+  /** 不能完成的固定原因；readyToComplete 为 true 时为空数组。 */
+  blockingReasons: string[];
+}
+
 /** 当前结论：事实字段 + 派生结果，未知进度显式为 null。 */
 export interface WorkOutcome {
   status: LifecycleStatus;
@@ -51,6 +92,8 @@ export interface WorkOutcome {
   ready: boolean;
   /** 所属版本（沿父链向上找第一个版本容器）；不在版本下为 null。 */
   versionId: string | null;
+  /** 验收审查：证据时效与可完成判断。 */
+  review: WorkReview;
 }
 
 /** 待决问题：只来自 blocking 缺口与未满足的必要验收条件。 */
@@ -151,6 +194,41 @@ function timeOf(value: string): number | null {
 }
 
 /**
+ * 最近一次匹配事件的时间：按 projectRevision 排序，同一 revision 再按 eventId，
+ * 保证事件的先后不依赖数组顺序。没有匹配事件或时间无法解析时为 null。
+ */
+function latestEventTime(
+  state: ProjectState,
+  nodeId: string,
+  matches: (event: DomainEvent) => boolean,
+): number | null {
+  let latest: DomainEvent | null = null;
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id || event.nodeId !== nodeId) continue;
+    if (!matches(event)) continue;
+    if (
+      latest === null ||
+      event.projectRevision > latest.projectRevision ||
+      (event.projectRevision === latest.projectRevision && event.eventId > latest.eventId)
+    ) {
+      latest = event;
+    }
+  }
+  return latest === null ? null : timeOf(latest.occurredAt);
+}
+
+/** 条件里最新一条证据的时间；全部无法解析时为 null（不据此判过期）。 */
+function latestEvidenceTime(evidence: readonly BriefEvidence[]): number | null {
+  let latest: number | null = null;
+  for (const entry of evidence) {
+    const at = timeOf(entry.createdAt);
+    if (at === null) continue;
+    latest = latest === null ? at : Math.max(latest, at);
+  }
+  return latest;
+}
+
+/**
  * 区间起始时刻：项目内 projectRevision <= sinceRevision 的最后一个事件时间。
  *
  * revision 是项目全局序号，因此这里看全部项目事件，不只是开工包范围；
@@ -245,6 +323,94 @@ function openQuestionsOf(contract: WorkBrief): WorkOpenQuestion[] {
 }
 
 /**
+ * 验收审查：把每条条件的证据时效与「现在能不能完成」放在一起。
+ *
+ * 只读提示，不是门禁：
+ * - 时效锚点取最近一次 `item.reopened` 与该条件最近一次 `criterion.updated`
+ *   中带 `resetStatus` / `created` 的事件，两者取更晚者；
+ * - 条件是否 stale 以「最新一条证据」为准：重提新证据即可恢复，旧证据仍保留在事实里；
+ * - 没有锚点事件时绝不把历史证据全判 stale；
+ * - `readyToComplete` 只回答提示层面的可完成性，`complete_node` 仍按原门禁校验。
+ */
+function buildReview(state: ProjectState, contract: WorkBrief): WorkReview {
+  const criteria: WorkReviewCriterion[] = contract.criteria.map((criterion) => ({
+    id: criterion.id,
+    description: criterion.description,
+    required: criterion.required,
+    status: criterion.status,
+    evidence: criterion.evidence.map((evidence) => ({
+      ...evidence,
+      criterionIds: [...evidence.criterionIds],
+    })),
+  }));
+
+  const reopenAt = latestEventTime(
+    state,
+    contract.target.id,
+    (event) => event.type === 'item.reopened',
+  );
+
+  const stale: string[] = [];
+  const missingEvidence: string[] = [];
+  for (const criterion of criteria) {
+    const resetAt = latestEventTime(
+      state,
+      contract.target.id,
+      (event) =>
+        event.type === 'criterion.updated' &&
+        event.payload['criterionId'] === criterion.id &&
+        (event.payload['resetStatus'] === true || event.payload['created'] === true),
+    );
+    const anchors = [reopenAt, resetAt].filter((value): value is number => value !== null);
+    const anchor = anchors.length === 0 ? null : Math.max(...anchors);
+    const evidenceAt = latestEvidenceTime(criterion.evidence);
+
+    if (criterion.required && criterion.evidence.length === 0) missingEvidence.push(criterion.id);
+    if (anchor !== null && evidenceAt !== null && evidenceAt < anchor) stale.push(criterion.id);
+  }
+  stale.sort((a, b) => a.localeCompare(b));
+  missingEvidence.sort((a, b) => a.localeCompare(b));
+
+  const byId = new Map(criteria.map((criterion) => [criterion.id, criterion]));
+  const describe = (ids: readonly string[]): string =>
+    ids
+      .map((id) => {
+        const criterion = byId.get(id);
+        return criterion === undefined ? id : `${criterion.description}(${id})`;
+      })
+      .join('、');
+
+  const blockingReasons: string[] = [];
+  if (contract.target.status !== 'review') {
+    blockingReasons.push(`当前状态为 ${contract.target.status}，不在验收阶段（review）`);
+  }
+  if (!contract.acceptance.accepted) {
+    blockingReasons.push(
+      `验收未通过：${
+        contract.acceptance.reasons.length === 0
+          ? '必要验收条件或必要子事项未满足'
+          : contract.acceptance.reasons.join('；')
+      }`,
+    );
+  }
+  const staleRequired = stale.filter((id) => byId.get(id)?.required === true);
+  if (staleRequired.length > 0) {
+    blockingReasons.push(`必要条件的证据已过期：${describe(staleRequired)}`);
+  }
+  if (missingEvidence.length > 0) {
+    blockingReasons.push(`必要条件缺少证据：${describe(missingEvidence)}`);
+  }
+
+  return {
+    criteria,
+    stale,
+    missingEvidence,
+    readyToComplete: blockingReasons.length === 0,
+    blockingReasons,
+  };
+}
+
+/**
  * 生成一次工作的只读投影。
  *
  * 纯函数、只读：
@@ -282,6 +448,7 @@ export function buildWorkEpisode(
     progress: contract.target.progress.value,
     ready: contract.ready,
     versionId,
+    review: buildReview(state, contract),
   };
 
   return {

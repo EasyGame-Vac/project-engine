@@ -275,4 +275,109 @@ describe('工作回合 work/v1', () => {
     ]);
     expect(criteria[1]!.required).toBe(false);
   });
+
+  it('重开后旧证据 stale，重新提交后恢复；readyToComplete 与 acceptance 各自独立', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '重开审查', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '必须有证据',
+      required: true,
+    });
+    const criterionId = svc.state.items[item]!.criteria[0]!.id;
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'repo://old.txt',
+      criterionIds: [criterionId],
+    });
+    submitForReview(svc, item);
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+    svc.dispatch({ type: 'reopen_node', nodeId: item });
+    svc.dispatch({ type: 'change_status', nodeId: item, to: 'review' });
+
+    const eventsBefore = svc.state.events.length;
+    const reopened = episode(svc.state, item);
+    expect(svc.state.events.length).toBe(eventsBefore);
+
+    expect(reopened.outcome.status).toBe('review');
+    // 验收事实仍通过：条件是 met，旧证据也还挂在条件上。
+    expect(reopened.outcome.acceptance.accepted).toBe(true);
+    expect(reopened.outcome.review.stale).toEqual([criterionId]);
+    expect(reopened.outcome.review.readyToComplete).toBe(false);
+    expect(reopened.outcome.review.blockingReasons.join('\n')).toContain('证据已过期');
+
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'repo://new.txt',
+      criterionIds: [criterionId],
+    });
+    const refreshed = episode(svc.state, item);
+    expect(refreshed.outcome.review.stale).toEqual([]);
+    expect(refreshed.outcome.review.readyToComplete).toBe(true);
+    expect(refreshed.outcome.review.blockingReasons).toEqual([]);
+  });
+
+  it('无 reopen / 条件重置事件时不把历史证据判 stale；条件重置后才 stale', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '历史证据', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '条件一',
+      required: true,
+    });
+    const criterionId = svc.state.items[item]!.criteria[0]!.id;
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'repo://history.txt',
+      criterionIds: [criterionId],
+    });
+    submitForReview(svc, item);
+
+    const before = episode(svc.state, item);
+    expect(before.outcome.review.stale).toEqual([]);
+    expect(before.outcome.review.readyToComplete).toBe(true);
+
+    // 改描述会重置条件状态，旧证据从这一刻起过期。
+    svc.dispatch({
+      type: 'update_criterion',
+      nodeId: item,
+      criterionId,
+      description: '条件一（口径变化）',
+    });
+    const reset = episode(svc.state, item);
+    expect(reset.outcome.review.stale).toEqual([criterionId]);
+    expect(reset.outcome.review.readyToComplete).toBe(false);
+    expect(reset.outcome.acceptance.accepted).toBe(false);
+  });
+
+  it('无条件 / 可选条件：不误报缺证据，也不阻塞可完成', () => {
+    const svc = makeService();
+
+    const noCriteria = addNode(svc, svc.rootId, '无验收条件');
+    submitForReview(svc, noCriteria);
+    const empty = episode(svc.state, noCriteria);
+    expect(empty.outcome.review.criteria).toEqual([]);
+    expect(empty.outcome.review.stale).toEqual([]);
+    expect(empty.outcome.review.missingEvidence).toEqual([]);
+    expect(empty.outcome.review.readyToComplete).toBe(true);
+
+    const optional = addNode(svc, svc.rootId, '可选条件');
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: optional,
+      description: '可选条件',
+      required: false,
+    });
+    submitForReview(svc, optional);
+    const withOptional = episode(svc.state, optional);
+    expect(withOptional.outcome.review.criteria).toHaveLength(1);
+    expect(withOptional.outcome.review.criteria[0]!.required).toBe(false);
+    expect(withOptional.outcome.review.missingEvidence).toEqual([]);
+    expect(withOptional.outcome.review.readyToComplete).toBe(true);
+  });
 });

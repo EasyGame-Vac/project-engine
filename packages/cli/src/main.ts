@@ -394,6 +394,37 @@ function renderWorkEpisode(episode: WorkEpisode): string {
   lines.push(`  裁决：${episode.verdict.id} · ${episode.verdict.reason}`);
   lines.push('');
 
+  const review = episode.outcome.review;
+  const stale = new Set(review.stale);
+  const missing = new Set(review.missingEvidence);
+  lines.push('验收审查：');
+  lines.push(`  现在可完成：${review.readyToComplete ? '是' : '否'}`);
+  if (review.blockingReasons.length === 0) lines.push('  阻塞原因：（无）');
+  for (const reason of review.blockingReasons) lines.push(`  - ${reason}`);
+  lines.push(`  证据过期的条件：${review.stale.length === 0 ? '（无）' : review.stale.join(', ')}`);
+  lines.push(
+    `  缺少证据的必要条件：${review.missingEvidence.length === 0 ? '（无）' : review.missingEvidence.join(', ')}`,
+  );
+  if (review.criteria.length === 0) lines.push('  （无验收条件）');
+  for (const criterion of review.criteria) {
+    const mark = criterion.status === 'met' ? '✓' : criterion.status === 'unmet' ? '✗' : '?';
+    const flags = [
+      criterion.required ? '必要' : '可选',
+      ...(stale.has(criterion.id) ? ['证据过期'] : []),
+      ...(missing.has(criterion.id) ? ['缺证据'] : []),
+    ];
+    lines.push(
+      `  ${mark} ${criterion.description}（${flags.join(' / ')}）  id=${criterion.id}`,
+    );
+    for (const evidence of criterion.evidence) {
+      const expired = stale.has(criterion.id) ? '  [早于时效锚点]' : '';
+      lines.push(
+        `      证据：${evidence.uri}${evidence.description ? ` · ${evidence.description}` : ''}  (${evidence.createdAt})${expired}`,
+      );
+    }
+  }
+  lines.push('');
+
   lines.push(`待决问题：${episode.openQuestions.length} 条`);
   if (episode.openQuestions.length === 0) lines.push('  （无）');
   for (const entry of episode.openQuestions) {
