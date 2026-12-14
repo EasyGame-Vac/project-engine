@@ -403,6 +403,48 @@ export interface BlockedReason {
 }
 
 // ---------------------------------------------------------------------------
+// 风险：复用事项实体（type='risk'），只派生视图，不新增表
+// ---------------------------------------------------------------------------
+
+/** 风险事项的类型标记；与缺陷同构，都是普通事项的一个种类。 */
+export const RISK_ITEM_TYPE = 'risk';
+
+/**
+ * 风险严重度。来自 metadata.severity，是开放 metadata 中唯一被识别的严重度约定；
+ * 缺失或非法值在 RiskView 中显式为 null，不猜测等级。
+ */
+export type RiskSeverity = 'low' | 'medium' | 'high' | 'critical';
+
+export const RISK_SEVERITIES: readonly RiskSeverity[] = ['low', 'medium', 'high', 'critical'];
+
+/**
+ * 风险读模型：风险以事项为载体（type='risk'），这里是面向登记与「下一步」判断的投影。
+ * 不进入事实表，也不参与交付进度聚合。
+ */
+export interface RiskView {
+  id: string;
+  name: string;
+  goal: string;
+  status: LifecycleStatus;
+  /** metadata.severity；缺失或非法时为 null。 */
+  severity: RiskSeverity | null;
+  owner: string | null;
+  /** 非 completed / cancelled 即开放；开放风险进入 ProjectSummary.openRiskIds。 */
+  open: boolean;
+  /** metadata.mitigation（应对措施）；缺失或非法时为 null。 */
+  mitigation: string | null;
+  /** metadata.relatedItemIds 中真实存在且未删除的事项；非法条目被显式忽略。 */
+  relatedItemIds: string[];
+  /** 通过 GoalRecord.itemIds 关联到该风险的目标 id。 */
+  relatedGoalIds: string[];
+  /** 已提交证据数：关闭风险时与明确结论（complete_node 的 reason）二选一。 */
+  evidenceCount: number;
+  parentId: string | null;
+  /** 被忽略的 metadata 键 / 条目（如 severity、relatedItemIds[1]），便于排查而非静默吞掉。 */
+  ignoredMetadataKeys: string[];
+}
+
+// ---------------------------------------------------------------------------
 // 读模型：彻底按实体拆开，前端 / CLI 不再消费统一树
 // ---------------------------------------------------------------------------
 
@@ -445,6 +487,8 @@ export interface ProjectSummary {
   unknownLeafCount: number;
   readyIds: string[];
   blockedIds: string[];
+  /** 仍开放（非 completed / cancelled）的风险事项 id，供「下一步」判断。 */
+  openRiskIds: string[];
 }
 
 /** v2 顶层读模型：前端 / CLI 按实体分别消费。 */
