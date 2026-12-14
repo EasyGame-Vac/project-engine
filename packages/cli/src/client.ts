@@ -1,4 +1,4 @@
-import type { Command, ProjectState, ItemReadModel } from '@project-engine/core';
+import type { Command, PlanDiff, ProjectState, ItemReadModel } from '@project-engine/core';
 import type {
   DataStructure,
   DataStructureInput,
@@ -45,6 +45,8 @@ export interface CommandBatchResult {
   revision: number;
   revisionDelta: number;
   commands: CommandBatchStep[];
+  /** 实体级 before/after 变更集；旧版服务端可能不返回。 */
+  diff?: PlanDiff;
 }
 
 interface RequestOptions {

@@ -10,6 +10,7 @@ import {
   exportProject,
   simulatePlan,
   type ItemReadModel,
+  type PlanDiff,
   type PlanStep,
   type ProjectReadModel,
   type ProjectState,
@@ -50,6 +51,8 @@ export interface CommandBatchResult {
   revision: number;
   revisionDelta: number;
   commands: PlanStep[];
+  /** 实体级 before/after 变更集；dry-run 时供 CLI 审阅，真实执行也返回便于审计。 */
+  diff: PlanDiff;
 }
 
 type RevisionListener = (revision: number) => void;
@@ -285,6 +288,7 @@ export class ProjectsService {
       revision: simulation.finalRevision,
       revisionDelta: simulation.finalRevision - simulation.startRevision,
       commands: simulation.steps,
+      diff: simulation.diff,
     };
   }
 

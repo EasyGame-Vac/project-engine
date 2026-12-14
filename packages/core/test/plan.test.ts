@@ -5,6 +5,9 @@ import {
   createSystemContext,
   simulatePlan,
   type Command,
+  type PlanDiff,
+  type PlanDiffCollection,
+  type PlanDiffEntry,
 } from '../src/index.js';
 import { FIXED_START, addNode, makeService } from './helpers.js';
 
@@ -14,6 +17,14 @@ function planContext() {
     clock: createSteppingClock(FIXED_START),
     actor: { id: 'planner', type: 'agent' },
   });
+}
+
+function groupOf(diff: PlanDiff, collection: PlanDiffCollection) {
+  return diff.groups.find((group) => group.collection === collection);
+}
+
+function fieldOf(entry: PlanDiffEntry, field: string) {
+  return entry.fields.find((change) => change.field === field);
 }
 
 describe('simulatePlan 批量预演', () => {
@@ -105,5 +116,171 @@ describe('simulatePlan 批量预演', () => {
     }
     expect(result.state.events).toHaveLength(state.events.length + 3);
     expect(result.state.project.revision).toBe(start + 3);
+  });
+});
+
+describe('变更集 diff', () => {
+  it('新建事项出现在 items.added，并带事实摘要', () => {
+    const svc = makeService();
+    const result = simulatePlan(
+      svc.state,
+      [{ type: 'create_node', parentId: svc.rootId, input: { name: '新增事项', type: 'bug' } }],
+      planContext(),
+    );
+
+    expect(result.ok).toBe(true);
+    const items = groupOf(result.diff, 'items');
+    expect(items?.added).toHaveLength(1);
+    const entry = items!.added[0]!;
+    expect(entry.kind).toBe('added');
+    expect(entry.label).toBe('新增事项');
+    expect(fieldOf(entry, 'type')?.after).toBe('bug');
+    expect(fieldOf(entry, 'status')?.after).toBe('not_started');
+    expect(result.diff.summary).toEqual({ added: 1, updated: 0, removed: 0 });
+  });
+
+  it('状态变化只记录 status，不混入派生进度/验收/阻塞', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '已有事项');
+    const result = simulatePlan(
+      svc.state,
+      [{ type: 'change_status', nodeId: itemId, to: 'in_progress' }],
+      planContext(),
+    );
+
+    const items = groupOf(result.diff, 'items');
+    expect(items?.updated).toHaveLength(1);
+    const entry = items!.updated[0]!;
+    expect(entry.id).toBe(itemId);
+    expect(entry.fields.map((change) => change.field)).toEqual(['status']);
+    expect(fieldOf(entry, 'status')).toMatchObject({ before: 'not_started', after: 'in_progress' });
+    for (const derived of ['progress', 'acceptance', 'blockedBy', 'ready']) {
+      expect(fieldOf(entry, derived)).toBeUndefined();
+    }
+  });
+
+  it('验收条件变化记录 criteria 的 before/after', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '待验收事项');
+    const result = simulatePlan(
+      svc.state,
+      [{ type: 'add_criterion', nodeId: itemId, description: '必须通过测试' }],
+      planContext(),
+    );
+
+    const entry = groupOf(result.diff, 'items')!.updated[0]!;
+    expect(entry.id).toBe(itemId);
+    const criteria = fieldOf(entry, 'criteria');
+    expect(criteria?.before).toEqual([]);
+    expect(criteria?.after).toMatchObject([
+      { description: '必须通过测试', required: true, status: 'unknown' },
+    ]);
+  });
+
+  it('依赖边按 from->to 匹配，新增与移除分别归入 added / removed', () => {
+    const svc = makeService();
+    const first = addNode(svc, svc.rootId, '前置');
+    const second = addNode(svc, svc.rootId, '后续');
+    const added = simulatePlan(
+      svc.state,
+      [{ type: 'add_dependency', prerequisiteId: first, dependentId: second }],
+      planContext(),
+    );
+
+    const edgeId = `${first}->${second}`;
+    const addedGroup = groupOf(added.diff, 'dependencies');
+    expect(addedGroup?.added.map((entry) => entry.id)).toEqual([edgeId]);
+    expect(addedGroup?.added[0]!.label).toBe(`${first} → ${second}`);
+
+    const removed = simulatePlan(
+      added.state,
+      [{ type: 'remove_dependency', prerequisiteId: first, dependentId: second }],
+      planContext(),
+    );
+    const removedGroup = groupOf(removed.diff, 'dependencies');
+    expect(removedGroup?.removed.map((entry) => entry.id)).toEqual([edgeId]);
+    expect(removedGroup?.added).toEqual([]);
+  });
+
+  it('目标挂载体现为 goals.updated 的 itemIds 变化', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '关联事项');
+    svc.dispatch({
+      type: 'create_goal',
+      name: '目标',
+      content: '目标内容',
+      scope: 'version',
+      versionId: svc.rootId,
+    });
+    const goalId = Object.keys(svc.state.goals)[0]!;
+
+    const result = simulatePlan(
+      svc.state,
+      [{ type: 'link_goal_item', goalId, nodeId: itemId }],
+      planContext(),
+    );
+
+    const goals = groupOf(result.diff, 'goals');
+    expect(goals?.updated).toHaveLength(1);
+    const entry = goals!.updated[0]!;
+    expect(entry.id).toBe(goalId);
+    expect(fieldOf(entry, 'itemIds')).toMatchObject({ before: [], after: [itemId] });
+  });
+
+  it('取消显示 status=cancelled，删除显示 deletedAt', () => {
+    const svc = makeService();
+    const cancelledId = addNode(svc, svc.rootId, '要取消的事项');
+    const cancelled = simulatePlan(
+      svc.state,
+      [{ type: 'cancel_node', nodeId: cancelledId, reason: '方向调整' }],
+      planContext(),
+    );
+    const cancelEntry = groupOf(cancelled.diff, 'items')!.updated[0]!;
+    expect(cancelEntry.id).toBe(cancelledId);
+    expect(fieldOf(cancelEntry, 'status')).toMatchObject({
+      before: 'not_started',
+      after: 'cancelled',
+    });
+
+    const deletedId = addNode(svc, svc.rootId, '要删除的事项');
+    const deleted = simulatePlan(
+      svc.state,
+      [{ type: 'delete_node', nodeId: deletedId }],
+      planContext(),
+    );
+    const deleteEntry = groupOf(deleted.diff, 'items')!.updated[0]!;
+    expect(deleteEntry.id).toBe(deletedId);
+    expect(fieldOf(deleteEntry, 'deletedAt')?.before).toBeNull();
+    expect(fieldOf(deleteEntry, 'deletedAt')?.after).toBe('2026-11-24T09:00:00.000Z');
+  });
+
+  it('相同 state + 相同 plan 连续两次输出完全一致', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '基准事项');
+    const commands: Command[] = [
+      { type: 'change_status', nodeId: itemId, to: 'in_progress' },
+      { type: 'create_node', parentId: svc.rootId, input: { name: '新增事项' } },
+      { type: 'add_criterion', nodeId: itemId, description: '稳定输出' },
+    ];
+
+    const first = simulatePlan(svc.state, commands, planContext());
+    const second = simulatePlan(svc.state, commands, planContext());
+
+    expect(second.diff).toEqual(first.diff);
+    expect(JSON.stringify(second.diff)).toBe(JSON.stringify(first.diff));
+  });
+
+  it('纯进度命令不算实体变更', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '上报进度');
+    const result = simulatePlan(
+      svc.state,
+      [{ type: 'set_progress', nodeId: itemId, value: 0.5 }],
+      planContext(),
+    );
+
+    expect(result.state.items[itemId]!.measuredProgress).toBe(0.5);
+    expect(result.diff.groups).toEqual([]);
+    expect(result.diff.summary).toEqual({ added: 0, updated: 0, removed: 0 });
   });
 });

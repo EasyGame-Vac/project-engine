@@ -18,7 +18,7 @@ import { flagBool, flagNumber, flagString, parseArgv, type ParsedArgs } from './
 import { HubClient, HubError, type ProjectListItem } from './client.js';
 import { configPath, loadConfig, readConfigFile, saveConfig, type CliConfig } from './config.js';
 import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
-import { renderTree } from './render.js';
+import { renderPlanDiff, renderTree } from './render.js';
 import { registerAuxNodes, resolveNode, resolveProject } from './resolve.js';
 
 const HELP = `研发中台 CLI（rdhub）
@@ -61,7 +61,7 @@ const HELP = `研发中台 CLI（rdhub）
   add <名称> [--parent <节点>] [--type <类型>] [--weight <w>] [--owner <人>] [--due YYYY-MM-DD] [--goal <目标>] [--system <系统>]
   update <节点> [--goal <目标>] [--due YYYY-MM-DD] [--priority P0|P1|P2|P3|off]
                 [--owner <人>] [--name <名称>] [--sort <n>] [--doc-link <链接>] [--doc-link-rm <链接>] [--doc-title <标题>]
-  apply <文件> [--dry-run] [--json]     批量命令：预演或原子应用（文件内 commands 1–50 条）
+  apply <文件> [--dry-run] [--json] [--verbose]  批量命令：预演或原子应用（文件内 commands 1–50 条）
   move <节点> <新父节点>                移动节点到新父节点（保留历史与验收条件）
   progress <节点> <0-100>               人工进度（仅叶节点）
   status <节点> <状态>                  状态：not_started/in_progress/review/paused
@@ -634,6 +634,10 @@ const handlers: Record<string, Handler> = {
     for (const step of result.commands) {
       const events = step.events.map((event) => event.type).join('、') || '无事件';
       lines.push(`  ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+    }
+    // 只有预演才展开变更集：真实执行已经落库，diff 仅供 --json 审计。
+    if (result.dryRun && result.diff) {
+      lines.push(...renderPlanDiff(result.diff, flagBool(args.flags, 'verbose')));
     }
     lines.push(
       `最终 revision：${result.revision}（起始 ${result.startRevision}，+${result.revisionDelta}）`,
