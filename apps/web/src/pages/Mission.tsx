@@ -1,0 +1,626 @@
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  DomainError,
+  buildMissionBoard,
+  draftMissionPlan,
+  type Command,
+  type MissionBoard,
+  type MissionSectionId,
+} from '@project-engine/core';
+import { EntityLink } from '../components/EntityLink';
+import { PageHeader } from '../components/PageHeader';
+import { StatusPill, Tag } from '../components/Pills';
+import { api, ApiError, type CommandBatchResult } from '../lib/api';
+import { formatDateTime } from '../lib/format';
+import { allVersionViews, canWrite, entityName, type PageProps } from './shared';
+import { formatDiffValue, groupPlanDiff, summarizeBatch } from './PlanReview';
+
+/**
+ * 版本任务台。
+ *
+ * 数据全部来自 packages/core 的 buildMissionBoard / draftMissionPlan（与 CLI 同一函数）：
+ * 页面只负责选择版本、分节展示、跳转实体与转发变更集，不在这里重算进度、验收、目标或风险。
+ * 复杂编辑仍留在版本/事项/目标详情页，避免任务台膨胀成第二个 Versions 页。
+ */
+
+const UNKNOWN = '未知';
+
+const SECTION_LABEL: Record<MissionSectionId, string> = {
+  delivery: '版本交付',
+  expectation: '版本预期',
+  goals: '版本目标',
+  progress: '进度与验收',
+  work: '可开工与被阻塞',
+  risks: '开放风险',
+  next: '下一步建议',
+};
+
+const SEVERITY_LABEL: Record<'blocking' | 'warning', string> = {
+  blocking: '阻塞',
+  warning: '提醒',
+};
+
+function pct(value: number | null): string {
+  return value === null ? UNKNOWN : `${Math.round(value * 100)}%`;
+}
+
+/** 领域错误必须带 code；网络/批量错误同样保留 ApiError code。 */
+function errorText(caught: unknown): string {
+  if (caught instanceof DomainError) return `${caught.code}：${caught.message}`;
+  if (caught instanceof ApiError) return `${caught.code}：${caught.message}`;
+  return caught instanceof Error ? caught.message : String(caught);
+}
+
+type BoardResult =
+  | { kind: 'empty' }
+  | { kind: 'ready'; board: MissionBoard }
+  | { kind: 'error'; message: string };
+
+interface MissionPreview {
+  commands: Command[];
+  expectedRevision: number;
+  result: CommandBatchResult;
+}
+
+function MissionSection({
+  title,
+  note,
+  children,
+}: {
+  title: string;
+  note?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className="mission-section">
+      <header className="mission-section-head">
+        <h2>{title}</h2>
+        {note ? <span className="muted small">{note}</span> : null}
+      </header>
+      {children}
+    </section>
+  );
+}
+
+function EmptyLine({ children }: { children: ReactNode }) {
+  return <p className="mission-empty-line">{children}</p>;
+}
+
+/** 服务端 diff 预览：只投影 PlanDiff，不改写 before/after。 */
+function DiffPreview({ diff }: { diff: CommandBatchResult['diff'] }) {
+  const groups = useMemo(() => groupPlanDiff(diff), [diff]);
+  if (!diff) return null;
+  if (groups.length === 0) {
+    return <p className="mission-empty-line">变更集为空：命令执行后事实集合没有变化。</p>;
+  }
+  return (
+    <div className="plan-diff">
+      <p className="plan-diff-summary">
+        变更集合计：<span className="is-added">+{diff.summary.added}</span>{' '}
+        <span className="is-updated">~{diff.summary.updated}</span>{' '}
+        <span className="is-removed">-{diff.summary.removed}</span>
+      </p>
+      {groups.map((group) => (
+        <section key={group.collection} className="plan-diff-group">
+          <header className="plan-diff-group-head">
+            <h3>{group.label}</h3>
+            <span className="muted small">
+              +{group.added.length} ~{group.updated.length} -{group.removed.length}
+            </span>
+          </header>
+          <ul className="plan-diff-list">
+            {[...group.added, ...group.updated, ...group.removed].map((entry) => (
+              <li key={`${entry.kind}-${entry.id}`} className={`plan-diff-entry is-${entry.kind}`}>
+                <span className="plan-diff-marker" aria-hidden="true">
+                  {entry.kind === 'added' ? '+' : entry.kind === 'removed' ? '-' : '~'}
+                </span>
+                <div className="plan-diff-entry-body">
+                  <div className="plan-diff-entry-title">
+                    <strong>{entry.label}</strong>
+                    <code>{entry.id}</code>
+                  </div>
+                  {entry.fields.length === 0 ? null : (
+                    <ul className="plan-diff-fields">
+                      {entry.fields.map((field) => (
+                        <li key={field.field}>
+                          <span className="plan-diff-field">{field.field}</span>
+                          {entry.kind === 'added' ? (
+                            <span>{formatDiffValue(field.after)}</span>
+                          ) : entry.kind === 'removed' ? (
+                            <span>{formatDiffValue(field.before)}</span>
+                          ) : (
+                            <span>
+                              {formatDiffValue(field.before)}{' '}
+                              <span className="muted">→</span> {formatDiffValue(field.after)}
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+export function MissionPage({
+  workspace,
+  me,
+  query,
+  onQuery,
+  onNavigate,
+  onOpenSystem,
+  selectedNodeId,
+  onReload,
+}: PageProps) {
+  const state = workspace.service.state;
+  const projectId = state.project.id;
+  const writable = canWrite(me.role);
+  const versions = useMemo(() => allVersionViews(workspace), [workspace]);
+  // 版本选择复用统一版本视图；从其它页带 node 进来时优先用它。
+  const versionId =
+    selectedNodeId && versions.some((version) => version.id === selectedNodeId)
+      ? selectedNodeId
+      : versions[0]?.id ?? null;
+
+  const result = useMemo<BoardResult>(() => {
+    if (!versionId) return { kind: 'empty' };
+    try {
+      return {
+        kind: 'ready',
+        board: buildMissionBoard(state, versionId, { generatedAt: state.project.updatedAt }),
+      };
+    } catch (caught) {
+      return { kind: 'error', message: errorText(caught) };
+    }
+  }, [state, versionId]);
+
+  const board = result.kind === 'ready' ? result.board : null;
+
+  const [plan, setPlan] = useState<Command[] | null>(null);
+  const [planError, setPlanError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<MissionPreview | null>(null);
+  const [applyResult, setApplyResult] = useState<CommandBatchResult | null>(null);
+  const [busy, setBusy] = useState<'preview' | 'apply' | null>(null);
+
+  // 切版本后旧的命令与预览都不可信，必须清空。
+  useEffect(() => {
+    setPlan(null);
+    setPlanError(null);
+    setPreview(null);
+    setApplyResult(null);
+  }, [versionId]);
+
+  const draft = () => {
+    if (!versionId) return;
+    try {
+      setPlan(draftMissionPlan(state, versionId));
+      setPlanError(null);
+      setPreview(null);
+      setApplyResult(null);
+    } catch (caught) {
+      setPlan(null);
+      setPlanError(errorText(caught));
+    }
+  };
+
+  const runPreview = () => {
+    if (!plan || busy) return;
+    setBusy('preview');
+    setPlanError(null);
+    void (async () => {
+      try {
+        const expectedRevision = state.project.revision;
+        const batch = await api.commandBatch(projectId, {
+          commands: plan,
+          expectedRevision,
+          dryRun: true,
+        });
+        setPreview({ commands: plan, expectedRevision, result: batch });
+      } catch (caught) {
+        setPreview(null);
+        setPlanError(errorText(caught));
+      } finally {
+        setBusy(null);
+      }
+    })();
+  };
+
+  const runApply = () => {
+    if (!preview || busy || !writable) return;
+    setBusy('apply');
+    setPlanError(null);
+    void (async () => {
+      try {
+        // 用预览时的基线而不是最新 revision：预览后有人写入就应 409，而不是静默重试。
+        const batch = await api.commandBatch(projectId, {
+          commands: preview.commands,
+          expectedRevision: preview.expectedRevision,
+          dryRun: false,
+        });
+        setApplyResult(batch);
+        setPlan(null);
+        setPreview(null);
+        await onReload();
+      } catch (caught) {
+        setPreview(null);
+        setPlanError(errorText(caught));
+      } finally {
+        setBusy(null);
+      }
+    })();
+  };
+
+  const contract = board?.contract ?? null;
+
+  return (
+    <>
+      <PageHeader
+        page="mission"
+        query={query}
+        onQuery={onQuery}
+        searchable={false}
+        actions={
+          <label className="brief-picker">
+            <span>版本</span>
+            <select
+              value={versionId ?? ''}
+              disabled={versions.length === 0}
+              onChange={(event) => onNavigate('mission', event.target.value || undefined)}
+            >
+              {versions.length === 0 ? <option value="">还没有版本</option> : null}
+              {versions.map((version) => (
+                <option key={version.id} value={version.id}>
+                  {version.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        }
+        note={board ? `revision ${board.revision}` : undefined}
+      />
+
+      <div className="page-body mission-page">
+        {versions.length === 0 ? (
+          <section className="mission-empty">
+            <h2>还没有版本</h2>
+            <p className="muted">先在版本页新建版本，任务台才有可对照的交付目标与版本预期。</p>
+          </section>
+        ) : result.kind === 'error' ? (
+          <p className="notice notice-warn">{result.message}</p>
+        ) : board && contract ? (
+          <>
+            <div className="brief-meta mission-meta">
+              <span>版本：{contract.target.name}</span>
+              <span>状态：{contract.target.status}</span>
+              <span>交付：{contract.target.description || '（未填写）'}</span>
+              <span>交付进度：{pct(contract.progress.value)}</span>
+              <span>估算进度：{pct(contract.estimatedProgress)}</span>
+              <span>验收：{contract.progress.accepted ? '已满足' : '未满足'}</span>
+              <span>revision：{board.revision}</span>
+              <span>生成于：{formatDateTime(board.generatedAt)}</span>
+              <span>协议：{board.schemaVersion}</span>
+              <span>后续挂载点：{board.mounts.length === 0 ? '（无）' : board.mounts.length}</span>
+            </div>
+
+            <section className="mission-focus">
+              <div>
+                <span className="mission-eyebrow">
+                  焦点 · {SECTION_LABEL[board.focus.section]}
+                </span>
+                <p>{board.focus.reason}</p>
+              </div>
+              {board.focus.entityId ? (
+                <EntityLink
+                  state={state}
+                  id={board.focus.entityId}
+                  label={entityName(state, board.focus.entityId)}
+                  className="entity-chip"
+                  onNavigate={onNavigate}
+                  onOpenSystem={onOpenSystem}
+                />
+              ) : null}
+            </section>
+
+            <MissionSection
+              title="对齐发现"
+              note={
+                board.findings.length === 0
+                  ? '0 条'
+                  : `${board.findings.length} 条（阻塞 ${
+                      board.findings.filter((finding) => finding.severity === 'blocking').length
+                    }）`
+              }
+            >
+              {board.findings.length === 0 ? (
+                <EmptyLine>（无对齐发现）</EmptyLine>
+              ) : (
+                <ul className="mission-findings">
+                  {board.findings.map((finding, index) => (
+                    <li
+                      key={`${finding.code}-${finding.entityId}-${index}`}
+                      className={`mission-finding is-${finding.severity}`}
+                    >
+                      <div className="mission-finding-head">
+                        <Tag tone={finding.severity === 'blocking' ? 'danger' : 'warn'}>
+                          {SEVERITY_LABEL[finding.severity]}
+                        </Tag>
+                        <code>{finding.code}</code>
+                        <EntityLink
+                          state={state}
+                          id={finding.entityId}
+                          label={entityName(state, finding.entityId)}
+                          onNavigate={onNavigate}
+                          onOpenSystem={onOpenSystem}
+                        />
+                      </div>
+                      <p>{finding.message}</p>
+                      <p className="mission-close-hint">关闭：{finding.closeHint}</p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </MissionSection>
+
+            <MissionSection title="版本预期">
+              {contract.expectation === null ? (
+                <EmptyLine>（尚未定义版本预期）</EmptyLine>
+              ) : (
+                <>
+                  <p className="mission-expectation">{contract.expectation.current}</p>
+                  {contract.expectation.history.length === 0 ? (
+                    <EmptyLine>修订历史：（无）</EmptyLine>
+                  ) : (
+                    <details className="mission-history">
+                      <summary>修订历史 {contract.expectation.history.length} 条</summary>
+                      {contract.expectation.history.map((entry, index) => (
+                        <p key={index} className="muted small">
+                          {formatDateTime(entry.changedAt)} · {entry.text}
+                          {entry.reason ? ` · 依据：${entry.reason}` : ''}
+                        </p>
+                      ))}
+                    </details>
+                  )}
+                </>
+              )}
+            </MissionSection>
+
+            <MissionSection
+              title="版本目标"
+              note={`${contract.goals.length} 个 · 估算 ${pct(contract.estimatedProgress)} · ${
+                contract.progressComplete ? '数字门槛已达终点（不代表版本完成）' : '数字门槛未达终点'
+              }`}
+            >
+              {contract.goals.length === 0 ? (
+                <EmptyLine>（无版本目标）</EmptyLine>
+              ) : (
+                <ul className="mission-list">
+                  {contract.goals.map((goal) => (
+                    <li key={goal.id}>
+                      <EntityLink
+                        state={state}
+                        id={goal.id}
+                        label={goal.name}
+                        onNavigate={onNavigate}
+                        onOpenSystem={onOpenSystem}
+                      />
+                      <StatusPill status={goal.status} />
+                      <span className="muted small">
+                        进度 {pct(goal.progress)} · 活跃 {goal.activeItemCount}/{goal.itemIds.length}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </MissionSection>
+
+            <MissionSection
+              title="可开工与被阻塞"
+              note={`可开工 ${contract.readyItems.length} · 被阻塞 ${contract.blockedItems.length}`}
+            >
+              <h3 className="mission-subhead">可开工事项</h3>
+              {contract.readyItems.length === 0 ? (
+                <EmptyLine>（无）</EmptyLine>
+              ) : (
+                <ul className="mission-list">
+                  {contract.readyItems.map((item) => (
+                    <li key={item.id}>
+                      <EntityLink
+                        state={state}
+                        id={item.id}
+                        label={item.name}
+                        onNavigate={onNavigate}
+                        onOpenSystem={onOpenSystem}
+                      />
+                      <StatusPill status={item.status} />
+                      <span className="muted small">进度 {pct(item.progress)}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <h3 className="mission-subhead">被阻塞事项</h3>
+              {contract.blockedItems.length === 0 ? (
+                <EmptyLine>（无）</EmptyLine>
+              ) : (
+                <ul className="mission-list">
+                  {contract.blockedItems.map((item) => (
+                    <li key={item.id}>
+                      <EntityLink
+                        state={state}
+                        id={item.id}
+                        label={item.name}
+                        onNavigate={onNavigate}
+                        onOpenSystem={onOpenSystem}
+                      />
+                      <StatusPill status={item.status} />
+                      <span className="muted small">进度 {pct(item.progress)}</span>
+                      <span className="muted small">
+                        阻塞：
+                        {item.blockedBy.map((reason, index) => (
+                          <span key={`${reason.prerequisiteId}-${index}`}>
+                            {index > 0 ? '、' : ''}
+                            <EntityLink
+                              state={state}
+                              id={reason.prerequisiteId}
+                              onNavigate={onNavigate}
+                              onOpenSystem={onOpenSystem}
+                            />
+                            {reason.rootCauseName ? `→根因 ${reason.rootCauseName}` : ''}
+                          </span>
+                        ))}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </MissionSection>
+
+            <MissionSection title="开放风险" note={`${contract.risks.length} 条`}>
+              {contract.risks.length === 0 ? (
+                <EmptyLine>（无）</EmptyLine>
+              ) : (
+                <ul className="mission-list">
+                  {contract.risks.map((risk) => (
+                    <li key={risk.id}>
+                      <EntityLink
+                        state={state}
+                        id={risk.id}
+                        label={risk.name}
+                        onNavigate={onNavigate}
+                        onOpenSystem={onOpenSystem}
+                      />
+                      <StatusPill status={risk.status} />
+                      <Tag tone={risk.severity === 'high' || risk.severity === 'critical' ? 'danger' : 'neutral'}>
+                        {risk.severity ?? '未分级'}
+                      </Tag>
+                      <span className="muted small">
+                        应对：{risk.mitigation ?? '（无）'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </MissionSection>
+
+            <MissionSection title="评估备注" note={`${contract.notes.length} 条`}>
+              {contract.notes.length === 0 ? (
+                <EmptyLine>（无）</EmptyLine>
+              ) : (
+                <ul className="mission-list">
+                  {contract.notes.map((note, index) => (
+                    <li key={index}>{note}</li>
+                  ))}
+                </ul>
+              )}
+            </MissionSection>
+
+            <MissionSection title="下一步建议" note={`${contract.nextAdvances.length} 条`}>
+              {contract.nextAdvances.length === 0 ? (
+                <EmptyLine>（无）</EmptyLine>
+              ) : (
+                <ul className="mission-list">
+                  {contract.nextAdvances.map((advance, index) => {
+                    const entityId = advance.nodeId ?? advance.goalId ?? advance.versionId;
+                    return (
+                      <li key={index}>
+                        <Tag tone="neutral">{advance.kind}</Tag>
+                        <span>{advance.reason}</span>
+                        {entityId ? (
+                          <EntityLink
+                            state={state}
+                            id={entityId}
+                            onNavigate={onNavigate}
+                            onOpenSystem={onOpenSystem}
+                          />
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </MissionSection>
+
+            <MissionSection
+              title="任务台变更集"
+              note="只生成可逆命令；TODO 占位需人工补全后再应用"
+            >
+              <div className="mission-plan-actions">
+                <button type="button" className="ghost" onClick={draft} disabled={busy !== null}>
+                  生成变更集
+                </button>
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={runPreview}
+                  disabled={!plan || busy !== null || !writable}
+                >
+                  {busy === 'preview' ? '预览中…' : '预览 diff'}
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={runApply}
+                  disabled={!preview || busy !== null || !writable}
+                >
+                  {busy === 'apply' ? '应用中…' : '应用'}
+                </button>
+                {!writable ? <Tag tone="neutral">只读</Tag> : null}
+              </div>
+
+              {planError ? <p className="notice notice-warn">{planError}</p> : null}
+
+              {plan === null ? (
+                <EmptyLine>还没有生成变更集：先点「生成变更集」。</EmptyLine>
+              ) : (
+                <details className="mission-commands" open>
+                  <summary>命令 {plan.length} 条</summary>
+                  <ol className="mission-command-list">
+                    {plan.map((command, index) => (
+                      <li key={index}>
+                        <span className="plan-step-index">{index + 1}</span>
+                        <strong>{command.type}</strong>
+                        <details className="mission-command-json">
+                          <summary>JSON</summary>
+                          <code>{JSON.stringify(command, null, 2)}</code>
+                        </details>
+                      </li>
+                    ))}
+                  </ol>
+                </details>
+              )}
+
+              {preview ? (
+                <div className="mission-preview">
+                  <p className="plan-preview-summary">{summarizeBatch(preview.result)}</p>
+                  <p className="muted small">
+                    应用时带 expectedRevision = {preview.expectedRevision}；预览后若项目被其它端修改，
+                    服务端会返回 409，而不会静默重试。
+                  </p>
+                  <DiffPreview diff={preview.result.diff} />
+                </div>
+              ) : null}
+
+              {applyResult ? (
+                <div className="mission-preview">
+                  <p className="notice notice-ok">{summarizeBatch(applyResult)}</p>
+                  <DiffPreview diff={applyResult.diff} />
+                </div>
+              ) : null}
+            </MissionSection>
+          </>
+        ) : (
+          <section className="mission-empty">
+            <h2>还没有选择版本</h2>
+            <p className="muted">从上方选择版本，查看任务台。</p>
+          </section>
+        )}
+      </div>
+    </>
+  );
+}

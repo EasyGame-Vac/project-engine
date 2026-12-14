@@ -5,6 +5,7 @@ export type PageKey =
   | 'project'
   | 'projectSettings'
   | 'versions'
+  | 'mission'
   | 'goalDetail'
   | 'evolution'
   | 'development'
@@ -62,6 +63,15 @@ export const PAGES: readonly PageMeta[] = [
     icon: 'version',
     title: '版本管理',
     subtitle: '版本交付、目标与验收',
+    tint: '#9a7bff',
+    group: 'work',
+  },
+  {
+    key: 'mission',
+    label: '任务台',
+    icon: 'version',
+    title: '版本任务台',
+    subtitle: '版本交付、期望、对齐发现与任务台变更集，与 CLI mission 同源',
     tint: '#9a7bff',
     group: 'work',
   },

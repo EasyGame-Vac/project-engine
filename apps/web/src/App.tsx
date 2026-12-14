@@ -19,6 +19,7 @@ import { EvolutionPage } from './pages/Evolution';
 import { GoalDetailPage } from './pages/GoalDetail';
 import { ItemsPage } from './pages/Items';
 import { BriefPage } from './pages/Brief';
+import { MissionPage } from './pages/Mission';
 import { ItemDetailPage } from './pages/ItemDetail';
 import { OverviewPage } from './pages/Overview';
 import { PlanReviewPage } from './pages/PlanReview';
@@ -37,7 +38,16 @@ type AuthState = 'checking' | 'anonymous' | 'ready';
 /** 侧边栏可见页签是根视图；其它页面（详情、设置、带系统的开发视图）都进导航栈。 */
 const ROOT_PAGES = new Set<PageKey>(PAGES.filter((item) => !item.hidden).map((item) => item.key));
 /** 这些页面自身就是实体详情，selectedId 由页面消费，不能再叠一层 Drawer。 */
-const DETAIL_PAGES = new Set<PageKey>(['itemDetail', 'goalDetail', 'systemDetail', 'versions', 'planReview', 'brief', 'work']);
+const DETAIL_PAGES = new Set<PageKey>([
+  'itemDetail',
+  'goalDetail',
+  'systemDetail',
+  'versions',
+  'mission',
+  'planReview',
+  'brief',
+  'work',
+]);
 
 interface NavEntry {
   page: PageKey;
@@ -733,6 +743,8 @@ export default function App() {
         return <ProjectInfoPage {...pageProps} mode="settings" />;
       case 'versions':
         return <VersionsPage {...pageProps} />;
+      case 'mission':
+        return <MissionPage {...pageProps} />;
       case 'goalDetail':
         return <GoalDetailPage {...pageProps} />;
       case 'systemDetail':

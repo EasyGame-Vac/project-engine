@@ -8401,3 +8401,246 @@ input[type='range'] {
     padding: 14px;
   }
 }
+
+/* ---------------- 版本任务台：焦点、对齐发现、合同分节与变更集 ---------------- */
+.mission-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 1200px;
+}
+
+.mission-meta {
+  margin-bottom: 0;
+}
+
+.mission-focus {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+}
+
+.mission-focus p {
+  margin: 4px 0 0;
+  color: var(--text-secondary);
+}
+
+.mission-eyebrow {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.mission-section {
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+}
+
+.mission-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.mission-section-head h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.mission-subhead {
+  margin: 12px 0 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.mission-subhead:first-of-type {
+  margin-top: 0;
+}
+
+.mission-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mission-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--line);
+  font-size: 13px;
+}
+
+.mission-list li:last-child {
+  border-bottom: none;
+}
+
+.mission-empty-line {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.mission-expectation {
+  margin: 0 0 6px;
+}
+
+.mission-history {
+  border-top: 1px dashed var(--line-strong);
+  padding-top: 8px;
+}
+
+.mission-history summary,
+.mission-commands summary {
+  cursor: pointer;
+  color: var(--accent-text);
+  font-size: 12.5px;
+}
+
+.mission-findings {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mission-finding {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--warn);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+
+.mission-finding.is-blocking {
+  border-left-color: var(--danger);
+}
+
+.mission-finding-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mission-finding-head code {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.mission-finding p {
+  margin: 6px 0 0;
+}
+
+.mission-close-hint {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.mission-plan-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.mission-commands {
+  border-top: 1px dashed var(--line-strong);
+  padding-top: 8px;
+}
+
+.mission-command-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mission-command-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-bottom: 1px dashed var(--line);
+  font-size: 12.5px;
+}
+
+.mission-command-json {
+  flex-basis: 100%;
+}
+
+.mission-command-json summary {
+  cursor: pointer;
+  color: var(--accent-text);
+  font-size: 12px;
+}
+
+.mission-command-json code {
+  display: block;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-alt);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mission-preview {
+  margin-top: 12px;
+}
+
+.mission-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 48px 24px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 14px;
+  background: var(--panel);
+  text-align: center;
+}
+
+.mission-empty h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.mission-empty p {
+  margin: 0;
+  max-width: 520px;
+}
+
+@media (max-width: 640px) {
+  .mission-focus {
+    flex-direction: column;
+  }
+
+  .mission-section {
+    padding: 14px;
+  }
+}
