@@ -640,13 +640,25 @@ export class ProjectCalculator {
     ) as Record<LifecycleStatus, number>;
     let itemCount = 0;
     let leafItemCount = 0;
+    let unknownLeafCount = 0;
     const readyIds: string[] = [];
     const blockedIds: string[] = [];
     for (const item of Object.values(this.state.items)) {
       if (item.deletedAt !== null) continue;
       itemCount += 1;
       statusCounts[item.status] += 1;
-      if (childItemIds(this.state, item.id).length === 0) leafItemCount += 1;
+      if (childItemIds(this.state, item.id).length === 0) {
+        leafItemCount += 1;
+        // 与 aggregate 一致：风险不参与交付进度，取消项不算未知；
+        // 复用 progress memo，避免为统计重复递归。
+        if (
+          item.status !== 'cancelled' &&
+          item.type !== RISK_ITEM_TYPE &&
+          this.progress(item.id).value === null
+        ) {
+          unknownLeafCount += 1;
+        }
+      }
       if (this.isReady(item.id)) readyIds.push(item.id);
       if (this.blockedBy(item.id).length > 0) blockedIds.push(item.id);
     }
@@ -660,7 +672,7 @@ export class ProjectCalculator {
       statusCounts,
       nodeCount: itemCount,
       leafCount: leafItemCount,
-      unknownLeafCount: 0,
+      unknownLeafCount,
       readyIds,
       blockedIds,
       openRiskIds: this.risks()

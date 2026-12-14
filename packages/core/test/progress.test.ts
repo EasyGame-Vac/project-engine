@@ -217,6 +217,36 @@ describe('终态与进度的一致性', () => {
     );
   });
 
+  it('摘要统计未知叶事项，而不是固定为 0', () => {
+    const svc = makeService();
+    addNode(svc, svc.rootId, '还没有估算的任务');
+
+    expect(svc.summary().unknownLeafCount).toBe(1);
+  });
+
+  it('已有进度的叶事项不计入未知', () => {
+    const svc = makeService();
+    const node = addNode(svc, svc.rootId, '已估算的任务');
+    svc.dispatch({ type: 'set_progress', nodeId: node, value: 0.4 });
+
+    expect(svc.summary().unknownLeafCount).toBe(0);
+  });
+
+  it('取消的叶事项不计入未知', () => {
+    const svc = makeService();
+    const node = addNode(svc, svc.rootId, '已取消的任务');
+    svc.dispatch({ type: 'cancel_node', nodeId: node, reason: '范围缩减' });
+
+    expect(svc.summary().unknownLeafCount).toBe(0);
+  });
+
+  it('风险不参与交付，不计入未知叶事项', () => {
+    const svc = makeService();
+    addNode(svc, svc.rootId, '登记的风险', { type: 'risk' });
+
+    expect(svc.summary().unknownLeafCount).toBe(0);
+  });
+
   it('新建项目使用注入的确定性 ID 与时钟', () => {
     const svc = makeService('确定性');
     expect(svc.rootId).toBe('version-1');
