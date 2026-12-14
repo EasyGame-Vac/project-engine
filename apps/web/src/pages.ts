@@ -11,6 +11,7 @@ export type PageKey =
   | 'items'
   | 'itemDetail'
   | 'brief'
+  | 'work'
   | 'planReview'
   | 'systemDetail'
   | 'systems'
@@ -106,6 +107,15 @@ export const PAGES: readonly PageMeta[] = [
     icon: 'card',
     title: '开工包审阅',
     subtitle: '选择事项或版本，查看与 CLI 同源的开工包并复制 Markdown',
+    tint: '#0e7490',
+    group: 'execute',
+  },
+  {
+    key: 'work',
+    label: '工作回合',
+    icon: 'card',
+    title: '工作回合审阅',
+    subtitle: '选择事项与 --since，查看与 CLI 同源的契约、变更、验收审查与裁决',
     tint: '#0e7490',
     group: 'execute',
   },

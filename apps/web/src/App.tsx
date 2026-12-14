@@ -28,6 +28,7 @@ import { SettingsPage } from './pages/Settings';
 import { SystemDetailPage } from './pages/SystemDetail';
 import { SystemsPage } from './pages/Systems';
 import { VersionsPage } from './pages/Versions';
+import { WorkPage } from './pages/Work';
 import { allVersionViews, type PageProps } from './pages/shared';
 import type { CreateNodeSpec, NodePatch, ProjectInfoInput } from './pages/shared';
 
@@ -36,7 +37,7 @@ type AuthState = 'checking' | 'anonymous' | 'ready';
 /** 侧边栏可见页签是根视图；其它页面（详情、设置、带系统的开发视图）都进导航栈。 */
 const ROOT_PAGES = new Set<PageKey>(PAGES.filter((item) => !item.hidden).map((item) => item.key));
 /** 这些页面自身就是实体详情，selectedId 由页面消费，不能再叠一层 Drawer。 */
-const DETAIL_PAGES = new Set<PageKey>(['itemDetail', 'goalDetail', 'systemDetail', 'versions', 'planReview', 'brief']);
+const DETAIL_PAGES = new Set<PageKey>(['itemDetail', 'goalDetail', 'systemDetail', 'versions', 'planReview', 'brief', 'work']);
 
 interface NavEntry {
   page: PageKey;
@@ -746,6 +747,8 @@ export default function App() {
         return <ItemsPage {...pageProps} />;
       case 'brief':
         return <BriefPage {...pageProps} />;
+      case 'work':
+        return <WorkPage {...pageProps} />;
       case 'planReview':
         return <PlanReviewPage {...pageProps} />;
       case 'itemDetail':

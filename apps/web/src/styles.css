@@ -8235,3 +8235,169 @@ input[type='range'] {
     padding: 14px;
   }
 }
+
+/* ---------------- 工作回合审阅：分节、裁决徽章、stale 标记与空态 ---------------- */
+.work-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.work-picker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.work-picker select {
+  min-width: 200px;
+  max-width: 320px;
+}
+
+.work-since {
+  width: 96px;
+}
+
+.work-meta {
+  margin-bottom: 10px;
+}
+
+.work-flags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.work-badge,
+.work-stale,
+.work-missing {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.6;
+}
+
+.work-badge {
+  color: var(--text);
+  background: var(--surface-alt);
+}
+
+.work-badge-accept {
+  color: #0b6b45;
+  background: #dcf7ea;
+  border-color: #9fe3c5;
+}
+
+.work-badge-rework {
+  color: #9a3412;
+  background: #ffeadb;
+  border-color: #f7c3a1;
+}
+
+.work-badge-continue {
+  color: #1e40af;
+  background: #e3ecff;
+  border-color: #b6c9f7;
+}
+
+.work-badge-redirect {
+  color: #6b21a8;
+  background: #f3e8ff;
+  border-color: #d8b4fe;
+}
+
+.work-stale {
+  color: #9a3412;
+  background: #fff4e8;
+  border-color: #f7c3a1;
+}
+
+.work-missing {
+  color: #92400e;
+  background: #fef3c7;
+  border-color: #f2d38b;
+}
+
+.work-section {
+  margin-top: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+}
+
+.work-section h2 {
+  margin: 0 0 10px;
+  font-size: 15px;
+}
+
+.work-section .markdown-body {
+  font-size: 13px;
+}
+
+.work-collapse {
+  border-top: 1px dashed var(--line-strong);
+  padding-top: 10px;
+}
+
+.work-collapse summary {
+  cursor: pointer;
+  color: var(--accent-text);
+  font-size: 12.5px;
+}
+
+.work-collapse[open] summary {
+  margin-bottom: 10px;
+}
+
+.work-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 48px 24px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 14px;
+  background: var(--panel);
+  text-align: center;
+}
+
+.work-empty h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.work-empty p {
+  margin: 0;
+  max-width: 520px;
+}
+
+@media (max-width: 640px) {
+  .work-actions,
+  .work-picker {
+    width: 100%;
+  }
+
+  .work-picker select {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .work-since {
+    width: 100%;
+  }
+
+  .work-section {
+    padding: 14px;
+  }
+}
