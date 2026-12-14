@@ -17,3 +17,4 @@ export * from './brief.js';
 export * from './work.js';
 export * from './thread.js';
 export * from './mission.js';
+export * from './inbox.js';

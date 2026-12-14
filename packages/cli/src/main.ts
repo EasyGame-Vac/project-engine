@@ -1,8 +1,10 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import {
   DomainError,
+  INBOX_SEVERITIES,
   ProjectCalculator,
   buildBrief,
+  buildInbox,
   buildMissionBoard,
   buildWorkEpisode,
   buildWorkThread,
@@ -30,6 +32,7 @@ import {
   type BriefChanges,
   type BriefContext,
   type BriefGap,
+  type Inbox,
   type MissionBoard,
   type MissionFinding,
   type VersionBrief,
@@ -72,6 +75,8 @@ const HELP = `研发中台 CLI（rdhub）
                                        --check 只列对齐发现，有 blocking 时退出码 1
   mission plan <版本> [--out <文件>] [--dry-run] [--json]
                                        把对齐发现转成可审查的变更集骨架（带基线 revision；TODO 需先补全）
+  inbox [--version <版本>] [--limit N] [--json]
+                                       判断队列：跨版本聚合待判断事实（只读；默认只看未取消版本）
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
@@ -706,6 +711,46 @@ function renderFindings(findings: readonly MissionFinding[]): string {
   return lines.join('\n');
 }
 
+const INBOX_SEVERITY_LABEL: Record<(typeof INBOX_SEVERITIES)[number], string> = {
+  blocking: '阻塞（blocking）',
+  warning: '警告（warning）',
+  info: '提示（info）',
+};
+
+/** 判断队列的人读分节：按固定严重度顺序，条目的类型顺序由核心固定。 */
+function renderInbox(inbox: Inbox): string {
+  const lines: string[] = [];
+  lines.push(
+    `判断队列：${inbox.schemaVersion} · revision ${inbox.revision} · 生成于 ${inbox.generatedAt}`,
+  );
+  lines.push(`版本：${inbox.versionId === null ? '全部未取消版本' : inbox.versionId}`);
+  lines.push(
+    `条目：${inbox.counts.total} 条（blocking ${inbox.counts.bySeverity.blocking} / warning ${inbox.counts.bySeverity.warning} / info ${inbox.counts.bySeverity.info}）`,
+  );
+  if (inbox.truncated) {
+    lines.push(`已截断：去重后共 ${inbox.total} 条，只显示前 ${inbox.entries.length} 条（--limit 调整）`);
+  }
+  if (inbox.entries.length === 0) {
+    lines.push('');
+    lines.push('（队列为空：没有需要判断的事实）');
+    return lines.join('\n');
+  }
+
+  for (const severity of INBOX_SEVERITIES) {
+    const group = inbox.entries.filter((entry) => entry.severity === severity);
+    if (group.length === 0) continue;
+    lines.push('');
+    lines.push(`${INBOX_SEVERITY_LABEL[severity]}：${group.length} 条`);
+    for (const entry of group) {
+      const age = entry.ageDays === null ? '年龄未知' : `${entry.ageDays} 天`;
+      lines.push(`  - [${entry.type}] ${entry.versionName} · ${entry.message}`);
+      lines.push(`      entity=${entry.entityId}  年龄=${age}`);
+      lines.push(`      关闭：${entry.closeHint}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 /** 目标已独立成表，不能再用节点树解析。 */
 function resolveGoal(state: ProjectState, ref: string) {
   const goal = listGoals(state).find((item) => item.id === ref || item.name === ref);
@@ -1017,6 +1062,42 @@ const handlers: Record<string, Handler> = {
     }
     lines.push('提示：含 TODO: 的命令需先补全，再运行 rdhub plan check <文件>');
     process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 判断队列：跨版本聚合待判断事实的只读投影。
+   * 默认只看未取消版本；--version 与 mission 同口径解析；--limit 截断输出。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async inbox(ctx, args) {
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      fail(`--limit 必须是正整数：${limitRaw}`);
+    }
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+
+    const { project, state } = await loadModel(ctx, args);
+    // Q&A 一次取全量，由核心按版本过滤：与 mission 的 unconfirmed_qa 发现同口径。
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    const inbox = buildInbox(state, {
+      generatedAt: state.project.updatedAt,
+      versionQa,
+      ...(version === undefined ? {} : { version }),
+      ...(limit === undefined ? {} : { limit }),
+    });
+
+    if (flagBool(args.flags, 'json')) {
+      print(inbox);
+      return;
+    }
+    process.stdout.write(`${renderInbox(inbox)}\n`);
   },
 
   /**
