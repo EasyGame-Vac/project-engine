@@ -3,11 +3,12 @@ import {
   BRIEF_SCHEMA_VERSION,
   WORK_SCHEMA_VERSION,
   type BriefChanges,
+  type ThreadRoundOutputs,
   type WorkBrief,
   type WorkEpisode,
   type WorkReview,
 } from '@project-engine/core';
-import { renderWorkMarkdown, workSections } from '../src/pages/Work';
+import { renderWorkMarkdown, threadOutputGroups, workSections } from '../src/pages/Work';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
@@ -210,5 +211,33 @@ describe('工作回合 Markdown 渲染', () => {
   it('同一 episode 重复渲染结果完全稳定', () => {
     const value = episode({ changes: CHANGES, plans: CHANGES.plans });
     expect(renderWorkMarkdown(value)).toBe(renderWorkMarkdown(value));
+  });
+});
+
+describe('线程回合产出', () => {
+  const OUTPUTS: ThreadRoundOutputs = {
+    recordIds: ['rec_2', 'rec_1'],
+    evidenceIds: ['ev_1'],
+    goalChanges: [
+      { goalId: 'goal_1', field: 'goal', before: '旧目标', after: '新目标' },
+      { goalId: 'goal_2', field: 'progress', before: 0.5, after: 1 },
+    ],
+    newRiskIds: [],
+  };
+
+  it('按固定分组投影，空集合保留分组', () => {
+    const groups = threadOutputGroups(OUTPUTS);
+    expect(groups.map((group) => group.label)).toEqual(['记录', '证据', '目标变更', '新建风险']);
+    expect(groups.map((group) => group.id)).toEqual(['records', 'evidence', 'goals', 'risks']);
+    expect(groups[0]?.values).toEqual(['rec_2', 'rec_1']);
+    expect(groups[3]?.values).toEqual([]);
+  });
+
+  it('目标变更保留前后值，null 显示为「无」而不是空串', () => {
+    const [goals] = threadOutputGroups(OUTPUTS).filter((group) => group.id === 'goals');
+    expect(goals?.values).toEqual(['goal_1 goal：旧目标 → 新目标', 'goal_2 progress：0.5 → 1']);
+    expect(threadOutputGroups({ ...OUTPUTS, goalChanges: [{ goalId: 'g', field: 'goal', before: null, after: 'x' }] })[2]?.values).toEqual([
+      'g goal：（无） → x',
+    ]);
   });
 });

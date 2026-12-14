@@ -1,19 +1,26 @@
 import { useMemo, useState } from 'react';
 import {
   buildWorkEpisode,
+  buildWorkThread,
   type BriefChangePlan,
   type BriefChanges,
   type BriefContextRecord,
   type BriefEvidence,
+  type ProjectState,
+  type ThreadPendingEntry,
+  type ThreadPendingSource,
+  type ThreadRound,
+  type ThreadRoundOutputs,
   type WorkEpisode,
   type WorkOpenQuestion,
   type WorkReview,
+  type WorkThread,
   type WorkVerdictId,
   type WorkBrief,
 } from '@project-engine/core';
 import { marked } from 'marked';
 import { PageHeader } from '../components/PageHeader';
-import { formatDateTime } from '../lib/format';
+import { formatDateTime, formatThreadValue } from '../lib/format';
 import type { PageProps } from './shared';
 
 /**
@@ -37,6 +44,38 @@ const VERDICT_LABEL: Record<WorkVerdictId, string> = {
   continue: '继续',
   redirect: '改向',
 };
+
+const THREAD_SOURCE_LABEL: Record<ThreadPendingSource, string> = {
+  criterion: '验收条件',
+  missing_evidence: '缺少证据',
+  risk: '开放风险',
+  handoff: '待处理回流',
+  blocked: '依赖阻塞',
+};
+
+/** 线程回合的关键产出分组：固定顺序，空集合保留分组以便页面给出占位。 */
+export interface ThreadOutputGroup {
+  id: 'records' | 'evidence' | 'goals' | 'risks';
+  label: string;
+  values: string[];
+}
+
+/** 只投影 ThreadRound.outputs，不在页面里重新推导产出。 */
+export function threadOutputGroups(outputs: ThreadRoundOutputs): ThreadOutputGroup[] {
+  return [
+    { id: 'records', label: '记录', values: [...outputs.recordIds] },
+    { id: 'evidence', label: '证据', values: [...outputs.evidenceIds] },
+    {
+      id: 'goals',
+      label: '目标变更',
+      values: outputs.goalChanges.map(
+        (change) =>
+          `${change.goalId} ${change.field}：${formatThreadValue(change.before)} → ${formatThreadValue(change.after)}`,
+      ),
+    },
+    { id: 'risks', label: '新建风险', values: [...outputs.newRiskIds] },
+  ];
+}
 
 export interface WorkSection {
   id: string;
@@ -290,12 +329,176 @@ function SectionBody({ section }: { section: WorkSection }) {
   );
 }
 
+function ThreadOutputs({ outputs }: { outputs: ThreadRoundOutputs }) {
+  return (
+    <dl className="thread-outputs">
+      {threadOutputGroups(outputs).map((group) => (
+        <div key={group.id} className="thread-output-group">
+          <dt>{group.label}</dt>
+          <dd>
+            {group.values.length === 0 ? (
+              <span className="muted">（无）</span>
+            ) : (
+              group.values.map((value, index) => (
+                <code key={`${group.id}-${index}`} className="thread-output-value">
+                  {value}
+                </code>
+              ))
+            )}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function ThreadRoundCard({ round }: { round: ThreadRound }) {
+  return (
+    <li className="thread-round">
+      <div className="thread-round-head">
+        <span className="thread-revision">revision {round.revision}</span>
+        <span className={`work-badge work-badge-${round.verdict}`}>
+          裁决：{VERDICT_LABEL[round.verdict]}
+        </span>
+        <span className={`thread-handoff thread-handoff-${round.handoff}`}>
+          回流{round.handoff === 'applied' ? '已应用' : '待处理'}
+        </span>
+      </div>
+      <div className="thread-round-ids">
+        <span>
+          变更集：<code>{round.workPlanId}</code>
+        </span>
+        <span>
+          回流：<code>{round.handoffPlanId}</code>
+        </span>
+      </div>
+      <div className="thread-round-commands">
+        <span className="thread-label">命令</span>
+        {round.commandTypes.length === 0 ? (
+          <span className="muted">（无）</span>
+        ) : (
+          round.commandTypes.map((command) => (
+            <span key={command} className="thread-chip">
+              {command}
+            </span>
+          ))
+        )}
+      </div>
+      <ThreadOutputs outputs={round.outputs} />
+    </li>
+  );
+}
+
+/** 只按现有实体判断是否可跳转；未知 id 原样展示，不伪装成链接。 */
+function entityExists(state: ProjectState, id: string): boolean {
+  return (
+    state.items[id] !== undefined ||
+    state.goals?.[id] !== undefined ||
+    state.systems[id] !== undefined ||
+    state.versions[id] !== undefined
+  );
+}
+
+function ThreadPendingRow({
+  entry,
+  state,
+  onOpen,
+}: {
+  entry: ThreadPendingEntry;
+  state: ProjectState;
+  onOpen: (nodeId: string) => void;
+}) {
+  return (
+    <li className={`thread-pending-item thread-pending-${entry.source}`}>
+      <span className="thread-pending-source">{THREAD_SOURCE_LABEL[entry.source]}</span>
+      <span className="thread-pending-message">{entry.message}</span>
+      {entityExists(state, entry.entityId) ? (
+        <button
+          type="button"
+          className="link-button thread-pending-open"
+          onClick={() => onOpen(entry.entityId)}
+        >
+          查看详情
+        </button>
+      ) : (
+        <code className="thread-pending-id">{entry.entityId}</code>
+      )}
+      {entry.source === 'handoff' ? (
+        <span className="thread-handoff thread-handoff-pending">待处理</span>
+      ) : null}
+    </li>
+  );
+}
+
+function ThreadPanel({
+  thread,
+  state,
+  onOpen,
+}: {
+  thread: WorkThread;
+  state: ProjectState;
+  onOpen: (nodeId: string) => void;
+}) {
+  const pendingHandoffs = thread.pending.filter((entry) => entry.source === 'handoff').length;
+  return (
+    <section className="work-section thread-section">
+      <header className="thread-head">
+        <h2>线程时间线</h2>
+        <span className="muted small">
+          回合 {thread.rounds.length} 个（revision 倒序）· 未决 {thread.pending.length} 条 ·{' '}
+          {thread.schemaVersion}
+        </span>
+        {pendingHandoffs > 0 ? (
+          <span className="thread-handoff thread-handoff-pending">
+            待处理回流 {pendingHandoffs}
+          </span>
+        ) : null}
+      </header>
+      {thread.rounds.length === 0 ? (
+        <p className="thread-empty">
+          （无回合：还没有 work:&lt;事项&gt;:&lt;revision&gt; 变更集）
+        </p>
+      ) : (
+        <ol className="thread-rounds">
+          {thread.rounds.map((round) => (
+            <ThreadRoundCard key={round.workPlanId} round={round} />
+          ))}
+        </ol>
+      )}
+      <h3 className="thread-subhead">未决线程（{thread.pending.length}）</h3>
+      {thread.pending.length === 0 ? (
+        <p className="thread-empty">
+          （无未决：没有未满足条件、缺证据、开放风险、待处理回流或依赖阻塞）
+        </p>
+      ) : (
+        <ul className="thread-pending">
+          {thread.pending.map((entry) => (
+            <ThreadPendingRow
+              key={`${entry.source}:${entry.id}:${entry.message}`}
+              entry={entry}
+              state={state}
+              onOpen={onOpen}
+            />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 type WorkResult =
   | { kind: 'empty' }
-  | { kind: 'ready'; episode: WorkEpisode }
+  | { kind: 'ready'; episode: WorkEpisode; thread: WorkThread }
   | { kind: 'error'; message: string };
 
-export function WorkPage({ workspace, query, onQuery, selectedNodeId, onNavigate }: PageProps) {
+export function WorkPage({
+  workspace,
+  query,
+  onQuery,
+  selectedNodeId,
+  onNavigate,
+  onOpen,
+}: PageProps) {
   const state = workspace.service.state;
   const [since, setSince] = useState('');
   const [copied, setCopied] = useState(false);
@@ -313,12 +516,15 @@ export function WorkPage({ workspace, query, onQuery, selectedNodeId, onNavigate
     try {
       const raw = since.trim();
       const sinceRevision = raw.length === 0 ? undefined : Number(raw);
+      const generatedAt = state.project.updatedAt;
       return {
         kind: 'ready',
         episode: buildWorkEpisode(state, selectedNodeId, {
-          generatedAt: state.project.updatedAt,
+          generatedAt,
           ...(sinceRevision === undefined ? {} : { sinceRevision }),
         }),
+        // 线程时间线只取 core 的同一投影，不在页面里重算回合、裁决或未决。
+        thread: buildWorkThread(state, selectedNodeId, { generatedAt }),
       };
     } catch (caught) {
       return {
@@ -329,6 +535,7 @@ export function WorkPage({ workspace, query, onQuery, selectedNodeId, onNavigate
   }, [state, selectedNodeId, since]);
 
   const episode = result.kind === 'ready' ? result.episode : null;
+  const thread = result.kind === 'ready' ? result.thread : null;
   const markdown = useMemo(() => (episode ? renderWorkMarkdown(episode) : ''), [episode]);
 
   const onSelectTarget = (value: string) => {
@@ -416,6 +623,7 @@ export function WorkPage({ workspace, query, onQuery, selectedNodeId, onNavigate
                 </span>
               ) : null}
             </div>
+            {thread ? <ThreadPanel thread={thread} state={state} onOpen={onOpen} /> : null}
             {workSections(episode).map((section) => (
               <section key={section.id} className="work-section">
                 <h2>{section.title}</h2>

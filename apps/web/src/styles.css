@@ -8402,6 +8402,216 @@ input[type='range'] {
   }
 }
 
+/* ---------------- 工作线程时间线：回合、回流状态、关键产出与未决 ---------------- */
+.thread-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.thread-head h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.thread-handoff {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.6;
+}
+
+.thread-handoff-applied {
+  color: #0b6b45;
+  background: #dcf7ea;
+  border-color: #9fe3c5;
+}
+
+.thread-handoff-pending {
+  color: #9a3412;
+  background: #ffe4d6;
+  border-color: #f7a97f;
+}
+
+.thread-rounds {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.thread-round {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+
+.thread-round-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.thread-revision {
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.thread-round-ids {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.thread-round-ids code {
+  font-size: 11.5px;
+}
+
+.thread-round-commands {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.thread-label {
+  color: var(--muted);
+}
+
+.thread-chip {
+  padding: 1px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--panel);
+  font-size: 11.5px;
+}
+
+.thread-outputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 6px 16px;
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+
+.thread-output-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.thread-output-group dt {
+  flex: none;
+  color: var(--muted);
+}
+
+.thread-output-group dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+}
+
+.thread-output-value {
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--panel);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.thread-subhead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0 0;
+  font-size: 13.5px;
+}
+
+.thread-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.thread-pending-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 12.5px;
+}
+
+.thread-pending-source {
+  flex: none;
+  padding: 1px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface-alt);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.thread-pending-message {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.thread-pending-id {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.thread-pending-handoff {
+  border-color: #f7a97f;
+  background: #fff7f2;
+}
+
+.thread-pending-handoff .thread-pending-source {
+  color: #9a3412;
+  background: #ffe4d6;
+  border-color: #f7a97f;
+}
+
+.thread-empty {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+@media (max-width: 640px) {
+  .thread-outputs {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* ---------------- 版本任务台：焦点、对齐发现、合同分节与变更集 ---------------- */
 .mission-page {
   display: flex;
