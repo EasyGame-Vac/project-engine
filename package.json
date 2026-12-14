@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.18.0",
+  "engines": {
+    "node": ">=22.9"
+  },
   "description": "研发中台：目标树 + 依赖图 + 验收事实 + 派生进度",
   "scripts": {
     "generate": "pnpm --filter @project-engine/api prisma:generate",

@@ -34,7 +34,7 @@ AI 的天然倾向是「能跑就继续跑」——沿着自己找到的方向�
 
 ## 快速开始
 
-要求：Node.js ≥ 22、pnpm ≥ 10、MySQL 8。
+要求：Node.js ≥ 22.9、pnpm ≥ 10、MySQL 8。
 
 ```bash
 git clone https://github.com/EasyGame-Vac/project-engine.git
