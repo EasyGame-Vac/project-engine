@@ -17,6 +17,7 @@ import { DevDocsPage } from './pages/DevDocs';
 import { DevelopmentPage } from './pages/Development';
 import { EvolutionPage } from './pages/Evolution';
 import { GoalDetailPage } from './pages/GoalDetail';
+import { InboxPage } from './pages/Inbox';
 import { ItemsPage } from './pages/Items';
 import { BriefPage } from './pages/Brief';
 import { MissionPage } from './pages/Mission';
@@ -745,6 +746,8 @@ export default function App() {
         return <VersionsPage {...pageProps} />;
       case 'mission':
         return <MissionPage {...pageProps} />;
+      case 'inbox':
+        return <InboxPage {...pageProps} />;
       case 'goalDetail':
         return <GoalDetailPage {...pageProps} />;
       case 'systemDetail':

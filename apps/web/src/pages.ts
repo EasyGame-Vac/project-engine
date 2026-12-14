@@ -6,6 +6,7 @@ export type PageKey =
   | 'projectSettings'
   | 'versions'
   | 'mission'
+  | 'inbox'
   | 'goalDetail'
   | 'evolution'
   | 'development'
@@ -73,6 +74,15 @@ export const PAGES: readonly PageMeta[] = [
     title: '版本任务台',
     subtitle: '版本交付、期望、对齐发现与任务台变更集，与 CLI mission 同源',
     tint: '#9a7bff',
+    group: 'work',
+  },
+  {
+    key: 'inbox',
+    label: '判断台',
+    icon: 'card',
+    title: '判断台',
+    subtitle: '跨版本待判断事实：按严重度分组，只读聚合',
+    tint: '#b45309',
     group: 'work',
   },
   {

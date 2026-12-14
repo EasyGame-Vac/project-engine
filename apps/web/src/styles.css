@@ -8891,3 +8891,118 @@ input[type='range'] {
     padding: 14px;
   }
 }
+
+/* ---------------- 判断台：跨版本待判断事实（只读） ---------------- */
+.inbox-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 1200px;
+}
+
+.inbox-summary {
+  margin: 0;
+}
+
+.inbox-group {
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--card-shadow);
+}
+
+.inbox-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.inbox-group-head h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.inbox-entries {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* 左侧色条只重复 entry.severity，不引入新的分级。 */
+.inbox-entry {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+
+.inbox-entry.is-blocking {
+  border-left-color: var(--danger);
+}
+
+.inbox-entry.is-warning {
+  border-left-color: var(--warn);
+}
+
+.inbox-entry.is-info {
+  border-left-color: var(--accent);
+}
+
+.inbox-entry-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.inbox-version-link {
+  font-weight: 600;
+}
+
+.inbox-entry-message {
+  margin: 6px 0 0;
+}
+
+.inbox-entry-links {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 12.5px;
+}
+
+.inbox-entry-hint {
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.inbox-entry-meta {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.inbox-entry-meta code {
+  font-size: 11.5px;
+}
+
+@media (max-width: 640px) {
+  .inbox-group {
+    padding: 14px;
+  }
+
+  .inbox-group-head {
+    flex-direction: column;
+    gap: 4px;
+  }
+}
