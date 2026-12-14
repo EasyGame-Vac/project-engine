@@ -7,6 +7,7 @@ import {
   getEntity,
   getItem,
   getSystem,
+  getVersion,
   isAncestorOf,
   isSystemNode,
   itemParentId,
@@ -605,21 +606,18 @@ export function execute(
           status: entity.status,
         });
       }
-      const next = patchEntity(
-        state,
-        entity.id,
-        {
-          status: 'in_progress',
-          completedAt: null,
-          reopenedCount: (entity as ItemRecord).reopenedCount + 1 || 1,
-        },
-        now,
-      );
+      const kind = kindOf(state, entity.id);
+      const patch: Record<string, unknown> = { status: 'in_progress', completedAt: null };
+      // 返工次数只属于事项；系统与版本没有该字段，写入会在重载后丢失。
+      if (kind === 'item') {
+        patch.reopenedCount = getItem(state, entity.id).reopenedCount + 1;
+      }
+      const next = patchEntity(state, entity.id, patch, now);
       return commit(
         next,
         [
           draftEvent(
-            entityEvent(kindOf(state, entity.id), 'reopened'),
+            entityEvent(kind, 'reopened'),
             entity.id,
             {},
             command.reason ?? null,
@@ -639,7 +637,8 @@ export function execute(
       }
       const kind = kindOf(state, entity.id);
       const targets = [entity.id];
-      if ((command.cascade ?? true) && kind === 'item') {
+      // 版本是事项容器，取消版本时必须一并取消其下的事项（逐节点产生事件）。
+      if ((command.cascade ?? true) && (kind === 'item' || kind === 'version')) {
         const stack = [...childItemIds(state, entity.id)];
         while (stack.length > 0) {
           const current = stack.pop();
@@ -693,6 +692,12 @@ export function execute(
             nodeId: entity.id,
           });
         }
+      }
+      // 版本与事项口径一致：仍有子事项时拒绝删除，避免留下悬空的 item_parents。
+      if (kind === 'version' && childItemIds(state, entity.id).length > 0) {
+        throw new DomainError('INVARIANT_VIOLATION', '不能删除仍有子事项的版本', {
+          nodeId: entity.id,
+        });
       }
       const refs = state.dependencies.filter(
         (edge) => edge.prerequisiteId === entity.id || edge.dependentId === entity.id,
@@ -776,14 +781,27 @@ export function execute(
       if (goal.length === 0) {
         throw new DomainError('INVALID_ARGUMENT', '目标不能为空', { nodeId: entity.id });
       }
-      const next = patchItem(state, entity.id, { goal }, now);
+      const kind = kindOf(state, entity.id);
+      let from: string;
+      let next: ProjectState;
+      if (kind === 'item') {
+        from = getItem(state, entity.id).goal;
+        next = patchItem(state, entity.id, { goal }, now);
+      } else {
+        // 系统 / 版本没有 goal 字段，用描述承载「一句话目标」。
+        from =
+          kind === 'system'
+            ? getSystem(state, entity.id).description
+            : getVersion(state, entity.id).description;
+        next = patchEntity(state, entity.id, { description: goal }, now);
+      }
       return commit(
         next,
         [
           draftEvent(
             'goal.changed',
             entity.id,
-            { from: (entity as ItemRecord).goal ?? '', to: goal },
+            { kind, from, to: goal },
             command.reason ?? null,
           ),
         ],
