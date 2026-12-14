@@ -8,6 +8,7 @@ import {
   createSteppingClock,
   createSystemContext,
   simulatePlan,
+  summarizeWorkThread,
   type Command,
   type ProjectState,
   type WorkThread,
@@ -84,6 +85,11 @@ describe('工作线程 thread/v1', () => {
     expect(result.progress).not.toBe(0);
     expect(result.rounds).toEqual([]);
     expect(result.pending).toEqual([]);
+    expect(summarizeWorkThread(result)).toEqual({
+      previousRound: null,
+      pendingHandoffs: [],
+      pending: { count: 0, ids: [] },
+    });
     expect(JSON.stringify(result)).toContain('"rounds":[]');
     expect(JSON.stringify(result)).toContain('"pending":[]');
 
@@ -328,6 +334,64 @@ describe('工作线程 thread/v1', () => {
     const limited = thread(state, item, { limit: 2 });
     expect(limited.rounds.map((round) => round.revision)).toEqual(newestFirst.slice(0, 2));
     expect(limited.pending.filter((entry) => entry.source === 'handoff')).toHaveLength(3);
+  });
+
+  it('摘要：上一回合、待处理回流、未决条数与 id 与 thread 同口径，固定排序且只读', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '摘要事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '必要条件',
+      required: true,
+    });
+
+    const firstRevision = svc.state.project.revision;
+    let state = applyOk(
+      svc.state,
+      [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: '第一回合' }],
+      `work:${item}:${firstRevision}`,
+    );
+    const secondRevision = state.project.revision;
+    state = applyOk(
+      state,
+      [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: '第二回合' }],
+      `work:${item}:${secondRevision}`,
+      1200,
+    );
+
+    const before = JSON.stringify(state);
+    const full = thread(state, item);
+    const summary = summarizeWorkThread(full);
+
+    expect(summary.previousRound).toMatchObject({
+      revision: secondRevision,
+      workPlanId: `work:${item}:${secondRevision}`,
+      handoffPlanId: `handoff:${item}:${secondRevision}`,
+      verdict: 'continue',
+      handoff: 'pending',
+    });
+    expect(summary.previousRound?.message).toContain(`revision ${secondRevision}`);
+    // 固定排序：回合 revision 倒序，而不是 planId 字典序。
+    expect(summary.pendingHandoffs).toEqual([
+      `handoff:${item}:${secondRevision}`,
+      `handoff:${item}:${firstRevision}`,
+    ]);
+    expect(summary.pending.count).toBe(full.pending.length);
+    expect(summary.pending.ids).toEqual(full.pending.map((entry) => entry.id));
+    expect(summary).toEqual(summarizeWorkThread(full));
+    expect(JSON.stringify(state)).toBe(before);
+
+    // 回流已处理的不再列为待处理；上一回合状态同步为 applied。
+    state = applyOk(
+      state,
+      [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: '回流' }],
+      `handoff:${item}:${secondRevision}`,
+      1400,
+    );
+    const applied = summarizeWorkThread(thread(state, item));
+    expect(applied.previousRound?.handoff).toBe('applied');
+    expect(applied.pendingHandoffs).toEqual([`handoff:${item}:${firstRevision}`]);
   });
 
   it('mission 的最近回合直接复用 thread 的裁决与回流状态', () => {

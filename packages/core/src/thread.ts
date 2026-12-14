@@ -127,6 +127,35 @@ export interface BuildWorkThreadOptions {
   limit?: number;
 }
 
+/** 上一回合摘要：只放 id、状态与一句话，完整明细仍在 WorkThread.rounds。 */
+export interface WorkThreadRoundSummary {
+  revision: number;
+  workPlanId: string;
+  handoffPlanId: string;
+  verdict: WorkVerdictId;
+  handoff: ThreadHandoffStatus;
+  /** 一句话说明从哪来；固定文案，不复制回合产出。 */
+  message: string;
+}
+
+/**
+ * work 回合携带的线程摘要。
+ *
+ * 与 thread 命令同一口径（同一 buildWorkThread 结果）：只放 id、状态与一句话，
+ * 不复制完整回合产出；固定排序，同一 revision 输出稳定。
+ */
+export interface WorkThreadSummary {
+  /** 上一回合：最近一个 work 回合；没有回合时为 null。 */
+  previousRound: WorkThreadRoundSummary | null;
+  /** 待处理回流的 handoff planId；按回合 revision 倒序，同 revision 按 planId。 */
+  pendingHandoffs: string[];
+  /** 未决条数与 id；ids 与 thread.pending 一一对应，保持其固定顺序。 */
+  pending: {
+    count: number;
+    ids: string[];
+  };
+}
+
 /**
  * 解析 work:<itemId>:<revision>。
  *
@@ -557,5 +586,46 @@ export function buildWorkThread(
     progress: contract.target.progress.value,
     rounds,
     pending: pendingEntries(state, contract, allRounds),
+  };
+}
+
+/**
+ * 汇总一个工作线程：上一回合、待处理回流、未决条数与 id。
+ *
+ * 纯函数、只读：
+ * - 全部取自 buildWorkThread 的结果，不重算裁决或未决；
+ * - 固定排序：上一回合取 revision 最大的回合，待处理回流按 revision 倒序；
+ * - 不写回、不产生事件，同一 revision 输出稳定。
+ */
+export function summarizeWorkThread(thread: WorkThread): WorkThreadSummary {
+  const previous = thread.rounds[0];
+  const pendingHandoffs = thread.pending
+    .filter((entry) => entry.source === 'handoff')
+    .map((entry) => entry.id)
+    .sort((a, b) => {
+      const revisionA = parseHandoffPlanId(a)?.revision ?? -1;
+      const revisionB = parseHandoffPlanId(b)?.revision ?? -1;
+      return revisionB - revisionA || a.localeCompare(b);
+    });
+
+  return {
+    previousRound:
+      previous === undefined
+        ? null
+        : {
+            revision: previous.revision,
+            workPlanId: previous.workPlanId,
+            handoffPlanId: previous.handoffPlanId,
+            verdict: previous.verdict,
+            handoff: previous.handoff,
+            message: `revision ${previous.revision}：裁决 ${previous.verdict}，回流${
+              previous.handoff === 'applied' ? '已处理' : '待处理'
+            }`,
+          },
+    pendingHandoffs,
+    pending: {
+      count: thread.pending.length,
+      ids: thread.pending.map((entry) => entry.id),
+    },
   };
 }

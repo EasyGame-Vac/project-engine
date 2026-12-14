@@ -11,6 +11,7 @@ import {
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
 import { planMetaOfEvent } from './plan.js';
+import { buildWorkThread, summarizeWorkThread, type WorkThreadSummary } from './thread.js';
 import {
   RISK_ITEM_TYPE,
   type AcceptanceResult,
@@ -153,6 +154,12 @@ export interface WorkEpisode {
   outcome: WorkOutcome;
   verdict: WorkVerdict;
   openQuestions: WorkOpenQuestion[];
+  /**
+   * 线程摘要：上一回合、待处理回流、未决条数与 id。
+   *
+   * 只增字段：完整回合明细仍用 thread 命令；这里只放 id、状态与一句话。
+   */
+  thread: WorkThreadSummary;
 }
 
 export interface BuildWorkEpisodeOptions extends BuildWorkBriefOptions {
@@ -722,6 +729,7 @@ export function draftMissionHandoff(
  * - 契约直接复用 buildWorkBrief，不重写验收 / 依赖 / 缺口 / --since 规则；
  * - plans / changes 只是契约里变更对照的切片；
  * - records / evidence 按区间起始时刻过滤并限量，未知进度保持 null；
+ * - thread 是 buildWorkThread 的压缩摘要（与 thread 命令同口径），无 --since 也带上一回合；
  * - generatedAt 由调用方注入，所有列表固定排序。
  */
 export function buildWorkEpisode(
@@ -755,6 +763,11 @@ export function buildWorkEpisode(
     review: buildReview(state, contract),
   };
 
+  // 与 thread 命令同一实现：摘要不重算裁决 / 未决，只做压缩。
+  const thread = summarizeWorkThread(
+    buildWorkThread(state, contract.target.id, { generatedAt: options.generatedAt }),
+  );
+
   return {
     schemaVersion: WORK_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -777,5 +790,6 @@ export function buildWorkEpisode(
     outcome,
     verdict: verdictOf(contract),
     openQuestions: openQuestionsOf(contract),
+    thread,
   };
 }

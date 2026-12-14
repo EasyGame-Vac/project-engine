@@ -5,6 +5,7 @@ import {
   WORK_SCHEMA_VERSION,
   WORK_VERDICT_ORDER,
   buildWorkEpisode,
+  buildWorkThread,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
@@ -12,6 +13,7 @@ import {
   draftWorkVerdictPlan,
   missionHandoffPlanId,
   simulatePlan,
+  summarizeWorkThread,
   type ProjectState,
   type WorkEpisode,
 } from '../src/index.js';
@@ -168,6 +170,45 @@ describe('工作回合 work/v1', () => {
     expect(result.plans).toEqual([]);
     expect(result.contract.changes).toBeUndefined();
     expect(result.contract.target.id).toBe(item);
+    expect(result.thread).toEqual({
+      previousRound: null,
+      pendingHandoffs: [],
+      pending: { count: 0, ids: [] },
+    });
+  });
+
+  it('线程摘要随 work 返回：无 --since 也带上一回合，且与 thread 同口径', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '摘要事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '必要条件',
+      required: true,
+    });
+    const roundRevision = svc.state.project.revision;
+    const applied = simulatePlan(
+      svc.state,
+      [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: '推进' }],
+      planContext(svc.state, `work:${item}:${roundRevision}`),
+    );
+    expect(applied.ok).toBe(true);
+
+    // 不带 --since：上一回合仍然来自全部回合历史，而不是区间。
+    const result = episode(applied.state, item);
+    const full = buildWorkThread(applied.state, item, { generatedAt: GENERATED_AT });
+    expect(result.changes).toBeNull();
+    expect(result.thread).toEqual(summarizeWorkThread(full));
+    expect(result.thread.previousRound).toMatchObject({
+      revision: roundRevision,
+      workPlanId: `work:${item}:${roundRevision}`,
+      handoffPlanId: `handoff:${item}:${roundRevision}`,
+      verdict: 'continue',
+      handoff: 'pending',
+    });
+    expect(result.thread.pendingHandoffs).toEqual([`handoff:${item}:${roundRevision}`]);
+    expect(result.thread.pending.count).toBe(full.pending.length);
+    expect(result.thread.pending.ids).toEqual(full.pending.map((entry) => entry.id));
   });
 
   it('同一 revision 输出完全一致，只读且不产生事件', () => {

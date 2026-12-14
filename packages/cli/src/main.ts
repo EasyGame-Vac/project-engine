@@ -410,6 +410,28 @@ function renderWorkEpisode(episode: WorkEpisode): string {
   lines.push(`  裁决：${episode.verdict.id} · ${episode.verdict.reason}`);
   lines.push('');
 
+  const thread = episode.thread;
+  lines.push('线程摘要：');
+  if (thread.previousRound === null) {
+    lines.push('  上一回合：（无）');
+  } else {
+    const round = thread.previousRound;
+    lines.push(
+      `  上一回合：revision ${round.revision} · 裁决 ${round.verdict} · 回流 ${round.handoff === 'applied' ? '已处理' : '待处理'}`,
+    );
+    lines.push(`    变更集：${round.workPlanId}`);
+    lines.push(`    回流：${round.handoffPlanId}`);
+  }
+  lines.push(
+    `  待处理回流：${thread.pendingHandoffs.length === 0 ? '（无）' : thread.pendingHandoffs.join('、')}`,
+  );
+  lines.push(
+    `  未决：${thread.pending.count} 条${
+      thread.pending.count === 0 ? '' : `（${thread.pending.ids.join('、')}）`
+    }`,
+  );
+  lines.push('');
+
   const review = episode.outcome.review;
   const stale = new Set(review.stale);
   const missing = new Set(review.missingEvidence);
