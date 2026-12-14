@@ -4,6 +4,7 @@ import {
   entityKind,
   getItem,
   getSystem,
+  itemParentId,
   linkedItemIds,
   systemIdsOf,
   tryGetItem,
@@ -21,10 +22,12 @@ import type {
   ProjectReadModel,
   ProjectState,
   ProjectSummary,
+  RiskSeverity,
+  RiskView,
   SystemReadModel,
   VersionReadModel,
 } from './types.js';
-import { LIFECYCLE_STATUSES } from './types.js';
+import { LIFECYCLE_STATUSES, RISK_ITEM_TYPE, RISK_SEVERITIES } from './types.js';
 
 /**
  * 派生计算选项。两项都必须显式、可追溯，不能让调用方「顺手兜底」。
@@ -121,14 +124,19 @@ export class ProjectCalculator {
    * 系统进度：关联事项按权重自动聚合。
    * 事项有自身进度时用自身进度；没有单独估算时按状态兜底（完成=100%，其余=0%），
    * 避免系统因为部分事项没有 measuredProgress 而显示「未知」。
-   * 缺陷与已取消事项不参与。
+   * 缺陷、风险与已取消事项不参与。
    */
   systemProgress(systemId: string): ProgressResult {
     const system = getSystem(this.state, systemId);
     const accepted = this.acceptance(systemId).accepted;
     const kids = linkedItemIds(this.state, systemId).filter((id) => {
       const item = this.state.items[id];
-      return !!item && item.status !== 'cancelled' && item.type !== 'defect';
+      return (
+        !!item &&
+        item.status !== 'cancelled' &&
+        item.type !== 'defect' &&
+        item.type !== RISK_ITEM_TYPE
+      );
     });
     if (kids.length === 0) {
       return {
@@ -195,6 +203,8 @@ export class ProjectCalculator {
     const unknownChildren: string[] = [];
     for (const kid of kids) {
       const child = getItem(this.state, kid);
+      // 风险是登记项而不是交付物：不进入进度分母，与缺陷在系统进度中的处理一致。
+      if (child.type === RISK_ITEM_TYPE) continue;
       if (child.weight <= 0) {
         throw new DomainError('INVARIANT_VIOLATION', `事项权重必须大于 0：${kid}`, {
           itemId: kid,
@@ -217,7 +227,8 @@ export class ProjectCalculator {
         value: null,
         accepted,
         strategyVersion: this.strategyVersion,
-        unknownChildren: [...kids],
+        // 风险不参与交付，也不应被当成「未知范围」；保留已取消事项的既有口径。
+        unknownChildren: kids.filter((kid) => getItem(this.state, kid).type !== RISK_ITEM_TYPE),
         source: 'weighted',
       };
     }
@@ -426,6 +437,44 @@ export class ProjectCalculator {
     return this.blockedBy(entityId).length === 0;
   }
 
+  /**
+   * 风险视图：风险复用事项实体（type='risk'），不新增表。
+   * 返回所有未删除的风险（含已关闭），开放风险在 ProjectSummary.openRiskIds 中汇总。
+   * metadata 是开放字典：只有通过校验的值进入视图，非法条目记录到 ignoredMetadataKeys 后忽略。
+   */
+  risks(): RiskView[] {
+    return Object.values(this.state.items)
+      .filter((item) => item.deletedAt === null && item.type === RISK_ITEM_TYPE)
+      .map((item) => this.toRiskView(item))
+      .sort(compareRisks);
+  }
+
+  private toRiskView(item: ItemRecord): RiskView {
+    const ignoredMetadataKeys: string[] = [];
+    const severity = readRiskSeverity(item.metadata['severity'], ignoredMetadataKeys);
+    const mitigation = readRiskMitigation(item.metadata['mitigation'], ignoredMetadataKeys);
+    const relatedItemIds = readRiskRelatedItemIds(this.state, item, ignoredMetadataKeys);
+    const relatedGoalIds = Object.values(this.state.goals ?? {})
+      .filter((goal) => goal.status !== 'cancelled' && goal.itemIds.includes(item.id))
+      .map((goal) => goal.id)
+      .sort();
+    return {
+      id: item.id,
+      name: item.name,
+      goal: item.goal,
+      status: item.status,
+      severity,
+      owner: item.owner,
+      open: item.status !== 'completed' && item.status !== 'cancelled',
+      mitigation,
+      relatedItemIds,
+      relatedGoalIds,
+      evidenceCount: item.evidence.length,
+      parentId: itemParentId(this.state, item.id),
+      ignoredMetadataKeys,
+    };
+  }
+
   private toItemReadModel(item: ItemRecord): ItemReadModel {
     const parent = this.state.itemParents.find((link) => link.itemId === item.id);
     return {
@@ -614,8 +663,74 @@ export class ProjectCalculator {
       unknownLeafCount: 0,
       readyIds,
       blockedIds,
+      openRiskIds: this.risks()
+        .filter((risk) => risk.open)
+        .map((risk) => risk.id),
     };
   }
+}
+
+const RISK_SEVERITY_RANK: Record<RiskSeverity, number> = {
+  critical: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+};
+
+/** 开放风险优先，其次按严重度从高到低，最后按 id 保证稳定顺序。 */
+function compareRisks(a: RiskView, b: RiskView): number {
+  if (a.open !== b.open) return a.open ? -1 : 1;
+  const rankA = a.severity === null ? 0 : RISK_SEVERITY_RANK[a.severity];
+  const rankB = b.severity === null ? 0 : RISK_SEVERITY_RANK[b.severity];
+  if (rankA !== rankB) return rankB - rankA;
+  return a.id.localeCompare(b.id);
+}
+
+function readRiskSeverity(raw: unknown, ignored: string[]): RiskSeverity | null {
+  if (raw === undefined) return null;
+  if (typeof raw === 'string' && (RISK_SEVERITIES as readonly string[]).includes(raw)) {
+    return raw as RiskSeverity;
+  }
+  ignored.push('severity');
+  return null;
+}
+
+function readRiskMitigation(raw: unknown, ignored: string[]): string | null {
+  if (raw === undefined) return null;
+  if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim();
+  ignored.push('mitigation');
+  return null;
+}
+
+/** 只保留真实存在、未删除且非自身的关联事项；其余条目显式记录后忽略。 */
+function readRiskRelatedItemIds(
+  state: ProjectState,
+  risk: ItemRecord,
+  ignored: string[],
+): string[] {
+  const raw = risk.metadata['relatedItemIds'];
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    ignored.push('relatedItemIds');
+    return [];
+  }
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  raw.forEach((entry, index) => {
+    if (typeof entry !== 'string') {
+      ignored.push(`relatedItemIds[${index}]`);
+      return;
+    }
+    const target = state.items[entry];
+    if (entry === risk.id || !target || target.deletedAt !== null) {
+      ignored.push(`relatedItemIds[${index}]`);
+      return;
+    }
+    if (seen.has(entry)) return;
+    seen.add(entry);
+    ids.push(entry);
+  });
+  return ids;
 }
 
 export function createCalculator(state: ProjectState, options?: DerivedOptions): ProjectCalculator {

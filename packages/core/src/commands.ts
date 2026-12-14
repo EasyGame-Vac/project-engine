@@ -32,6 +32,7 @@ import {
   validateWeight,
 } from './transaction.js';
 import type { CommandResult, DraftEvent } from './transaction.js';
+import { RISK_ITEM_TYPE } from './types.js';
 import type {
   CriterionStatus,
   EvaluationConfig,
@@ -562,6 +563,19 @@ export function execute(
           `验收未通过：${acceptance.reasons.join('；')}`,
           { nodeId: entity.id, ...acceptance },
         );
+      }
+      if (kindOf(state, entity.id) === 'item') {
+        const item = getItem(state, entity.id);
+        if (item.type === RISK_ITEM_TYPE) {
+          const conclusion = command.reason?.trim() ?? '';
+          if (item.evidence.length === 0 && conclusion.length === 0) {
+            throw new DomainError(
+              'INVARIANT_VIOLATION',
+              '关闭风险必须提供证据（submit_evidence）或明确结论（complete_node 的 reason）',
+              { nodeId: item.id, evidenceCount: item.evidence.length },
+            );
+          }
+        }
       }
       const next = patchEntity(
         state,
