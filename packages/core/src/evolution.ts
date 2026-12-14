@@ -11,7 +11,7 @@
  */
 import { ProjectCalculator } from './derived.js';
 import { DomainError } from './errors.js';
-import { getItem, getVersion, isSystemNode } from './graph.js';
+import { ancestorItemIds, descendantItemIds, getItem, getVersion, isSystemNode } from './graph.js';
 import type {
   GoalRecord,
   GoalView,
@@ -262,16 +262,27 @@ export function evaluateVersion(state: ProjectState, versionId: string): Version
 }
 
 export interface AdvanceSuggestion {
-  kind: 'define_expectation' | 'advance' | 'explore' | 'reevaluate';
+  kind: 'define_expectation' | 'advance' | 'explore' | 'reevaluate' | 'risk';
   reason: string;
   versionId: string | null;
   goalId: string | null;
   nodeId: string | null;
 }
 
+/** 事项所属的版本：沿父链向上找到第一个版本节点。 */
+function versionIdOfItem(state: ProjectState, itemId: string): string | null {
+  for (const ancestorId of ancestorItemIds(state, itemId)) {
+    if (state.versions[ancestorId]?.deletedAt === null) return ancestorId;
+  }
+  return null;
+}
+
 /**
- * 下一步建议：从预期、目标、活跃事项、依赖与推进记录推导，不调用 LLM。
+ * 下一步建议：从预期、目标、活跃事项、依赖、推进记录与风险推导，不调用 LLM。
  * 这是「执行循环 + 认知循环」的可解释部分；方向变更仍由人决定。
+ *
+ * 风险只是提示，不改变可执行性，也不阻塞推进；
+ * 只为高严重度或关联到可推进事项的开放风险生成建议，避免噪声。
  */
 export function nextAdvances(state: ProjectState, versionId?: string): AdvanceSuggestion[] {
   const calculator = new ProjectCalculator(state);
@@ -281,6 +292,8 @@ export function nextAdvances(state: ProjectState, versionId?: string): AdvanceSu
         .filter((version) => version.deletedAt === null)
         .map((version) => version.id);
   const out: AdvanceSuggestion[] = [];
+  const risks = calculator.risks();
+  const riskIds = new Set(risks.map((risk) => risk.id));
 
   for (const id of versions) {
     if (!findExpectation(state, 'version', id)) {
@@ -311,7 +324,10 @@ export function nextAdvances(state: ProjectState, versionId?: string): AdvanceSu
   );
   for (const goal of relevantGoals) {
     const progress = `${Math.round(autoGoalProgress(state, goal.id).progress * 100)}%`;
-    const workItemIds = goal.itemIds.filter((id) => state.items[id]?.type !== 'defect');
+    // 风险不是可推进的工作项，即使通过 GoalRecord.itemIds 关联到目标。
+    const workItemIds = goal.itemIds.filter(
+      (id) => state.items[id]?.type !== 'defect' && !riskIds.has(id),
+    );
     for (const itemId of workItemIds) {
       if (!isItemActive(state, itemId) || !calculator.isReady(itemId)) continue;
       out.push({
@@ -331,6 +347,59 @@ export function nextAdvances(state: ProjectState, versionId?: string): AdvanceSu
         nodeId: workItemIds[0] ?? null,
       });
     }
+  }
+
+  const scopedItemIds = versionId
+    ? new Set([versionId, ...descendantItemIds(state, versionId)])
+    : null;
+  for (const risk of risks) {
+    if (!risk.open) continue;
+    if (versionId !== undefined && scopedItemIds) {
+      const linkedToVersion =
+        scopedItemIds.has(risk.id) ||
+        risk.relatedItemIds.some((id) => scopedItemIds.has(id)) ||
+        risk.relatedGoalIds.some((id) => state.goals?.[id]?.versionId === versionId);
+      if (!linkedToVersion) continue;
+    }
+    const readyRelatedItemIds = risk.relatedItemIds.filter(
+      (id) => !riskIds.has(id) && calculator.isReady(id),
+    );
+    const severe = risk.severity === 'high' || risk.severity === 'critical';
+    if (!severe && readyRelatedItemIds.length === 0) continue;
+
+    const goalId = versionId !== undefined
+      ? risk.relatedGoalIds.find((id) => state.goals?.[id]?.versionId === versionId) ?? null
+      : risk.relatedGoalIds[0] ?? null;
+    const linkedGoal = goalId ? state.goals?.[goalId] : undefined;
+    const relatedItemVersion = risk.relatedItemIds
+      .map((id) => versionIdOfItem(state, id))
+      .find((id) => id !== null) ?? null;
+    const suggestionVersionId =
+      versionId ??
+      linkedGoal?.versionId ??
+      versionIdOfItem(state, risk.id) ??
+      relatedItemVersion ??
+      null;
+    const reasonParts = [
+      risk.severity
+        ? `开放风险「${risk.name}」（严重度 ${risk.severity}）`
+        : `开放风险「${risk.name}」（未分级）`,
+    ];
+    if (readyRelatedItemIds.length > 0) {
+      const names = readyRelatedItemIds
+        .slice(0, 2)
+        .map((id) => `「${getItem(state, id).name}」`)
+        .join('、');
+      reasonParts.push(`关联可推进事项 ${names}`);
+    }
+    if (risk.mitigation) reasonParts.push(`应对：${risk.mitigation}`);
+    out.push({
+      kind: 'risk',
+      reason: reasonParts.join('；'),
+      versionId: suggestionVersionId,
+      goalId,
+      nodeId: risk.id,
+    });
   }
 
   const lastDeltaByGoal = new Map<string, { before: number | null; after: number | null }>();
