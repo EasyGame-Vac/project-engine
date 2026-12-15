@@ -1,8 +1,10 @@
 import type { BriefVersionTarget, BuildWorkBriefOptions } from './brief.js';
+import { changesForItem } from './changes.js';
 import { latestDeliveryDecision } from './delivery.js';
 import { descendantItemIds } from './graph.js';
 import { buildMissionBoard, type MissionFindingCode } from './mission.js';
 import { projectProposals } from './proposal.js';
+import { projectReviews, type ReviewRecord } from './review.js';
 import {
   currentRiskDisposition,
   riskDispositionLabel,
@@ -42,7 +44,9 @@ export type DeliveryRuleCode =
   | 'proposal_pending'
   | 'proposal_approved'
   | 'risk_disposed'
-  | 'version_status';
+  | 'version_status'
+  | 'completed_item_no_independent_approval'
+  | 'completed_item_change_after_review';
 
 export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'unfinished_items',
@@ -51,6 +55,8 @@ export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'proposal_approved',
   'risk_disposed',
   'version_status',
+  'completed_item_no_independent_approval',
+  'completed_item_change_after_review',
 ];
 
 /** 条目编码：任务台发现沿用原 code，交付级规则使用独立命名。 */
@@ -458,6 +464,67 @@ export function buildDeliveryReview(
       },
       deliveryRank('risk_disposed'),
     );
+  }
+
+  // 交付级提醒：已完成事项的审查独立性与审查后改动。
+  // 只做提醒：severity 固定 warning，不改变 blocking 规则，也不替代交付裁决。
+  const reviewsByItem = new Map<string, ReviewRecord[]>();
+  for (const record of projectReviews(state)) {
+    if (record.itemId === null) continue;
+    const list = reviewsByItem.get(record.itemId);
+    if (list === undefined) reviewsByItem.set(record.itemId, [record]);
+    else list.push(record);
+  }
+  const completedItems = descendantItemIds(state, version.id)
+    .map((id) => state.items[id])
+    .filter(
+      (item): item is ItemRecord =>
+        item !== undefined && item.deletedAt === null && item.status === 'completed',
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
+  for (const item of completedItems) {
+    const reviews = reviewsByItem.get(item.id) ?? [];
+    const latest = reviews[0] ?? null;
+    const hasIndependentApproval = reviews.some(
+      (record) => record.verdict === 'approve' && record.independence === 'independent',
+    );
+    if (!hasIndependentApproval) {
+      push(
+        {
+          code: 'completed_item_no_independent_approval',
+          severity: 'warning',
+          source: 'delivery',
+          message:
+            `已完成事项「${item.name}」没有独立 approve 审查` +
+            (latest === null
+              ? '（无审查记录）'
+              : `（最新：${latest.verdict ?? '未知结论'}，独立性 ${latest.independence}）`),
+          entityId: item.id,
+          closeHint: `rdhub review ${item.name} 查看审查包；由不同操作者执行 rdhub review record ${item.name} --verdict approve --reason <原因>`,
+        },
+        deliveryRank('completed_item_no_independent_approval'),
+      );
+    }
+    const latestChange = changesForItem(state, item.id)[0] ?? null;
+    if (
+      latest !== null &&
+      latestChange !== null &&
+      latestChange.recordedRevision > latest.projectRevision
+    ) {
+      push(
+        {
+          code: 'completed_item_change_after_review',
+          severity: 'warning',
+          source: 'delivery',
+          message:
+            `已完成事项「${item.name}」在最新审查（revision ${latest.projectRevision}）之后仍有改动` +
+            `（最新 revision ${latestChange.recordedRevision}）：审查结论可能已过期`,
+          entityId: item.id,
+          closeHint: `rdhub review ${item.name} 重新核对；必要时 rdhub reopen ${item.name} 后重新审查`,
+        },
+        deliveryRank('completed_item_change_after_review'),
+      );
+    }
   }
 
   // 交付级规则：版本状态。放在最后，才能判断「已完成但仍阻塞」的不一致。

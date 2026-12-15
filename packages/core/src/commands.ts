@@ -43,6 +43,7 @@ import {
   REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
   REVIEW_REASON_MAX_LENGTH,
+  reviewIndependenceFor,
   type ReviewFinding,
   type ReviewVerdict,
 } from './review.js';
@@ -2098,6 +2099,9 @@ export function execute(
           );
         }
       }
+      // 独立性由事实算出并快照：与该事项此前最近一条完成性事件的 actor 比较。
+      // 只陈述操作者是否相同，不评价审查质量，也不阻止任何命令。
+      const independence = reviewIndependenceFor(state, item.id, ctx.actor.id);
       return commit(
         state,
         [
@@ -2115,6 +2119,7 @@ export function execute(
                 criterionId: criterion.id,
                 status: criterion.status,
               })),
+              ...independence,
             },
             reason,
           ),

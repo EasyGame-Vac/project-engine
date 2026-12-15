@@ -8,7 +8,7 @@ import {
   type BuildWorkBriefOptions,
   type WorkBrief,
 } from './brief.js';
-import { projectChanges, type ChangeRecord } from './changes.js';
+import { changesForItem, projectChanges, type ChangeRecord } from './changes.js';
 import { projectChecks, type CriterionCheck } from './checks.js';
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
@@ -58,6 +58,28 @@ export interface WorkVerdict {
   id: WorkVerdictId;
   /** 为什么给出这个裁决；只解释规则，不改写事实。 */
   reason: string;
+  /**
+   * 最新审查的提醒：自审、审查后仍有改动。
+   *
+   * 只是提示，不是门禁：不改变裁决 id，也绝不阻止 accept。
+   */
+  reviewWarnings: WorkReviewWarning[];
+}
+
+/** 回合裁决的审查提醒码；固定顺序见 WORK_REVIEW_WARNING_CODES。 */
+export type WorkReviewWarningCode = 'self_review' | 'change_after_review';
+
+export const WORK_REVIEW_WARNING_CODES: readonly WorkReviewWarningCode[] = [
+  'self_review',
+  'change_after_review',
+];
+
+/** 一条审查提醒：只陈述事实，不评价审查质量。 */
+export interface WorkReviewWarning {
+  code: WorkReviewWarningCode;
+  /** 相关审查 id：优先 reviewId，旧事件退回 eventId。 */
+  reviewId: string;
+  message: string;
 }
 
 /** 可落库的回合裁决；continue 只是只读提示，不产生命令。 */
@@ -317,8 +339,37 @@ function byRecentThenId<T extends { id: string; createdAt: string }>(a: T, b: T)
   return bt - at || a.id.localeCompare(b.id);
 }
 
+/**
+ * 最新审查的提醒：自审、审查后仍有改动。
+ *
+ * 只读事件事实：独立性来自 review 事件快照；改动窗口以审查事件自身的 revision 为界，
+ * 旧审查缺少 reviewedRevision 也能判断。提醒不是门禁。
+ */
+function reviewWarningsOf(state: ProjectState, itemId: string): WorkReviewWarning[] {
+  const latest = latestReviewFor(state, itemId);
+  if (latest === null) return [];
+  const reviewId = latest.reviewId ?? latest.eventId;
+  const warnings: WorkReviewWarning[] = [];
+  if (latest.independence === 'self') {
+    warnings.push({
+      code: 'self_review',
+      reviewId,
+      message: `最新审查由同一操作者记录（${latest.actorId}）：自审不冒充独立审查`,
+    });
+  }
+  const latestChange = changesForItem(state, itemId)[0] ?? null;
+  if (latestChange !== null && latestChange.recordedRevision > latest.projectRevision) {
+    warnings.push({
+      code: 'change_after_review',
+      reviewId,
+      message: `最新审查（revision ${latest.projectRevision}）之后仍有改动（最新 revision ${latestChange.recordedRevision}）：结论可能已过期`,
+    });
+  }
+  return warnings;
+}
+
 /** 固定规则：先匹配先返回，顺序与 WORK_VERDICT_ORDER 一致。 */
-function verdictOf(contract: WorkBrief): WorkVerdict {
+function verdictRule(contract: WorkBrief): { id: WorkVerdictId; reason: string } {
   const status = contract.target.status;
   const accepted = contract.acceptance.accepted;
 
@@ -347,6 +398,14 @@ function verdictOf(contract: WorkBrief): WorkVerdict {
     return { id: 'continue', reason: '被前置阻塞：等待前置完成，或先处理阻塞根因' };
   }
   return { id: 'continue', reason: '仍在推进：继续完成剩余工作' };
+}
+
+/** 裁决 = 固定规则 + 审查提醒；提醒不改变 id，也不阻止 accept。 */
+function verdictOf(state: ProjectState, contract: WorkBrief): WorkVerdict {
+  return {
+    ...verdictRule(contract),
+    reviewWarnings: reviewWarningsOf(state, contract.target.id),
+  };
 }
 
 /** 待决问题只来自固定的三类来源，顺序即缺口排序 + 条件顺序 + 检查顺序。 */
@@ -924,7 +983,7 @@ export function buildWorkEpisode(
     records,
     evidence,
     outcome,
-    verdict: verdictOf(contract),
+    verdict: verdictOf(state, contract),
     openQuestions: openQuestionsOf(contract, review),
     thread,
   };

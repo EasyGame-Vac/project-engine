@@ -13,6 +13,7 @@ import type {
   BlockedReason,
   CriterionStatus,
   DomainEvent,
+  DomainEventType,
   Evidence,
   ItemRecord,
   LifecycleStatus,
@@ -41,6 +42,39 @@ export const REVIEW_REASON_MAX_LENGTH = 2000;
 export type ReviewVerdict = 'approve' | 'reject';
 
 export const REVIEW_VERDICTS: readonly ReviewVerdict[] = ['approve', 'reject'];
+
+/**
+ * 审查独立性：只陈述操作者事实，不评价审查质量。
+ *
+ * - self：该事项最近一条完成性事件与本次审查由同一操作者记录；
+ * - independent：两者的操作者不同；
+ * - unknown：没有可比较的完成性事件，或旧事件缺少独立性快照。
+ */
+export type ReviewIndependence = 'self' | 'independent' | 'unknown';
+
+export const REVIEW_INDEPENDENCE_VALUES: readonly ReviewIndependence[] = [
+  'self',
+  'independent',
+  'unknown',
+];
+
+/**
+ * 完成性事件：会推进事项完成的事实（状态 / 证据 / 检查 / 改动 / 进度）。
+ *
+ * 独立性只比较该事项最近一条此类事件的 actor；创建、更新、目标、依赖、
+ * 审查本身等其它事件不参与比较。
+ */
+export const REVIEW_COMPLETENESS_EVENT_TYPES: readonly DomainEventType[] = [
+  'item.status_changed',
+  'item.completed',
+  'item.reopened',
+  'item.cancelled',
+  'evidence.submitted',
+  'criterion.checked',
+  'change.recorded',
+  'item.progress_changed',
+  'progress_record.added',
+];
 
 /**
  * 针对单条验收条件的审查发现。
@@ -108,6 +142,12 @@ export interface ReviewRecord {
   reviewedRevision: number | null;
   findings: ReviewFinding[];
   criteria: ReviewCriterionSnapshot[];
+  /** 独立性快照；旧事件或无法判断时为 unknown。 */
+  independence: ReviewIndependence;
+  /** 独立性比较所依据的完成性事件；没有可比较事件时为 null。 */
+  basisEventId: string | null;
+  /** 该完成性事件的操作者；没有可比较事件时为 null。 */
+  basisActorId: string | null;
   projectId: string;
   eventId: string;
   projectRevision: number;
@@ -126,6 +166,11 @@ function integerOf(value: unknown): number | null {
 
 function verdictOf(value: unknown): ReviewVerdict | null {
   return value === 'approve' || value === 'reject' ? value : null;
+}
+
+/** 独立性：只认已知值；缺失 / 非法（含旧事件）一律 unknown，不猜。 */
+function independenceOf(value: unknown): ReviewIndependence {
+  return value === 'self' || value === 'independent' ? value : 'unknown';
 }
 
 function findingStatusOf(value: unknown): ReviewFindingStatus | null {
@@ -208,6 +253,9 @@ export function reviewOfEvent(event: DomainEvent): ReviewRecord | null {
     reviewedRevision: integerOf(payload['reviewedRevision']),
     findings: findingsOf(payload['findings']),
     criteria: criteriaOf(payload['criteria']),
+    independence: independenceOf(payload['independence']),
+    basisEventId: optionalIdOf(payload['basisEventId']) ?? null,
+    basisActorId: optionalIdOf(payload['basisActorId']) ?? null,
     projectId: event.projectId,
     eventId: event.eventId,
     projectRevision: event.projectRevision,
@@ -236,6 +284,54 @@ export function projectReviews(state: ProjectState): ReviewRecord[] {
 /** 指定事项的最新审查结论；没有记录或旧事件缺少 itemId 时不匹配，返回 null。 */
 export function latestReviewFor(state: ProjectState, itemId: string): ReviewRecord | null {
   return projectReviews(state).find((record) => record.itemId === itemId) ?? null;
+}
+
+/** 独立性的派生结果：快照进审查事件，也可从事件流重算。 */
+export interface ReviewIndependenceBasis {
+  independence: ReviewIndependence;
+  basisEventId: string | null;
+  basisActorId: string | null;
+}
+
+/**
+ * 由事件流计算审查独立性：与该事项此前最近一条完成性事件的 actor 比较。
+ *
+ * 纯函数、只读：按 projectRevision（再按 eventId）取最新，不依赖事件数组顺序；
+ * 没有完成性事件，或任一 actor 为空时无法判断，返回 unknown，不猜测。
+ */
+export function reviewIndependenceFor(
+  state: ProjectState,
+  itemId: string,
+  reviewerId: string,
+): ReviewIndependenceBasis {
+  let latest: DomainEvent | null = null;
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id) continue;
+    if (event.nodeId !== itemId) continue;
+    if (!REVIEW_COMPLETENESS_EVENT_TYPES.includes(event.type)) continue;
+    if (
+      latest === null ||
+      event.projectRevision > latest.projectRevision ||
+      (event.projectRevision === latest.projectRevision && event.eventId > latest.eventId)
+    ) {
+      latest = event;
+    }
+  }
+  if (latest === null) {
+    return { independence: 'unknown', basisEventId: null, basisActorId: null };
+  }
+  const basisActor = latest.actorId.trim();
+  const reviewer = reviewerId.trim();
+  return {
+    independence:
+      basisActor.length === 0 || reviewer.length === 0
+        ? 'unknown'
+        : basisActor === reviewer
+          ? 'self'
+          : 'independent',
+    basisEventId: latest.eventId,
+    basisActorId: basisActor.length === 0 ? null : latest.actorId,
+  };
 }
 
 // ---------------------------------------------------------------------------

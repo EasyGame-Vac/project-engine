@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   REVIEW_CHANGE_LIMIT,
+  REVIEW_INDEPENDENCE_VALUES,
   REVIEW_SCHEMA_VERSION,
   buildReviewPacket,
   latestReviewFor,
   projectReviews,
+  reviewIndependenceFor,
   reviewOfEvent,
   type DomainEvent,
   type ProjectState,
@@ -686,6 +688,71 @@ describe('record_review 命令不变量', () => {
   });
 });
 
+describe('审查独立性', () => {
+  it('同一操作者→self，不同操作者→independent，无可比较完成性事件→unknown', () => {
+    expect(REVIEW_INDEPENDENCE_VALUES).toEqual(['self', 'independent', 'unknown']);
+
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+
+    // 没有完成性事件：unknown，不伪造依据。
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '无完成性事件',
+    });
+    expect(latestReviewFor(svc.state, item)).toMatchObject({
+      independence: 'unknown',
+      basisEventId: null,
+      basisActorId: null,
+    });
+
+    // 同一操作者先提交证据再审查：self，依据是该证据事件。
+    const evidence = svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'docs/report.md',
+      criterionIds: [requiredId],
+    })[0]!;
+    svc.dispatch({ type: 'record_review', itemId: item, verdict: 'approve', reason: '自审' });
+    expect(latestReviewFor(svc.state, item)).toMatchObject({
+      independence: 'self',
+      basisEventId: evidence.eventId,
+      basisActorId: 'tester',
+    });
+
+    // 另一个操作者留下最新完成性事件：independent，即使更早的证据是自己提交的。
+    svc.withActor({ id: 'agent', type: 'agent' });
+    const change = svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'a'.repeat(40),
+      summary: '代理改动',
+      files: [{ path: 'src/a.ts' }],
+    })[0]!;
+    svc.withActor({ id: 'tester', type: 'user' });
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '独立审查',
+    });
+    expect(latestReviewFor(svc.state, item)).toMatchObject({
+      independence: 'independent',
+      basisEventId: change.eventId,
+      basisActorId: 'agent',
+    });
+
+    // 非完成性事件不参与比较：目标更新不会把依据冲成 unknown。
+    svc.dispatch({ type: 'change_goal', nodeId: item, goal: '新目标' });
+    expect(reviewIndependenceFor(svc.state, item, 'tester')).toMatchObject({
+      independence: 'independent',
+      basisEventId: change.eventId,
+    });
+  });
+});
+
 describe('旧 / 坏 payload 容错', () => {
   it('缺失或非法字段投影为 null / 空数组，不抛错；非审查事件返回 null', () => {
     const svc = makeService();
@@ -787,5 +854,42 @@ describe('旧 / 坏 payload 容错', () => {
         note: '',
       },
     ]);
+  });
+
+  it('旧审查缺独立性快照读回 unknown / null；非法独立性降级 unknown 但保留依据 id', () => {
+    const svc = makeService();
+    const { item } = addItemWithCriteria(svc);
+    const base: DomainEvent = {
+      eventId: 'event-legacy-independence',
+      projectId: svc.state.project.id,
+      nodeId: item,
+      actorId: 'legacy-actor',
+      actorType: 'user',
+      type: 'review.recorded',
+      projectRevision: svc.state.project.revision + 1,
+      occurredAt: '2026-12-01T00:00:00.000Z',
+      payload: {},
+      correlationId: null,
+      reason: null,
+    };
+    expect(reviewOfEvent(base)).toMatchObject({
+      independence: 'unknown',
+      basisEventId: null,
+      basisActorId: null,
+    });
+
+    const invalid: DomainEvent = {
+      ...base,
+      payload: {
+        independence: 'bogus',
+        basisEventId: ' event-basis ',
+        basisActorId: ' actor-basis ',
+      },
+    };
+    expect(reviewOfEvent(invalid)).toMatchObject({
+      independence: 'unknown',
+      basisEventId: 'event-basis',
+      basisActorId: 'actor-basis',
+    });
   });
 });

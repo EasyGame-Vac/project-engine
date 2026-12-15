@@ -12,7 +12,7 @@ import {
   type DomainEvent,
   type ProjectState,
 } from '../src/index.js';
-import { addNode, catchDomainError, completeLeaf, makeService } from './helpers.js';
+import { addNode, catchDomainError, completeLeaf, makeService, submitForReview } from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
@@ -65,6 +65,8 @@ describe('交付审查 delivery/v1', () => {
       'proposal_approved',
       'risk_disposed',
       'version_status',
+      'completed_item_no_independent_approval',
+      'completed_item_change_after_review',
     ]);
 
     const svc = makeService();
@@ -438,6 +440,100 @@ describe('交付审查 delivery/v1', () => {
     });
     expect(svc.revision).toBe(before + 1);
     expect(deliveryAt(svc.state, version, '2026-12-15').decision?.decision).toBe('ship');
+  });
+
+  it('已完成事项：无独立 approve 审查 / 审查后改动只进 warning，不改变 blocking 与交付裁决', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+
+    // 已完成且没有审查：提醒，但不是 blocking。
+    const noReview = addNode(svc, version, '无审查完成', { status: 'in_progress' });
+    completeLeaf(svc, noReview);
+    const baseline = delivery(svc.state, version);
+    expect(
+      baseline.warning.some(
+        (entry) =>
+          entry.code === 'completed_item_no_independent_approval' &&
+          entry.entityId === noReview,
+      ),
+    ).toBe(true);
+    expect(baseline.blocking.some((entry) => entry.entityId === noReview)).toBe(false);
+
+    // 自审 approve 仍是提醒。
+    const selfItem = addNode(svc, version, '自审完成', { status: 'in_progress' });
+    submitForReview(svc, selfItem);
+    svc.dispatch({
+      type: 'record_review',
+      itemId: selfItem,
+      verdict: 'approve',
+      reason: '自审通过',
+    });
+    svc.dispatch({ type: 'complete_node', nodeId: selfItem });
+    const selfReviewed = delivery(svc.state, version);
+    expect(
+      selfReviewed.warning.some(
+        (entry) =>
+          entry.code === 'completed_item_no_independent_approval' &&
+          entry.entityId === selfItem,
+      ),
+    ).toBe(true);
+    expect(selfReviewed.blocking.some((entry) => entry.entityId === selfItem)).toBe(false);
+
+    // 独立 approve 后完成：不再提醒独立性。
+    const independent = addNode(svc, version, '独立审查完成', { status: 'in_progress' });
+    submitForReview(svc, independent);
+    svc.withActor({ id: 'reviewer', type: 'user' });
+    svc.dispatch({
+      type: 'record_review',
+      itemId: independent,
+      verdict: 'approve',
+      reason: '独立审查通过',
+    });
+    svc.dispatch({ type: 'complete_node', nodeId: independent });
+    const clean = delivery(svc.state, version);
+    expect(
+      clean.warning.some(
+        (entry) =>
+          entry.code === 'completed_item_no_independent_approval' &&
+          entry.entityId === independent,
+      ),
+    ).toBe(false);
+
+    // 审查之后又有改动：只追加提醒，blocking 与 ready 不变。
+    svc.dispatch({
+      type: 'record_change',
+      itemId: independent,
+      commit: 'b'.repeat(40),
+      summary: '审查后改动',
+      files: [{ path: 'src/b.ts', additions: 1, deletions: 1 }],
+    });
+    const changed = delivery(svc.state, version);
+    expect(
+      changed.warning.some(
+        (entry) =>
+          entry.code === 'completed_item_change_after_review' &&
+          entry.entityId === independent,
+      ),
+    ).toBe(true);
+    expect(changed.blocking.map((entry) => entry.code)).toEqual(
+      clean.blocking.map((entry) => entry.code),
+    );
+    expect(changed.ready).toBe(clean.ready);
+
+    // 提醒不替代交付裁决：仍可记录 ship。
+    const revision = svc.revision;
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '已知提醒，仍然交付',
+    });
+    expect(svc.revision).toBe(revision + 1);
   });
 });
 

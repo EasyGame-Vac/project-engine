@@ -768,6 +768,56 @@ describe('工作回合 work/v1', () => {
     expect(acceptance.message).toContain('必须补证据');
   });
 
+  it('审查提醒：自审与审查后改动只提示，不阻止 accept', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '提醒事项');
+    submitForReview(svc, item);
+
+    // 没有审查：没有提醒。
+    expect(episode(svc.state, item).verdict.reviewWarnings).toEqual([]);
+
+    // 同一操作者审查 → self_review。
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '自审通过',
+    });
+    expect(episode(svc.state, item).verdict.reviewWarnings.map((warning) => warning.code)).toEqual([
+      'self_review',
+    ]);
+
+    // 审查后又有改动 → 追加 change_after_review，顺序固定。
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'a'.repeat(40),
+      summary: '审查后改动',
+      files: [{ path: 'src/a.ts', additions: 1, deletions: 1 }],
+    });
+    const warned = episode(svc.state, item);
+    expect(warned.verdict.id).toBe('accept');
+    expect(warned.verdict.reviewWarnings.map((warning) => warning.code)).toEqual([
+      'self_review',
+      'change_after_review',
+    ]);
+
+    // 提醒不是门禁：accept 仍然生成 complete_node。
+    expect(
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '提醒不阻止接受' }),
+    ).toEqual([{ type: 'complete_node', nodeId: item, reason: '提醒不阻止接受' }]);
+
+    // 另一个操作者在改动之后审查：独立且审查后无改动，提醒清空。
+    svc.withActor({ id: 'reviewer', type: 'user' });
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '独立审查',
+    });
+    expect(episode(svc.state, item).verdict.reviewWarnings).toEqual([]);
+  });
+
   it('裁决 rework：review 退回进行中，completed 先重开，各写一条推进记录', () => {
     const svc = makeService();
     const review = addNode(svc, svc.rootId, '待返工');
