@@ -150,6 +150,9 @@ const HELP = `研发中台 CLI（rdhub）
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
                                        回合裁决：接受完成 / 打回返工 / 改向；--dry-run 只预演不落库；
+                                       accept 前检查最新审查：当前有效的 reject 会拒绝（REVIEW_REJECTED），
+                                       重审（review record ... --verdict approve）或改判 rework|redirect 即可；
+                                       无审查或审查已过期不阻断；这是回合裁决规则，不改变 complete 的验收门禁；
                                        --handoff 额外生成并应用可逆的版本意图回流建议（独立变更集）
   thread <事项> [--json]               工作线程：全部回合（裁决/回流/命令/产出）+ 未决清单（只读）
   state                                 完整事实状态（JSON）

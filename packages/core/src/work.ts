@@ -12,7 +12,13 @@ import { projectChecks, type CriterionCheck } from './checks.js';
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
 import { planMetaOfEvent } from './plan.js';
-import { buildWorkThread, summarizeWorkThread, type WorkThreadSummary } from './thread.js';
+import { latestReviewFor } from './review.js';
+import {
+  buildWorkThread,
+  reviewExpiredBy,
+  summarizeWorkThread,
+  type WorkThreadSummary,
+} from './thread.js';
 import {
   RISK_ITEM_TYPE,
   type AcceptanceResult,
@@ -528,6 +534,52 @@ export function draftWorkVerdictPlan(
   }
 
   if (input.verdict === 'accept') {
+    // 回合裁决规则：最新审查若仍是当前有效的 reject，先拒绝 accept。
+    // 无审查、approve 或审查后契约已变更（过期）都不阻断；这不是 complete_node 的验收门禁。
+    const latestReview = latestReviewFor(state, item.id);
+    if (
+      latestReview !== null &&
+      latestReview.verdict === 'reject' &&
+      reviewExpiredBy(state, item.id, latestReview) === null
+    ) {
+      const descriptionOf = new Map(
+        item.criteria.map((criterion) => [criterion.id, criterion.description] as const),
+      );
+      const failedCriteria = latestReview.findings
+        .filter((finding) => finding.status === 'fail' || finding.status === 'blocked')
+        .map((finding) => ({
+          criterionId: finding.criterionId,
+          description: descriptionOf.get(finding.criterionId) ?? null,
+          status: finding.status,
+          note: finding.note,
+        }));
+      const reviewId = latestReview.reviewId ?? latestReview.eventId;
+      const failedText =
+        failedCriteria.length === 0
+          ? ''
+          : `；失败条件：${failedCriteria
+              .map((entry) =>
+                entry.description === null
+                  ? `${entry.criterionId}（${entry.status}）`
+                  : `${entry.description}（${entry.criterionId}，${entry.status}）`,
+              )
+              .join('、')}`;
+      throw new DomainError(
+        'REVIEW_REJECTED',
+        `审查驳回（${reviewId}）：${latestReview.reason ?? '未说明原因'}${failedText}。` +
+          `请处理后重审（rdhub review record ${item.name} --verdict approve --reason <原因>），` +
+          '或改判 --verdict rework|redirect',
+        {
+          itemId: item.id,
+          verdict: input.verdict,
+          reviewId: latestReview.reviewId,
+          reviewEventId: latestReview.eventId,
+          reason: latestReview.reason,
+          failedCriteria,
+        },
+      );
+    }
+
     const review = buildReview(state, contract);
     if (!review.readyToComplete) {
       throw new DomainError(
