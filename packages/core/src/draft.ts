@@ -6,7 +6,9 @@ import { PLAN_COMMAND_LIMIT, planMetaOfEvent } from './plan.js';
 import type {
   GoalKind,
   GoalRecord,
+  ItemRecord,
   ProjectState,
+  SystemRecord,
   VersionRecord,
 } from './types.js';
 
@@ -17,14 +19,17 @@ import type {
  * - structure：建目标 / 系统 / 事项（含验收条件），是新增实体的阶段；
  * - wiring：按当前状态补父事项、目标挂载、系统归属与依赖，只生成缺失命令。
  *
- * 新建实体的 id 由命令层生成，草案里只认稳定 key；结构阶段把
- * `metadata.versionDraft = { draftId, key }` 写进系统 / 事项，接线阶段据此找回真实 id。
+ * 新建实体的 id 由命令层生成，草案里只认稳定 key；落地时把
+ * `metadata.draftKey = { draftId, key }` 写进系统 / 事项，后续增量据此找回真实 id。
  * 目标没有 metadata，按「版本 + 名称」唯一解析。
  */
 export const VERSION_DRAFT_SCHEMA_VERSION = 'version-draft/v1';
 
-/** 系统 / 事项上记录草案来源的 metadata 键；接线阶段靠它找回真实 id。 */
-export const VERSION_DRAFT_METADATA_KEY = 'versionDraft';
+/** 系统 / 事项上记录草案来源的 metadata 键；增量阶段靠它找回真实 id。 */
+export const VERSION_DRAFT_METADATA_KEY = 'draftKey';
+
+/** 早期草案标记；只读兼容，不再写入。 */
+const LEGACY_VERSION_DRAFT_METADATA_KEY = 'versionDraft';
 
 /** 草案的两个落地阶段；planId 固定为 draft:<draftId>:<phase>。 */
 export type VersionDraftPhase = 'structure' | 'wiring';
@@ -273,7 +278,9 @@ interface DraftMarker {
 }
 
 function markerOf(record: { metadata: Record<string, unknown> }): DraftMarker | null {
-  const value = record.metadata[VERSION_DRAFT_METADATA_KEY];
+  const value =
+    record.metadata[VERSION_DRAFT_METADATA_KEY] ??
+    record.metadata[LEGACY_VERSION_DRAFT_METADATA_KEY];
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
   const recordValue = value as Record<string, unknown>;
   const draftId = recordValue['draftId'];
@@ -577,6 +584,522 @@ export function compileVersionDraftWiring(
   }
 
   return [...moves, ...goalLinks, ...systemLinks, ...dependencies];
+}
+
+// ---------------------------------------------------------------------------
+// 草案差异与增量：只补差异，不复制树，不生成删除
+// ---------------------------------------------------------------------------
+
+export type VersionDraftDiffKind = 'goal' | 'system' | 'item';
+
+export interface VersionDraftDiffEntry {
+  kind: VersionDraftDiffKind;
+  /** 草案 key；缺失条目是落地时记录的 draftKey。 */
+  key: string;
+  name: string;
+  /** 现有实体 id；新增条目为 null。 */
+  id: string | null;
+  /** 漂移字段（固定顺序）；新增 / 缺失条目为空数组。 */
+  changes: string[];
+}
+
+export interface VersionDraftDiff {
+  draftId: string;
+  versionId: string;
+  /** 草案有、现状没有的条目。 */
+  added: VersionDraftDiffEntry[];
+  /** 两边都有但字段不一致的条目。 */
+  drifted: VersionDraftDiffEntry[];
+  /** 已按 draftKey 落地、但草案里已删掉的条目：只报告，不删除。 */
+  missing: VersionDraftDiffEntry[];
+}
+
+/** 增量变更集的 planId：同一 revision 只应用一次。 */
+export function versionDraftUpdatePlanId(
+  draft: Pick<VersionDraft, 'draftId'>,
+  revision: number,
+): string {
+  return `draft:${draft.draftId}:update:${revision}`;
+}
+
+/** 该项目里是否已有草案落地的系统 / 事项（draftKey）；有就走增量，不再新建树。 */
+export function hasVersionDraftEntities(state: ProjectState, draftId: string): boolean {
+  const marked = (record: { deletedAt: string | null; metadata: Record<string, unknown> }) =>
+    record.deletedAt === null && markerOf(record)?.draftId === draftId;
+  return (
+    Object.values(state.systems).some(marked) || Object.values(state.items).some(marked)
+  );
+}
+
+/** 草案内 key 与目标名称必须唯一：匹配靠它们，重复就无法稳定解析。 */
+function assertUniqueDraftKeys(draft: VersionDraft): void {
+  const checkKeys = (label: string, keys: readonly string[]): void => {
+    const seen = new Set<string>();
+    for (const key of keys) {
+      if (seen.has(key)) {
+        throw new DomainError('DUPLICATE', `草案${label} key 重复：${key}`, { key });
+      }
+      seen.add(key);
+    }
+  };
+  checkKeys('目标', draft.goals.map((goal) => goal.key));
+  checkKeys('系统', draft.systems.map((system) => system.key));
+  checkKeys('事项', draft.items.map((item) => item.key));
+
+  const names = new Set<string>();
+  for (const goal of draft.goals) {
+    if (names.has(goal.name)) {
+      throw new DomainError('DUPLICATE', `草案目标名称重复：${goal.name}`, {
+        name: goal.name,
+      });
+    }
+    names.add(goal.name);
+  }
+}
+
+function sameIdSet(left: Iterable<string>, right: Iterable<string>): boolean {
+  const a = new Set(left);
+  const b = new Set(right);
+  if (a.size !== b.size) return false;
+  for (const id of a) if (!b.has(id)) return false;
+  return true;
+}
+
+/** 草案引用 → 已存在实体的 id；未落地时为 null（增量跳过，不猜）。 */
+function knownItemId(
+  state: ProjectState,
+  ref: string,
+  ids: ReadonlyMap<string, string>,
+): string | null {
+  const fromDraft = ids.get(ref);
+  if (fromDraft !== undefined) return fromDraft;
+  const existing = state.items[ref];
+  return existing !== undefined && existing.deletedAt === null ? existing.id : null;
+}
+
+function knownSystemId(
+  state: ProjectState,
+  ref: string,
+  ids: ReadonlyMap<string, string>,
+): string | null {
+  const fromDraft = ids.get(ref);
+  if (fromDraft !== undefined) return fromDraft;
+  const existing = state.systems[ref];
+  return existing !== undefined && existing.deletedAt === null ? existing.id : null;
+}
+
+/** 差异比较用：未落地引用保留占位，保证「草案声明了但现状没有」一定显示为漂移。 */
+function diffItemRef(
+  state: ProjectState,
+  ref: string,
+  ids: ReadonlyMap<string, string>,
+): string {
+  return knownItemId(state, ref, ids) ?? `draft:${ref}`;
+}
+
+function diffSystemRef(
+  state: ProjectState,
+  ref: string,
+  ids: ReadonlyMap<string, string>,
+): string {
+  return knownSystemId(state, ref, ids) ?? `draft:${ref}`;
+}
+
+interface DraftMatches {
+  goals: Map<string, GoalRecord>;
+  systems: Map<string, SystemRecord>;
+  items: Map<string, ItemRecord>;
+}
+
+/**
+ * 按 draftKey 匹配系统 / 事项，目标按版本内唯一名称匹配。
+ * 同一 key 对应多个实体、目标重名都直接抛 DUPLICATE（blocking），绝不猜。
+ */
+function matchDraftEntities(
+  state: ProjectState,
+  version: VersionRecord,
+  draft: VersionDraft,
+): DraftMatches {
+  const goals = new Map<string, GoalRecord>();
+  for (const goal of draft.goals) {
+    const found = findGoalForDraft(state, version.id, goal.name);
+    if (found !== null) goals.set(goal.key, found);
+  }
+  const systems = new Map<string, SystemRecord>();
+  for (const system of draft.systems) {
+    const found = findMarked(state.systems, draft.draftId, system.key);
+    if (found !== null) systems.set(system.key, found);
+  }
+  const items = new Map<string, ItemRecord>();
+  for (const item of draft.items) {
+    const found = findMarked(state.items, draft.draftId, item.key);
+    if (found !== null) items.set(item.key, found);
+  }
+  return { goals, systems, items };
+}
+
+/**
+ * 草案与现状的差异：按 draftKey 匹配出新增 / 漂移 / 缺失。
+ * 只读：不写 state、不产生事件；缺失条目只报告，不生成删除。
+ * 目标没有 metadata，只按版本内唯一名称匹配。
+ */
+export function diffVersionDraft(state: ProjectState, draft: VersionDraft): VersionDraftDiff {
+  assertUniqueDraftKeys(draft);
+  const version = requireVersion(state, draft.version);
+  const matches = matchDraftEntities(state, version, draft);
+  const itemIds = new Map([...matches.items].map(([key, item]) => [key, item.id]));
+  const systemIds = new Map([...matches.systems].map(([key, system]) => [key, system.id]));
+
+  const added: VersionDraftDiffEntry[] = [];
+  const drifted: VersionDraftDiffEntry[] = [];
+
+  for (const goal of draft.goals) {
+    const found = matches.goals.get(goal.key);
+    if (found === undefined) {
+      added.push({ kind: 'goal', key: goal.key, name: goal.name, id: null, changes: [] });
+      continue;
+    }
+    const changes: string[] = [];
+    if (found.content !== goal.content) changes.push('content');
+    if (found.kind !== goal.kind) changes.push('kind');
+    const desiredItems = goal.items.map((ref) => diffItemRef(state, ref, itemIds));
+    if (!sameIdSet(desiredItems, found.itemIds)) changes.push('items');
+    if (changes.length > 0) {
+      drifted.push({ kind: 'goal', key: goal.key, name: goal.name, id: found.id, changes });
+    }
+  }
+
+  for (const system of draft.systems) {
+    const found = matches.systems.get(system.key);
+    if (found === undefined) {
+      added.push({
+        kind: 'system',
+        key: system.key,
+        name: system.name,
+        id: null,
+        changes: [],
+      });
+      continue;
+    }
+    if (found.name !== system.name) {
+      drifted.push({
+        kind: 'system',
+        key: system.key,
+        name: system.name,
+        id: found.id,
+        changes: ['name'],
+      });
+    }
+  }
+
+  for (const item of draft.items) {
+    const found = matches.items.get(item.key);
+    if (found === undefined) {
+      added.push({ kind: 'item', key: item.key, name: item.name, id: null, changes: [] });
+      continue;
+    }
+    const changes: string[] = [];
+    if (found.name !== item.name) changes.push('name');
+    if (found.goal !== item.goal) changes.push('goal');
+    if (item.type !== null && found.type !== item.type) changes.push('type');
+    const desiredParent =
+      item.parent === null ? version.id : diffItemRef(state, item.parent, itemIds);
+    if (itemParentId(state, found.id) !== desiredParent) changes.push('parent');
+    const desiredSystems =
+      item.system === null ? [] : [diffSystemRef(state, item.system, systemIds)];
+    if (!sameIdSet(desiredSystems, systemIdsOf(state, found.id))) changes.push('system');
+    const desiredDependencies = item.dependsOn.map((ref) =>
+      diffItemRef(state, ref, itemIds),
+    );
+    const currentDependencies = state.dependencies
+      .filter((edge) => edge.dependentId === found.id)
+      .map((edge) => edge.prerequisiteId);
+    if (!sameIdSet(desiredDependencies, currentDependencies)) changes.push('dependsOn');
+    if (changes.length > 0) {
+      drifted.push({ kind: 'item', key: item.key, name: item.name, id: found.id, changes });
+    }
+  }
+
+  const draftItemKeys = new Set(draft.items.map((item) => item.key));
+  const draftSystemKeys = new Set(draft.systems.map((system) => system.key));
+  const missing: VersionDraftDiffEntry[] = [];
+  for (const system of Object.values(state.systems)) {
+    if (system.deletedAt !== null) continue;
+    const marker = markerOf(system);
+    if (marker === null || marker.draftId !== draft.draftId) continue;
+    if (draftSystemKeys.has(marker.key)) continue;
+    missing.push({
+      kind: 'system',
+      key: marker.key,
+      name: system.name,
+      id: system.id,
+      changes: [],
+    });
+  }
+  for (const item of Object.values(state.items)) {
+    if (item.deletedAt !== null) continue;
+    const marker = markerOf(item);
+    if (marker === null || marker.draftId !== draft.draftId) continue;
+    if (draftItemKeys.has(marker.key)) continue;
+    missing.push({ kind: 'item', key: marker.key, name: item.name, id: item.id, changes: [] });
+  }
+  missing.sort(
+    (a, b) =>
+      compareText(a.kind, b.kind) ||
+      compareText(a.key, b.key) ||
+      compareText(a.id ?? '', b.id ?? ''),
+  );
+
+  return { draftId: draft.draftId, versionId: version.id, added, drifted, missing };
+}
+
+/**
+ * 增量落地：对比现状只生成最小命令。
+ *
+ * - 只生成 create / update_node / update_goal / move_node / link_system / unlink_system /
+ *   link_goal_item / unlink_goal_item / add_dependency / remove_dependency 等补差命令；
+ * - 不生成任何删除命令：草案里删掉的条目只由 diff 报告；
+ * - 新建实体的 id 由命令层生成，同一批里无法引用，因此新实体的父子 / 系统 / 依赖
+ *   只会带上当前可解析的部分，剩余接线在下一次应用补齐；
+ * - 目标按版本内唯一名称匹配，重名直接 DUPLICATE。
+ */
+export function compileVersionDraftIncremental(
+  state: ProjectState,
+  draft: VersionDraft,
+): Command[] {
+  assertUniqueDraftKeys(draft);
+  const version = requireVersion(state, draft.version);
+  const matches = matchDraftEntities(state, version, draft);
+  const itemIds = new Map([...matches.items].map(([key, item]) => [key, item.id]));
+  const systemIds = new Map([...matches.systems].map(([key, system]) => [key, system.id]));
+  const goalIds = new Map([...matches.goals].map(([key, goal]) => [key, goal.id]));
+
+  const commands: Command[] = [];
+
+  if (draft.delivery !== null && version.description !== draft.delivery) {
+    commands.push({
+      type: 'update_node',
+      nodeId: version.id,
+      patch: { goal: draft.delivery },
+    });
+  }
+  if (draft.expectation !== null) {
+    const current = findExpectation(state, 'version', version.id)?.current ?? null;
+    if (current !== draft.expectation) {
+      commands.push({
+        type: 'set_version_expectation',
+        versionId: version.id,
+        expectation: draft.expectation,
+        reason: `草案 ${draft.draftId}`,
+      });
+    }
+  }
+
+  for (const goal of draft.goals) {
+    const found = matches.goals.get(goal.key);
+    if (found === undefined) {
+      const itemRefs: string[] = [];
+      const seen = new Set<string>();
+      for (const ref of goal.items) {
+        const id = knownItemId(state, ref, itemIds);
+        if (id !== null && !seen.has(id)) {
+          seen.add(id);
+          itemRefs.push(id);
+        }
+      }
+      commands.push({
+        type: 'create_goal',
+        scope: 'version',
+        versionId: version.id,
+        name: goal.name,
+        content: goal.content,
+        kind: goal.kind,
+        ...(itemRefs.length === 0 ? {} : { itemIds: itemRefs }),
+      });
+      continue;
+    }
+    const patch: { content?: string; kind?: GoalKind } = {};
+    if (found.content !== goal.content) patch.content = goal.content;
+    if (found.kind !== goal.kind) patch.kind = goal.kind;
+    if (Object.keys(patch).length > 0) {
+      commands.push({
+        type: 'update_goal',
+        goalId: found.id,
+        patch,
+        reason: `草案 ${draft.draftId}`,
+      });
+    }
+  }
+
+  for (const system of draft.systems) {
+    const found = matches.systems.get(system.key);
+    if (found === undefined) {
+      commands.push({
+        type: 'create_node',
+        parentId: version.id,
+        input: {
+          name: system.name,
+          type: 'system',
+          metadata: markerMetadata(draft.draftId, system.key),
+        },
+      });
+      continue;
+    }
+    if (found.name !== system.name) {
+      commands.push({
+        type: 'update_node',
+        nodeId: found.id,
+        patch: { name: system.name },
+      });
+    }
+  }
+
+  for (const item of draft.items) {
+    const found = matches.items.get(item.key);
+    if (found === undefined) {
+      const parentId =
+        item.parent === null
+          ? version.id
+          : (knownItemId(state, item.parent, itemIds) ?? version.id);
+      const systemId =
+        item.system === null ? null : knownSystemId(state, item.system, systemIds);
+      commands.push({
+        type: 'create_node',
+        parentId,
+        input: {
+          name: item.name,
+          ...(item.goal.length === 0 ? {} : { goal: item.goal }),
+          ...(item.type === null ? {} : { type: item.type }),
+          criteria: item.criteria.map((criterion) => ({
+            description: criterion.description,
+            required: criterion.required,
+          })),
+          metadata: markerMetadata(draft.draftId, item.key),
+          ...(systemId === null ? {} : { systemIds: [systemId] }),
+        },
+      });
+      continue;
+    }
+
+    const patch: { name?: string; goal?: string; type?: string } = {};
+    if (found.name !== item.name) patch.name = item.name;
+    if (found.goal !== item.goal) patch.goal = item.goal;
+    if (item.type !== null && found.type !== item.type) patch.type = item.type;
+    if (Object.keys(patch).length > 0) {
+      commands.push({ type: 'update_node', nodeId: found.id, patch });
+    }
+
+    const parentId =
+      item.parent === null ? version.id : knownItemId(state, item.parent, itemIds);
+    if (parentId !== null) {
+      if (parentId === found.id) {
+        throw new DomainError('INVALID_ARGUMENT', `事项不能以自身为父事项：${item.key}`, {
+          draftId: draft.draftId,
+          key: item.key,
+        });
+      }
+      if (itemParentId(state, found.id) !== parentId) {
+        commands.push({ type: 'move_node', nodeId: found.id, newParentId: parentId });
+      }
+    }
+
+    const currentSystemIds = systemIdsOf(state, found.id);
+    if (item.system === null) {
+      for (const systemId of [...currentSystemIds].sort(compareText)) {
+        commands.push({ type: 'unlink_system', nodeId: found.id, systemId });
+      }
+    } else {
+      const desiredSystemId = knownSystemId(state, item.system, systemIds);
+      if (desiredSystemId !== null) {
+        for (const systemId of [...currentSystemIds].sort(compareText)) {
+          if (systemId !== desiredSystemId) {
+            commands.push({ type: 'unlink_system', nodeId: found.id, systemId });
+          }
+        }
+        if (!currentSystemIds.includes(desiredSystemId)) {
+          commands.push({
+            type: 'link_system',
+            nodeId: found.id,
+            systemId: desiredSystemId,
+          });
+        }
+      }
+    }
+
+    const existingPrerequisites = state.dependencies
+      .filter((edge) => edge.dependentId === found.id)
+      .map((edge) => edge.prerequisiteId);
+    const existingSet = new Set(existingPrerequisites);
+    const desiredPrerequisites: string[] = [];
+    const desiredSet = new Set<string>();
+    let unresolved = false;
+    for (const ref of item.dependsOn) {
+      const id = knownItemId(state, ref, itemIds);
+      if (id === null) {
+        unresolved = true;
+        continue;
+      }
+      if (id === found.id) {
+        throw new DomainError('INVALID_ARGUMENT', `事项不能依赖自身：${item.key}`, {
+          draftId: draft.draftId,
+          key: item.key,
+        });
+      }
+      if (desiredSet.has(id)) continue;
+      desiredSet.add(id);
+      desiredPrerequisites.push(id);
+    }
+    if (!unresolved) {
+      for (const prerequisiteId of [...existingSet].sort(compareText)) {
+        if (!desiredSet.has(prerequisiteId)) {
+          commands.push({
+            type: 'remove_dependency',
+            prerequisiteId,
+            dependentId: found.id,
+          });
+        }
+      }
+    }
+    for (const prerequisiteId of desiredPrerequisites) {
+      if (!existingSet.has(prerequisiteId)) {
+        commands.push({ type: 'add_dependency', prerequisiteId, dependentId: found.id });
+      }
+    }
+  }
+
+  for (const goal of draft.goals) {
+    const goalId = goalIds.get(goal.key);
+    if (goalId === undefined) continue;
+    const record = state.goals[goalId]!;
+    const current = new Set(record.itemIds);
+    const desired: string[] = [];
+    const desiredSet = new Set<string>();
+    let unresolved = false;
+    for (const ref of goal.items) {
+      const id = knownItemId(state, ref, itemIds);
+      if (id === null) {
+        unresolved = true;
+        continue;
+      }
+      if (desiredSet.has(id)) continue;
+      desiredSet.add(id);
+      desired.push(id);
+    }
+    if (!unresolved) {
+      for (const nodeId of [...current].sort(compareText)) {
+        if (!desiredSet.has(nodeId)) {
+          commands.push({ type: 'unlink_goal_item', goalId, nodeId });
+        }
+      }
+    }
+    for (const nodeId of desired) {
+      if (!current.has(nodeId)) {
+        commands.push({ type: 'link_goal_item', goalId, nodeId });
+      }
+    }
+  }
+
+  return commands;
 }
 
 /** 导出草案的 draftId：由版本 id 派生，去掉不合法字符，保证可重复。 */

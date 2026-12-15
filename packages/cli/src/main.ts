@@ -21,10 +21,12 @@ import {
   buildWorkThread,
   checkPlan,
   checkVersionDraft,
+  compileVersionDraftIncremental,
   compileVersionDraftStructure,
   compileVersionDraftWiring,
   containingVersionId,
   createSystemContext,
+  diffVersionDraft,
   draftMissionHandoff,
   draftMissionPlan,
   draftPlanFor,
@@ -36,6 +38,7 @@ import {
   evaluateVersion,
   findExpectation,
   findProposal,
+  hasVersionDraftEntities,
   isItemActive,
   isRiskReviewDate,
   nextAdvances,
@@ -46,6 +49,7 @@ import {
   riskDispositionStatus,
   simulatePlan,
   versionDraftPlanId,
+  versionDraftUpdatePlanId,
   type Command,
   type NodeStatus,
   type PlanCheckFinding,
@@ -161,11 +165,12 @@ const HELP = `研发中台 CLI（rdhub）
                 [--owner <人>] [--name <名称>] [--sort <n>] [--doc-link <链接>] [--doc-link-rm <链接>] [--doc-title <标题>]
   apply <文件> [--dry-run] [--json] [--verbose] [--id <id>] [--reason <原因>]
                                         批量命令：预演或原子应用（文件内 commands 1–50 条）
+  draft diff <文件> [--json]           对比草案与现状：新增 / 漂移 / 缺失（只读；缺失只报告不删除）
   draft check <文件> [--json]           校验版本草案（结构 / 引用 / 命令上限），有 blocking 时退出码 1
   draft export <版本> [--out <文件>]    把现有版本导出成可编辑草案（默认 stdout，只读）
   draft apply <文件> [--dry-run] [--json]
-                                       两阶段落地草案：结构 draft:<id>:structure → 接线 draft:<id>:wiring；
-                                       每阶段走批量命令接口，失败时报告已落地 / 未落地阶段
+                                       首次两阶段落地：结构 draft:<id>:structure → 接线 draft:<id>:wiring；
+                                       已有 draftKey 时走增量 draft:<id>:update:<revision>，只补差异
   plan init <节点|版本> [--out <文件>] [--dry-run]
                                         从当前状态生成可预演的变更集骨架（默认 stdout）
   plan check <文件> [--target <节点>] [--intent <文本>] [--json] [--id <id>] [--reason <原因>]
@@ -2774,6 +2779,56 @@ const handlers: Record<string, Handler> = {
     process.stdout.write(`${lines.join('\n')}\n`);
   },
 
+  /** 草案差异：只读当前状态，列出新增 / 漂移 / 缺失；缺失只报告不删除。 */
+  async 'draft diff'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub draft diff <文件> [--json]');
+    const draft = readVersionDraft(file);
+    const { state } = await loadModel(ctx, args);
+    let diff;
+    try {
+      diff = diffVersionDraft(state, draft);
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        draftId: draft.draftId,
+        version: draft.version,
+        counts: {
+          added: diff.added.length,
+          drifted: diff.drifted.length,
+          missing: diff.missing.length,
+        },
+        added: diff.added,
+        drifted: diff.drifted,
+        missing: diff.missing,
+      });
+      return;
+    }
+
+    const renderEntries = (entries: typeof diff.added, empty: string): string[] =>
+      entries.length === 0
+        ? [`    ${empty}`]
+        : entries.map((entry) => {
+            const changes =
+              entry.changes.length === 0 ? '' : `（${entry.changes.join('、')}）`;
+            return `    ${entry.kind} ${entry.key}  ${entry.name}${changes}`;
+          });
+    const lines = [
+      `草案差异：${draft.draftId}（目标版本 ${draft.version}）`,
+      `  新增：${diff.added.length}`,
+      ...renderEntries(diff.added, '（无）'),
+      `  漂移：${diff.drifted.length}`,
+      ...renderEntries(diff.drifted, '（无）'),
+      `  缺失：${diff.missing.length}（只报告，不删除）`,
+      ...renderEntries(diff.missing, '（无）'),
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
   /** 版本导出成草案：只读状态，默认 stdout，--out 写文件。 */
   async 'draft export'(ctx, args) {
     const ref = args.positionals[0];
@@ -2864,13 +2919,106 @@ const handlers: Record<string, Handler> = {
       state.events.some((event) => planMetaOfEvent(event)?.id === planId);
     const hasStructure = phaseApplied(structurePlanId);
     const hasWiring = phaseApplied(wiringPlanId);
-    if (hasWiring) {
-      throw new HubError(
-        'DUPLICATE',
-        `草案已应用，不能重复应用：${draft.draftId}（planId ${structurePlanId} / ${wiringPlanId}）`,
-        0,
-        { draftId: draft.draftId, planIds: [structurePlanId, wiringPlanId] },
+
+    // 已有 draftKey（或草案应用过）时不再新建树：按差异增量落地，0 条命令即已是最新。
+    if (hasStructure || hasWiring || hasVersionDraftEntities(state, draft.draftId)) {
+      const updatePlanId = versionDraftUpdatePlanId(draft, state.project.revision);
+      let commands: Command[];
+      try {
+        commands = compileVersionDraftIncremental(state, draft);
+      } catch (error) {
+        return failDomain(error);
+      }
+
+      if (dryRun) {
+        let startRevision = state.project.revision;
+        let revision = startRevision;
+        let summary: { added: number; updated: number; removed: number } | undefined;
+        if (commands.length > 0) {
+          const simulation = simulatePlan(
+            state,
+            commands,
+            createSystemContext({
+              actor: { id: 'draft-apply', type: 'agent' },
+              plan: { id: updatePlanId, reason: `草案 ${draft.draftId} 增量预演` },
+            }),
+          );
+          if (!simulation.ok) {
+            fail(
+              `增量预演失败：第 ${simulation.failure!.index + 1} 条 ${simulation.failure!.type}（${simulation.failure!.code}）${simulation.failure!.message}`,
+            );
+          }
+          startRevision = simulation.startRevision;
+          revision = simulation.finalRevision;
+          summary = simulation.diff.summary;
+        }
+        if (json) {
+          print({
+            ok: true,
+            dryRun: true,
+            mode: 'update',
+            draftId: draft.draftId,
+            version: draft.version,
+            planId: updatePlanId,
+            commands: commands.length,
+            startRevision,
+            revision,
+            ...(summary === undefined ? {} : { diff: summary }),
+          });
+          return;
+        }
+        process.stdout.write(
+          `草案增量预演：${draft.draftId}（未落库）\n  ${commands.length} 条命令` +
+            (commands.length === 0 ? '\n' : `，revision ${startRevision} → ${revision}\n`),
+        );
+        return;
+      }
+
+      if (commands.length === 0) {
+        if (json) {
+          print({
+            ok: true,
+            mode: 'update',
+            draftId: draft.draftId,
+            version: draft.version,
+            planId: updatePlanId,
+            commands: 0,
+          });
+          return;
+        }
+        process.stdout.write(`草案已是最新：${draft.draftId}（0 条命令）\n`);
+        return;
+      }
+
+      let result;
+      try {
+        const request = {
+          commands,
+          expectedRevision: state.project.revision,
+          planId: updatePlanId,
+          reason: `草案 ${draft.draftId} 增量落地`,
+        };
+        result = await ctx.client.commandBatch(project.id, request);
+      } catch (error) {
+        throw draftApplyFailure(draft.draftId, [], ['update'], error);
+      }
+      if (json) {
+        print({
+          ok: true,
+          mode: 'update',
+          draftId: draft.draftId,
+          version: draft.version,
+          planId: updatePlanId,
+          commands: commands.length,
+          startRevision: result.startRevision,
+          revision: result.revision,
+        });
+        return;
+      }
+      process.stdout.write(
+        `草案已增量应用：${draft.draftId}（${commands.length} 条命令，revision ${result.startRevision} → ${result.revision}）\n`,
       );
+      return;
     }
 
     const phases: DraftPhaseSummary[] = [];

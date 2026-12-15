@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
   PLAN_COMMAND_LIMIT,
   checkVersionDraft,
+  compileVersionDraftIncremental,
   compileVersionDraftStructure,
   compileVersionDraftWiring,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  diffVersionDraft,
   exportVersionDraft,
   isBlockingDraftGap,
   itemParentId,
@@ -14,6 +16,7 @@ import {
   simulatePlan,
   systemIdsOf,
   versionDraftPlanId,
+  versionDraftUpdatePlanId,
   type Command,
   type VersionDraft,
 } from '../src/index.js';
@@ -155,7 +158,7 @@ describe('版本草案两阶段落地', () => {
       type: 'create_node',
       input: {
         criteria: [{ description: '返回 200', required: true }],
-        metadata: { versionDraft: { draftId: 'pay-v1', key: 'api-charge' } },
+        metadata: { draftKey: { draftId: 'pay-v1', key: 'api-charge' } },
       },
     });
   });
@@ -471,6 +474,194 @@ describe('版本草案缺口检查', () => {
 
     checkVersionDraft(state, exportVersionDraft(state, svc.rootId));
     exportVersionDraft(state, svc.rootId);
+
+    expect(state).toEqual(snapshot);
+    expect(state.project.revision).toBe(revision);
+    expect(state.events).toHaveLength(events);
+  });
+});
+
+/** 已落地草案的实体按名称查找（测试断言用）。 */
+function itemByName(state: ReturnType<typeof makeService>['state'], name: string) {
+  const item = Object.values(state.items).find((entry) => entry.name === name);
+  if (item === undefined) throw new Error(`事项不存在：${name}`);
+  return item;
+}
+
+function systemByName(state: ReturnType<typeof makeService>['state'], name: string) {
+  const system = Object.values(state.systems).find((entry) => entry.name === name);
+  if (system === undefined) throw new Error(`系统不存在：${name}`);
+  return system;
+}
+
+/** 只改一个事项字段，模拟草案第二版。 */
+function reviseItem(
+  draft: VersionDraft,
+  key: string,
+  patch: Partial<VersionDraft['items'][number]>,
+): VersionDraft {
+  return parseVersionDraft({
+    ...draft,
+    items: draft.items.map((item) => (item.key === key ? { ...item, ...patch } : item)),
+  });
+}
+
+describe('版本草案差异与增量', () => {
+  it('同一草案第二次应用生成 0 条命令，diff 也为空', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+    const state = applyDraft(svc, draft);
+
+    expect(compileVersionDraftIncremental(state, draft)).toEqual([]);
+    expect(diffVersionDraft(state, draft)).toMatchObject({
+      added: [],
+      drifted: [],
+      missing: [],
+    });
+  });
+
+  it('父级变化只生成 move_node，不重建实体', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+    const state = applyDraft(svc, draft);
+    const uiPay = itemByName(state, '支付页面');
+    const apiRoot = itemByName(state, '支付根事项');
+
+    const next = reviseItem(draft, 'ui-pay', { parent: 'api-root' });
+    const commands = compileVersionDraftIncremental(state, next);
+
+    expect(commands).toEqual([
+      { type: 'move_node', nodeId: uiPay.id, newParentId: apiRoot.id },
+    ]);
+    expect(diffVersionDraft(state, next).drifted).toEqual([
+      expect.objectContaining({ kind: 'item', key: 'ui-pay', changes: ['parent'] }),
+    ]);
+
+    const simulation = simulatePlan(
+      state,
+      commands,
+      planContext(versionDraftUpdatePlanId(next, state.project.revision), 3000),
+    );
+    expect(simulation.ok, JSON.stringify(simulation.failure)).toBe(true);
+    expect(compileVersionDraftIncremental(simulation.state, next)).toEqual([]);
+
+    // parent: null 表示回到版本下，而不是「不约束」。
+    const back = reviseItem(next, 'ui-pay', { parent: null });
+    expect(compileVersionDraftIncremental(simulation.state, back)).toEqual([
+      { type: 'move_node', nodeId: uiPay.id, newParentId: svc.rootId },
+    ]);
+  });
+
+  it('系统归属变化只生成 unlink_system / link_system', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+    const state = applyDraft(svc, draft);
+    const uiPay = itemByName(state, '支付页面');
+    const apiSystem = systemByName(state, '支付服务');
+    const uiSystem = systemByName(state, '支付前端');
+
+    const next = reviseItem(draft, 'ui-pay', { system: 'api' });
+    const commands = compileVersionDraftIncremental(state, next);
+
+    expect(commands).toEqual([
+      { type: 'unlink_system', nodeId: uiPay.id, systemId: uiSystem.id },
+      { type: 'link_system', nodeId: uiPay.id, systemId: apiSystem.id },
+    ]);
+    expect(diffVersionDraft(state, next).drifted).toEqual([
+      expect.objectContaining({ kind: 'item', key: 'ui-pay', changes: ['system'] }),
+    ]);
+  });
+
+  it('依赖变化只生成 remove_dependency / add_dependency', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+    const state = applyDraft(svc, draft);
+    const apiCharge = itemByName(state, '支付接口');
+    const uiPay = itemByName(state, '支付页面');
+    const uiRoot = itemByName(state, '前端根事项');
+
+    const next = reviseItem(draft, 'api-charge', { dependsOn: ['ui-root'] });
+    const commands = compileVersionDraftIncremental(state, next);
+
+    expect(commands).toEqual([
+      { type: 'remove_dependency', prerequisiteId: uiPay.id, dependentId: apiCharge.id },
+      { type: 'add_dependency', prerequisiteId: uiRoot.id, dependentId: apiCharge.id },
+    ]);
+
+    const removed = compileVersionDraftIncremental(
+      state,
+      reviseItem(draft, 'api-charge', { dependsOn: [] }),
+    );
+    expect(removed).toEqual([
+      { type: 'remove_dependency', prerequisiteId: uiPay.id, dependentId: apiCharge.id },
+    ]);
+  });
+
+  it('草案中删掉的条目只在 diff 里报告，不生成删除命令', () => {
+    const svc = makeService();
+    const base = parseVersionDraft({
+      draftId: 'shrink',
+      version: svc.rootId,
+      goals: [{ key: 'g', name: '目标', content: '内容', items: ['a', 'b'] }],
+      systems: [{ key: 's', name: '系统' }],
+      items: [
+        { key: 'a', name: 'A', system: 's', criteria: ['a 可用'] },
+        { key: 'b', name: 'B', system: 's', criteria: ['b 可用'] },
+      ],
+    });
+    const state = applyDraft(svc, base);
+
+    const smaller = parseVersionDraft({
+      ...base,
+      items: base.items.filter((item) => item.key === 'a'),
+    });
+    const diff = diffVersionDraft(state, smaller);
+    expect(diff.missing).toEqual([
+      expect.objectContaining({ kind: 'item', key: 'b', name: 'B' }),
+    ]);
+
+    const commands = compileVersionDraftIncremental(state, smaller);
+    expect(commands.some((command) => command.type === 'delete_node')).toBe(false);
+  });
+
+  it('目标在版本内重名直接拒绝（blocking）', () => {
+    const svc = makeService();
+    svc.dispatch({
+      type: 'create_goal',
+      scope: 'version',
+      versionId: svc.rootId,
+      name: '同名目标',
+      content: '第一个',
+    });
+    svc.dispatch({
+      type: 'create_goal',
+      scope: 'version',
+      versionId: svc.rootId,
+      name: '同名目标',
+      content: '第二个',
+    });
+    const draft = parseVersionDraft({
+      draftId: 'dup-goal',
+      version: svc.rootId,
+      goals: [{ key: 'g', name: '同名目标', content: '第三个' }],
+    });
+
+    expect(catchDomainError(() => diffVersionDraft(svc.state, draft)).code).toBe('DUPLICATE');
+    expect(
+      catchDomainError(() => compileVersionDraftIncremental(svc.state, draft)).code,
+    ).toBe('DUPLICATE');
+  });
+
+  it('diff 只读：不改 state、不产生事件、不改 revision', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+    const state = applyDraft(svc, draft);
+    const snapshot = JSON.parse(JSON.stringify(state)) as typeof state;
+    const revision = state.project.revision;
+    const events = state.events.length;
+
+    diffVersionDraft(state, draft);
+    compileVersionDraftIncremental(state, draft);
 
     expect(state).toEqual(snapshot);
     expect(state.project.revision).toBe(revision);
