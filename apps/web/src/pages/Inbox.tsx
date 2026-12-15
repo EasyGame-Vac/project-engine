@@ -7,7 +7,11 @@ import {
   buildWorkEpisode,
   draftWorkVerdictPlan,
   parseWorkPlanId,
+  projectProposals,
   type Command,
+  type ProposalCheckFindingSummary,
+  type ProposalRecord,
+  type ProposalResolutionDecision,
   type Inbox,
   type InboxEntry,
   type InboxEntryType,
@@ -59,6 +63,7 @@ const TYPE_LABEL: Record<InboxEntryType, string> = {
   risk: '开放风险',
   review: '验收审查',
   blocked: '依赖阻塞',
+  proposal: '待批提案',
 };
 
 const RESOLVED_LABEL: Record<InboxResolvedKind, string> = {
@@ -85,6 +90,171 @@ export function groupInboxEntries(entries: readonly InboxEntry[]): InboxGroup[] 
 export function inboxRoundItemId(entry: InboxEntry): string | null {
   if (entry.type !== 'round') return null;
   return parseWorkPlanId(entry.sourceId)?.itemId ?? null;
+}
+
+/** 提案条目的实体就是 proposalId；其它条目不提供提案入口。 */
+export function inboxProposalId(entry: InboxEntry): string | null {
+  return entry.type === 'proposal' ? entry.entityId : null;
+}
+
+export const PROPOSAL_STATUS_LABEL: Record<ProposalRecord['status'], string> = {
+  proposed: '待批',
+  approved: '已批准',
+  rejected: '已驳回',
+  applied: '已应用',
+};
+
+/** 提案裁决的本地校验：与 core 的 assertProposalResolution 同口径，最终仍由服务端把关。 */
+export function proposalActionError(
+  decision: ProposalResolutionDecision,
+  reason: string,
+): string | null {
+  const trimmed = reason.trim();
+  if (trimmed.length > 500) {
+    return `INVALID_ARGUMENT：提案 reason 不能超过 500 字（当前 ${trimmed.length} 字）`;
+  }
+  if (decision === 'reject' && trimmed.length === 0) {
+    return 'INVALID_ARGUMENT：驳回提案必须说明原因';
+  }
+  return null;
+}
+
+/** 从判断台直接生成 resolve_proposal 命令；仍经命令层写入，不在页面改 state。 */
+export function proposalActionCommand(
+  proposalId: string,
+  decision: ProposalResolutionDecision,
+  reason: string,
+): Command {
+  const trimmed = reason.trim();
+  return {
+    type: 'resolve_proposal',
+    proposalId,
+    decision,
+    ...(trimmed.length === 0 ? {} : { reason: trimmed }),
+  };
+}
+
+export interface ProposalDetailView {
+  baselineExpired: boolean;
+  baselineText: string;
+  reProposeHint: string | null;
+  diffSummary: string;
+  checkSummary: string;
+  findings: readonly ProposalCheckFindingSummary[];
+}
+
+/** 提案详情派生：基线是否过期与 core 同口径（待批且记录 revision 不是当前 revision）。 */
+export function proposalDetailView(
+  proposal: ProposalRecord,
+  currentRevision: number,
+): ProposalDetailView {
+  const baselineExpired =
+    proposal.status === 'proposed' && proposal.projectRevision !== currentRevision;
+  return {
+    baselineExpired,
+    baselineText: `基线 revision ${proposal.baselineRevision}（记录于 revision ${proposal.projectRevision}，当前 revision ${currentRevision}）`,
+    reProposeHint: baselineExpired
+      ? '基线已过期：批准会被服务端拒绝，请重新提案（rdhub plan propose <计划文件> --reason <原因>）。'
+      : null,
+    diffSummary: `+${proposal.diff.added} ~${proposal.diff.updated} -${proposal.diff.removed}`,
+    checkSummary: `blocking ${proposal.check.blocking} / warning ${proposal.check.warning}`,
+    findings: proposal.check.findings,
+  };
+}
+
+/** 提案详情：判断台审查抽屉与变更审阅页共用同一份渲染（理由 / 基线 / diff / 检查发现 / 命令）。 */
+export function ProposalDetail({
+  proposal,
+  currentRevision,
+}: {
+  proposal: ProposalRecord;
+  currentRevision: number;
+}) {
+  const view = proposalDetailView(proposal, currentRevision);
+  return (
+    <div className="proposal-detail">
+      <div className="proposal-detail-head">
+        <div>
+          <h3>{proposal.reason}</h3>
+          <p className="muted small">
+            <code>{proposal.proposalId}</code> · 变更集 <code>{proposal.planId}</code>
+          </p>
+        </div>
+        <div className="proposal-detail-tags">
+          <Tag tone="muted">{PROPOSAL_STATUS_LABEL[proposal.status]}</Tag>
+          {view.baselineExpired ? <Tag tone="danger">基线过期</Tag> : null}
+        </div>
+      </div>
+
+      {view.reProposeHint ? <p className="notice notice-warn">{view.reProposeHint}</p> : null}
+
+      <dl className="proposal-meta">
+        <div>
+          <dt>理由</dt>
+          <dd>{proposal.reason}</dd>
+        </div>
+        <div>
+          <dt>基线</dt>
+          <dd>{view.baselineText}</dd>
+        </div>
+        <div>
+          <dt>提出</dt>
+          <dd>
+            {formatDateTime(proposal.proposedAt)} · {proposal.actorId}
+          </dd>
+        </div>
+        <div>
+          <dt>命令</dt>
+          <dd>{proposal.commands.length} 条</dd>
+        </div>
+        <div>
+          <dt>变更摘要</dt>
+          <dd className="proposal-diff-summary">{view.diffSummary}</dd>
+        </div>
+      </dl>
+
+      <section className="proposal-section">
+        <h4>检查发现（{view.checkSummary}）</h4>
+        {view.findings.length === 0 ? (
+          <p className="muted small">无检查发现</p>
+        ) : (
+          <ul className="proposal-findings">
+            {view.findings.map((finding, index) => (
+              <li
+                key={`${finding.code}-${finding.commandIndex ?? 'plan'}-${index}`}
+                className={`proposal-finding is-${finding.severity}`}
+              >
+                <Tag tone={finding.severity === 'blocking' ? 'danger' : 'warn'}>
+                  {finding.severity === 'blocking' ? '阻塞' : '提醒'}
+                </Tag>
+                <code>{finding.code}</code>
+                {finding.commandIndex === null ? null : (
+                  <span className="muted small">第 {finding.commandIndex + 1} 条命令</span>
+                )}
+                <span>{finding.message}</span>
+                {finding.entityId === null ? null : (
+                  <code className="proposal-finding-entity">{finding.entityId}</code>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="proposal-section">
+        <h4>命令（{proposal.commands.length}）</h4>
+        <ol className="proposal-commands">
+          {proposal.commands.map((command, index) => (
+            <li key={index}>
+              <span className="muted small">{index + 1}.</span>
+              <code>{command.type}</code>
+              <pre className="proposal-command-json">{JSON.stringify(command)}</pre>
+            </li>
+          ))}
+        </ol>
+      </section>
+    </div>
+  );
 }
 
 /**
@@ -146,7 +316,10 @@ export function verdictFormError(
 type InboxResult = { kind: 'ready'; inbox: Inbox } | { kind: 'error'; message: string };
 
 /** 判断台就地关闭动作：工作裁决或风险关闭。 */
-type InboxDialog = { kind: 'verdict'; itemId: string } | { kind: 'risk'; riskId: string };
+type InboxDialog =
+  | { kind: 'verdict'; itemId: string }
+  | { kind: 'risk'; riskId: string }
+  | { kind: 'proposal'; proposalId: string };
 
 function severityTone(severity: InboxSeverity): 'danger' | 'warn' | 'neutral' {
   if (severity === 'blocking') return 'danger';
@@ -163,6 +336,7 @@ function InboxEntryRow({
   onOpenSystem,
   onVerdict,
   onCloseRisk,
+  onReviewProposal,
 }: {
   entry: InboxEntry;
   state: ProjectState;
@@ -171,6 +345,7 @@ function InboxEntryRow({
   onOpenSystem: PageProps['onOpenSystem'];
   onVerdict: (itemId: string) => void;
   onCloseRisk: (riskId: string) => void;
+  onReviewProposal: (proposalId: string) => void;
 }) {
   const roundItemId = inboxRoundItemId(entry);
   // 只有能落到真实事项的回合 / 验收条目才提供裁决；风险条目提供关闭。
@@ -183,14 +358,18 @@ function InboxEntryRow({
       <div className="inbox-entry-head">
         <Tag tone={severityTone(entry.severity)}>{SEVERITY_LABEL[entry.severity]}</Tag>
         <Tag tone="muted">{TYPE_LABEL[entry.type]}</Tag>
-        <button
-          type="button"
-          className="link-button inbox-version-link"
-          title="打开该版本的任务台"
-          onClick={() => onNavigate('mission', entry.versionId)}
-        >
-          {entry.versionName}
-        </button>
+        {entry.versionId === null ? (
+          <Tag tone="muted">{entry.versionName}</Tag>
+        ) : (
+          <button
+            type="button"
+            className="link-button inbox-version-link"
+            title="打开该版本的任务台"
+            onClick={() => onNavigate('mission', entry.versionId!)}
+          >
+            {entry.versionName}
+          </button>
+        )}
         {entry.ageDays === null ? null : (
           <span className="muted small">已停留 {entry.ageDays} 天</span>
         )}
@@ -199,13 +378,22 @@ function InboxEntryRow({
       <p className="inbox-entry-message">{entry.message}</p>
 
       <div className="inbox-entry-links">
-        <span className="muted small">实体：</span>
-        <EntityLink
-          state={state}
-          id={entry.entityId}
-          onNavigate={onNavigate}
-          onOpenSystem={onOpenSystem}
-        />
+        {entry.type === 'proposal' ? (
+          <>
+            <span className="muted small">提案：</span>
+            <code>{entry.entityId}</code>
+          </>
+        ) : (
+          <>
+            <span className="muted small">实体：</span>
+            <EntityLink
+              state={state}
+              id={entry.entityId}
+              onNavigate={onNavigate}
+              onOpenSystem={onOpenSystem}
+            />
+          </>
+        )}
         {roundItemId === null ? null : (
           <button type="button" className="link-button" onClick={() => onNavigate('work', roundItemId)}>
             打开工作回合
@@ -214,6 +402,18 @@ function InboxEntryRow({
       </div>
 
       <p className="inbox-entry-hint">关闭：{entry.closeHint}</p>
+
+      {writable && entry.type === 'proposal' ? (
+        <div className="inbox-entry-actions">
+          <button
+            type="button"
+            className="primary"
+            onClick={() => onReviewProposal(entry.entityId)}
+          >
+            审查提案
+          </button>
+        </div>
+      ) : null}
 
       {writable && (canVerdict || canCloseRisk) ? (
         <div className="inbox-entry-actions">
@@ -552,6 +752,136 @@ function RiskCloseDialog({
   );
 }
 
+/**
+ * 提案审查抽屉：复用 ProposalDetail 展示理由 / 基线 / diff / 检查发现，
+ * 批准或驳回都只生成 resolve_proposal 命令并经 onRunCommands 写入；
+ * 成功后由工作区刷新让条目从待批消失并进入最近处理，失败展示服务端原因。
+ */
+function ProposalReviewDrawer({
+  state,
+  proposalId,
+  writable,
+  onClose,
+  onRunCommands,
+}: {
+  state: ProjectState;
+  proposalId: string;
+  writable: boolean;
+  onClose: () => void;
+  onRunCommands: PageProps['onRunCommands'];
+}) {
+  const result = useMemo<
+    { kind: 'ready'; proposal: ProposalRecord } | { kind: 'error'; message: string }
+  >(() => {
+    try {
+      const proposal = projectProposals(state).find((entry) => entry.proposalId === proposalId);
+      if (proposal === undefined) {
+        return { kind: 'error', message: `NODE_NOT_FOUND：提案不存在：${proposalId}` };
+      }
+      return { kind: 'ready', proposal };
+    } catch (caught) {
+      return { kind: 'error', message: inboxErrorText(caught) };
+    }
+  }, [state, proposalId]);
+
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState<ProposalResolutionDecision | null>(null);
+  const [error, setError] = useState<string | null>(
+    result.kind === 'error' ? result.message : null,
+  );
+
+  const submit = (decision: ProposalResolutionDecision) => {
+    if (busy !== null || result.kind === 'error') return;
+    const invalid = proposalActionError(decision, reason);
+    if (invalid !== null) {
+      setError(invalid);
+      return;
+    }
+    setBusy(decision);
+    setError(null);
+    void (async () => {
+      try {
+        await onRunCommands([proposalActionCommand(proposalId, decision, reason)]);
+        onClose();
+      } catch (caught) {
+        setError(inboxErrorText(caught));
+      } finally {
+        setBusy(null);
+      }
+    })();
+  };
+
+  return (
+    <div className="modal-backdrop proposal-drawer-backdrop" onClick={onClose}>
+      <aside
+        className="proposal-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label="提案审查"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="proposal-drawer-head">
+          <div>
+            <span className="muted small">提案审查</span>
+            <h2>{result.kind === 'ready' ? result.proposal.reason : proposalId}</h2>
+          </div>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="关闭">
+            ×
+          </button>
+        </div>
+
+        {result.kind === 'error' ? (
+          <p className="notice notice-warn">{result.message}</p>
+        ) : (
+          <>
+            <ProposalDetail proposal={result.proposal} currentRevision={state.project.revision} />
+            {writable ? (
+              <div className="proposal-action-form">
+                <label className="field">
+                  <span>
+                    裁决原因<em className="required">驳回时必填</em>
+                  </span>
+                  <textarea
+                    rows={3}
+                    value={reason}
+                    placeholder="批准可选填写原因；驳回必须说明原因…"
+                    onChange={(event) => {
+                      setReason(event.target.value);
+                      setError(null);
+                    }}
+                  />
+                </label>
+                <div className="proposal-actions">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={busy !== null}
+                    onClick={() => submit('approve')}
+                  >
+                    {busy === 'approve' ? '批准中…' : '批准提案'}
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={busy !== null}
+                    onClick={() => submit('reject')}
+                  >
+                    {busy === 'reject' ? '驳回中…' : '驳回提案'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <p className="notice notice-warn">只读成员可以查看提案详情，但不能批准或驳回。</p>
+            )}
+          </>
+        )}
+
+        {error ? <p className="notice notice-warn">{error}</p> : null}
+      </aside>
+    </div>
+  );
+}
+
 export function InboxPage({
   workspace,
   me,
@@ -703,6 +1033,9 @@ export function InboxPage({
                           onOpenSystem={onOpenSystem}
                           onVerdict={(itemId) => setDialog({ kind: 'verdict', itemId })}
                           onCloseRisk={(riskId) => setDialog({ kind: 'risk', riskId })}
+                          onReviewProposal={(proposalId) =>
+                            setDialog({ kind: 'proposal', proposalId })
+                          }
                         />
                       ))}
                     </ul>
@@ -752,6 +1085,16 @@ export function InboxPage({
         <RiskCloseDialog
           state={state}
           riskId={dialog.riskId}
+          onClose={() => setDialog(null)}
+          onRunCommands={onRunCommands}
+        />
+      ) : null}
+      {dialog?.kind === 'proposal' ? (
+        <ProposalReviewDrawer
+          key={dialog.proposalId}
+          state={state}
+          proposalId={dialog.proposalId}
+          writable={writable}
           onClose={() => setDialog(null)}
           onRunCommands={onRunCommands}
         />

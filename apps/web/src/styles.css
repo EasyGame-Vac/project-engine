@@ -9207,3 +9207,182 @@ input[type='range'] {
     gap: 4px;
   }
 }
+
+/* ---------------- 判断台：提案审查抽屉与提案详情 ---------------- */
+.proposal-drawer-backdrop {
+  justify-content: flex-end;
+  align-items: stretch;
+}
+
+.proposal-drawer {
+  width: min(620px, 100vw);
+  height: 100%;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 22px 28px;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  box-shadow: -12px 0 32px rgba(13, 15, 20, 0.18);
+}
+
+.proposal-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.proposal-drawer-head h2 {
+  margin: 4px 0 0;
+  font-size: 17px;
+  line-height: 1.35;
+}
+
+.proposal-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.proposal-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.proposal-detail-head h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  line-height: 1.4;
+}
+
+.proposal-detail-head p {
+  margin: 0;
+}
+
+.proposal-detail-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: none;
+}
+
+.proposal-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px 14px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+
+.proposal-meta div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.proposal-meta dt {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.proposal-meta dd {
+  margin: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.proposal-diff-summary {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.proposal-section h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.proposal-findings,
+.proposal-commands {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.proposal-finding {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  font-size: 12.5px;
+}
+
+.proposal-finding.is-blocking {
+  border-left-color: var(--danger);
+}
+
+.proposal-finding.is-warning {
+  border-left-color: var(--warn);
+}
+
+.proposal-finding-entity {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+
+.proposal-commands li {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-alt);
+}
+
+.proposal-command-json {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  max-height: 140px;
+  overflow: auto;
+  border-radius: 5px;
+  background: var(--panel);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.proposal-action-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.proposal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.plan-proposal-item {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}

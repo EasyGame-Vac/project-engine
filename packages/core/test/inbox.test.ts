@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  INBOX_PROJECT_SCOPE_NAME,
   INBOX_QA_AGE_DAYS,
   INBOX_RESOLVED_LIMIT,
   INBOX_SCHEMA_VERSION,
@@ -74,7 +75,7 @@ function roundContext(state: ProjectState, planId: string, idStart = 1000) {
 function expectConsistent(result: Inbox): void {
   expect(result.counts.total).toBe(result.entries.length);
   const bySeverity = { blocking: 0, warning: 0, info: 0 };
-  const byType = { finding: 0, round: 0, risk: 0, review: 0, blocked: 0 };
+  const byType = { finding: 0, round: 0, risk: 0, review: 0, blocked: 0, proposal: 0 };
   for (const entry of result.entries) {
     expect(entry.closeHint.trim().length).toBeGreaterThan(0);
     bySeverity[entry.severity] += 1;
@@ -98,7 +99,7 @@ describe('判断队列 inbox/v1', () => {
     expect(result.counts).toEqual({
       total: 0,
       bySeverity: { blocking: 0, warning: 0, info: 0 },
-      byType: { finding: 0, round: 0, risk: 0, review: 0, blocked: 0 },
+      byType: { finding: 0, round: 0, risk: 0, review: 0, blocked: 0, proposal: 0 },
     });
     // 没有可归类的闭环事件时是显式空数组。
     expect(result.resolved).toEqual([]);
@@ -214,8 +215,8 @@ describe('判断队列 inbox/v1', () => {
       expect(
         rank[previous.severity] < rank[current.severity] ||
           (rank[previous.severity] === rank[current.severity] &&
-            ['finding', 'round', 'risk', 'review', 'blocked'].indexOf(previous.type) <=
-              ['finding', 'round', 'risk', 'review', 'blocked'].indexOf(current.type)),
+            ['finding', 'round', 'risk', 'review', 'blocked', 'proposal'].indexOf(previous.type) <=
+              ['finding', 'round', 'risk', 'review', 'blocked', 'proposal'].indexOf(current.type)),
       ).toBe(true);
     }
   });
@@ -718,5 +719,216 @@ describe('判断队列 inbox/v1', () => {
     unparseable.versions[version]!.updatedAt = '不是时间';
     const unknown = inbox(unparseable, { versionQa: [qa] });
     expect(unknown.entries.some((entry) => entry.entityId === 'qa-no-time')).toBe(false);
+  });
+});
+
+
+/** 记录一条提案：baselineRevision 默认取记录前的当前 revision，便于构造未过期提案。 */
+function recordProposal(
+  svc: Service,
+  overrides: Partial<Record<string, unknown>> = {},
+): string {
+  const proposalId = (overrides['proposalId'] as string | undefined) ?? 'proposal-1';
+  svc.dispatch({
+    type: 'record_proposal',
+    proposalId,
+    planId: 'plan-1',
+    baselineRevision: svc.state.project.revision,
+    reason: '推进事项',
+    commands: [{ type: 'set_project_direction', expectation: '方向' }],
+    check: { blocking: 0, warning: 0, findings: [] },
+    diff: { added: 1, updated: 0, removed: 0 },
+    ...overrides,
+  } as Parameters<Service['dispatch']>[0]);
+  return proposalId;
+}
+
+describe('判断队列：待批提案', () => {
+  it('待批提案按所属版本进入判断台：warning、含理由与基线、可批准驳回', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    const baselineRevision = svc.state.project.revision;
+    recordProposal(svc, {
+      proposalId: 'proposal-v1',
+      planId: 'plan-v1',
+      baselineRevision,
+      reason: '把事项切回进行中',
+      commands: [{ type: 'change_status', nodeId: item, to: 'in_progress' }],
+    });
+
+    const result = inbox(svc.state);
+    const entry = result.entries.find((candidate) => candidate.entityId === 'proposal-v1');
+    expect(entry).toMatchObject({
+      type: 'proposal',
+      severity: 'warning',
+      versionId: version,
+      versionName: 'V0.1',
+      sourceId: 'proposal-v1',
+      since: svc.state.events.at(-1)!.occurredAt,
+    });
+    expect(entry?.message).toContain('把事项切回进行中');
+    expect(entry?.message).toContain(`基线 revision ${baselineRevision}`);
+    expect(entry?.closeHint).toContain('plan approve proposal-v1');
+    expect(entry?.closeHint).toContain('plan reject proposal-v1');
+    expect(entry?.ageDays).not.toBeNull();
+    expectConsistent(result);
+  });
+
+  it('无法确定版本时明确归到项目级，不猜版本', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1');
+    const v2 = addVersion(svc, 'V2');
+    const item1 = addNode(svc, v1, '事项一', { status: 'in_progress' });
+    const item2 = addNode(svc, v2, '事项二', { status: 'in_progress' });
+
+    recordProposal(svc, {
+      proposalId: 'proposal-no-ref',
+      planId: 'plan-no-ref',
+      commands: [{ type: 'set_project_direction', expectation: '新方向' }],
+    });
+    recordProposal(svc, {
+      proposalId: 'proposal-mixed',
+      planId: 'plan-mixed',
+      commands: [
+        { type: 'change_status', nodeId: item1, to: 'in_progress' },
+        { type: 'change_status', nodeId: item2, to: 'in_progress' },
+      ],
+    });
+    recordProposal(svc, {
+      proposalId: 'proposal-unknown',
+      planId: 'plan-unknown',
+      commands: [{ type: 'change_status', nodeId: 'missing-item', to: 'in_progress' }],
+    });
+    recordProposal(svc, {
+      proposalId: 'proposal-longterm',
+      planId: 'plan-longterm',
+      commands: [{ type: 'create_goal', name: '长期目标', content: '内容', scope: 'longterm' }],
+    });
+
+    const result = inbox(svc.state);
+    for (const id of ['proposal-no-ref', 'proposal-mixed', 'proposal-unknown', 'proposal-longterm']) {
+      const entry = result.entries.find((candidate) => candidate.entityId === id);
+      expect(entry).toMatchObject({
+        type: 'proposal',
+        versionId: null,
+        versionName: INBOX_PROJECT_SCOPE_NAME,
+      });
+    }
+  });
+
+  it('同一提案引用同版本多个事项只产生一条；同版本与项目级聚合不重复', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1');
+    const v2 = addVersion(svc, 'V2');
+    const item1a = addNode(svc, v1, '事项 A', { status: 'in_progress' });
+    const item1b = addNode(svc, v1, '事项 B', { status: 'in_progress' });
+    const item2 = addNode(svc, v2, '事项 C', { status: 'in_progress' });
+
+    recordProposal(svc, {
+      proposalId: 'proposal-v1',
+      planId: 'plan-v1',
+      commands: [
+        { type: 'change_status', nodeId: item1a, to: 'in_progress' },
+        { type: 'change_status', nodeId: item1b, to: 'in_progress' },
+      ],
+    });
+    recordProposal(svc, {
+      proposalId: 'proposal-v2',
+      planId: 'plan-v2',
+      commands: [{ type: 'change_status', nodeId: item2, to: 'in_progress' }],
+    });
+    recordProposal(svc, {
+      proposalId: 'proposal-project',
+      planId: 'plan-project',
+      commands: [{ type: 'set_project_direction', expectation: '项目方向' }],
+    });
+
+    const aggregated = inbox(svc.state);
+    expect(aggregated.entries.filter((entry) => entry.entityId === 'proposal-v1')).toHaveLength(1);
+    expect(aggregated.entries.filter((entry) => entry.entityId === 'proposal-project')).toHaveLength(1);
+    expectConsistent(aggregated);
+
+    const v1Only = inbox(svc.state, { version: v1 });
+    expect(v1Only.entries.map((entry) => entry.entityId).filter((id) => id.startsWith('proposal-'))).toEqual([
+      'proposal-v1',
+      'proposal-project',
+    ]);
+    expectConsistent(v1Only);
+  });
+
+  it('基线过期（记录提案后 revision 变化）按 blocking 进入，并提示重新提案', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    recordProposal(svc, {
+      proposalId: 'proposal-fresh',
+      planId: 'plan-fresh',
+      commands: [{ type: 'change_status', nodeId: item, to: 'in_progress' }],
+    });
+
+    const fresh = inbox(svc.state).entries.find((entry) => entry.entityId === 'proposal-fresh');
+    expect(fresh?.severity).toBe('warning');
+    expect(fresh?.message).not.toContain('已过期');
+
+    addNode(svc, svc.rootId, '提案后新增事项');
+    const result = inbox(svc.state);
+    const stale = result.entries.find((entry) => entry.entityId === 'proposal-fresh');
+    expect(stale).toMatchObject({ type: 'proposal', severity: 'blocking', versionId: version });
+    expect(stale?.message).toContain('已过期');
+    expect(stale?.message).toContain('重新提案');
+    expect(stale?.closeHint).toContain('重新提案');
+    expect(result.counts.bySeverity.blocking).toBeGreaterThanOrEqual(1);
+    expectConsistent(result);
+  });
+
+  it('批准或驳回后条目消失并进入最近处理', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    recordProposal(svc, {
+      proposalId: 'proposal-approve',
+      planId: 'plan-approve',
+      commands: [{ type: 'change_status', nodeId: item, to: 'in_progress' }],
+    });
+    svc.dispatch({
+      type: 'resolve_proposal',
+      proposalId: 'proposal-approve',
+      decision: 'approve',
+      reason: '同意推进',
+    });
+
+    const approved = inbox(svc.state);
+    expect(approved.entries.some((entry) => entry.entityId === 'proposal-approve')).toBe(false);
+    const approvedResolved = approved.resolved.find((entry) => entry.entityId === 'proposal-approve');
+    expect(approvedResolved).toMatchObject({
+      kind: 'verdict',
+      planId: 'plan-approve',
+      verdict: null,
+    });
+    expect(approvedResolved?.message).toContain('提案已批准');
+    expect(approvedResolved?.message).toContain('同意推进');
+
+    recordProposal(svc, {
+      proposalId: 'proposal-reject',
+      planId: 'plan-reject',
+      commands: [{ type: 'change_status', nodeId: item, to: 'in_progress' }],
+    });
+    svc.dispatch({
+      type: 'resolve_proposal',
+      proposalId: 'proposal-reject',
+      decision: 'reject',
+      reason: '方案风险过高',
+    });
+
+    const rejected = inbox(svc.state);
+    expect(rejected.entries.some((entry) => entry.entityId === 'proposal-reject')).toBe(false);
+    const rejectedResolved = rejected.resolved.find((entry) => entry.entityId === 'proposal-reject');
+    expect(rejectedResolved?.message).toContain('提案已驳回');
+    expect(rejectedResolved?.message).toContain('方案风险过高');
+    expectConsistent(rejected);
   });
 });

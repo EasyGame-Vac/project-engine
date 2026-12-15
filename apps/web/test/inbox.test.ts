@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { DomainError, type InboxEntry } from '@project-engine/core';
+import { DomainError, type InboxEntry, type ProposalRecord } from '@project-engine/core';
+import { ApiError } from '../src/lib/api';
 import {
   groupInboxEntries,
   inboxErrorText,
+  inboxProposalId,
   inboxRoundItemId,
+  proposalActionCommand,
+  proposalActionError,
+  proposalDetailView,
   verdictFormError,
 } from '../src/pages/Inbox';
 import { riskCloseError } from '../src/pages/shared';
@@ -113,5 +118,120 @@ describe('判断台错误文案', () => {
     expect(riskCloseError(0, '  ')).toContain('必须填写关闭结论');
     expect(riskCloseError(0, '影响可控')).toBeNull();
     expect(riskCloseError(1, '')).toBeNull();
+  });
+});
+
+
+function proposalRecord(overrides: Partial<ProposalRecord> = {}): ProposalRecord {
+  return {
+    proposalId: 'proposal-1',
+    planId: 'plan-1',
+    baselineRevision: 3,
+    reason: '推进事项',
+    commands: [{ type: 'change_status', nodeId: 'item_1', to: 'in_progress' }],
+    check: { blocking: 0, warning: 0, findings: [] },
+    diff: { added: 1, updated: 0, removed: 0 },
+    projectId: 'project-1',
+    eventId: 'event-1',
+    projectRevision: 4,
+    proposedAt: '2026-11-30T00:00:00.000Z',
+    actorId: 'tester',
+    actorType: 'user',
+    status: 'proposed',
+    resolution: null,
+    appliedRevision: null,
+    ...overrides,
+  };
+}
+
+describe('判断台提案面板纯函数', () => {
+  it('提案条目只暴露 proposalId 入口，其它条目返回 null', () => {
+    expect(inboxProposalId(entry({ type: 'proposal', entityId: 'proposal-1' }))).toBe('proposal-1');
+    expect(inboxProposalId(entry({ type: 'finding', entityId: 'item_1' }))).toBeNull();
+  });
+
+  it('详情视图复用理由、基线、diff 与检查发现；基线过期时给出重新提案提示', () => {
+    const fresh = proposalDetailView(proposalRecord(), 4);
+    expect(fresh.baselineExpired).toBe(false);
+    expect(fresh.reProposeHint).toBeNull();
+    expect(fresh.baselineText).toContain('基线 revision 3');
+    expect(fresh.baselineText).toContain('当前 revision 4');
+    expect(fresh.diffSummary).toBe('+1 ~0 -0');
+    expect(fresh.checkSummary).toBe('blocking 0 / warning 0');
+
+    const withFinding = proposalDetailView(
+      proposalRecord({
+        reason: '补充计划',
+        check: {
+          blocking: 0,
+          warning: 1,
+          findings: [
+            {
+              code: 'plan_reason_missing',
+              severity: 'warning',
+              message: '计划缺少原因',
+              commandIndex: 0,
+              entityId: 'item_1',
+            },
+          ],
+        },
+      }),
+      4,
+    );
+    expect(withFinding.findings).toHaveLength(1);
+    expect(withFinding.findings[0]?.code).toBe('plan_reason_missing');
+
+    const expired = proposalDetailView(proposalRecord(), 8);
+    expect(expired.baselineExpired).toBe(true);
+    expect(expired.reProposeHint).toContain('基线已过期');
+    expect(expired.reProposeHint).toContain('重新提案');
+    expect(expired.baselineText).toContain('当前 revision 8');
+
+    // 已批准 / 已驳回的提案不再算待批过期。
+    expect(
+      proposalDetailView(proposalRecord({ status: 'approved' }), 8).baselineExpired,
+    ).toBe(false);
+  });
+
+  it('批准原因可选、驳回原因必填且长度受限', () => {
+    expect(proposalActionError('approve', '  ')).toBeNull();
+    expect(proposalActionError('approve', '同意')).toBeNull();
+    expect(proposalActionError('reject', '  ')).toBe(
+      'INVALID_ARGUMENT：驳回提案必须说明原因',
+    );
+    expect(proposalActionError('reject', '风险过高')).toBeNull();
+    expect(proposalActionError('approve', 'a'.repeat(501))).toContain('不能超过 500 字');
+  });
+
+  it('生成 resolve_proposal 命令：去空白，批准空原因不带 reason 字段', () => {
+    expect(proposalActionCommand('proposal-1', 'approve', '  ')).toEqual({
+      type: 'resolve_proposal',
+      proposalId: 'proposal-1',
+      decision: 'approve',
+    });
+    expect(proposalActionCommand('proposal-1', 'reject', '  方案风险过高  ')).toEqual({
+      type: 'resolve_proposal',
+      proposalId: 'proposal-1',
+      decision: 'reject',
+      reason: '方案风险过高',
+    });
+  });
+
+  it('服务端提案失败展示 code 与服务端原因（基线过期重新提案）', () => {
+    const error = new ApiError(
+      'VERSION_CONFLICT',
+      '提案基线 revision 3 已过期：当前 revision 8，请重新提案',
+      409,
+      { proposalId: 'proposal-1' },
+    );
+    const text = inboxErrorText(error);
+    expect(text).toContain('VERSION_CONFLICT');
+    expect(text).toContain('已过期');
+    expect(text).toContain('重新提案');
+
+    const transition = new ApiError('INVALID_TRANSITION', '提案已批准，不能重复批准：proposal-1', 400);
+    expect(inboxErrorText(transition)).toBe(
+      'INVALID_TRANSITION：提案已批准，不能重复批准：proposal-1',
+    );
   });
 });

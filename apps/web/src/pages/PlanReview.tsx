@@ -18,6 +18,7 @@ import {
 } from '@project-engine/core';
 import { commandBatchRequestSchema } from '@project-engine/schema';
 import { PageHeader } from '../components/PageHeader';
+import { ProposalDetail } from './Inbox';
 import {
   api,
   ApiError,
@@ -694,19 +695,8 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
           ) : (
             <ul className="plan-proposal-list">
               {proposals.map((proposal) => (
-                <li key={proposal.proposalId}>
-                  <div className="plan-diff-entry-title">
-                    <strong>{proposal.reason}</strong>
-                    <code>{proposal.proposalId}</code>
-                  </div>
-                  <p className="muted small">
-                    变更集 {proposal.planId} · 基线 revision {proposal.baselineRevision} · 命令{' '}
-                    {proposal.commands.length} 条 · 提出于 {proposal.proposedAt}
-                  </p>
-                  <p className="muted small">
-                    检查 blocking {proposal.check.blocking} / warning {proposal.check.warning} · diff +
-                    {proposal.diff.added} ~{proposal.diff.updated} -{proposal.diff.removed}
-                  </p>
+                <li key={proposal.proposalId} className="plan-proposal-item">
+                  <ProposalDetail proposal={proposal} currentRevision={currentRevision} />
                 </li>
               ))}
             </ul>
