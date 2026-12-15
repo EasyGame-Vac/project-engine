@@ -1,0 +1,510 @@
+import { projectChecks, type CheckOutcome, type CriterionCheck } from './checks.js';
+import { ProjectCalculator } from './derived.js';
+import { DomainError } from './errors.js';
+import { childItemIds, getItem, itemParentId } from './graph.js';
+import type {
+  AcceptanceResult,
+  ActorType,
+  BlockedReason,
+  CriterionStatus,
+  DomainEvent,
+  Evidence,
+  ItemRecord,
+  LifecycleStatus,
+  ProgressResult,
+  ProjectState,
+} from './types.js';
+
+/**
+ * 审查协议：把「审查包 → 审查结论 → 事件 → 再读回」打通。
+ *
+ * 本模块只做只读投影与协议解析，不修改事项字段：
+ * 审查结论是追加事实（review.recorded），事项名称、条件描述等一律读时从当前状态解析；
+ * 事件里的悬空 id 显示为未知，不抛错。同一 revision 输出完全一致。
+ */
+
+/** 审查协议版本。 */
+export const REVIEW_SCHEMA_VERSION = 'review/v1' as const;
+
+/** review.recorded 事件类型；与 DomainEventType 保持一致。 */
+export const REVIEW_EVENT_TYPE = 'review.recorded' as const;
+
+/** 审查原因长度上限；命令层与 schema 校验共用同一口径。 */
+export const REVIEW_REASON_MAX_LENGTH = 2000;
+
+/** 审查结论：通过 / 驳回。 */
+export type ReviewVerdict = 'approve' | 'reject';
+
+export const REVIEW_VERDICTS: readonly ReviewVerdict[] = ['approve', 'reject'];
+
+/**
+ * 针对单条验收条件的审查发现。
+ *
+ * - pass：确认满足；
+ * - fail：确认不满足；
+ * - blocked：无法判断（缺证据 / 环境不可用）；
+ * - concern：满足但有保留。
+ */
+export type ReviewFindingStatus = 'pass' | 'fail' | 'blocked' | 'concern';
+
+export const REVIEW_FINDING_STATUSES: readonly ReviewFindingStatus[] = [
+  'pass',
+  'fail',
+  'blocked',
+  'concern',
+];
+
+export interface ReviewFinding {
+  criterionId: string;
+  status: ReviewFindingStatus;
+  note: string;
+}
+
+/** 记录审查时的验收条件状态快照；描述等读时从当前事项解析。 */
+export interface ReviewCriterionSnapshot {
+  criterionId: string;
+  status: CriterionStatus;
+}
+
+/**
+ * 一条审查结论：事件 payload + 事件元信息。
+ * 旧 / 坏事件缺失的 payload 字段为 null 或空数组，绝不伪造默认值。
+ */
+export interface ReviewRecord {
+  reviewId: string | null;
+  itemId: string | null;
+  verdict: ReviewVerdict | null;
+  reason: string | null;
+  reviewedRevision: number | null;
+  findings: ReviewFinding[];
+  criteria: ReviewCriterionSnapshot[];
+  projectId: string;
+  eventId: string;
+  projectRevision: number;
+  recordedAt: string;
+  actorId: string;
+  actorType: ActorType;
+}
+
+function textOf(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function integerOf(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+function verdictOf(value: unknown): ReviewVerdict | null {
+  return value === 'approve' || value === 'reject' ? value : null;
+}
+
+function findingStatusOf(value: unknown): ReviewFindingStatus | null {
+  return value === 'pass' || value === 'fail' || value === 'blocked' || value === 'concern'
+    ? value
+    : null;
+}
+
+function criterionStatusOf(value: unknown): CriterionStatus | null {
+  return value === 'unknown' || value === 'unmet' || value === 'met' ? value : null;
+}
+
+/** 容错解析 findings：非法条目被忽略，重复条件只保留第一条。 */
+function findingsOf(value: unknown): ReviewFinding[] {
+  if (!Array.isArray(value)) return [];
+  const out: ReviewFinding[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const raw = entry as Record<string, unknown>;
+    const criterionId = textOf(raw['criterionId']);
+    const status = findingStatusOf(raw['status']);
+    if (criterionId === null || criterionId.length === 0 || status === null) continue;
+    if (seen.has(criterionId)) continue;
+    seen.add(criterionId);
+    out.push({ criterionId, status, note: textOf(raw['note']) ?? '' });
+  }
+  return out;
+}
+
+/** 容错解析条件状态快照：非法条目被忽略，重复条件只保留第一条。 */
+function criteriaOf(value: unknown): ReviewCriterionSnapshot[] {
+  if (!Array.isArray(value)) return [];
+  const out: ReviewCriterionSnapshot[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const raw = entry as Record<string, unknown>;
+    const criterionId = textOf(raw['criterionId']);
+    const status = criterionStatusOf(raw['status']);
+    if (criterionId === null || criterionId.length === 0 || status === null) continue;
+    if (seen.has(criterionId)) continue;
+    seen.add(criterionId);
+    out.push({ criterionId, status });
+  }
+  return out;
+}
+
+/** 解析单条 review.recorded 事件；不是该类型返回 null。 */
+export function reviewOfEvent(event: DomainEvent): ReviewRecord | null {
+  if (event.type !== REVIEW_EVENT_TYPE) return null;
+  const payload = event.payload ?? {};
+  return {
+    reviewId: textOf(payload['reviewId']),
+    itemId: textOf(payload['itemId']) ?? event.nodeId,
+    verdict: verdictOf(payload['verdict']),
+    reason: textOf(payload['reason']),
+    reviewedRevision: integerOf(payload['reviewedRevision']),
+    findings: findingsOf(payload['findings']),
+    criteria: criteriaOf(payload['criteria']),
+    projectId: event.projectId,
+    eventId: event.eventId,
+    projectRevision: event.projectRevision,
+    recordedAt: event.occurredAt,
+    actorId: event.actorId,
+    actorType: event.actorType,
+  };
+}
+
+/**
+ * 全部审查结论投影：按 revision 倒序，最新的在前。
+ * 同一 revision 保持事件流倒序，排序稳定且不依赖 locale。
+ */
+export function projectReviews(state: ProjectState): ReviewRecord[] {
+  const events = Array.isArray(state.events) ? state.events : [];
+  const records: Array<{ record: ReviewRecord; index: number }> = [];
+  events.forEach((event, index) => {
+    if (event.projectId !== state.project.id) return;
+    const record = reviewOfEvent(event);
+    if (record !== null) records.push({ record, index });
+  });
+  records.sort((a, b) => b.record.projectRevision - a.record.projectRevision || b.index - a.index);
+  return records.map((entry) => entry.record);
+}
+
+/** 指定事项的最新审查结论；没有记录或旧事件缺少 itemId 时不匹配，返回 null。 */
+export function latestReviewFor(state: ProjectState, itemId: string): ReviewRecord | null {
+  return projectReviews(state).find((record) => record.itemId === itemId) ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// 审查包：只读投影，给定事项与 revision 输出稳定
+// ---------------------------------------------------------------------------
+
+export interface ReviewPacketItem {
+  id: string;
+  name: string;
+  goal: string;
+  type: string;
+  status: LifecycleStatus;
+  owner: string | null;
+  parentId: string | null;
+  isLeaf: boolean;
+}
+
+export interface ReviewPacketEvidence {
+  id: string;
+  uri: string;
+  description: string;
+  criterionIds: string[];
+  createdAt: string;
+}
+
+export interface ReviewPacketCriterion {
+  id: string;
+  description: string;
+  required: boolean;
+  status: CriterionStatus;
+  evidenceIds: string[];
+  /** 最新检查结论；与 projectChecks 同一口径，没有检查为 none。 */
+  check: CheckOutcome;
+}
+
+/** 检查结论摘要：不复制可能很长的输出尾部。 */
+export interface ReviewPacketCheck {
+  criterionId: string;
+  outcome: CheckOutcome;
+  command: string | null;
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number | null;
+  revision: number | null;
+  occurredAt: string | null;
+}
+
+/** 未决问题：由当前事实派生，不是领域不变量，不阻止任何命令。 */
+export type ReviewOpenQuestionCode =
+  | 'no_required_criterion'
+  | 'unmet_required_criterion'
+  | 'missing_evidence'
+  | 'check_failed'
+  | 'check_stale'
+  | 'incomplete_child'
+  | 'acceptance_incomplete';
+
+export const REVIEW_OPEN_QUESTION_CODES: readonly ReviewOpenQuestionCode[] = [
+  'no_required_criterion',
+  'unmet_required_criterion',
+  'missing_evidence',
+  'check_failed',
+  'check_stale',
+  'incomplete_child',
+  'acceptance_incomplete',
+];
+
+export interface ReviewOpenQuestion {
+  code: ReviewOpenQuestionCode;
+  /** 相关验收条件；事项级问题为 null。 */
+  criterionId: string | null;
+  message: string;
+}
+
+export interface ReviewPacketContract {
+  acceptance: AcceptanceResult;
+  progress: {
+    value: number | null;
+    accepted: boolean;
+    strategyVersion: string;
+    unknownChildren: string[];
+    source: ProgressResult['source'];
+  };
+  ready: boolean;
+  blockedBy: BlockedReason[];
+}
+
+export interface ReviewPacket {
+  schemaVersion: typeof REVIEW_SCHEMA_VERSION;
+  /** 由调用方注入；同一 revision 输出稳定，CLI 注入 project.updatedAt。 */
+  generatedAt: string;
+  projectId: string;
+  revision: number;
+  item: ReviewPacketItem;
+  contract: ReviewPacketContract;
+  criteria: ReviewPacketCriterion[];
+  evidence: ReviewPacketEvidence[];
+  checks: ReviewPacketCheck[];
+  openQuestions: ReviewOpenQuestion[];
+  /** 该事项最新结论；从未审查为 null。 */
+  latest: ReviewRecord | null;
+  /** 审查历史（最新在前，包含 latest）；传入 sinceRevision 时只保留其后的事件。 */
+  history: ReviewRecord[];
+  /** 仅在调用方传入 sinceRevision 时出现。 */
+  sinceRevision?: number;
+}
+
+export interface BuildReviewPacketOptions {
+  /** 必须显式注入，保证纯函数不读系统时钟、同 revision 可复现。 */
+  generatedAt: string;
+  /**
+   * 历史起点（不含）：history 只保留 projectRevision > sinceRevision 的审查事件。
+   * latest 始终是该事项最新结论，不受过滤影响。必须是 0~当前 revision 的整数。
+   */
+  sinceRevision?: number;
+}
+
+function toPacketEvidence(evidence: Evidence): ReviewPacketEvidence {
+  return {
+    id: evidence.id,
+    uri: evidence.uri,
+    description: evidence.description,
+    criterionIds: [...evidence.criterionIds],
+    createdAt: evidence.createdAt,
+  };
+}
+
+function toPacketCheck(check: CriterionCheck): ReviewPacketCheck {
+  return {
+    criterionId: check.criterionId,
+    outcome: check.outcome,
+    command: check.command,
+    exitCode: check.exitCode,
+    timedOut: check.timedOut,
+    durationMs: check.durationMs,
+    revision: check.revision,
+    occurredAt: check.occurredAt,
+  };
+}
+
+function sortOpenQuestions(questions: ReviewOpenQuestion[]): ReviewOpenQuestion[] {
+  return questions.sort(
+    (a, b) =>
+      REVIEW_OPEN_QUESTION_CODES.indexOf(a.code) - REVIEW_OPEN_QUESTION_CODES.indexOf(b.code) ||
+      (a.criterionId ?? '').localeCompare(b.criterionId ?? '') ||
+      a.message.localeCompare(b.message),
+  );
+}
+
+function buildOpenQuestions(
+  state: ProjectState,
+  item: ItemRecord,
+  criteria: readonly ReviewPacketCriterion[],
+  checks: readonly ReviewPacketCheck[],
+  acceptance: AcceptanceResult,
+): ReviewOpenQuestion[] {
+  const questions: ReviewOpenQuestion[] = [];
+  const descriptionOf = new Map(item.criteria.map((criterion) => [criterion.id, criterion.description]));
+
+  if (!item.criteria.some((criterion) => criterion.required)) {
+    questions.push({
+      code: 'no_required_criterion',
+      criterionId: null,
+      message: '没有必要的验收条件：请先补充验收条件',
+    });
+  }
+
+  for (const criterion of criteria) {
+    if (criterion.required && criterion.status !== 'met') {
+      questions.push({
+        code: 'unmet_required_criterion',
+        criterionId: criterion.id,
+        message: `必要验收条件未满足：${criterion.description}`,
+      });
+    }
+    if (criterion.status === 'met' && criterion.evidenceIds.length === 0) {
+      questions.push({
+        code: 'missing_evidence',
+        criterionId: criterion.id,
+        message: `验收条件已标记满足但没有证据：${criterion.description}`,
+      });
+    }
+  }
+
+  for (const check of checks) {
+    if (check.outcome === 'fail') {
+      questions.push({
+        code: 'check_failed',
+        criterionId: check.criterionId,
+        message: `检查未通过：${descriptionOf.get(check.criterionId) ?? check.criterionId}`,
+      });
+    } else if (check.outcome === 'stale') {
+      questions.push({
+        code: 'check_stale',
+        criterionId: check.criterionId,
+        message: `检查已过期：${descriptionOf.get(check.criterionId) ?? check.criterionId}`,
+      });
+    }
+  }
+
+  for (const childId of acceptance.incompleteChildren) {
+    questions.push({
+      code: 'incomplete_child',
+      criterionId: null,
+      message: `必要子事项未完成：${state.items[childId]?.name ?? childId}`,
+    });
+  }
+
+  // 验收未通过但上面没有具体条目时，保底保留验收原因，避免「不通过却无问题」。
+  if (!acceptance.accepted && questions.length === 0) {
+    questions.push({
+      code: 'acceptance_incomplete',
+      criterionId: null,
+      message: `验收未通过：${acceptance.reasons.join('；')}`,
+    });
+  }
+
+  return sortOpenQuestions(questions);
+}
+
+/**
+ * 生成事项审查包。
+ *
+ * 纯函数、只读：
+ * - 事项按 id 解析，不存在 / 已删除直接抛错；
+ * - 进度、验收、阻塞、ready 复用 ProjectCalculator，检查复用 projectChecks；
+ * - 条件与证据来自当前事项；审查事件只提供结论与当时的条件状态快照，
+ *   名称 / 描述一律读时解析，悬空 id 显示为未知，不抛错；
+ * - generatedAt 由调用方注入，所有列表固定排序，同一 revision 输出完全一致。
+ */
+export function buildReviewPacket(
+  state: ProjectState,
+  itemId: string,
+  options: BuildReviewPacketOptions,
+): ReviewPacket {
+  const item = getItem(state, itemId);
+  if (item.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `事项已删除：${itemId}`, { itemId });
+  }
+
+  const sinceRevision = options.sinceRevision;
+  if (
+    sinceRevision !== undefined &&
+    (!Number.isInteger(sinceRevision) ||
+      sinceRevision < 0 ||
+      sinceRevision > state.project.revision)
+  ) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `sinceRevision 必须是 0~${state.project.revision} 之间的整数：${String(sinceRevision)}`,
+      { sinceRevision, revision: state.project.revision },
+    );
+  }
+
+  const calculator = new ProjectCalculator(state);
+  const progress = calculator.progress(item.id);
+  const acceptance = calculator.acceptance(item.id);
+  const blockedBy = calculator.blockedBy(item.id);
+  const ready = calculator.isReady(item.id);
+
+  const checks = projectChecks(state, item.id).map(toPacketCheck);
+  const checkById = new Map(checks.map((check) => [check.criterionId, check]));
+
+  const criteria: ReviewPacketCriterion[] = item.criteria.map((criterion) => ({
+    id: criterion.id,
+    description: criterion.description,
+    required: criterion.required,
+    status: criterion.status,
+    evidenceIds: [...criterion.evidenceIds],
+    check: checkById.get(criterion.id)?.outcome ?? 'none',
+  }));
+
+  const evidence = [...item.evidence]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map(toPacketEvidence);
+
+  const allReviews = projectReviews(state).filter((record) => record.itemId === item.id);
+  const latest = allReviews[0] ?? null;
+  const history =
+    sinceRevision === undefined
+      ? allReviews
+      : allReviews.filter((record) => record.projectRevision > sinceRevision);
+
+  return {
+    schemaVersion: REVIEW_SCHEMA_VERSION,
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    item: {
+      id: item.id,
+      name: item.name,
+      goal: item.goal,
+      type: item.type,
+      status: item.status,
+      owner: item.owner,
+      parentId: itemParentId(state, item.id),
+      isLeaf: childItemIds(state, item.id).length === 0,
+    },
+    contract: {
+      acceptance: {
+        accepted: acceptance.accepted,
+        unmetRequiredCriteria: [...acceptance.unmetRequiredCriteria],
+        incompleteChildren: [...acceptance.incompleteChildren],
+        reasons: [...acceptance.reasons],
+      },
+      progress: {
+        value: progress.value,
+        accepted: progress.accepted,
+        strategyVersion: progress.strategyVersion,
+        unknownChildren: [...progress.unknownChildren],
+        source: progress.source,
+      },
+      ready,
+      blockedBy: blockedBy.map((reason) => ({ ...reason })),
+    },
+    criteria,
+    evidence,
+    checks,
+    openQuestions: buildOpenQuestions(state, item, criteria, checks, acceptance),
+    latest,
+    history,
+    ...(sinceRevision === undefined ? {} : { sinceRevision }),
+  };
+}

@@ -323,6 +323,23 @@ const baseCommandSchema = z.discriminatedUnion('type', [
       .refine(isRealReviewDate, '复核日期必须是 YYYY-MM-DD 的真实日期')
       .optional(),
   }),
+  z.object({
+    type: z.literal('record_review'),
+    itemId: z.string().min(1),
+    verdict: z.enum(['approve', 'reject']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+    // 条件存在性 / 重复 / approve 不得带 fail|blocked 由命令层校验。
+    findings: z
+      .array(
+        z.object({
+          criterionId: z.string().min(1),
+          status: z.enum(['pass', 'fail', 'blocked', 'concern']),
+          note: z.string().max(2000).optional().default(''),
+        }),
+      )
+      .optional(),
+  }),
 ]);
 
 const proposalCheckFindingSchema = z.object({

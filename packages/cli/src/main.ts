@@ -7,6 +7,7 @@ import {
   INBOX_SEVERITIES,
   INTAKE_ENTITY_KINDS,
   PROPOSAL_COMMAND_LIMIT,
+  REVIEW_FINDING_STATUSES,
   ProjectCalculator,
   assertProposalApplicable,
   buildBrief,
@@ -16,6 +17,7 @@ import {
   buildIntakeContext,
   buildMissionBoard,
   buildProjectMemory,
+  buildReviewPacket,
   buildVersionRetro,
   buildWorkEpisode,
   buildWorkThread,
@@ -73,6 +75,10 @@ import {
   type MissionBoard,
   type MissionFinding,
   type ProjectMemory,
+  type ReviewFinding,
+  type ReviewFindingStatus,
+  type ReviewPacket,
+  type ReviewRecord,
   type RiskDispositionDecision,
   type VersionBrief,
   type VersionRetro,
@@ -81,7 +87,7 @@ import {
   type WorkThread,
 } from '@project-engine/core';
 import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/schema';
-import { flagBool, flagNumber, flagString, parseArgv, type ParsedArgs } from './args.js';
+import { flagBool, flagList, flagNumber, flagString, parseArgv, type ParsedArgs } from './args.js';
 import { HubClient, HubError, type ProjectListItem } from './client.js';
 import { configPath, loadConfig, readConfigFile, saveConfig, type CliConfig } from './config.js';
 import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
@@ -124,6 +130,10 @@ const HELP = `研发中台 CLI（rdhub）
                                        记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
   risk dispositions [--risk <风险>] [--json]
                                        风险处置投影（最新在前，只读；处置 ≠ 关闭，风险状态不变）
+  review <事项> [--json]               审查包：契约 / 条件与证据 / 检查 / 未决问题 / 最新结论与历史（只读）
+  review record <事项> --verdict approve|reject --reason <原因>
+         [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:说明]]...
+                                       记录审查结论：只追加 review.recorded 并快照当时条件状态
   retro <版本> [--json]                版本复盘：承诺（预期/修订数）、事实（交付/目标/事项/风险/检查）、
                                        未清债务（固定 code 顺序，每条带关闭提示；只读）
   inbox [--version <版本>] [--limit N] [--json]
@@ -924,6 +934,162 @@ function renderDelivery(review: DeliveryReview): string {
   lines.push('');
   lines.push(`revision：${review.revision}（生成于 ${review.generatedAt}）`);
   return lines.join('\n');
+}
+
+/** 审查发现的条件名：悬空 id 显示为未知，不抛错。 */
+function reviewCriterionLabel(
+  criterionId: string,
+  descriptionOf: ReadonlyMap<string, string>,
+): string {
+  const description = descriptionOf.get(criterionId);
+  return description === undefined
+    ? `未知条件（${criterionId}）`
+    : `${description}（${criterionId}）`;
+}
+
+function renderReviewRecord(
+  record: ReviewRecord,
+  label: string,
+  descriptionOf: ReadonlyMap<string, string>,
+): string[] {
+  const lines: string[] = [];
+  lines.push(
+    `  ${label}：${record.verdict ?? '未知结论'} · revision ${record.projectRevision}（审查于 ${
+      record.reviewedRevision ?? '未知'
+    }） · ${record.recordedAt}`,
+  );
+  lines.push(`    原因：${record.reason ?? '（无原因）'}`);
+  for (const finding of record.findings) {
+    lines.push(
+      `    - ${finding.status} · ${reviewCriterionLabel(finding.criterionId, descriptionOf)}${
+        finding.note.length === 0 ? '' : ` · ${finding.note}`
+      }`,
+    );
+  }
+  if (record.criteria.length > 0) {
+    lines.push(
+      `    条件快照：${record.criteria
+        .map((entry) => `${reviewCriterionLabel(entry.criterionId, descriptionOf)}=${entry.status}`)
+        .join('、')}`,
+    );
+  }
+  return lines;
+}
+
+/**
+ * 审查包的人读分节：契约 → 条件与证据 → 检查 → 未决问题 → 最新结论与历史。
+ * 不在这里重算规则：全部来自 core 的 review/v1 投影。
+ */
+function renderReview(packet: ReviewPacket): string {
+  const lines: string[] = [];
+  const descriptionOf = new Map(
+    packet.criteria.map((criterion) => [criterion.id, criterion.description]),
+  );
+
+  lines.push(`审查包：${packet.item.name}（${packet.item.id}）  ${packet.schemaVersion}`);
+  lines.push(
+    `  状态：${packet.item.status}  进度：${formatPercent(
+      packet.contract.progress.value,
+    )}  可执行：${packet.contract.ready ? '是' : '否'}`,
+  );
+  lines.push(`  目标：${packet.item.goal || '（未填写）'}`);
+  lines.push(`  验收：${packet.contract.acceptance.accepted ? '通过' : '未通过'}`);
+  for (const reason of packet.contract.acceptance.reasons) lines.push(`    - ${reason}`);
+
+  lines.push(
+    `  验收条件：${packet.criteria.length} 条（必要 ${
+      packet.criteria.filter((criterion) => criterion.required).length
+    }）`,
+  );
+  if (packet.criteria.length === 0) lines.push('    （无）');
+  for (const criterion of packet.criteria) {
+    lines.push(
+      `    - [${criterion.status}] ${criterion.description}（${criterion.id}） 证据 ${
+        criterion.evidenceIds.length
+      } · 检查 ${criterion.check}${criterion.required ? '' : ' · 可选'}`,
+    );
+  }
+
+  lines.push(`  证据：${packet.evidence.length} 条`);
+  for (const evidence of packet.evidence) {
+    lines.push(
+      `    - ${evidence.uri}（${evidence.id}）${evidence.description ? ` ${evidence.description}` : ''}`,
+    );
+  }
+
+  const checked = packet.checks.filter((check) => check.outcome !== 'none');
+  lines.push(`  检查结论：${checked.length} 条`);
+  for (const check of checked) {
+    lines.push(
+      `    - ${reviewCriterionLabel(check.criterionId, descriptionOf)}：${check.outcome}${
+        check.exitCode === null ? '' : `（exit ${check.exitCode}）`
+      }${check.command === null ? '' : ` · ${check.command}`}`,
+    );
+  }
+
+  lines.push('  未决问题：');
+  if (packet.openQuestions.length === 0) lines.push('    （无）');
+  for (const question of packet.openQuestions) {
+    lines.push(`    - [${question.code}] ${question.message}`);
+  }
+
+  lines.push('');
+  if (packet.latest === null) {
+    lines.push('最新结论：（未审查）');
+  } else {
+    lines.push(...renderReviewRecord(packet.latest, '最新结论', descriptionOf));
+  }
+
+  const older = packet.history.filter((record) => record.eventId !== packet.latest?.eventId);
+  lines.push(
+    `历史：${older.length} 条${packet.sinceRevision === undefined ? '' : `（since ${packet.sinceRevision}）`}`,
+  );
+  for (const record of older) lines.push(...renderReviewRecord(record, '历史', descriptionOf));
+
+  lines.push('');
+  lines.push(`revision：${packet.revision}（生成于 ${packet.generatedAt}）`);
+  return lines.join('\n');
+}
+
+/**
+ * 解析 --finding <条件 id|描述>:<pass|fail|blocked|concern>[:说明]。
+ * 描述或说明本身可以含冒号：以第一个合法状态段为界切分。
+ */
+function parseReviewFinding(value: string): {
+  ref: string;
+  status: ReviewFindingStatus;
+  note: string;
+} {
+  const parts = value.split(':');
+  const statusIndex = parts.findIndex(
+    (part, index) =>
+      index > 0 && (REVIEW_FINDING_STATUSES as readonly string[]).includes(part),
+  );
+  if (statusIndex < 0) {
+    fail(
+      `--finding 格式：<条件 id|描述>:<pass|fail|blocked|concern>[:说明]：${value}`,
+    );
+  }
+  const ref = parts.slice(0, statusIndex).join(':').trim();
+  if (ref.length === 0) fail(`--finding 缺少验收条件：${value}`);
+  const status = parts[statusIndex] as ReviewFindingStatus;
+  const note = parts.slice(statusIndex + 1).join(':').trim();
+  return { ref, status, note };
+}
+
+/** 条件引用按 id 优先，其次唯一描述；重名时不猜。 */
+function resolveCriterionRef(
+  criteria: readonly { id: string; description: string }[],
+  ref: string,
+): string {
+  const byId = criteria.find((criterion) => criterion.id === ref);
+  if (byId !== undefined) return byId.id;
+  const matches = criteria.filter((criterion) => criterion.description === ref);
+  if (matches.length === 1) return matches[0]!.id;
+  if (matches.length > 1) {
+    fail(`有 ${matches.length} 个验收条件描述为「${ref}」，请用条件 id 指定`);
+  }
+  fail(`验收条件不存在：${ref}`);
 }
 
 /** 交付裁决状态的中文标签；与 core 的 DeliveryShipState 一一对应。 */
@@ -1923,6 +2089,81 @@ const handlers: Record<string, Handler> = {
     }
 
     fail('用法：rdhub risk dispose <风险> accept|mitigate|watch --reason <原因> | rdhub risk dispositions [--risk <风险>] [--json]');
+  },
+
+  /**
+   * 审查：读取审查包，或记录一条审查结论。
+   * 结论只追加 review.recorded，不改事项状态或字段；条件描述等读时解析。
+   */
+  async review(ctx, args) {
+    if (args.positionals[0] === 'record') {
+      const ref = args.positionals[1];
+      if (!ref) {
+        fail(
+          '用法：rdhub review record <事项> --verdict approve|reject --reason <原因> [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:说明]]...',
+        );
+      }
+      const verdict = flagString(args.flags, 'verdict');
+      if (verdict !== 'approve' && verdict !== 'reject') {
+        fail('--verdict 必须是 approve 或 reject');
+      }
+      const reason = flagString(args.flags, 'reason')?.trim();
+      if (!reason || reason.length > 2000) {
+        fail('--reason 必须是去空白后 1–2000 字');
+      }
+      const { project, state, model } = await loadModel(ctx, args);
+      const node = resolveNode(model, ref);
+      const item = state.items[node.id];
+      if (item === undefined) fail(`不是事项：${ref}`);
+      const findings: ReviewFinding[] = [];
+      for (const raw of flagList(args.lists, 'finding')) {
+        const parsed = parseReviewFinding(raw);
+        const criterionId = resolveCriterionRef(item.criteria, parsed.ref);
+        if (findings.some((finding) => finding.criterionId === criterionId)) {
+          fail(`同一验收条件重复发现：${parsed.ref}`);
+        }
+        findings.push({ criterionId, status: parsed.status, note: parsed.note });
+      }
+      const result = await sendCommand(ctx, project.id, {
+        type: 'record_review',
+        itemId: item.id,
+        verdict,
+        reason,
+        ...(findings.length === 0 ? {} : { findings }),
+      });
+      const event = (
+        result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+      ).find((entry) => entry.type === 'review.recorded');
+      const review = event?.payload ?? {};
+      if (flagBool(args.flags, 'json')) {
+        print({ ok: true, revision: result.revision, review });
+        return;
+      }
+      process.stdout.write(
+        `已记录审查结论：${item.name} · ${verdict === 'approve' ? '通过' : '驳回'}（${verdict}）\n` +
+          `原因：${reason}\n` +
+          `发现：${findings.length} 条\n` +
+          `revision：${result.revision}\n`,
+      );
+      return;
+    }
+
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub review <事项> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const item = resolveNode(model, ref);
+    try {
+      const packet = buildReviewPacket(state, item.id, {
+        generatedAt: state.project.updatedAt,
+      });
+      if (flagBool(args.flags, 'json')) {
+        print(packet);
+        return;
+      }
+      process.stdout.write(`${renderReview(packet)}\n`);
+    } catch (error) {
+      failDomain(error);
+    }
   },
 
   /**

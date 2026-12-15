@@ -28,6 +28,12 @@ import {
   isRiskReviewDate,
 } from './risk.js';
 import {
+  REVIEW_FINDING_STATUSES,
+  REVIEW_REASON_MAX_LENGTH,
+  type ReviewFinding,
+  type ReviewVerdict,
+} from './review.js';
+import {
   buildCriteria,
   createItemRecord,
   createSystemRecord,
@@ -263,6 +269,16 @@ export type Command =
       reason: string;
       /** 可选复核日期 YYYY-MM-DD，必须是真实日期。 */
       reviewAt?: string;
+    }
+  | {
+      type: 'record_review';
+      /** 必须是存在、未删除、未完成/取消的事项。 */
+      itemId: string;
+      verdict: ReviewVerdict;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+      /** 每条发现必须引用存在的验收条件，且同一条件只能出现一次。 */
+      findings?: ReviewFinding[];
     };
 
 function assertPatchKeys(patch: NodePatch): void {
@@ -1905,6 +1921,101 @@ export function execute(
               decision: command.decision,
               reason,
               reviewAt,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_review': {
+      // 审查结论是快照事实：只追加一条 review.recorded，不改事项状态或字段。
+      const item = state.items[command.itemId];
+      if (item === undefined || item.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${command.itemId}`, {
+          itemId: command.itemId,
+        });
+      }
+      if (item.status === 'completed' || item.status === 'cancelled') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `已完成或已取消的事项不能再记录审查：${item.name}（${item.status}）`,
+          { itemId: item.id, status: item.status },
+        );
+      }
+      if (command.verdict !== 'approve' && command.verdict !== 'reject') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `审查 verdict 非法：${String(command.verdict)}（可选 approve / reject）`,
+          { verdict: command.verdict },
+        );
+      }
+      const reason = command.reason.trim();
+      if (reason.length === 0 || reason.length > REVIEW_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `审查原因去空白后必须是 1–${REVIEW_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: REVIEW_REASON_MAX_LENGTH },
+        );
+      }
+      const findings: ReviewFinding[] = [];
+      const seenCriteria = new Set<string>();
+      for (const raw of command.findings ?? []) {
+        const criterionId = raw.criterionId?.trim() ?? '';
+        if (!item.criteria.some((criterion) => criterion.id === criterionId)) {
+          throw new DomainError('NODE_NOT_FOUND', `验收条件不存在：${raw.criterionId}`, {
+            itemId: item.id,
+            criterionId: raw.criterionId,
+          });
+        }
+        if (seenCriteria.has(criterionId)) {
+          throw new DomainError('DUPLICATE', `同一验收条件重复发现：${criterionId}`, {
+            itemId: item.id,
+            criterionId,
+          });
+        }
+        seenCriteria.add(criterionId);
+        if (!REVIEW_FINDING_STATUSES.includes(raw.status)) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `审查发现状态非法：${String(raw.status)}（可选 pass / fail / blocked / concern）`,
+            { criterionId, status: raw.status },
+          );
+        }
+        findings.push({ criterionId, status: raw.status, note: raw.note?.trim() ?? '' });
+      }
+      if (command.verdict === 'approve') {
+        const blocking = findings.filter(
+          (finding) => finding.status === 'fail' || finding.status === 'blocked',
+        );
+        if (blocking.length > 0) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `approve 不能携带 fail / blocked 发现：${blocking
+              .map((finding) => finding.criterionId)
+              .join('、')}`,
+            { criterionIds: blocking.map((finding) => finding.criterionId) },
+          );
+        }
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'review.recorded',
+            item.id,
+            {
+              reviewId: ctx.ids.next('review'),
+              itemId: item.id,
+              verdict: command.verdict,
+              reason,
+              reviewedRevision: state.project.revision,
+              findings,
+              criteria: item.criteria.map((criterion) => ({
+                criterionId: criterion.id,
+                status: criterion.status,
+              })),
             },
             reason,
           ),

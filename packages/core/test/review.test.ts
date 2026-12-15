@@ -1,0 +1,369 @@
+import { describe, expect, it } from 'vitest';
+import {
+  REVIEW_SCHEMA_VERSION,
+  buildReviewPacket,
+  latestReviewFor,
+  projectReviews,
+  reviewOfEvent,
+  type DomainEvent,
+  type ProjectState,
+  type ReviewPacket,
+} from '../src/index.js';
+import { addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
+
+const GENERATED_AT = '2026-12-01T00:00:00.000Z';
+
+type Service = ReturnType<typeof makeService>;
+
+function addItemWithCriteria(
+  svc: Service,
+  name = '待审查事项',
+): { item: string; requiredId: string; optionalId: string } {
+  const item = addNode(svc, svc.state.project.rootId, name, { status: 'in_progress' });
+  svc.dispatch({ type: 'add_criterion', nodeId: item, description: '测试通过', required: true });
+  svc.dispatch({ type: 'add_criterion', nodeId: item, description: '文档已更新', required: false });
+  const criteria = svc.state.items[item]!.criteria;
+  return { item, requiredId: criteria[0]!.id, optionalId: criteria[1]!.id };
+}
+
+function packet(svc: Service, itemId: string, sinceRevision?: number): ReviewPacket {
+  return buildReviewPacket(svc.state, itemId, {
+    generatedAt: GENERATED_AT,
+    ...(sinceRevision === undefined ? {} : { sinceRevision }),
+  });
+}
+
+describe('审查包 review/v1', () => {
+  it('协议版本固定，同一 revision 连续构建完全一致，且不修改 state / 不产生事件', () => {
+    expect(REVIEW_SCHEMA_VERSION).toBe('review/v1');
+
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'docs/test-report.md',
+      criterionIds: [requiredId],
+    });
+    const before = svc.state;
+    const revision = svc.state.project.revision;
+    const eventCount = svc.state.events.length;
+
+    const first = packet(svc, item);
+    const second = packet(svc, item);
+
+    expect(first).toEqual(second);
+    expect(JSON.stringify(first)).toBe(JSON.stringify(second));
+    expect(svc.state).toBe(before);
+    expect(svc.state.project.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+
+    expect(first.schemaVersion).toBe(REVIEW_SCHEMA_VERSION);
+    expect(first.generatedAt).toBe(GENERATED_AT);
+    expect(first.projectId).toBe(svc.state.project.id);
+    expect(first.revision).toBe(revision);
+    expect(first.item.id).toBe(item);
+    expect(first.criteria).toHaveLength(2);
+    expect(first.criteria[0]!.evidenceIds).toEqual([expect.any(String)]);
+    expect(first.evidence).toHaveLength(1);
+    expect(first.evidence[0]!.uri).toBe('docs/test-report.md');
+    expect(first.latest).toBeNull();
+    expect(first.history).toEqual([]);
+  });
+
+  it('事项不存在 / 已删除 / sinceRevision 非法都 fail fast', () => {
+    const svc = makeService();
+    const { item } = addItemWithCriteria(svc);
+
+    expect(catchDomainError(() => packet(svc, 'missing-item')).code).toBe('NODE_NOT_FOUND');
+
+    const deleted = addNode(svc, svc.state.project.rootId, '待删除事项');
+    svc.dispatch({ type: 'delete_node', nodeId: deleted });
+    expect(catchDomainError(() => packet(svc, deleted)).code).toBe('NODE_NOT_FOUND');
+
+    for (const since of [-1, 1.5, svc.state.project.revision + 1]) {
+      expect(catchDomainError(() => packet(svc, item, since)).code).toBe('INVALID_ARGUMENT');
+    }
+  });
+
+  it('未决问题来自当前事实：必要条件未满足、检查失败都有条目', () => {
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId: requiredId,
+      command: 'pnpm test',
+      exitCode: 1,
+    });
+
+    const review = packet(svc, item);
+    const codes = review.openQuestions.map((question) => question.code);
+    expect(codes).toContain('unmet_required_criterion');
+    expect(codes).toContain('check_failed');
+    expect(review.checks.find((check) => check.criterionId === requiredId)?.outcome).toBe('fail');
+    expect(review.contract.acceptance.accepted).toBe(false);
+  });
+});
+
+describe('record_review 命令不变量', () => {
+  it('只追加一条 review.recorded：revision +1，事项状态与字段不变', () => {
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+    const before = svc.state.items[item]!;
+    const revision = svc.state.project.revision;
+
+    const events = svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '  验收通过  ',
+      findings: [{ criterionId: requiredId, status: 'pass', note: '  已核对  ' }],
+    });
+
+    expect(events).toHaveLength(1);
+    expect(events[0]!.type).toBe('review.recorded');
+    expect(svc.state.project.revision).toBe(revision + 1);
+    expect(svc.state.items[item]).toEqual(before);
+
+    const record = latestReviewFor(svc.state, item)!;
+    expect(record).toMatchObject({
+      itemId: item,
+      verdict: 'approve',
+      reason: '验收通过',
+      reviewedRevision: revision,
+      eventId: events[0]!.eventId,
+      projectRevision: revision + 1,
+    });
+    expect(record.findings).toEqual([
+      { criterionId: requiredId, status: 'pass', note: '已核对' },
+    ]);
+    expect(record.criteria).toEqual(
+      before.criteria.map((criterion) => ({
+        criterionId: criterion.id,
+        status: criterion.status,
+      })),
+    );
+  });
+
+  it('未知条件 / 重复条件 / approve 带失败或阻塞发现 / 空原因 / 非法 verdict 都拒绝且不落库', () => {
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+    const revision = svc.state.project.revision;
+    const eventCount = svc.state.events.length;
+
+    const invalid: Array<() => unknown> = [
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: 'missing-item',
+          verdict: 'approve',
+          reason: '事项不存在',
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'maybe' as never,
+          reason: '非法结论',
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'reject',
+          reason: '   ',
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'reject',
+          reason: 'x'.repeat(2001),
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'reject',
+          reason: '未知条件',
+          findings: [{ criterionId: 'missing-criterion', status: 'pass', note: '' }],
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'reject',
+          reason: '重复条件',
+          findings: [
+            { criterionId: requiredId, status: 'pass', note: '' },
+            { criterionId: requiredId, status: 'fail', note: '' },
+          ],
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'reject',
+          reason: '非法发现状态',
+          findings: [{ criterionId: requiredId, status: 'maybe' as never, note: '' }],
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'approve',
+          reason: '带失败发现',
+          findings: [{ criterionId: requiredId, status: 'fail', note: '' }],
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'approve',
+          reason: '带阻塞发现',
+          findings: [{ criterionId: requiredId, status: 'blocked', note: '' }],
+        }),
+    ];
+
+    for (const run of invalid) {
+      expect(catchDomainError(run)).toBeInstanceOf(Error);
+      expect(svc.state.project.revision).toBe(revision);
+      expect(svc.state.events).toHaveLength(eventCount);
+    }
+    expect(projectReviews(svc.state)).toEqual([]);
+  });
+
+  it('已完成 / 已取消 / 已删除事项拒绝审查，且不增 revision', () => {
+    const svc = makeService();
+    const completed = addNode(svc, svc.state.project.rootId, '已完成事项', {
+      status: 'in_progress',
+    });
+    submitForReview(svc, completed);
+    svc.dispatch({ type: 'complete_node', nodeId: completed });
+    const cancelled = addNode(svc, svc.state.project.rootId, '已取消事项');
+    svc.dispatch({ type: 'cancel_node', nodeId: cancelled, reason: '不再做' });
+    const deleted = addNode(svc, svc.state.project.rootId, '已删除事项');
+    svc.dispatch({ type: 'delete_node', nodeId: deleted });
+
+    const revision = svc.state.project.revision;
+    const cases: Array<{ itemId: string; code: string }> = [
+      { itemId: completed, code: 'INVALID_ARGUMENT' },
+      { itemId: cancelled, code: 'INVALID_ARGUMENT' },
+      { itemId: deleted, code: 'NODE_NOT_FOUND' },
+    ];
+    for (const entry of cases) {
+      const error = catchDomainError(() =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: entry.itemId,
+          verdict: 'reject',
+          reason: '终态或已删除',
+        }),
+      );
+      expect(error.code).toBe(entry.code);
+      expect(svc.state.project.revision).toBe(revision);
+    }
+  });
+
+  it('连续审查：投影按 revision 倒序，审查包能读回最新结论与历史，sinceRevision 过滤历史', () => {
+    const svc = makeService();
+    const { item } = addItemWithCriteria(svc);
+
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '第一次通过',
+    });
+    const firstRevision = svc.state.project.revision;
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '第二次驳回',
+    });
+    const secondRevision = svc.state.project.revision;
+    expect(secondRevision).toBe(firstRevision + 1);
+
+    const records = projectReviews(svc.state);
+    expect(records.map((record) => record.verdict)).toEqual(['reject', 'approve']);
+    expect(records.map((record) => record.projectRevision)).toEqual([
+      secondRevision,
+      firstRevision,
+    ]);
+    expect(latestReviewFor(svc.state, item)?.verdict).toBe('reject');
+    expect(latestReviewFor(svc.state, 'other-item')).toBeNull();
+    expect(
+      svc.state.events.filter((event) => event.type === 'review.recorded'),
+    ).toHaveLength(2);
+
+    const full = packet(svc, item);
+    expect(full.latest?.verdict).toBe('reject');
+    expect(full.history.map((record) => record.verdict)).toEqual(['reject', 'approve']);
+
+    const since = packet(svc, item, firstRevision);
+    expect(since.sinceRevision).toBe(firstRevision);
+    expect(since.latest?.verdict).toBe('reject');
+    expect(since.history.map((record) => record.verdict)).toEqual(['reject']);
+  });
+});
+
+describe('旧 / 坏 payload 容错', () => {
+  it('缺失或非法字段投影为 null / 空数组，不抛错；非审查事件返回 null', () => {
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+    const legacy: DomainEvent = {
+      eventId: 'event-legacy',
+      projectId: svc.state.project.id,
+      nodeId: item,
+      actorId: 'legacy-actor',
+      actorType: 'user',
+      type: 'review.recorded',
+      projectRevision: svc.state.project.revision + 1,
+      occurredAt: '2026-12-01T00:00:00.000Z',
+      payload: {
+        verdict: 'maybe',
+        reviewedRevision: -1,
+        findings: [
+          { criterionId: requiredId, status: 'pass', note: 'ok' },
+          { criterionId: 42, status: 'pass' },
+          { criterionId: 'dup', status: 'weird' },
+          'not-an-object',
+        ],
+        criteria: [
+          { criterionId: requiredId, status: 'met' },
+          { criterionId: 'x', status: 'bogus' },
+        ],
+      },
+      correlationId: null,
+      reason: null,
+    };
+    const state: ProjectState = {
+      ...svc.state,
+      events: [...svc.state.events, legacy],
+    };
+
+    const record = reviewOfEvent(legacy)!;
+    expect(record).toMatchObject({
+      reviewId: null,
+      itemId: item,
+      verdict: null,
+      reason: null,
+      reviewedRevision: null,
+      eventId: 'event-legacy',
+      actorId: 'legacy-actor',
+      projectRevision: svc.state.project.revision + 1,
+    });
+    expect(record.findings).toEqual([{ criterionId: requiredId, status: 'pass', note: 'ok' }]);
+    expect(record.criteria).toEqual([{ criterionId: requiredId, status: 'met' }]);
+    expect(latestReviewFor(state, item)?.eventId).toBe('event-legacy');
+
+    // 审查包不解析事件里的悬空条件 id，因此不会抛错。
+    const review = buildReviewPacket(state, item, { generatedAt: GENERATED_AT });
+    expect(review.latest?.eventId).toBe('event-legacy');
+    expect(review.history).toHaveLength(1);
+
+    expect(reviewOfEvent(svc.state.events[0]!)).toBeNull();
+  });
+});

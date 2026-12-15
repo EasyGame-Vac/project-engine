@@ -8,6 +8,7 @@
  */
 
 import type { Command } from './commands.js';
+import type { ReviewCriterionSnapshot, ReviewFinding, ReviewVerdict } from './review.js';
 
 // ---------------------------------------------------------------------------
 // 通用值类型（生命周期状态值可复用，但实体各自独立定义，不共用实体结构）
@@ -268,7 +269,8 @@ export type DomainEventType =
   | 'conclusion.recorded'
   | 'conclusion.retracted'
   | 'delivery.recorded'
-  | 'risk.disposition_recorded';
+  | 'risk.disposition_recorded'
+  | 'review.recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -335,6 +337,26 @@ export interface DeliveryRecordedPayload {
   warning: number;
   /** delivery/v1 条目键 `code:entityId`，固定 blocking 在前、warning 在后。 */
   findingKeys: string[];
+}
+
+// ---------------------------------------------------------------------------
+// 审查结论：review.recorded 事件的 payload
+// ---------------------------------------------------------------------------
+
+/**
+ * review.recorded 事件 payload。
+ * 只存结论、reviewedRevision 与当时的条件状态快照；名称 / 条件描述读时从当前状态解析。
+ */
+export interface ReviewRecordedPayload {
+  reviewId: string;
+  itemId: string;
+  verdict: ReviewVerdict;
+  reason: string;
+  /** 记录时被审查的 revision；事件自身提交后项目 revision 为 +1。 */
+  reviewedRevision: number;
+  findings: ReviewFinding[];
+  /** 当时的验收条件状态快照，不复制条件描述。 */
+  criteria: ReviewCriterionSnapshot[];
 }
 
 // ---------------------------------------------------------------------------
