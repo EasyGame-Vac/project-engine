@@ -6,6 +6,9 @@
 
 [![CI](https://github.com/EasyGame-Vac/project-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/EasyGame-Vac/project-engine/actions/workflows/ci.yml)
 
+> **在线 Demo**：<http://110.40.204.165/hub/>  
+> 演示账号：`demo` / `demo123456`（数据为示例项目，可自由查看）
+
 Project Engine 是一个自托管的研发中台。它把「方向、下一步、完成标准、历史」变成 AI 必须面对的硬事实，让 Agent 在受约束的轨道上推进，而不是自由发挥。
 
 **English**: Project Engine is a self-hosted, AI-friendly project advancement tool. It combines a goal tree, dependency graph, acceptance criteria with evidence gates, and an append-only event stream. Humans use the web UI; agents use the `rdhub` CLI. The same command layer enforces invariants for both.
