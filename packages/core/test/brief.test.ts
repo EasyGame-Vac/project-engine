@@ -1206,3 +1206,94 @@ describe('开工包变更对照 changes（--since）', () => {
     expect(result.changes?.types).toEqual(['item.progress_changed']);
   });
 });
+
+describe('开工包记忆 memory（只增不改）', () => {
+  it('事项开工包带当前版本的有效结论：文本 + 来源 + 状态；范围外不出现', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1');
+    const v2 = addVersion(svc, 'V2');
+    const item1 = addNode(svc, v1, '事项一');
+    const item2 = addNode(svc, v2, '事项二');
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item1,
+      kind: 'implementation',
+      content: '推进一',
+      decisions: '决策一',
+    });
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item2,
+      kind: 'implementation',
+      content: '推进二',
+      decisions: '决策二',
+    });
+
+    const result = brief(svc.state, item1);
+    expect(result.memory.versionId).toBe(v1);
+    const texts = result.memory.entries.map((entry) => entry.text);
+    expect(texts).toContain('决策一');
+    expect(texts).not.toContain('决策二');
+    const entry = result.memory.entries.find((candidate) => candidate.text === '决策一')!;
+    expect(entry.status).toBe('active');
+    expect(entry.source.type).toBe('progress_decision');
+    expect(entry.source.id.length).toBeGreaterThan(0);
+    // 旧字段语义不变：上下文仍是当前版本，下一步仍按同一状态推导。
+    expect(result.context.versionId).toBe(v1);
+    expect(result.next.primary).toBe('start');
+  });
+
+  it('版本开工包同样带版本范围记忆；空项目显式为空', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '事项');
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item,
+      kind: 'implementation',
+      content: '推进',
+      decisions: '版本决策',
+    });
+
+    const result = versionBrief(svc.state, version);
+    expect(result.memory.versionId).toBe(version);
+    expect(result.memory.entries.map((entry) => entry.text)).toContain('版本决策');
+    expect(result.memory.entries.every((entry) => entry.status === 'active')).toBe(true);
+
+    const emptySvc = makeService();
+    const empty = versionBrief(emptySvc.state, emptySvc.state.project.rootId);
+    expect(empty.memory).toEqual({
+      versionId: emptySvc.state.project.rootId,
+      entries: [],
+      total: 0,
+      truncated: false,
+    });
+  });
+
+  it('memoryLimit 只截断记忆，不改变上下文、缺口或下一步', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '事项');
+    for (let index = 0; index < 4; index += 1) {
+      svc.dispatch({
+        type: 'add_progress_record',
+        nodeId: item,
+        kind: 'implementation',
+        content: `推进 ${index}`,
+        decisions: `决策 ${index}`,
+      });
+    }
+
+    const full = buildWorkBrief(svc.state, item, { generatedAt: GENERATED_AT });
+    const limited = buildWorkBrief(svc.state, item, {
+      generatedAt: GENERATED_AT,
+      memoryLimit: 1,
+    });
+    expect(limited.memory.entries).toHaveLength(1);
+    expect(limited.memory.truncated).toBe(true);
+    expect(limited.memory.total).toBe(full.memory.total);
+    expect(limited.context).toEqual(full.context);
+    expect(limited.next).toEqual(full.next);
+    expect(limited.gaps).toEqual(full.gaps);
+  });
+});

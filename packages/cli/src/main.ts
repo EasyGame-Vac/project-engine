@@ -10,6 +10,7 @@ import {
   ProjectCalculator,
   assertProposalApplicable,
   buildBrief,
+  buildHandoff,
   buildInbox,
   buildIntakeContext,
   buildMissionBoard,
@@ -43,7 +44,9 @@ import {
   type BriefChanges,
   type BriefContext,
   type BriefGap,
+  type BriefMemory,
   type BriefVersionQa,
+  type Handoff,
   type Inbox,
   type InboxResolvedKind,
   type IntakeContext,
@@ -88,6 +91,8 @@ const HELP = `研发中台 CLI（rdhub）
                                        开工包：事项给目标/验收/依赖阻塞/下一步，版本给交付/预期/目标/风险（只读）；
                                        --check 只列开工前缺口，有 blocking 缺口时退出码 1；
                                        --since 按变更集对照该 revision 以来的相关事件
+  handoff [--version <版本>] [--since <revision>] [--limit N] [--json]
+                                       接手包：焦点 + 有效记忆 + 待判断 + 下一步 + 变更摘要（只读，每节限量）
   mission <版本> [--json] [--check]     版本任务台：焦点 + 固定分节（交付/预期/目标/进度/工作/风险/下一步，只读）；
                                        --check 只列对齐发现，有 blocking 时退出码 1
   mission plan <版本> [--out <文件>] [--dry-run] [--json]
@@ -365,6 +370,7 @@ function renderWorkBrief(brief: WorkBrief): string {
   lines.push('');
 
   lines.push(...renderBriefContext(brief.context));
+  lines.push(...renderBriefMemory(brief.memory));
   if (brief.changes) lines.push(...renderBriefChanges(brief.changes));
 
   lines.push('下一步：');
@@ -449,6 +455,31 @@ function renderBriefContext(context: BriefContext): string[] {
     }`,
   );
 
+  lines.push('');
+  return lines;
+}
+
+/** 开工包记忆分节：只列有效结论，带来源与状态；空态显式说明。 */
+function renderBriefMemory(memory: BriefMemory): string[] {
+  const lines: string[] = [
+    `有效记忆：${memory.entries.length} 条（范围 ${memory.versionId ?? '全部'}，共 ${memory.total} 条${
+      memory.truncated ? '，已截断' : ''
+    }）`,
+  ];
+  if (memory.entries.length === 0) {
+    lines.push('  （无）');
+  }
+  for (const entry of memory.entries) {
+    lines.push(`  - [${MEMORY_KIND_LABEL[entry.kind]}] ${entry.text}`);
+    lines.push(
+      `      来源：${entry.source.type} ${entry.source.id} · revision ${entry.source.revision}` +
+        (entry.source.time === null ? '' : ` · ${entry.source.time}`),
+    );
+    lines.push(
+      `      状态：${entry.status} · 范围：${entry.scope ?? '（未知）'}` +
+        (entry.scopeId === null ? '' : `/${entry.scopeId}`),
+    );
+  }
   lines.push('');
   return lines;
 }
@@ -784,6 +815,7 @@ function renderVersionBrief(brief: VersionBrief): string {
   lines.push('');
 
   lines.push(...renderBriefContext(brief.context));
+  lines.push(...renderBriefMemory(brief.memory));
   if (brief.changes) lines.push(...renderBriefChanges(brief.changes));
 
   lines.push('下一步建议：');
@@ -1044,6 +1076,101 @@ function renderMemory(memory: ProjectMemory): string {
   return lines.join('\n');
 }
 
+/**
+ * 接手包的人读分节：固定顺序 焦点 → 有效记忆 → 待判断 → 下一步 → 变更摘要。
+ * 不在这里重算任何规则，全部来自 core 的 handoff/v1 投影。
+ */
+function renderHandoff(handoff: Handoff): string {
+  const lines: string[] = [];
+  lines.push(
+    `接手包：${handoff.schemaVersion} · revision ${handoff.revision} · 生成于 ${handoff.generatedAt}`,
+  );
+  lines.push('');
+
+  const focus = handoff.focus;
+  lines.push('焦点：');
+  lines.push(`  版本：${focus.versionName} (${focus.versionId}) [${focus.versionStatus}]`);
+  lines.push(
+    `  预期：${focus.expectation ?? '（未定义）'}  是否过期：${
+      focus.expectationStale ? '是（预期最后修订后仍有相关变更）' : '否'
+    }`,
+  );
+  if (focus.firstBlocking === null) {
+    lines.push('  首条阻断判断：（无）');
+  } else {
+    const blocking = focus.firstBlocking;
+    lines.push(
+      `  首条阻断判断：[${blocking.source}/${blocking.code}] ${blocking.message}  (entity=${blocking.entityId})`,
+    );
+    if (blocking.closeHint !== null) lines.push(`      关闭：${blocking.closeHint}`);
+  }
+  lines.push(
+    `  首个可开工事项：${
+      focus.firstReady === null
+        ? '（无）'
+        : `${focus.firstReady.name} (${focus.firstReady.id}) [${focus.firstReady.status}] 进度：${formatPercent(focus.firstReady.progress)}`
+    }`,
+  );
+  lines.push('');
+
+  lines.push(
+    `有效记忆：${handoff.memory.entries.length} 条（范围 ${handoff.memory.versionId ?? '全部'}，共 ${handoff.memory.total} 条${
+      handoff.memory.truncated ? '，已截断' : ''
+    }）`,
+  );
+  if (handoff.memory.entries.length === 0) lines.push('  （无）');
+  for (const entry of handoff.memory.entries) {
+    lines.push(`  - [${MEMORY_KIND_LABEL[entry.kind]}] ${entry.text}`);
+    lines.push(
+      `      来源：${entry.source.type} ${entry.source.id} · revision ${entry.source.revision}` +
+        (entry.source.time === null ? '' : ` · ${entry.source.time}`),
+    );
+    lines.push(
+      `      状态：${entry.status} · 范围：${entry.scope ?? '（未知）'}` +
+        (entry.scopeId === null ? '' : `/${entry.scopeId}`),
+    );
+  }
+  lines.push('');
+
+  lines.push(
+    `待判断：${handoff.pending.total} 条${handoff.pending.truncated ? '（已截断）' : ''}`,
+  );
+  if (handoff.pending.groups.length === 0) lines.push('  （无）');
+  for (const group of handoff.pending.groups) {
+    lines.push(`  ${INBOX_SEVERITY_LABEL[group.severity]}：${group.entries.length} 条`);
+    for (const entry of group.entries) {
+      lines.push(`    - [${entry.type}] ${entry.message}`);
+      lines.push(`        entity=${entry.entityId}  版本=${entry.versionName}`);
+      lines.push(`        关闭：${entry.closeHint}`);
+    }
+  }
+  lines.push('');
+
+  lines.push('下一步：');
+  lines.push(`  可开工事项：${handoff.next.totalReady} 个`);
+  if (handoff.next.readyItems.length === 0) lines.push('    （无）');
+  for (const item of handoff.next.readyItems) {
+    lines.push(
+      `    + ${item.name} (${item.id}) [${item.status}] 进度：${formatPercent(item.progress)}`,
+    );
+  }
+  lines.push(`  建议：${handoff.next.totalAdvances} 条`);
+  if (handoff.next.advances.length === 0) lines.push('    （无）');
+  for (const suggestion of handoff.next.advances) {
+    lines.push(
+      `    [${suggestion.kind}] ${suggestion.reason}${suggestion.nodeId ? ` → ${suggestion.nodeId}` : ''}`,
+    );
+  }
+  lines.push('');
+
+  if (handoff.changes === null) {
+    lines.push('变更摘要：（未提供 --since）');
+  } else {
+    lines.push(...renderBriefChanges(handoff.changes));
+  }
+  return lines.join('\n');
+}
+
 /** 目标已独立成表，不能再用节点树解析。 */
 function resolveGoal(state: ProjectState, ref: string) {
   const goal = listGoals(state).find((item) => item.id === ref || item.name === ref);
@@ -1260,6 +1387,48 @@ const handlers: Record<string, Handler> = {
     process.stdout.write(
       `${'targetKind' in brief ? renderVersionBrief(brief) : renderWorkBrief(brief)}\n`,
     );
+  },
+
+  /**
+   * 接手包：新会话的一条只读入口。
+   * 焦点 / 下一步复用版本开工包，待判断复用判断队列，有效记忆复用项目记忆；
+   * 每节限量，--version 聚焦，--since 追加变更对照。
+   */
+  async handoff(ctx, args) {
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      fail(`--limit 必须是正整数：${limitRaw}`);
+    }
+
+    const { project, state } = await loadModel(ctx, args);
+    const sinceRevision = parseSinceRevision(state, args);
+    // Q&A 是版本维度的事实：一次取全量，由核心按焦点版本过滤。
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    let handoff: Handoff;
+    try {
+      handoff = buildHandoff(state, {
+        generatedAt: state.project.updatedAt,
+        versionQa,
+        ...(version === undefined ? {} : { version }),
+        ...(sinceRevision === undefined ? {} : { sinceRevision }),
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(handoff);
+      return;
+    }
+    process.stdout.write(`${renderHandoff(handoff)}\n`);
   },
 
   /**

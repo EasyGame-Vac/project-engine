@@ -1,5 +1,6 @@
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
+import { buildProjectMemory, type MemoryEntry } from './memory.js';
 import { planMetaOfEvent } from './plan.js';
 import {
   autoGoalProgress,
@@ -279,6 +280,29 @@ export interface BriefContext {
   thread: WorkThreadSummary;
 }
 
+/**
+ * 开工包记忆默认上限：只带当前范围最相关的有效结论。
+ *
+ * 记忆是只读提示：不改变验收、依赖、ready 或任何命令合法性。
+ */
+export const BRIEF_MEMORY_LIMIT = 5;
+
+/**
+ * 开工包里的有效记忆：按当前节点 / 版本范围选取的 active 结论。
+ *
+ * 来源与状态原样保留（复用 memory/v1 投影），便于判断「这条结论从哪来、是否仍有效」。
+ * 空范围用空数组显式表达，不猜测内容。
+ */
+export interface BriefMemory {
+  /** 选取范围：版本 id；null 表示没有版本范围（项目级）。 */
+  versionId: string | null;
+  /** 当前范围内的有效结论，固定排序并截断。 */
+  entries: MemoryEntry[];
+  /** 截断前的有效结论总数。 */
+  total: number;
+  truncated: boolean;
+}
+
 /** 单个变更集在开工包范围内的相关事件聚合。 */
 export interface BriefChangePlan {
   planId: string;
@@ -330,6 +354,8 @@ export interface WorkBrief {
   gaps: BriefGap[];
   /** 决策上下文：关联目标、版本预期修订、最近推进记录与已确认 Q&A。 */
   context: BriefContext;
+  /** 当前节点所属版本范围内的有效记忆；只读提示，不改变任何门禁。 */
+  memory: BriefMemory;
   /** 自 sinceRevision 以来的相关变更；仅在调用方传入 sinceRevision 时出现。 */
   changes?: BriefChanges;
 }
@@ -350,6 +376,8 @@ export interface BuildWorkBriefOptions {
    * 负数 / 大于当前 revision / 非整数直接 INVALID_ARGUMENT。
    */
   sinceRevision?: number;
+  /** memory 条目上限；必须是正整数，默认 BRIEF_MEMORY_LIMIT。 */
+  memoryLimit?: number;
 }
 
 function toBriefEvidence(evidence: Evidence): BriefEvidence {
@@ -486,6 +514,37 @@ function buildBriefContext(
     recentRecords,
     confirmedQa,
     thread: emptyThreadSummary(),
+  };
+}
+
+/**
+ * 构建开工包记忆：只取当前版本范围内的 active 结论，复用 memory/v1 过滤与排序。
+ *
+ * 记忆只是提示：这里不修改任何事实，也不参与验收 / 依赖 / ready 判定。
+ */
+function buildBriefMemory(
+  state: ProjectState,
+  versionId: string | null,
+  generatedAt: string,
+  limit: number | undefined,
+): BriefMemory {
+  const memoryLimit = limit ?? BRIEF_MEMORY_LIMIT;
+  if (!Number.isInteger(memoryLimit) || memoryLimit < 1) {
+    throw new DomainError('INVALID_ARGUMENT', `memoryLimit 必须是正整数：${memoryLimit}`, {
+      memoryLimit,
+    });
+  }
+  const memory = buildProjectMemory(state, {
+    generatedAt,
+    status: 'active',
+    ...(versionId === null ? {} : { version: versionId }),
+    limit: memoryLimit,
+  });
+  return {
+    versionId: memory.filter.versionId,
+    entries: memory.entries,
+    total: memory.counts.total,
+    truncated: memory.truncated,
   };
 }
 
@@ -1188,6 +1247,12 @@ export function buildWorkBrief(
     },
     options.versionQa,
   );
+  const memory = buildBriefMemory(
+    state,
+    contextVersionId,
+    options.generatedAt,
+    options.memoryLimit,
+  );
 
   const brief: WorkBrief = {
     schemaVersion: BRIEF_SCHEMA_VERSION,
@@ -1224,6 +1289,7 @@ export function buildWorkBrief(
     next: buildNext(item, acceptance.accepted, dependencies.blocked, prerequisites),
     gaps,
     context,
+    memory,
     ...(changes === undefined ? {} : { changes }),
   };
   // 未决清单依赖已构建的合同（验收条件 / 依赖 / 风险范围），最后再回填线程摘要。
@@ -1326,6 +1392,8 @@ export interface VersionBrief {
   gaps: BriefGap[];
   /** 决策上下文：版本目标内容、预期修订、最近推进记录与已确认 Q&A。 */
   context: BriefContext;
+  /** 版本范围内的有效记忆；只读提示，不改变任何门禁。 */
+  memory: BriefMemory;
   /** 自 sinceRevision 以来的相关变更；仅在调用方传入 sinceRevision 时出现。 */
   changes?: BriefChanges;
 }
@@ -1513,6 +1581,12 @@ export function buildVersionBrief(
   );
   // 版本线程只聚合版本子树内的回合，其他版本不混入。
   context.thread = versionThreadSummary(state, descendantIds);
+  const memory = buildBriefMemory(
+    state,
+    version.id,
+    options.generatedAt,
+    options.memoryLimit,
+  );
 
   return {
     schemaVersion: BRIEF_SCHEMA_VERSION,
@@ -1558,6 +1632,7 @@ export function buildVersionBrief(
     nextAdvances: nextAdvances(state, version.id),
     gaps,
     context,
+    memory,
     ...(changes === undefined ? {} : { changes }),
   };
 }
