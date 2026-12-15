@@ -1,21 +1,27 @@
 import { describe, expect, it } from 'vitest';
-import type {
-  IntakeContext,
-  IntakeEntityKind,
-  IntakeEntityMatch,
-  PlanCheckFinding,
-  PlanDiff,
+import {
+  ProjectService,
+  createSequentialIds,
+  createSteppingClock,
+  type IntakeContext,
+  type IntakeEntityKind,
+  type IntakeEntityMatch,
+  type PlanCheckFinding,
+  type PlanDiff,
 } from '@project-engine/core';
 import { ApiError } from '../src/lib/api';
 import {
+  buildProposalDraft,
   describePlanFailure,
   formatDiffValue,
   groupIntentFindings,
   groupIntakeEntities,
   groupPlanDiff,
   parsePlanText,
+  proposalRecordCommand,
   summarizeBatch,
   type ParsedPlan,
+  type ProposalDraft,
 } from '../src/pages/PlanReview';
 
 const VALID_COMMAND = { type: 'change_status', nodeId: 'item_1', to: 'in_progress' } as const;
@@ -258,5 +264,71 @@ describe('错误与结果展示', () => {
     expect(formatDiffValue(undefined)).toBe('（无）');
     expect(formatDiffValue('进行中')).toBe('"进行中"');
     expect(formatDiffValue({ b: 1, a: 2 })).toBe('{"b":1,"a":2}');
+  });
+});
+
+describe('提案意图', () => {
+  function draft(overrides: Partial<ProposalDraft> = {}): ProposalDraft {
+    return {
+      proposalId: 'proposal-1',
+      planId: 'plan-1',
+      baselineRevision: 1,
+      reason: '推进登录',
+      commands: [VALID_COMMAND],
+      check: { blocking: 0, warning: 0, findings: [] },
+      diff: { added: 1, updated: 0, removed: 0 },
+      ...overrides,
+    };
+  }
+
+  it('提交命令包含 intent，且去掉首尾空白', () => {
+    expect(proposalRecordCommand(draft({ intent: '  补齐登录权限  ' }))).toEqual({
+      type: 'record_proposal',
+      proposalId: 'proposal-1',
+      planId: 'plan-1',
+      baselineRevision: 1,
+      reason: '推进登录',
+      intent: '补齐登录权限',
+      commands: [VALID_COMMAND],
+      check: { blocking: 0, warning: 0, findings: [] },
+      diff: { added: 1, updated: 0, removed: 0 },
+    });
+  });
+
+  it('没有意图或只有空白时不带 intent 字段', () => {
+    expect(proposalRecordCommand(draft())).not.toHaveProperty('intent');
+    expect(proposalRecordCommand(draft({ intent: '   ' }))).not.toHaveProperty('intent');
+  });
+
+  it('长意图不截断提交，完整值进入命令', () => {
+    const long = '补齐登录、权限与审计日志。'.repeat(80);
+    expect(proposalRecordCommand(draft({ intent: long }))).toMatchObject({ intent: long });
+  });
+
+  it('buildProposalDraft 把去空白的意图写进草稿', () => {
+    const svc = ProjectService.create(
+      { name: '测试项目', status: 'in_progress' },
+      {
+        context: {
+          ids: createSequentialIds(),
+          clock: createSteppingClock('2026-11-24T09:00:00.000Z'),
+          actor: { id: 'tester', type: 'user' },
+        },
+      },
+    );
+    const result = buildProposalDraft({
+      state: svc.state,
+      commands: [{ type: 'create_node', parentId: svc.rootId, input: { name: '登录' } }],
+      proposalId: 'proposal-1',
+      planId: 'plan-1',
+      baselineRevision: svc.revision,
+      reason: '补齐登录',
+      actorId: 'tester',
+      intentText: '  补齐登录权限  ',
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.draft.intent).toBe('补齐登录权限');
+    expect(proposalRecordCommand(result.draft)).toMatchObject({ intent: '补齐登录权限' });
   });
 });

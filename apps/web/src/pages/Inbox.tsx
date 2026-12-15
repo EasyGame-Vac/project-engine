@@ -104,6 +104,19 @@ export const PROPOSAL_STATUS_LABEL: Record<ProposalRecord['status'], string> = {
   applied: '已应用',
 };
 
+/**
+ * 意图展示摘要：缺失返回 null（不渲染空标签）；过长只截显示，
+ * 完整值仍在提案记录与 title 里，不改变提交内容。
+ */
+export function intentSummary(
+  intent: string | null | undefined,
+  limit = 80,
+): string | null {
+  const text = intent?.trim() ?? '';
+  if (text.length === 0) return null;
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
 /** 提案裁决的本地校验：与 core 的 assertProposalResolution 同口径，最终仍由服务端把关。 */
 export function proposalActionError(
   decision: ProposalResolutionDecision,
@@ -141,6 +154,10 @@ export interface ProposalDetailView {
   diffSummary: string;
   checkSummary: string;
   findings: readonly ProposalCheckFindingSummary[];
+  /** 意图展示文本：缺失为「未提供」，过长截断。 */
+  intentText: string;
+  /** 完整意图（去首尾空白）；缺失为 null，用于 title 不丢信息。 */
+  intentFull: string | null;
 }
 
 /** 提案详情派生：基线是否过期与 core 同口径（待批且记录 revision 不是当前 revision）。 */
@@ -150,6 +167,8 @@ export function proposalDetailView(
 ): ProposalDetailView {
   const baselineExpired =
     proposal.status === 'proposed' && proposal.projectRevision !== currentRevision;
+  const intentText = proposal.intent?.trim() ?? '';
+  const intentFull = intentText.length === 0 ? null : intentText;
   return {
     baselineExpired,
     baselineText: `基线 revision ${proposal.baselineRevision}（记录于 revision ${proposal.projectRevision}，当前 revision ${currentRevision}）`,
@@ -159,7 +178,23 @@ export function proposalDetailView(
     diffSummary: `+${proposal.diff.added} ~${proposal.diff.updated} -${proposal.diff.removed}`,
     checkSummary: `blocking ${proposal.check.blocking} / warning ${proposal.check.warning}`,
     findings: proposal.check.findings,
+    intentText: intentSummary(intentFull) ?? '未提供',
+    intentFull,
   };
+}
+
+/**
+ * 最近处理里的提案意图：只有提案裁决（verdict 种类且无工作裁决）才按
+ * proposalId 关联；其它事实返回 undefined，不渲染意图标签。
+ */
+export function resolvedProposalIntent(
+  entry: Pick<InboxResolved, 'kind' | 'verdict' | 'entityId'>,
+  proposalIntents: ReadonlyMap<string, string | null>,
+): string | null | undefined {
+  if (entry.kind !== 'verdict' || entry.verdict !== null || entry.entityId === null) {
+    return undefined;
+  }
+  return proposalIntents.get(entry.entityId);
 }
 
 /** 提案详情：判断台审查抽屉与变更审阅页共用同一份渲染（理由 / 基线 / diff / 检查发现 / 命令）。 */
@@ -192,6 +227,10 @@ export function ProposalDetail({
         <div>
           <dt>理由</dt>
           <dd>{proposal.reason}</dd>
+        </div>
+        <div>
+          <dt>意图</dt>
+          <dd title={view.intentFull ?? undefined}>{view.intentText}</dd>
         </div>
         <div>
           <dt>基线</dt>
@@ -313,7 +352,14 @@ export function verdictFormError(
   return null;
 }
 
-type InboxResult = { kind: 'ready'; inbox: Inbox } | { kind: 'error'; message: string };
+type InboxResult =
+  | {
+      kind: 'ready';
+      inbox: Inbox;
+      /** proposalId → 意图；只用于最近处理就地展示，不改变 inbox/v1 字段。 */
+      proposalIntents: ReadonlyMap<string, string | null>;
+    }
+  | { kind: 'error'; message: string };
 
 /** 判断台就地关闭动作：工作裁决或风险关闭。 */
 type InboxDialog =
@@ -442,11 +488,14 @@ function InboxEntryRow({
 function InboxResolvedRow({
   entry,
   state,
+  proposalIntent,
   onNavigate,
   onOpenSystem,
 }: {
   entry: InboxResolved;
   state: ProjectState;
+  /** 关联提案的意图；undefined 表示不是提案事实（不渲染），null 表示提案未提供意图。 */
+  proposalIntent: string | null | undefined;
   onNavigate: PageProps['onNavigate'];
   onOpenSystem: PageProps['onOpenSystem'];
 }) {
@@ -474,6 +523,11 @@ function InboxResolvedRow({
           </>
         )}
         {entry.planId === null ? null : <code>{entry.planId}</code>}
+        {proposalIntent === undefined ? null : (
+          <span className="muted small" title={proposalIntent ?? undefined}>
+            意图：{intentSummary(proposalIntent) ?? '未提供'}
+          </span>
+        )}
       </div>
     </li>
   );
@@ -925,21 +979,24 @@ export function InboxPage({
 
   const result = useMemo<InboxResult>(() => {
     try {
-      return {
-        kind: 'ready',
-        inbox: buildInbox(state, {
-          // 与 CLI 一致：注入 project.updatedAt，同一 revision 输出稳定。
-          generatedAt: state.project.updatedAt,
-          ...(versionQa.length === 0 ? {} : { versionQa }),
-          ...(versionId.length === 0 ? {} : { version: versionId }),
-        }),
-      };
+      const inbox = buildInbox(state, {
+        // 与 CLI 一致：注入 project.updatedAt，同一 revision 输出稳定。
+        generatedAt: state.project.updatedAt,
+        ...(versionQa.length === 0 ? {} : { versionQa }),
+        ...(versionId.length === 0 ? {} : { version: versionId }),
+      });
+      // 最近处理里的提案裁决只带 proposalId；按同一投影补意图，不改 inbox 字段。
+      const proposalIntents = new Map(
+        projectProposals(state).map((proposal) => [proposal.proposalId, proposal.intent ?? null]),
+      );
+      return { kind: 'ready', inbox, proposalIntents };
     } catch (caught) {
       return { kind: 'error', message: inboxErrorText(caught) };
     }
   }, [state, versionId, versionQa]);
 
   const inbox = result.kind === 'ready' ? result.inbox : null;
+  const proposalIntents = result.kind === 'ready' ? result.proposalIntents : null;
   const groups = useMemo(() => (inbox ? groupInboxEntries(inbox.entries) : []), [inbox]);
   const currentVersion = versions.find((version) => version.id === versionId) ?? null;
 
@@ -1062,6 +1119,11 @@ export function InboxPage({
                       key={`${entry.kind}:${entry.eventId}`}
                       entry={entry}
                       state={state}
+                      proposalIntent={
+                        proposalIntents === null
+                          ? undefined
+                          : resolvedProposalIntent(entry, proposalIntents)
+                      }
                       onNavigate={onNavigate}
                       onOpenSystem={onOpenSystem}
                     />

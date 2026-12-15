@@ -25,7 +25,7 @@ import {
 } from '@project-engine/core';
 import { commandBatchRequestSchema } from '@project-engine/schema';
 import { PageHeader } from '../components/PageHeader';
-import { ProposalDetail } from './Inbox';
+import { ProposalDetail, intentSummary } from './Inbox';
 import {
   api,
   ApiError,
@@ -52,9 +52,17 @@ export interface ProposalDraft {
   planId: string;
   baselineRevision: number;
   reason: string;
+  /** 意图原文（已去首尾空白）；未填写时不带该字段，由 core 投影为 null。 */
+  intent?: string;
   commands: Command[];
   check: ProposalCheckSummary;
   diff: ProposalDiffSummary;
+}
+
+/** 记录提案后的结果提示：只缓存当时的意图文本，后续编辑不影响已记录的事实。 */
+interface ProposalNotice {
+  text: string;
+  intent: string | null;
 }
 
 export interface PlanParseError {
@@ -314,11 +322,23 @@ export function buildProposalDraft(input: {
   baselineRevision: number;
   reason: string;
   actorId: string;
+  /** 意图原文；去空白后为空视为未提供，不写入提案。 */
+  intentText?: string;
   /** 意图上下文；只有用户在页面上填写了意图文本时才传入。 */
   intent?: IntakeContext;
 }): ProposalDraftResult {
-  const { state, commands, proposalId, planId, baselineRevision, reason, actorId, intent } =
-    input;
+  const {
+    state,
+    commands,
+    proposalId,
+    planId,
+    baselineRevision,
+    reason,
+    actorId,
+    intentText,
+    intent,
+  } = input;
+  const recordedIntent = intentText?.trim() ?? '';
   const context = () =>
     createSystemContext({
       actor: { id: actorId, type: 'user' },
@@ -355,10 +375,25 @@ export function buildProposalDraft(input: {
       planId,
       baselineRevision,
       reason,
+      ...(recordedIntent.length === 0 ? {} : { intent: recordedIntent }),
       commands,
       check: { blocking, warning, findings },
       diff: simulation.diff.summary,
     },
+  };
+}
+
+/**
+ * 记录提案命令：草稿字段原样交给命令层，意图只去首尾空白、不截断；
+ * 缺失时不带 intent 字段。门禁仍由 core / 服务端判断，页面不自行放行。
+ */
+export function proposalRecordCommand(draft: ProposalDraft): Command {
+  const { intent, ...rest } = draft;
+  const text = intent?.trim() ?? '';
+  return {
+    type: 'record_proposal',
+    ...rest,
+    ...(text.length === 0 ? {} : { intent: text }),
   };
 }
 
@@ -505,7 +540,7 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
   const [applyResult, setApplyResult] = useState<CommandBatchResult | null>(null);
   const [busy, setBusy] = useState<'preview' | 'apply' | 'refresh' | 'propose' | null>(null);
   const [proposalReason, setProposalReason] = useState('');
-  const [proposalNotice, setProposalNotice] = useState<string | null>(null);
+  const [proposalNotice, setProposalNotice] = useState<ProposalNotice | null>(null);
   const [intent, setIntent] = useState('');
   const [intentFindings, setIntentFindings] = useState<PlanCheckFinding[]>([]);
   const [versionQa, setVersionQa] = useState<VersionQa[]>([]);
@@ -682,6 +717,7 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
           baselineRevision: parsed.plan.expectedRevision ?? currentRevision,
           reason,
           actorId: me.id,
+          intentText: intent,
           ...(intent.trim().length > 0 ? { intent: intake } : {}),
         });
         if (!draft.ok) {
@@ -695,14 +731,15 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
           });
           return;
         }
-        const command: Command = { type: 'record_proposal', ...draft.draft };
+        const command = proposalRecordCommand(draft.draft);
         const result = await api.commandBatch(projectId, {
           commands: [command],
           expectedRevision: currentRevision,
         });
-        setProposalNotice(
-          `已存为提案 ${draft.draft.proposalId}：revision ${result.startRevision} → ${result.revision}`,
-        );
+        setProposalNotice({
+          text: `已存为提案 ${draft.draft.proposalId}：revision ${result.startRevision} → ${result.revision}`,
+          intent: draft.draft.intent ?? null,
+        });
         setProposalReason('');
         setPreview(null);
         setApplyResult(null);
@@ -951,7 +988,19 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
         </section>
 
         {parseError ? <p className="notice notice-warn">{parseError.message}</p> : null}
-        {proposalNotice ? <p className="notice notice-ok">{proposalNotice}</p> : null}
+        {proposalNotice ? (
+          <p className="notice notice-ok">
+            {proposalNotice.text}
+            {proposalNotice.intent === null ? null : (
+              <>
+                {' '}· 意图：
+                <span title={proposalNotice.intent}>
+                  {intentSummary(proposalNotice.intent)}
+                </span>
+              </>
+            )}
+          </p>
+        ) : null}
 
         {serverFailure ? (
           <div className="notice notice-warn plan-failure">

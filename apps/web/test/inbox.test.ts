@@ -9,6 +9,7 @@ import {
   proposalActionCommand,
   proposalActionError,
   proposalDetailView,
+  resolvedProposalIntent,
   verdictFormError,
 } from '../src/pages/Inbox';
 import { riskCloseError } from '../src/pages/shared';
@@ -128,6 +129,7 @@ function proposalRecord(overrides: Partial<ProposalRecord> = {}): ProposalRecord
     planId: 'plan-1',
     baselineRevision: 3,
     reason: '推进事项',
+    intent: null,
     commands: [{ type: 'change_status', nodeId: 'item_1', to: 'in_progress' }],
     check: { blocking: 0, warning: 0, findings: [] },
     diff: { added: 1, updated: 0, removed: 0 },
@@ -191,6 +193,41 @@ describe('判断台提案面板纯函数', () => {
     expect(
       proposalDetailView(proposalRecord({ status: 'approved' }), 8).baselineExpired,
     ).toBe(false);
+  });
+
+  it('意图字段：缺失显示未提供，有值时去空白；长文本截断但完整值保留', () => {
+    const missing = proposalDetailView(proposalRecord({ intent: null }), 4);
+    expect(missing.intentText).toBe('未提供');
+    expect(missing.intentFull).toBeNull();
+
+    const provided = proposalDetailView(proposalRecord({ intent: '  补齐登录与权限  ' }), 4);
+    expect(provided.intentText).toBe('补齐登录与权限');
+    expect(provided.intentFull).toBe('补齐登录与权限');
+
+    const long = '补充登录、权限与审计日志。'.repeat(12);
+    const truncated = proposalDetailView(proposalRecord({ intent: long }), 4);
+    expect(truncated.intentFull).toBe(long);
+    expect(truncated.intentText.endsWith('…')).toBe(true);
+    expect(truncated.intentText.length).toBeLessThan(long.length);
+  });
+
+  it('最近处理只给提案裁决关联意图，其它事实不渲染', () => {
+    const intents = new Map<string, string | null>([
+      ['proposal-1', '补齐登录'],
+      ['proposal-2', null],
+    ]);
+    expect(
+      resolvedProposalIntent({ kind: 'verdict', verdict: null, entityId: 'proposal-1' }, intents),
+    ).toBe('补齐登录');
+    expect(
+      resolvedProposalIntent({ kind: 'verdict', verdict: null, entityId: 'proposal-2' }, intents),
+    ).toBeNull();
+    expect(
+      resolvedProposalIntent({ kind: 'verdict', verdict: 'accept', entityId: 'item_1' }, intents),
+    ).toBeUndefined();
+    expect(
+      resolvedProposalIntent({ kind: 'handoff', verdict: null, entityId: 'item_1' }, intents),
+    ).toBeUndefined();
   });
 
   it('批准原因可选、驳回原因必填且长度受限', () => {
