@@ -700,7 +700,16 @@ export function OverviewPage({
           <section className="panel">
             <div className="panel-head">
               <h2>项目记忆</h2>
-              <span className="muted small">只读结论账本 · 带来源与状态</span>
+              <div className="row-actions">
+                <span className="muted small">只读结论账本 · 带来源与状态</span>
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => onNavigate('memory')}
+                >
+                  全部记忆 →
+                </button>
+              </div>
             </div>
             {memory.entries.length === 0 ? (
               <p className="muted small">

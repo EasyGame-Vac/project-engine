@@ -7,6 +7,7 @@ export type PageKey =
   | 'versions'
   | 'mission'
   | 'inbox'
+  | 'memory'
   | 'goalDetail'
   | 'evolution'
   | 'development'
@@ -83,6 +84,15 @@ export const PAGES: readonly PageMeta[] = [
     title: '判断台',
     subtitle: '跨版本待判断事实：按严重度分组，只读聚合',
     tint: '#b45309',
+    group: 'work',
+  },
+  {
+    key: 'memory',
+    label: '项目记忆',
+    icon: 'card',
+    title: '项目记忆',
+    subtitle: '只读结论账本：来源、状态与取代链，与 CLI memory 同源',
+    tint: '#0e7490',
     group: 'work',
   },
   {
