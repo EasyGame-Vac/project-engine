@@ -82,6 +82,8 @@ node packages/cli/bin/rdhub.mjs memory --status active
 node packages/cli/bin/rdhub.mjs memory add "先完成 V0.2 记忆闭环" --kind decision --scope project
 node packages/cli/bin/rdhub.mjs memory retract <结论 id> --reason "结论已过时"
 node packages/cli/bin/rdhub.mjs handoff --version <版本> --limit 5
+node packages/cli/bin/rdhub.mjs delivery <版本>
+node packages/cli/bin/rdhub.mjs delivery record <版本> ship --reason "验收通过"
 node packages/cli/bin/rdhub.mjs show <节点>
 node packages/cli/bin/rdhub.mjs status <节点> in_progress
 node packages/cli/bin/rdhub.mjs progress <叶节点> 60
