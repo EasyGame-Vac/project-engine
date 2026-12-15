@@ -3,14 +3,40 @@ import {
   BRIEF_SCHEMA_VERSION,
   WORK_SCHEMA_VERSION,
   type BriefChanges,
+  type CriterionCheck,
   type ThreadRoundOutputs,
   type WorkBrief,
   type WorkEpisode,
   type WorkReview,
 } from '@project-engine/core';
+import { briefSections } from '../src/pages/Brief';
+import { checkOutputSummary, rerunCheckCommand } from '../src/pages/shared';
 import { renderWorkMarkdown, threadOutputGroups, workSections } from '../src/pages/Work';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
+
+function check(overrides: Partial<CriterionCheck> = {}): CriterionCheck {
+  return {
+    criterionId: 'crit_1',
+    outcome: 'fail',
+    command: 'pnpm test',
+    exitCode: 1,
+    output: 'first line\nAssertionError: expected 1 to be 2',
+    timedOut: false,
+    durationMs: 1234,
+    revision: 7,
+    occurredAt: GENERATED_AT,
+    ...overrides,
+  };
+}
+
+const CHECKED_CRITERION = {
+  id: 'crit_1',
+  description: '必须能登录',
+  required: true,
+  status: 'unmet' as const,
+  evidence: [],
+};
 
 function workBrief(overrides: Partial<WorkBrief> = {}): WorkBrief {
   return {
@@ -87,6 +113,9 @@ function episode(overrides: Partial<WorkEpisode> = {}): WorkEpisode {
         criteria: [],
         stale: [],
         missingEvidence: [],
+        checks: [],
+        checkFailed: [],
+        checkStale: [],
         readyToComplete: false,
         blockingReasons: [],
       },
@@ -201,6 +230,66 @@ describe('工作回合 Markdown 渲染', () => {
     expect(markdown).toContain('✓ 必须能登录（必要 / 证据过期） id=crit_1');
   });
 
+  it('验收审查展示检查状态、命令、输出摘要、时间与重跑命令', () => {
+    const markdown = renderWorkMarkdown(
+      withReview({
+        criteria: [CHECKED_CRITERION],
+        checks: [check()],
+        checkFailed: ['crit_1'],
+      }),
+    );
+    expect(markdown).toContain(
+      `  - 检查：未通过（退出码 1，耗时 1234ms，revision 7，${GENERATED_AT}）`,
+    );
+    expect(markdown).toContain('  - 输出：AssertionError: expected 1 to be 2');
+    expect(markdown).toContain('  - 重跑：rdhub check 登录 --criterion crit_1 -- pnpm test');
+  });
+
+  it('失败与过期的检查结论明确区分', () => {
+    const stale = renderWorkMarkdown(
+      withReview({
+        criteria: [CHECKED_CRITERION],
+        checks: [check({ outcome: 'stale' })],
+        checkStale: ['crit_1'],
+      }),
+    );
+    expect(stale).toContain('  - 检查：已过期');
+    expect(stale).not.toContain('  - 检查：未通过');
+
+    const failed = renderWorkMarkdown(
+      withReview({
+        criteria: [CHECKED_CRITERION],
+        checks: [check()],
+        checkFailed: ['crit_1'],
+      }),
+    );
+    expect(failed).toContain('  - 检查：未通过');
+    expect(failed).not.toContain('  - 检查：已过期');
+  });
+
+  it('没有检查时验收审查保持原样', () => {
+    const markdown = renderWorkMarkdown(
+      withReview({
+        criteria: [{ ...CHECKED_CRITERION, status: 'met' }],
+        checks: [
+          check({
+            outcome: 'none',
+            command: null,
+            exitCode: null,
+            output: null,
+            durationMs: null,
+            revision: null,
+            occurredAt: null,
+          }),
+        ],
+      }),
+    );
+    expect(markdown).toContain('✓ 必须能登录（必要） id=crit_1');
+    expect(markdown).not.toContain('  - 检查：');
+    expect(markdown).not.toContain('  - 输出：');
+    expect(markdown).not.toContain('  - 重跑：');
+  });
+
   it('--since 区间与变更集来自 episode，不在页面重算', () => {
     const markdown = renderWorkMarkdown(episode({ changes: CHANGES, plans: CHANGES.plans }));
     expect(markdown).toContain('- 变更起点：revision 3');
@@ -240,5 +329,54 @@ describe('线程回合产出', () => {
     expect(threadOutputGroups({ ...OUTPUTS, goalChanges: [{ goalId: 'g', field: 'goal', before: null, after: 'x' }] })[2]?.values).toEqual([
       'g goal：（无） → x',
     ]);
+  });
+});
+
+describe('检查展示助手', () => {
+  it('输出摘要只取最后一条非空行并截断', () => {
+    expect(checkOutputSummary('first\n  second  \n\n')).toBe('second');
+    expect(checkOutputSummary(null)).toBeNull();
+    expect(checkOutputSummary('   ')).toBeNull();
+    expect(checkOutputSummary('x'.repeat(300), 10)).toBe('xxxxxxxxx…');
+  });
+
+  it('重跑命令只生成文本，参数按需引用', () => {
+    expect(rerunCheckCommand('登录', 'crit_1', 'pnpm test')).toBe(
+      'rdhub check 登录 --criterion crit_1 -- pnpm test',
+    );
+    expect(rerunCheckCommand('登录 页面', "crit'1", 'pnpm test -- --run')).toBe(
+      "rdhub check '登录 页面' --criterion 'crit'\\''1' -- pnpm test -- --run",
+    );
+  });
+});
+
+describe('开工包验收条件检查摘要', () => {
+  const brief = workBrief({
+    criteria: [
+      {
+        id: 'crit_1',
+        description: '必须能登录',
+        required: true,
+        status: 'met',
+        evidenceIds: [],
+        evidence: [],
+      },
+    ],
+  });
+
+  const acceptance = (checks: CriterionCheck[]): string =>
+    briefSections(brief, checks)
+      .find((section) => section.id === 'acceptance')
+      ?.lines.join('\n') ?? '';
+
+  it('有检查时显示最新结论与时间', () => {
+    expect(acceptance([check({ outcome: 'pass', exitCode: 0 })])).toContain(
+      `检查：通过，退出码 0，${GENERATED_AT}`,
+    );
+    expect(acceptance([check({ outcome: 'stale' })])).toContain('检查：已过期');
+  });
+
+  it('没有检查时保持原有渲染', () => {
+    expect(acceptance([])).not.toContain('检查：');
   });
 });

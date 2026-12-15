@@ -6,6 +6,7 @@ import {
   type BriefChanges,
   type BriefContextRecord,
   type BriefEvidence,
+  type CriterionCheck,
   type ProjectState,
   type ThreadPendingEntry,
   type ThreadPendingSource,
@@ -21,7 +22,14 @@ import {
 import { marked } from 'marked';
 import { PageHeader } from '../components/PageHeader';
 import { formatDateTime, formatThreadValue } from '../lib/format';
-import type { PageProps } from './shared';
+import {
+  CHECK_OUTCOME_LABEL,
+  checkDetails,
+  checkOutputSummary,
+  copyText,
+  rerunCheckCommand,
+  type PageProps,
+} from './shared';
 
 /**
  * 工作回合审阅页。
@@ -209,10 +217,25 @@ function evidenceLines(evidence: readonly BriefEvidence[]): string[] {
   return evidence.map((entry) => `- ${evidenceLine(entry)}`);
 }
 
-/** 验收审查：只投影 review 已判定的事实，页面不重新判定 stale。 */
-function reviewLines(review: WorkReview): string[] {
+/** 单条检查的 Markdown 明细：状态、命令、输出摘要、时间与可复制的重跑命令。 */
+function checkLines(check: CriterionCheck, targetName: string): string[] {
+  if (check.outcome === 'none') return [];
+  const time = check.occurredAt === null ? '' : `，${check.occurredAt}`;
+  const output = checkOutputSummary(check.output);
+  return [
+    `  - 检查：${CHECK_OUTCOME_LABEL[check.outcome]}（${checkDetails(check)}${time}）`,
+    ...(output === null ? [] : [`  - 输出：${output}`]),
+    ...(check.command === null
+      ? []
+      : [`  - 重跑：${rerunCheckCommand(targetName, check.criterionId, check.command)}`]),
+  ];
+}
+
+/** 验收审查：只投影 review 已判定的事实，页面不重新判定 stale 或检查结论。 */
+function reviewLines(review: WorkReview, targetName: string): string[] {
   const stale = new Set(review.stale);
   const missing = new Set(review.missingEvidence);
+  const checkById = new Map(review.checks.map((check) => [check.criterionId, check]));
   return [
     `- 现在可完成：${yesNo(review.readyToComplete)}`,
     ...labeledList('阻塞原因', review.blockingReasons.map(oneLine)),
@@ -228,6 +251,7 @@ function reviewLines(review: WorkReview): string[] {
             ...(stale.has(criterion.id) ? ['证据过期'] : []),
             ...(missing.has(criterion.id) ? ['缺证据'] : []),
           ];
+          const check = checkById.get(criterion.id);
           return [
             `- ${criterionMark(criterion.status)} ${oneLine(criterion.description)}（${flags.join(' / ')}） id=${criterion.id}`,
             ...(criterion.evidence.length === 0
@@ -236,6 +260,7 @@ function reviewLines(review: WorkReview): string[] {
                   (entry) =>
                     `  - 证据：${evidenceLine(entry)}${stale.has(criterion.id) ? ' [早于时效锚点]' : ''}`,
                 )),
+            ...(check === undefined ? [] : checkLines(check, targetName)),
           ];
         })),
   ];
@@ -277,7 +302,7 @@ export function workSections(episode: WorkEpisode): WorkSection[] {
         ...evidenceLines(episode.evidence),
       ],
     },
-    { id: 'review', title: '验收审查', lines: reviewLines(episode.outcome.review) },
+    { id: 'review', title: '验收审查', lines: reviewLines(episode.outcome.review, episode.target.name) },
     { id: 'outcome', title: '结果与裁决', lines: outcomeLines(episode) },
     { id: 'questions', title: '待回答问题', lines: questionLines(episode.openQuestions) },
   ];
@@ -326,6 +351,79 @@ function SectionBody({ section }: { section: WorkSection }) {
       <summary>展开全部（{section.lines.length} 行）</summary>
       {body}
     </details>
+  );
+}
+
+/** 复制重跑命令：只写剪贴板，不执行命令。 */
+function CopyCommand({ value }: { value: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="work-check-rerun">
+      <code>{value}</code>
+      <button
+        type="button"
+        className="ghost"
+        onClick={() => {
+          copyText(value);
+          setCopied(true);
+        }}
+      >
+        {copied ? '已复制' : '复制重跑命令'}
+      </button>
+    </div>
+  );
+}
+
+/**
+ * 验收检查明细：只读展示 review.checks 的投影。
+ *
+ * 不在浏览器里运行命令，也不重新判定 pass / fail / stale；
+ * 没有检查时返回 null，页面与原来完全一致。
+ */
+function CheckDetails({ review, targetName }: { review: WorkReview; targetName: string }) {
+  const checks = review.checks.filter((check) => check.outcome !== 'none');
+  if (checks.length === 0) return null;
+  const criterionById = new Map(review.criteria.map((criterion) => [criterion.id, criterion]));
+  return (
+    <div className="work-checks">
+      <h3>检查明细</h3>
+      <ul className="work-check-list">
+        {checks.map((check) => {
+          const criterion = criterionById.get(check.criterionId);
+          const output = checkOutputSummary(check.output);
+          const rerun =
+            check.command === null
+              ? null
+              : rerunCheckCommand(targetName, check.criterionId, check.command);
+          return (
+            <li key={check.criterionId} className={`work-check work-check-${check.outcome}`}>
+              <div className="work-check-head">
+                <span className={`work-check-badge work-check-badge-${check.outcome}`}>
+                  {CHECK_OUTCOME_LABEL[check.outcome]}
+                </span>
+                <span className="work-check-name">
+                  {criterion?.description ?? check.criterionId}
+                </span>
+                <code className="work-check-id">{check.criterionId}</code>
+              </div>
+              <dl className="work-check-meta">
+                <dt>命令</dt>
+                <dd>{check.command === null ? '（未记录）' : <code>{check.command}</code>}</dd>
+                <dt>输出</dt>
+                <dd className="work-check-output">{output ?? '（未记录）'}</dd>
+                <dt>时间</dt>
+                <dd>
+                  {check.occurredAt === null ? '未知' : formatDateTime(check.occurredAt)}
+                  {' · '}
+                  {checkDetails(check)}
+                </dd>
+              </dl>
+              {rerun === null ? null : <CopyCommand value={rerun} />}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
 
@@ -545,7 +643,7 @@ export function WorkPage({
 
   const onCopy = () => {
     if (markdown.length === 0) return;
-    void navigator.clipboard?.writeText(markdown);
+    copyText(markdown);
     setCopied(true);
   };
 
@@ -628,6 +726,12 @@ export function WorkPage({
               <section key={section.id} className="work-section">
                 <h2>{section.title}</h2>
                 <SectionBody section={section} />
+                {section.id === 'review' ? (
+                  <CheckDetails
+                    review={episode.outcome.review}
+                    targetName={episode.target.name}
+                  />
+                ) : null}
               </section>
             ))}
           </>

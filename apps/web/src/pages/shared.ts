@@ -2,7 +2,9 @@ import {
   RISK_ITEM_TYPE,
   RISK_SEVERITIES,
   evaluateVersion,
+  type CheckOutcome,
   type Command,
+  type CriterionCheck,
   type ItemReadModel,
   type RiskSeverity,
 } from '@project-engine/core';
@@ -212,6 +214,83 @@ export function nodeOptions(root: ItemReadModel, filter?: (node: ItemReadModel) 
   };
   walk(root, '');
   return options;
+}
+
+// ---------------------------------------------------------------------------
+// 验收检查：只做展示格式化与复制，绝不执行命令、也不重判 pass / fail / stale
+// ---------------------------------------------------------------------------
+
+export const CHECK_OUTCOME_LABEL: Record<CheckOutcome, string> = {
+  pass: '通过',
+  fail: '未通过',
+  stale: '已过期',
+  none: '未检查',
+};
+
+/** 输出摘要默认上限：页面只给一行摘要，完整输出仍保留在事件事实里。 */
+export const CHECK_OUTPUT_SUMMARY_LIMIT = 160;
+
+/**
+ * 检查输出摘要：压缩空白后取最后一条非空行，超长截断。
+ *
+ * 只做展示，不解释输出含义；null / 空输出返回 null，由调用方给明确占位。
+ */
+export function checkOutputSummary(
+  output: string | null,
+  limit = CHECK_OUTPUT_SUMMARY_LIMIT,
+): string | null {
+  if (output === null) return null;
+  const lines = output
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter((line) => line.length > 0);
+  const last = lines.at(-1);
+  if (last === undefined) return null;
+  const max = Math.max(1, limit);
+  return last.length <= max ? last : `${last.slice(0, max - 1)}…`;
+}
+
+/** 检查的技术细节（不含时间）：退出码、超时、耗时、revision。 */
+export function checkDetails(check: CriterionCheck): string {
+  return [
+    `退出码 ${check.exitCode ?? '未知'}`,
+    ...(check.timedOut ? ['超时'] : []),
+    ...(check.durationMs === null ? [] : [`耗时 ${check.durationMs}ms`]),
+    ...(check.revision === null ? [] : [`revision ${check.revision}`]),
+  ].join('，');
+}
+
+const SHELL_UNSAFE = /[\s'"\\$`!*?()[\]{};&|<>#~]/;
+
+/** 只在必要时加引号；单引号内部按 POSIX shell 规则转义。 */
+function shellArg(value: string): string {
+  if (!SHELL_UNSAFE.test(value)) return value;
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * 可复制的重跑命令：与 CLI 同一形状，只生成文本。
+ *
+ * 目标名 / 条件 id 含空格等字符时按 shell 规则引用；检查命令本身保持原样。
+ */
+export function rerunCheckCommand(target: string, criterionId: string, command: string): string {
+  return `rdhub check ${shellArg(target)} --criterion ${shellArg(criterionId)} -- ${command}`;
+}
+
+/** 开工包条件旁的最新检查摘要；没有检查时返回 null，保持原有渲染不变。 */
+export function checkBriefSummary(check: CriterionCheck | undefined): string | null {
+  if (check === undefined || check.outcome === 'none') return null;
+  const parts = [CHECK_OUTCOME_LABEL[check.outcome]];
+  if (check.exitCode !== null) parts.push(`退出码 ${check.exitCode}`);
+  if (check.timedOut) parts.push('超时');
+  if (check.occurredAt !== null) parts.push(check.occurredAt);
+  return parts.join('，');
+}
+
+/** 复制文本到剪贴板；页面只复制，不执行任何命令。 */
+export function copyText(text: string): void {
+  if (typeof navigator === 'undefined') return;
+  void navigator.clipboard?.writeText(text);
 }
 
 // ---------------------------------------------------------------------------

@@ -8382,6 +8382,141 @@ input[type='range'] {
   max-width: 520px;
 }
 
+/* ---------------- 验收检查明细：状态徽章、输出摘要与重跑命令 ---------------- */
+.work-checks {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line-strong);
+}
+
+.work-checks h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+
+.work-check-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.work-check {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left-width: 4px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+
+.work-check-pass {
+  border-left-color: var(--ok);
+}
+
+.work-check-fail {
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.work-check-stale {
+  border-left-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.work-check-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.work-check-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.work-check-badge-pass {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+}
+
+.work-check-badge-fail {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+
+.work-check-badge-stale {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+}
+
+.work-check-name {
+  font-weight: 600;
+}
+
+.work-check-id,
+.work-check-meta code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.work-check-id {
+  color: var(--muted);
+}
+
+.work-check-meta {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 10px;
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.work-check-meta dt {
+  color: var(--muted);
+}
+
+.work-check-meta dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.work-check-output {
+  white-space: pre-wrap;
+}
+
+.work-check-rerun {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.work-check-rerun code {
+  flex: 1 1 320px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 640px) {
   .work-actions,
   .work-picker {
@@ -8399,6 +8534,10 @@ input[type='range'] {
 
   .work-section {
     padding: 14px;
+  }
+
+  .work-check-meta {
+    grid-template-columns: 1fr;
   }
 }
 

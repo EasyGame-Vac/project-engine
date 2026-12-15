@@ -1,17 +1,19 @@
 import { useMemo, useState } from 'react';
 import {
   buildBrief,
+  projectChecks,
   type Brief,
   type BriefDependent,
   type BriefEvidence,
   type BriefPrerequisite,
+  type CriterionCheck,
   type VersionBrief,
   type WorkBrief,
 } from '@project-engine/core';
 import { marked } from 'marked';
 import { PageHeader } from '../components/PageHeader';
 import { formatDateTime } from '../lib/format';
-import type { PageProps } from './shared';
+import { checkBriefSummary, copyText, type PageProps } from './shared';
 
 /**
  * 开工包审阅页。
@@ -81,8 +83,12 @@ function dependentLine(dependent: BriefDependent): string {
   return `→ ${dependent.name ?? UNKNOWN}（${dependent.id}）[${dependent.status ?? UNKNOWN}]`;
 }
 
-function workBriefSections(brief: WorkBrief): BriefSection[] {
+function workBriefSections(
+  brief: WorkBrief,
+  checks: readonly CriterionCheck[],
+): BriefSection[] {
   const target = brief.target;
+  const checkById = new Map(checks.map((check) => [check.criterionId, check]));
   const targetLines: string[] = [
     `- id：${target.id}`,
     `- 名称：${oneLine(target.name)}`,
@@ -113,14 +119,17 @@ function workBriefSections(brief: WorkBrief): BriefSection[] {
     `### 验收条件（${brief.criteria.length}）`,
     ...(brief.criteria.length === 0
       ? ['（无验收条件）']
-      : brief.criteria.flatMap((criterion) => [
-          `- ${criterionMark(criterion.status)} ${oneLine(criterion.description)}（${criterion.required ? '必要' : '可选'}） id=${criterion.id}`,
-          ...(criterion.evidence.length === 0
-            ? criterion.evidenceIds.length === 0
-              ? []
-              : ['  - 证据：（引用的证据不存在）']
-            : criterion.evidence.map((evidence) => `  - 证据：${evidenceLine(evidence)}`)),
-        ])),
+      : brief.criteria.flatMap((criterion) => {
+          const check = checkBriefSummary(checkById.get(criterion.id));
+          return [
+            `- ${criterionMark(criterion.status)} ${oneLine(criterion.description)}（${criterion.required ? '必要' : '可选'}） id=${criterion.id}${check === null ? '' : ` · 检查：${check}`}`,
+            ...(criterion.evidence.length === 0
+              ? criterion.evidenceIds.length === 0
+                ? []
+                : ['  - 证据：（引用的证据不存在）']
+              : criterion.evidence.map((evidence) => `  - 证据：${evidenceLine(evidence)}`)),
+          ];
+        })),
     '',
     `### 证据（${brief.evidence.length}）`,
     ...(brief.evidence.length === 0
@@ -267,13 +276,26 @@ function versionBriefSections(brief: VersionBrief): BriefSection[] {
   ];
 }
 
-/** 事项 / 版本共用同一分节入口；顺序固定，便于复制与测试。 */
-export function briefSections(brief: Brief): BriefSection[] {
-  return 'targetKind' in brief ? versionBriefSections(brief) : workBriefSections(brief);
+/**
+ * 事项 / 版本共用同一分节入口；顺序固定，便于复制与测试。
+ *
+ * checks 只来自 core 的检查投影：版本没有验收条件，传空数组即可；
+ * 不传时渲染与原来完全一致。
+ */
+export function briefSections(
+  brief: Brief,
+  checks: readonly CriterionCheck[] = [],
+): BriefSection[] {
+  return 'targetKind' in brief
+    ? versionBriefSections(brief)
+    : workBriefSections(brief, checks);
 }
 
-/** 复制用的稳定 Markdown：同一 brief 永远得到同一份文本，不读时钟。 */
-export function renderBriefMarkdown(brief: Brief): string {
+/** 复制用的稳定 Markdown：同一 brief + checks 永远得到同一份文本，不读时钟。 */
+export function renderBriefMarkdown(
+  brief: Brief,
+  checks: readonly CriterionCheck[] = [],
+): string {
   const lines: string[] = [
     `# 开工包：${oneLine(brief.target.name)}`,
     '',
@@ -284,7 +306,7 @@ export function renderBriefMarkdown(brief: Brief): string {
     `- 协议：${brief.schemaVersion}`,
     '',
   ];
-  for (const section of briefSections(brief)) {
+  for (const section of briefSections(brief, checks)) {
     lines.push(`## ${section.title}`);
     lines.push('');
     lines.push(...section.lines);
@@ -320,7 +342,7 @@ function SectionBody({ section }: { section: BriefSection }) {
 
 type BriefResult =
   | { kind: 'empty' }
-  | { kind: 'ready'; brief: Brief }
+  | { kind: 'ready'; brief: Brief; checks: CriterionCheck[] }
   | { kind: 'error'; message: string };
 
 export function BriefPage({ workspace, query, onQuery, selectedNodeId, onNavigate }: PageProps) {
@@ -340,10 +362,13 @@ export function BriefPage({ workspace, query, onQuery, selectedNodeId, onNavigat
   const result = useMemo<BriefResult>(() => {
     if (!selectedNodeId) return { kind: 'empty' };
     try {
-      return {
-        kind: 'ready',
-        brief: buildBrief(state, selectedNodeId, { generatedAt: state.project.updatedAt }),
-      };
+      const brief = buildBrief(state, selectedNodeId, { generatedAt: state.project.updatedAt });
+      // 版本没有验收条件；事项的检查直接复用 core 投影，页面不重判 pass / fail / stale。
+      const checks =
+        'targetKind' in brief || state.items[brief.target.id] === undefined
+          ? []
+          : projectChecks(state, brief.target.id);
+      return { kind: 'ready', brief, checks };
     } catch (caught) {
       return {
         kind: 'error',
@@ -353,7 +378,11 @@ export function BriefPage({ workspace, query, onQuery, selectedNodeId, onNavigat
   }, [state, selectedNodeId]);
 
   const brief = result.kind === 'ready' ? result.brief : null;
-  const markdown = useMemo(() => (brief ? renderBriefMarkdown(brief) : ''), [brief]);
+  const checks = result.kind === 'ready' ? result.checks : [];
+  const markdown = useMemo(
+    () => (brief ? renderBriefMarkdown(brief, checks) : ''),
+    [brief, checks],
+  );
 
   const onSelectTarget = (value: string) => {
     setCopied(false);
@@ -362,7 +391,7 @@ export function BriefPage({ workspace, query, onQuery, selectedNodeId, onNavigat
 
   const onCopy = () => {
     if (markdown.length === 0) return;
-    void navigator.clipboard?.writeText(markdown);
+    copyText(markdown);
     setCopied(true);
   };
 
@@ -418,7 +447,7 @@ export function BriefPage({ workspace, query, onQuery, selectedNodeId, onNavigat
               <span>生成于：{formatDateTime(brief.generatedAt)}</span>
               <span>协议：{brief.schemaVersion}</span>
             </div>
-            {briefSections(brief).map((section) => (
+            {briefSections(brief, checks).map((section) => (
               <section key={section.id} className="brief-section">
                 <h2>{section.title}</h2>
                 <SectionBody section={section} />
