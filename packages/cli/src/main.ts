@@ -20,6 +20,9 @@ import {
   buildWorkEpisode,
   buildWorkThread,
   checkPlan,
+  checkVersionDraft,
+  compileVersionDraftStructure,
+  compileVersionDraftWiring,
   containingVersionId,
   createSystemContext,
   draftMissionHandoff,
@@ -35,17 +38,21 @@ import {
   isItemActive,
   isRiskReviewDate,
   nextAdvances,
+  parseVersionDraft,
   planMetaOfEvent,
   projectProposals,
   projectRiskDispositions,
   riskDispositionStatus,
   simulatePlan,
+  versionDraftPlanId,
   type Command,
   type NodeStatus,
   type PlanCheckFinding,
   type ProjectState,
   type ItemReadModel,
   type ProposalRecord,
+  type VersionDraft,
+  type VersionDraftGap,
   type BriefChanges,
   type BriefContext,
   type BriefGap,
@@ -153,6 +160,10 @@ const HELP = `研发中台 CLI（rdhub）
                 [--owner <人>] [--name <名称>] [--sort <n>] [--doc-link <链接>] [--doc-link-rm <链接>] [--doc-title <标题>]
   apply <文件> [--dry-run] [--json] [--verbose] [--id <id>] [--reason <原因>]
                                         批量命令：预演或原子应用（文件内 commands 1–50 条）
+  draft check <文件> [--json]           校验版本草案（结构 / 引用 / 命令上限），有 blocking 时退出码 1
+  draft apply <文件> [--dry-run] [--json]
+                                       两阶段落地草案：结构 draft:<id>:structure → 接线 draft:<id>:wiring；
+                                       每阶段走批量命令接口，失败时报告已落地 / 未落地阶段
   plan init <节点|版本> [--out <文件>] [--dry-run]
                                         从当前状态生成可预演的变更集骨架（默认 stdout）
   plan check <文件> [--target <节点>] [--intent <文本>] [--json] [--id <id>] [--reason <原因>]
@@ -1001,6 +1012,78 @@ function renderGaps(gaps: readonly BriefGap[]): string {
     lines.push(`  [${gap.severity}] ${gap.code}  ${gap.message}  (entity=${gap.entityId})`);
   }
   return lines.join('\n');
+}
+
+/** 草案缺口清单：与 plan check 同一口径，blocking 在前（核心已固定排序）。 */
+function renderDraftGaps(gaps: readonly VersionDraftGap[]): string {
+  const blocking = gaps.filter((gap) => gap.severity === 'blocking').length;
+  const warning = gaps.length - blocking;
+  const lines = [`草案缺口：${gaps.length} 条（blocking ${blocking} / warning ${warning}）`];
+  if (gaps.length === 0) lines.push('  （无）');
+  for (const gap of gaps) {
+    const where = gap.entityKey === null ? '' : `  (${gap.entityKey})`;
+    lines.push(`  [${gap.severity}] ${gap.code}${where}  ${gap.message}`);
+  }
+  return lines.join('\n');
+}
+
+/** 读文件 + 结构校验；非法草案在这里就结束，绝不发出任何命令。 */
+function readVersionDraft(file: string): VersionDraft {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (error) {
+    fail(`无法读取草案文件：${error instanceof Error ? error.message : String(error)}`);
+  }
+  try {
+    return parseVersionDraft(parsed);
+  } catch (error) {
+    if (error instanceof DomainError) failDomain(error);
+    throw error;
+  }
+}
+
+interface DraftPhaseSummary {
+  phase: 'structure' | 'wiring';
+  planId: string;
+  commands: number;
+  startRevision: number;
+  revision: number;
+  diff?: { added: number; updated: number; removed: number };
+}
+
+/** 两阶段不是原子的：失败时把已落地 / 未落地阶段写进错误消息与 details。 */
+function draftApplyFailure(
+  draftId: string,
+  landed: readonly string[],
+  pending: readonly string[],
+  cause: unknown,
+): HubError {
+  const code =
+    cause instanceof HubError
+      ? cause.code
+      : cause instanceof DomainError
+        ? cause.code
+        : 'INTERNAL';
+  const status = cause instanceof HubError ? cause.status : 0;
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  const causeDetails =
+    cause instanceof HubError
+      ? cause.details
+      : cause instanceof DomainError
+        ? cause.details
+        : undefined;
+  const report =
+    `草案应用未完成：${draftId}；` +
+    `已落地阶段：${landed.length === 0 ? '（无）' : landed.join('、')}；` +
+    `未落地阶段：${pending.length === 0 ? '（无）' : pending.join('、')}；` +
+    `原因：${reason}`;
+  return new HubError(code, report, status, {
+    draftId,
+    landedPhases: [...landed],
+    pendingPhases: [...pending],
+    ...(causeDetails === undefined ? {} : { cause: causeDetails }),
+  });
 }
 
 /** 对齐发现清单：mission --check 的唯一输出；blocking 在前（核心已固定排序）。 */
@@ -2675,6 +2758,267 @@ const handlers: Record<string, Handler> = {
     process.stdout.write(`${lines.join('\n')}\n`);
   },
 
+  /** 草案校验：只读当前状态并跑核心缺口规则，不发出任何命令。 */
+  async 'draft check'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub draft check <文件> [--json]');
+    const draft = readVersionDraft(file);
+    const { state } = await loadModel(ctx, args);
+    const gaps = checkVersionDraft(state, draft);
+    const blocking = gaps.filter((entry) => entry.severity === 'blocking').length;
+    const warning = gaps.length - blocking;
+
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: blocking === 0,
+        draftId: draft.draftId,
+        version: draft.version,
+        blocking,
+        warning,
+        gaps,
+      });
+    } else {
+      const lines = [
+        `草案检查：${draft.draftId}（目标版本 ${draft.version}）`,
+        `  目标：${draft.goals.length} 个  系统：${draft.systems.length} 个  事项：${draft.items.length} 个`,
+        renderDraftGaps(gaps),
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+    }
+    if (blocking > 0) process.exitCode = 1;
+  },
+
+  /**
+   * 草案两阶段落地：先检查 blocking，再按固定 planId 调两次现有批量接口。
+   * 每批都使用当前最新 revision；不做跨阶段回滚，失败时明确报告阶段状态。
+   */
+  async 'draft apply'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub draft apply <文件> [--dry-run] [--json]');
+    const draft = readVersionDraft(file);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const json = flagBool(args.flags, 'json');
+    const { project, state } = await loadModel(ctx, args);
+
+    const gaps = checkVersionDraft(state, draft);
+    const blockingGaps = gaps.filter((entry) => entry.severity === 'blocking');
+    if (blockingGaps.length > 0) {
+      if (json) {
+        print({
+          ok: false,
+          draftId: draft.draftId,
+          version: draft.version,
+          blocking: blockingGaps.length,
+          warning: gaps.length - blockingGaps.length,
+          gaps,
+        });
+      } else {
+        process.stdout.write(`${renderDraftGaps(gaps)}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const structurePlanId = versionDraftPlanId(draft, 'structure');
+    const wiringPlanId = versionDraftPlanId(draft, 'wiring');
+    const phaseApplied = (planId: string): boolean =>
+      state.events.some((event) => planMetaOfEvent(event)?.id === planId);
+    const hasStructure = phaseApplied(structurePlanId);
+    const hasWiring = phaseApplied(wiringPlanId);
+    if (hasWiring) {
+      throw new HubError(
+        'DUPLICATE',
+        `草案已应用，不能重复应用：${draft.draftId}（planId ${structurePlanId} / ${wiringPlanId}）`,
+        0,
+        { draftId: draft.draftId, planIds: [structurePlanId, wiringPlanId] },
+      );
+    }
+
+    const phases: DraftPhaseSummary[] = [];
+    const landed: string[] = [];
+    let current = state;
+
+    if (dryRun) {
+      if (hasStructure) {
+        landed.push('structure');
+      } else {
+        let commands: Command[];
+        try {
+          commands = compileVersionDraftStructure(current, draft);
+        } catch (error) {
+          return failDomain(error);
+        }
+        if (commands.length > 0) {
+          const simulation = simulatePlan(
+            current,
+            commands,
+            createSystemContext({
+              actor: { id: 'draft-apply', type: 'agent' },
+              plan: { id: structurePlanId, reason: `草案 ${draft.draftId} 结构预演` },
+            }),
+          );
+          if (!simulation.ok) {
+            fail(
+              `结构阶段预演失败：第 ${simulation.failure!.index + 1} 条 ${simulation.failure!.type}（${simulation.failure!.code}）${simulation.failure!.message}`,
+            );
+          }
+          current = simulation.state;
+          phases.push({
+            phase: 'structure',
+            planId: structurePlanId,
+            commands: commands.length,
+            startRevision: simulation.startRevision,
+            revision: simulation.finalRevision,
+            diff: simulation.diff.summary,
+          });
+          landed.push('structure');
+        }
+      }
+
+      let wiringCommands: Command[];
+      try {
+        wiringCommands = compileVersionDraftWiring(current, draft);
+      } catch (error) {
+        return failDomain(error);
+      }
+      if (wiringCommands.length > 0) {
+        const simulation = simulatePlan(
+          current,
+          wiringCommands,
+          createSystemContext({
+            actor: { id: 'draft-apply', type: 'agent' },
+            plan: { id: wiringPlanId, reason: `草案 ${draft.draftId} 接线预演` },
+          }),
+        );
+        if (!simulation.ok) {
+          fail(
+            `接线阶段预演失败：第 ${simulation.failure!.index + 1} 条 ${simulation.failure!.type}（${simulation.failure!.code}）${simulation.failure!.message}`,
+          );
+        }
+        phases.push({
+          phase: 'wiring',
+          planId: wiringPlanId,
+          commands: wiringCommands.length,
+          startRevision: simulation.startRevision,
+          revision: simulation.finalRevision,
+          diff: simulation.diff.summary,
+        });
+        landed.push('wiring');
+      }
+
+      if (json) {
+        print({
+          ok: true,
+          dryRun: true,
+          draftId: draft.draftId,
+          version: draft.version,
+          planIds: { structure: structurePlanId, wiring: wiringPlanId },
+          landed,
+          phases,
+        });
+        return;
+      }
+      const lines = [`草案预演：${draft.draftId}（未落库）`];
+      if (phases.length === 0) lines.push('  （没有待落地命令）');
+      for (const phase of phases) {
+        lines.push(
+          `  ${phase.phase}：${phase.commands} 条命令，revision ${phase.startRevision} → ${phase.revision}`,
+        );
+      }
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    if (hasStructure) {
+      landed.push('structure');
+    } else {
+      let commands: Command[];
+      try {
+        commands = compileVersionDraftStructure(current, draft);
+      } catch (error) {
+        return failDomain(error);
+      }
+      if (commands.length > 0) {
+        let result;
+        try {
+          const request = {
+            commands,
+            expectedRevision: current.project.revision,
+            planId: structurePlanId,
+            reason: `草案 ${draft.draftId} 结构落地`,
+          };
+          result = await ctx.client.commandBatch(project.id, request);
+        } catch (error) {
+          throw draftApplyFailure(draft.draftId, landed, ['structure', 'wiring'], error);
+        }
+        phases.push({
+          phase: 'structure',
+          planId: structurePlanId,
+          commands: commands.length,
+          startRevision: result.startRevision,
+          revision: result.revision,
+        });
+        landed.push('structure');
+      }
+      // 下一阶段必须基于结构落地后的最新事实与 revision。
+      try {
+        current = await ctx.client.getState(project.id);
+      } catch (error) {
+        throw draftApplyFailure(draft.draftId, landed, ['wiring'], error);
+      }
+    }
+
+    let wiringCommands: Command[];
+    try {
+      wiringCommands = compileVersionDraftWiring(current, draft);
+    } catch (error) {
+      throw draftApplyFailure(draft.draftId, landed, ['wiring'], error);
+    }
+    if (wiringCommands.length > 0) {
+      let result;
+      try {
+        const request = {
+          commands: wiringCommands,
+          expectedRevision: current.project.revision,
+          planId: wiringPlanId,
+          reason: `草案 ${draft.draftId} 接线落地`,
+        };
+        result = await ctx.client.commandBatch(project.id, request);
+      } catch (error) {
+        throw draftApplyFailure(draft.draftId, landed, ['wiring'], error);
+      }
+      phases.push({
+        phase: 'wiring',
+        planId: wiringPlanId,
+        commands: wiringCommands.length,
+        startRevision: result.startRevision,
+        revision: result.revision,
+      });
+      landed.push('wiring');
+    }
+
+    if (json) {
+      print({
+        ok: true,
+        draftId: draft.draftId,
+        version: draft.version,
+        planIds: { structure: structurePlanId, wiring: wiringPlanId },
+        landed,
+        phases,
+      });
+      return;
+    }
+    const lines = [`草案已应用：${draft.draftId}（目标版本 ${draft.version}）`];
+    if (phases.length === 0) lines.push('  （没有待落地命令）');
+    for (const phase of phases) {
+      lines.push(
+        `  ${phase.phase}：${phase.commands} 条命令，revision ${phase.startRevision} → ${phase.revision}`,
+      );
+    }
+    lines.push(`  已落地阶段：${landed.length === 0 ? '（无）' : landed.join('、')}`);
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
   /**
    * 从现状生成变更集骨架：默认 stdout，--out 写文件，--dry-run 只输出不落盘。
    * 生成后先在本地预演一遍，保证输出一定可应用（失败 fail fast，不输出半成品）。
@@ -4090,7 +4434,7 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }
