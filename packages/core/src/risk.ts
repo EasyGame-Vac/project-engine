@@ -3,6 +3,7 @@ import type {
   ProjectState,
   RiskDispositionDecision,
   RiskDispositionRecord,
+  RiskSeverity,
 } from './types.js';
 
 /**
@@ -113,4 +114,47 @@ export function riskDispositionStatus(
     return 'current';
   }
   return reviewAt < today ? 'expired' : 'current';
+}
+
+/**
+ * 复核点比较用的 today：调用方显式注入优先，否则取 generatedAt 的日期部分。
+ * 绝不读取系统时钟；无法解析时 riskDispositionStatus 按 current 处理。
+ */
+export function riskToday(today: string | undefined, generatedAt: string): string {
+  return today ?? generatedAt.slice(0, 10);
+}
+
+/** 高 / 严重：需要在交付前判断的风险等级；未知 / 中 / 低不升级。 */
+export function isElevatedRiskSeverity(severity: RiskSeverity | null): boolean {
+  return severity === 'high' || severity === 'critical';
+}
+
+/** 处置决策的人读标签；任务台、判断台与交付审查共用同一口径。 */
+export const RISK_DISPOSITION_LABELS: Record<RiskDispositionDecision, string> = {
+  accept: '接受',
+  mitigate: '缓解',
+  watch: '观察',
+};
+
+export function riskDispositionLabel(decision: RiskDispositionDecision | null): string {
+  return decision === null ? '未知决策' : RISK_DISPOSITION_LABELS[decision];
+}
+
+/** 指定风险在 today 的处置口径：最新记录 + 有效 / 过期 / 无。 */
+export interface CurrentRiskDisposition {
+  record: RiskDispositionRecord | null;
+  status: RiskDispositionStatus;
+}
+
+/**
+ * 统一「有效 / 过期 / 无」口径：同一风险只取最新一条处置，
+ * 状态完全由 riskDispositionStatus 决定，调用方不再各自比较日期。
+ */
+export function currentRiskDisposition(
+  state: ProjectState,
+  riskId: string,
+  today: string,
+): CurrentRiskDisposition {
+  const record = latestRiskDisposition(state, riskId);
+  return { record, status: riskDispositionStatus(record, today) };
 }

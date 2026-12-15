@@ -806,6 +806,98 @@ describe('判断队列 inbox/v1', () => {
   });
 });
 
+describe('判断队列：风险处置', () => {
+  const TODAY = '2026-12-15';
+
+  it('风险条目带处置文案：无处置按严重度，有效处置降为 info', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const medium = addNode(svc, version, '中风险', {
+      type: 'risk',
+      metadata: { severity: 'medium' },
+    });
+    const disposed = addNode(svc, version, '已接受风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: disposed,
+      decision: 'accept',
+      reason: '影响可控',
+      reviewAt: '2026-12-20',
+    });
+
+    const result = inbox(svc.state, { today: TODAY });
+    const mediumEntry = result.entries.find(
+      (entry) => entry.entityId === medium && entry.type === 'risk',
+    );
+    expect(mediumEntry?.severity).toBe('warning');
+
+    const disposedEntry = result.entries.find(
+      (entry) => entry.entityId === disposed && entry.type === 'risk',
+    );
+    expect(disposedEntry?.severity).toBe('info');
+    expect(disposedEntry?.message).toContain('接受');
+    expect(disposedEntry?.message).toContain('影响可控');
+    expect(disposedEntry?.message).toContain('复核点 2026-12-20');
+    expect(disposedEntry?.message).toContain('有效');
+    expectConsistent(result);
+  });
+
+  it('过期处置升为 blocking，关闭提示补充重新处置命令', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const low = addNode(svc, version, '低风险', {
+      type: 'risk',
+      metadata: { severity: 'low' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: low,
+      decision: 'watch',
+      reason: '稍后复核',
+      reviewAt: '2026-12-01',
+    });
+
+    const first = inbox(svc.state, { today: TODAY });
+    const entry = first.entries.find((candidate) => candidate.entityId === low);
+    // 低风险本来只是 info；过期后风险条目升级为 blocking，压过任务台的 warning。
+    expect(entry?.type).toBe('risk');
+    expect(entry?.severity).toBe('blocking');
+    expect(entry?.message).toContain('已过期');
+    expect(entry?.message).toContain('观察');
+    expect(entry?.closeHint).toContain('risk dispose');
+    expect(inbox(svc.state, { today: TODAY })).toEqual(first);
+    expectConsistent(first);
+  });
+
+  it('复核点当天仍有效；次日才过期，today 完全由调用方注入', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const risk = addNode(svc, version, '风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'accept',
+      reason: '复核后接受',
+      reviewAt: TODAY,
+    });
+
+    expect(
+      inbox(svc.state, { today: TODAY }).entries.find((entry) => entry.entityId === risk)?.severity,
+    ).toBe('info');
+    expect(
+      inbox(svc.state, { today: '2026-12-16' }).entries.find(
+        (entry) => entry.entityId === risk,
+      )?.severity,
+    ).toBe('blocking');
+  });
+});
+
 
 /** 记录一条提案：baselineRevision 默认取记录前的当前 revision，便于构造未过期提案。 */
 function recordProposal(

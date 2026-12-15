@@ -125,7 +125,7 @@ export interface RetroChecks {
 /**
  * 复盘债务的固定 code 顺序。
  *
- * 前 11 个与任务台发现一一对应（直接消费，不重写规则）；
+ * 前 13 个与任务台发现一一对应（直接消费，不重写规则）；
  * 后 3 个只描述交付裁决状态。排序永远按这个数组，再按实体 id。
  */
 export const RETRO_DEBT_CODES = [
@@ -135,6 +135,8 @@ export const RETRO_DEBT_CODES = [
   'active_item_without_goal',
   'completed_without_required_evidence',
   'unmitigated_high_risk',
+  'risk_disposition_expired',
+  'risk_accepted_without_review',
   'no_ready_item',
   'unknown_progress',
   'unconfirmed_qa',

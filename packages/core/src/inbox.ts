@@ -15,6 +15,12 @@ import {
 } from './mission.js';
 import { planMetaOfEvent } from './plan.js';
 import { projectProposals } from './proposal.js';
+import {
+  currentRiskDisposition,
+  riskDispositionLabel,
+  riskToday,
+  type RiskDispositionStatus,
+} from './risk.js';
 import { parseHandoffPlanId, parseWorkPlanId, roundVerdict } from './thread.js';
 import {
   RISK_ITEM_TYPE,
@@ -212,6 +218,11 @@ export interface InboxVersionQa extends BriefVersionQa {
 export interface BuildInboxOptions {
   /** 必须显式注入，保证纯函数不读系统时钟、同 revision 可复现。 */
   generatedAt: string;
+  /**
+   * 风险处置复核点比较用的当天（YYYY-MM-DD）。
+   * 缺省取 generatedAt 的日期部分；仍不读系统时钟。
+   */
+  today?: string;
   /** 与 ProjectCalculator 相同的派生策略。 */
   derived?: DerivedOptions;
   /**
@@ -709,29 +720,61 @@ function roundEntry(state: ProjectState, board: MissionBoard, round: MissionRoun
 }
 
 /**
- * 风险严重度映射：低 / 未知只提示，中 / 高 / 危急需要复核。
+ * 风险严重度映射：处置过期一律 blocking，有效处置降为 info；
+ * 无处置时低 / 未知只提示，中 / 高 / 危急需要复核。
  *
  * 不重新判定风险等级：severity 直接来自 RiskView。
  */
-function riskSeverity(risk: RiskView): InboxSeverity {
+function riskSeverity(risk: RiskView, status: RiskDispositionStatus): InboxSeverity {
+  if (status === 'expired') return 'blocking';
+  if (status === 'current') return 'info';
   return risk.severity === null || risk.severity === 'low' ? 'info' : 'warning';
 }
 
-function riskEntry(state: ProjectState, board: MissionBoard, risk: RiskView): InboxEntry {
+function riskEntry(
+  state: ProjectState,
+  board: MissionBoard,
+  risk: RiskView,
+  today: string,
+): InboxEntry {
   const since = state.items[risk.id]?.updatedAt ?? null;
   const severityText = risk.severity === null ? '严重度未知' : risk.severity;
+  const disposition = currentRiskDisposition(state, risk.id, today);
+  const record = disposition.record;
+  const decision = record?.decision ?? null;
+  const reviewAt = record?.reviewAt ?? null;
+  const statusText =
+    disposition.status === 'expired'
+      ? '已过期'
+      : disposition.status === 'current'
+        ? '有效'
+        : null;
+  const dispositionText =
+    decision === null
+      ? ''
+      : `；处置：${riskDispositionLabel(decision)}${
+          record?.reason === null || record?.reason === undefined ? '' : `（${record.reason}）`
+        }· ${
+          reviewAt === null
+            ? '未设复核点'
+            : `复核点 ${reviewAt}${statusText === null ? '' : `（${statusText}）`}`
+        }`;
   return {
     entityId: risk.id,
     type: 'risk',
-    severity: riskSeverity(risk),
+    severity: riskSeverity(risk, disposition.status),
     versionId: board.contract.target.id,
     versionName: board.contract.target.name,
     sourceId: risk.id,
     message: `开放风险「${risk.name}」（${severityText}）${
       risk.mitigation === null ? '没有应对措施' : '已有应对措施'
-    }`,
+    }${dispositionText}`,
     closeHint: `rdhub complete ${risk.name} --reason <结论> 或 rdhub cancel ${risk.name} --reason <原因>${
       risk.mitigation === null ? '；也可在 metadata.mitigation 补充应对' : ''
+    }${
+      disposition.status === 'expired'
+        ? `；重新处置：rdhub risk dispose ${risk.name} <accept|mitigate|watch> --reason <原因> --review-at <YYYY-MM-DD>`
+        : ''
     }`,
     since,
     ageDays: ageDaysOf(since, board.generatedAt),
@@ -894,8 +937,9 @@ function entriesOfBoard(
     entries.push(roundEntry(state, board, round));
   }
 
+  const today = riskToday(options.today, board.generatedAt);
   for (const risk of board.contract.risks) {
-    entries.push(riskEntry(state, board, risk));
+    entries.push(riskEntry(state, board, risk, today));
   }
 
   // 版本处于 review 时，交付门禁要求一次针对当前 revision 的 ship 裁决。
@@ -992,6 +1036,7 @@ export function buildInbox(state: ProjectState, options: BuildInboxOptions): Inb
   // 否则未超龄的讨论也会混进队列。
   const briefOptions = {
     generatedAt: options.generatedAt,
+    ...(options.today === undefined ? {} : { today: options.today }),
     ...(options.derived === undefined ? {} : { derived: options.derived }),
   };
 

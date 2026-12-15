@@ -4,6 +4,11 @@ import { descendantItemIds } from './graph.js';
 import { buildMissionBoard, type MissionFindingCode } from './mission.js';
 import { projectProposals } from './proposal.js';
 import {
+  currentRiskDisposition,
+  riskDispositionLabel,
+  riskToday,
+} from './risk.js';
+import {
   RISK_ITEM_TYPE,
   type DeliveryDecision,
   type ItemRecord,
@@ -36,6 +41,7 @@ export type DeliveryRuleCode =
   | 'unfinished_goals'
   | 'proposal_pending'
   | 'proposal_approved'
+  | 'risk_disposed'
   | 'version_status';
 
 export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
@@ -43,6 +49,7 @@ export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'unfinished_goals',
   'proposal_pending',
   'proposal_approved',
+  'risk_disposed',
   'version_status',
 ];
 
@@ -279,6 +286,11 @@ function proposalTouchesVersion(
   return scan.ids.some((id) => scopeIds.has(id));
 }
 
+/** 交付审查选项：沿用版本开工包选项，另加复核点比较用的 today。 */
+export interface BuildDeliveryReviewOptions extends BuildWorkBriefOptions {
+  today?: string;
+}
+
 /**
  * 生成交付审查。
  *
@@ -294,7 +306,7 @@ function proposalTouchesVersion(
 export function buildDeliveryReview(
   state: ProjectState,
   target: string,
-  options: BuildWorkBriefOptions,
+  options: BuildDeliveryReviewOptions,
 ): DeliveryReview {
   const board = buildMissionBoard(state, target, options);
   const version = board.contract.target;
@@ -422,6 +434,30 @@ export function buildDeliveryReview(
         deliveryRank('proposal_approved'),
       );
     }
+  }
+
+  // 交付级规则：有效风险处置逐条可见，带着已接受风险交付也要在裁决前看见。
+  // 同一风险同一面只出一条：任务台已有该风险的发现时不再重复。
+  const today = riskToday(options.today, board.generatedAt);
+  const missionEntities = new Set(board.findings.map((finding) => finding.entityId));
+  for (const risk of board.contract.risks) {
+    const disposition = currentRiskDisposition(state, risk.id, today);
+    const record = disposition.record;
+    if (disposition.status !== 'current' || record === null || record.decision === null) continue;
+    if (missionEntities.has(risk.id)) continue;
+    push(
+      {
+        code: 'risk_disposed',
+        severity: 'warning',
+        source: 'delivery',
+        message: `风险「${risk.name}」的处置仍有效：${riskDispositionLabel(record.decision)}；原因：${
+          record.reason ?? '（无原因）'
+        }；复核点 ${record.reviewAt ?? '未设置'}`,
+        entityId: risk.id,
+        closeHint: `rdhub risk dispose ${risk.name} <accept|mitigate|watch> --reason <原因> --review-at <YYYY-MM-DD> 更新处置；或 rdhub complete / cancel ${risk.name} --reason <结论>`,
+      },
+      deliveryRank('risk_disposed'),
+    );
   }
 
   // 交付级规则：版本状态。放在最后，才能判断「已完成但仍阻塞」的不一致。

@@ -12,6 +12,12 @@ import { DomainError } from './errors.js';
 import { isItemActive } from './evolution.js';
 import { descendantItemIds, systemIdsOf } from './graph.js';
 import { planMetaOfEvent, simulatePlan } from './plan.js';
+import {
+  currentRiskDisposition,
+  isElevatedRiskSeverity,
+  riskDispositionLabel,
+  riskToday,
+} from './risk.js';
 import { createSequentialIds, createSystemContext } from './runtime.js';
 import { buildThreadRounds } from './thread.js';
 import { RISK_ITEM_TYPE, type DomainEvent, type ProjectState } from './types.js';
@@ -142,6 +148,8 @@ export type MissionFindingCode =
   | 'active_item_without_goal'
   | 'completed_without_required_evidence'
   | 'unmitigated_high_risk'
+  | 'risk_disposition_expired'
+  | 'risk_accepted_without_review'
   | 'no_ready_item'
   | 'unknown_progress'
   | 'unconfirmed_qa'
@@ -165,6 +173,12 @@ export interface MissionFinding {
   closeHint: string;
 }
 
+/**
+ * 固定规则顺序：同一严重度下按此顺序输出。
+ *
+ * 同一风险只产生一条：处置过期 > 未缓解 > 接受无复核点
+ * （blocking 优先于 warning，再按本顺序）。
+ */
 const FINDING_RULE_ORDER: readonly MissionFindingCode[] = [
   'expectation_missing',
   'expectation_stale',
@@ -172,6 +186,8 @@ const FINDING_RULE_ORDER: readonly MissionFindingCode[] = [
   'active_item_without_goal',
   'completed_without_required_evidence',
   'unmitigated_high_risk',
+  'risk_disposition_expired',
+  'risk_accepted_without_review',
   'no_ready_item',
   'unknown_progress',
   'unconfirmed_qa',
@@ -289,6 +305,7 @@ function missionFindings(
   state: ProjectState,
   contract: VersionBrief,
   versionQa: readonly BriefVersionQa[] | undefined,
+  today: string,
 ): MissionFinding[] {
   const findings: MissionFinding[] = [];
   const version = contract.target;
@@ -452,15 +469,50 @@ function missionFindings(
   }
 
   for (const risk of contract.risks) {
-    if (risk.mitigation !== null) continue;
-    if (risk.severity !== 'high' && risk.severity !== 'critical') continue;
-    push(
-      'unmitigated_high_risk',
-      'blocking',
-      `高严重度开放风险「${risk.name}」(${risk.severity}) 没有应对措施`,
-      risk.id,
-      `rdhub complete ${risk.name} --reason <结论> 或 rdhub cancel ${risk.name} --reason <原因>；也可在 metadata.mitigation 补充应对`,
-    );
+    if (!risk.open) continue;
+    const disposition = currentRiskDisposition(state, risk.id, today);
+    const record = disposition.record;
+    const decision = record?.decision ?? null;
+    const reviewAt = record?.reviewAt ?? null;
+    const elevated = isElevatedRiskSeverity(risk.severity);
+    const severityText = risk.severity ?? '严重度未知';
+
+    // 同一风险只出一条：处置过期 > 未缓解 > 接受无复核点。
+    if (disposition.status === 'expired') {
+      push(
+        'risk_disposition_expired',
+        elevated ? 'blocking' : 'warning',
+        `风险「${risk.name}」（${severityText}）的处置「${riskDispositionLabel(decision)}」已过期${
+          reviewAt === null ? '' : `：复核点 ${reviewAt}`
+        }；需要重新处置或关闭`,
+        risk.id,
+        `重新处置：rdhub risk dispose ${risk.name} <accept|mitigate|watch> --reason <原因> --review-at <YYYY-MM-DD>；或 rdhub complete / cancel ${risk.name} --reason <结论>`,
+      );
+      continue;
+    }
+
+    if (elevated && risk.mitigation === null && disposition.status !== 'current') {
+      push(
+        'unmitigated_high_risk',
+        'blocking',
+        `高严重度开放风险「${risk.name}」(${risk.severity}) 没有应对措施，也没有有效处置`,
+        risk.id,
+        `rdhub complete ${risk.name} --reason <结论> 或 rdhub cancel ${risk.name} --reason <原因>；也可在 metadata.mitigation 补充应对，或 rdhub risk dispose ${risk.name} <accept|mitigate|watch> --reason <原因>`,
+      );
+      continue;
+    }
+
+    if (disposition.status === 'current' && decision === 'accept' && reviewAt === null) {
+      push(
+        'risk_accepted_without_review',
+        'warning',
+        `风险「${risk.name}」（${severityText}）已接受${
+          record?.reason === null || record?.reason === undefined ? '' : `：${record.reason}`
+        }，但没有复核点：接受不会自动过期，需明确何时复核`,
+        risk.id,
+        `rdhub risk dispose ${risk.name} accept --reason <原因> --review-at <YYYY-MM-DD>；或 rdhub complete / cancel ${risk.name} --reason <结论>`,
+      );
+    }
   }
 
   if (workItems.length > 0 && contract.readyItems.length === 0) {
@@ -569,6 +621,14 @@ function missionRounds(state: ProjectState, versionId: string): MissionRound[] {
 }
 
 /**
+ * 任务台选项：沿用版本开工包选项，另加复核点比较用的 today。
+ * today 缺省取 generatedAt 的日期部分，仍不读系统时钟。
+ */
+export interface BuildMissionOptions extends BuildWorkBriefOptions {
+  today?: string;
+}
+
+/**
  * 生成版本任务台。
  *
  * 纯函数、只读：
@@ -576,12 +636,12 @@ function missionRounds(state: ProjectState, versionId: string): MissionRound[] {
  * - 合同分节直接复用 buildVersionBrief：进度、验收、目标评估、风险与下一步建议
  *   仍由 ProjectCalculator / evaluateVersion / nextAdvances 计算，不复制规则；
  * - 未知进度保持 null，不按 0 兜底；
- * - generatedAt 由调用方注入，所有列表固定排序。
+ * - generatedAt / today 由调用方注入，所有列表固定排序。
  */
 export function buildMissionBoard(
   state: ProjectState,
   target: string,
-  options: BuildWorkBriefOptions,
+  options: BuildMissionOptions,
 ): MissionBoard {
   const contract = buildVersionBrief(state, target, options);
   return {
@@ -591,7 +651,12 @@ export function buildMissionBoard(
     revision: state.project.revision,
     contract,
     focus: focusOf(contract),
-    findings: missionFindings(state, contract, options.versionQa),
+    findings: missionFindings(
+      state,
+      contract,
+      options.versionQa,
+      riskToday(options.today, contract.generatedAt),
+    ),
     rounds: missionRounds(state, contract.target.id),
     mounts: [],
   };

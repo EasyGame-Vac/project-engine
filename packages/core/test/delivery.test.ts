@@ -27,6 +27,14 @@ function delivery(
   });
 }
 
+function deliveryAt(
+  state: ProjectState,
+  target: string,
+  today: string,
+): DeliveryReview {
+  return buildDeliveryReview(state, target, { generatedAt: GENERATED_AT, today });
+}
+
 function addVersion(svc: ReturnType<typeof makeService>, name: string): string {
   return addNode(svc, svc.state.project.rootId, name, { type: 'version' });
 }
@@ -55,6 +63,7 @@ describe('交付审查 delivery/v1', () => {
       'unfinished_goals',
       'proposal_pending',
       'proposal_approved',
+      'risk_disposed',
       'version_status',
     ]);
 
@@ -322,6 +331,113 @@ describe('交付审查 delivery/v1', () => {
     const paused = delivery(svc.state, version);
     expect(paused.warning.some((entry) => entry.code === 'version_status')).toBe(true);
     expect(paused.blocking.some((entry) => entry.code === 'version_status')).toBe(false);
+  });
+
+  it('有效处置进入 warning：逐条列出决策、原因与复核点', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const risk = addNode(svc, version, '高风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'accept',
+      reason: '影响可控',
+      reviewAt: '2026-12-20',
+    });
+
+    const review = deliveryAt(svc.state, version, '2026-12-15');
+    const entry = review.warning.find((candidate) => candidate.code === 'risk_disposed');
+    expect(entry).toMatchObject({
+      code: 'risk_disposed',
+      severity: 'warning',
+      source: 'delivery',
+      entityId: risk,
+    });
+    expect(entry?.message).toContain('接受');
+    expect(entry?.message).toContain('影响可控');
+    expect(entry?.message).toContain('复核点 2026-12-20');
+    // 已接受的风险不再以「未缓解」出现在 blocking。
+    expect(review.blocking.some((candidate) => candidate.entityId === risk)).toBe(false);
+    expect(deliveryAt(svc.state, version, '2026-12-15')).toEqual(review);
+  });
+
+  it('过期处置进入 blocking，同一风险不再列为已处置', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const valid = addNode(svc, version, '有效处置风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    const expired = addNode(svc, version, '过期处置风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: valid,
+      decision: 'accept',
+      reason: '仍有效',
+      reviewAt: '2026-12-20',
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: expired,
+      decision: 'accept',
+      reason: '旧结论',
+      reviewAt: '2026-12-01',
+    });
+
+    const review = deliveryAt(svc.state, version, '2026-12-15');
+    expect(
+      review.blocking.some(
+        (entry) => entry.code === 'risk_disposition_expired' && entry.entityId === expired,
+      ),
+    ).toBe(true);
+    expect(
+      review.warning.some((entry) => entry.code === 'risk_disposed' && entry.entityId === expired),
+    ).toBe(false);
+    expect(
+      review.warning.some((entry) => entry.code === 'risk_disposed' && entry.entityId === valid),
+    ).toBe(true);
+  });
+
+  it('审查不阻止任何命令：带着已处置 / 过期风险仍可记录交付裁决', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const risk = addNode(svc, version, '风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'accept',
+      reason: '旧结论',
+      reviewAt: '2026-12-01',
+    });
+    const before = svc.revision;
+
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '已知风险，仍然交付',
+    });
+    expect(svc.revision).toBe(before + 1);
+    expect(deliveryAt(svc.state, version, '2026-12-15').decision?.decision).toBe('ship');
   });
 });
 
