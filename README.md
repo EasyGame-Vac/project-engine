@@ -157,6 +157,22 @@ node packages/cli/bin/rdhub.mjs draft apply draft.json
 草案只编译现有命令，不替代验收门禁；两阶段不是原子的，失败时按「已落地 / 未落地阶段」报告，
 修好后重跑即可。协议口径见 [实现决策](docs/实现决策.md) §31。
 
+### 独立审查：先看包，再记结论
+
+```bash
+# 1. 审查包只读：契约、条件与证据、检查、未决问题、最新结论与历史
+node packages/cli/bin/rdhub.mjs review <事项>
+
+# 2. 记录结论：只追加 review.recorded，不改事项状态或字段
+node packages/cli/bin/rdhub.mjs review record <事项> --verdict approve --reason "验收通过"
+node packages/cli/bin/rdhub.mjs review record <事项> --verdict reject --reason "证据不足" \
+  --finding <条件 id|描述>:fail:"缺少证明"
+```
+
+无审查不阻断；当前有效的 reject 会让 `work close --verdict accept` 返回 `REVIEW_REJECTED`，
+但审查本身不替代验收门禁：`approve` 也不会让未满足的验收条件通过。协议口径见
+[实现决策](docs/实现决策.md) §32。
+
 ## 目录结构
 
 ```text
