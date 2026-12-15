@@ -4,7 +4,11 @@ import {
   DELIVERY_SCHEMA_VERSION,
   DomainError,
   buildDeliveryReview,
+  deliveryFindingKey,
+  latestDeliveryDecision,
+  projectDeliveryDecisions,
   type DeliveryReview,
+  type DomainEvent,
   type ProjectState,
 } from '../src/index.js';
 import { addNode, catchDomainError, completeLeaf, makeService } from './helpers.js';
@@ -317,5 +321,210 @@ describe('交付审查 delivery/v1', () => {
     const paused = delivery(svc.state, version);
     expect(paused.warning.some((entry) => entry.code === 'version_status')).toBe(true);
     expect(paused.blocking.some((entry) => entry.code === 'version_status')).toBe(false);
+  });
+});
+
+describe('交付裁决 record_delivery', () => {
+  it('只追加一条 delivery.recorded 事件，revision +1', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const revisionBefore = svc.revision;
+
+    const events = svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '  已人工审查，同意交付  ',
+    });
+
+    expect(svc.revision).toBe(revisionBefore + 1);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.type).toBe('delivery.recorded');
+    expect(events[0]?.nodeId).toBe(version);
+    expect(events[0]?.reason).toBe('已人工审查，同意交付');
+    expect(events[0]?.payload).toMatchObject({
+      versionId: version,
+      decision: 'ship',
+      reason: '已人工审查，同意交付',
+      reviewedRevision: revisionBefore,
+    });
+    expect(typeof events[0]?.payload['deliveryId']).toBe('string');
+  });
+
+  it('空原因与非法 decision 拒绝，且不增加 revision', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const revisionBefore = svc.revision;
+
+    const empty = catchDomainError(() =>
+      svc.dispatch({
+        type: 'record_delivery',
+        versionId: version,
+        decision: 'hold',
+        reason: '   ',
+      }),
+    );
+    expect(empty.code).toBe('INVALID_ARGUMENT');
+    expect(svc.revision).toBe(revisionBefore);
+
+    const illegal = catchDomainError(() =>
+      svc.dispatch({
+        type: 'record_delivery',
+        versionId: version,
+        decision: 'maybe' as 'ship',
+        reason: '非法裁决',
+      }),
+    );
+    expect(illegal.code).toBe('INVALID_ARGUMENT');
+    expect(svc.revision).toBe(revisionBefore);
+    expect(projectDeliveryDecisions(svc.state)).toEqual([]);
+  });
+
+  it('未知 / 已取消版本拒绝，且不增加 revision', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+
+    const missing = catchDomainError(() =>
+      svc.dispatch({
+        type: 'record_delivery',
+        versionId: 'missing-version',
+        decision: 'ship',
+        reason: '版本不存在',
+      }),
+    );
+    expect(missing.code).toBe('NODE_NOT_FOUND');
+
+    svc.dispatch({ type: 'cancel_node', nodeId: version, reason: '不再交付' });
+    const revisionBefore = svc.revision;
+    const cancelled = catchDomainError(() =>
+      svc.dispatch({
+        type: 'record_delivery',
+        versionId: version,
+        decision: 'ship',
+        reason: '已取消',
+      }),
+    );
+    expect(cancelled.code).toBe('INVALID_ARGUMENT');
+    expect(svc.revision).toBe(revisionBefore);
+    expect(projectDeliveryDecisions(svc.state)).toEqual([]);
+  });
+
+  it('ship 快照保留 blocking / warning 计数与 code:entityId 键', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const review = delivery(svc.state, version);
+    expect(review.counts.blocking).toBeGreaterThan(0);
+
+    const [event] = svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '明知有阻塞仍然交付',
+    });
+    const payload = event!.payload;
+
+    expect(payload['blocking']).toBe(review.counts.blocking);
+    expect(payload['warning']).toBe(review.counts.warning);
+    expect(payload['findingKeys']).toEqual(
+      [...review.blocking, ...review.warning].map(deliveryFindingKey),
+    );
+    expect((payload['findingKeys'] as string[]).slice(0, review.counts.blocking)).toEqual(
+      review.blocking.map(deliveryFindingKey),
+    );
+  });
+
+  it('hold 允许记录，并进入最新裁决投影', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'hold',
+      reason: '还有阻塞，暂缓交付',
+    });
+
+    const latest = latestDeliveryDecision(svc.state, version);
+    expect(latest?.decision).toBe('hold');
+    expect(latest?.reason).toBe('还有阻塞，暂缓交付');
+    expect(latest?.reviewedRevision).toBe(svc.revision - 1);
+  });
+
+  it('同一版本连续记录：投影按 revision 倒序且稳定，最新裁决在前', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '第一次',
+    });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'hold',
+      reason: '第二次',
+    });
+
+    const first = projectDeliveryDecisions(svc.state);
+    expect(first.map((record) => record.decision)).toEqual(['hold', 'ship']);
+    expect(first[0]!.projectRevision).toBeGreaterThan(first[1]!.projectRevision);
+    expect(projectDeliveryDecisions(svc.state)).toEqual(first);
+    expect(latestDeliveryDecision(svc.state, version)?.decision).toBe('hold');
+  });
+
+  it('旧事件缺字段兼容为 null，不伪造默认值', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const legacy: DomainEvent = {
+      eventId: 'event-legacy',
+      projectId: svc.state.project.id,
+      nodeId: version,
+      actorId: 'legacy-user',
+      actorType: 'user',
+      type: 'delivery.recorded',
+      projectRevision: svc.revision + 1,
+      occurredAt: '2026-12-01T00:00:00.000Z',
+      payload: { deliveryId: 'delivery-legacy', versionId: version },
+      correlationId: null,
+      reason: null,
+    };
+    const state: ProjectState = { ...svc.state, events: [...svc.state.events, legacy] };
+
+    expect(projectDeliveryDecisions(state)[0]).toMatchObject({
+      deliveryId: 'delivery-legacy',
+      versionId: version,
+      decision: null,
+      reason: null,
+      reviewedRevision: null,
+      blocking: null,
+      warning: null,
+      findingKeys: null,
+    });
+  });
+
+  it('审查 decision 字段：记录后仍对应当前 revision，状态变化后标记过期', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    expect(delivery(svc.state, version).decision).toBeNull();
+
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '审查通过',
+    });
+    const current = delivery(svc.state, version);
+    expect(current.decision?.decision).toBe('ship');
+    expect(current.decision?.current).toBe(true);
+    expect(current.decision?.stale).toBe(false);
+    expect(current.decision?.blockingKeys).toEqual(
+      current.blocking.map(deliveryFindingKey),
+    );
+
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'in_progress' });
+    const stale = delivery(svc.state, version);
+    expect(stale.decision?.decision).toBe('ship');
+    expect(stale.decision?.current).toBe(false);
+    expect(stale.decision?.stale).toBe(true);
   });
 });

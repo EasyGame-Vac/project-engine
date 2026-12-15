@@ -100,6 +100,8 @@ const HELP = `研发中台 CLI（rdhub）
   mission plan <版本> [--out <文件>] [--dry-run] [--json]
                                        把对齐发现转成可审查的变更集骨架（带基线 revision；TODO 需先补全）
   delivery <版本> [--json]              交付审查：任务台发现 + 交付级规则，给出 ready / blocking / warning 与结论（只读）
+  delivery record <版本> ship|hold --reason <原因> [--json]
+                                       记录交付裁决：只追加 delivery.recorded 事件并快照当时审查
   inbox [--version <版本>] [--limit N] [--json]
                                        判断队列：跨版本聚合待判断事实（只读；默认只看未取消版本）
   intake <文本> [--version <版本>] [--json]
@@ -1570,6 +1572,41 @@ const handlers: Record<string, Handler> = {
    * generatedAt 注入 project.updatedAt，同一 revision 连续执行输出完全一致。
    */
   async delivery(ctx, args) {
+    if (args.positionals[0] === 'record') {
+      const ref = args.positionals[1];
+      const decision = args.positionals[2];
+      if (!ref || (decision !== 'ship' && decision !== 'hold')) {
+        fail('用法：rdhub delivery record <版本> ship|hold --reason <原因> [--json]');
+      }
+      const reason = flagString(args.flags, 'reason')?.trim();
+      if (!reason || reason.length > 2000) {
+        fail('--reason 必须是去空白后 1–2000 字');
+      }
+      const { project, model } = await loadModel(ctx, args);
+      const version = resolveNode(model, ref);
+      const result = await sendCommand(ctx, project.id, {
+        type: 'record_delivery',
+        versionId: version.id,
+        decision,
+        reason,
+      });
+      const event = (
+        result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+      ).find((entry) => entry.type === 'delivery.recorded');
+      const delivery = event?.payload ?? {};
+      if (flagBool(args.flags, 'json')) {
+        print({ ok: true, revision: result.revision, delivery });
+        return;
+      }
+      const decisionText = decision === 'ship' ? '交付' : '暂缓';
+      process.stdout.write(
+        `已记录交付裁决：${version.name} · ${decisionText}（${decision}）\n` +
+          `原因：${reason}\n` +
+          `revision：${result.revision}\n`,
+      );
+      return;
+    }
+
     const ref = args.positionals[0];
     if (!ref) fail('用法：rdhub delivery <版本> [--json]');
     const { project, state } = await loadModel(ctx, args);

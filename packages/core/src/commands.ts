@@ -1,5 +1,10 @@
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
 import { CHECK_OUTPUT_LIMIT } from './checks.js';
+import {
+  DELIVERY_REASON_MAX_LENGTH,
+  deliveryDecisionSnapshot,
+} from './delivery.js';
+import { buildDeliveryReview } from './delivery-review.js';
 import { ProjectCalculator } from './derived.js';
 import { findExpectation, requireGoal, requireVersion } from './evolution.js';
 import { DomainError } from './errors.js';
@@ -41,6 +46,7 @@ import type {
   ConclusionKind,
   ConclusionScope,
   CriterionStatus,
+  DeliveryDecision,
   EvaluationConfig,
   GoalDelta,
   GoalKind,
@@ -232,6 +238,13 @@ export type Command =
       type: 'retract_conclusion';
       conclusionId: string;
       /** 必须给出原因，且只能撤回有效结论。 */
+      reason: string;
+    }
+  | {
+      type: 'record_delivery';
+      versionId: string;
+      decision: DeliveryDecision;
+      /** 去空白后 1–2000 字。 */
       reason: string;
     };
 
@@ -1748,6 +1761,66 @@ export function execute(
               reason: eventReason,
             },
             eventReason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_delivery': {
+      // 裁决是快照事实：只追加一条 delivery.recorded，不改任何实体字段。
+      const version = state.versions[command.versionId];
+      if (version === undefined || version.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `版本不存在或已删除：${command.versionId}`, {
+          versionId: command.versionId,
+        });
+      }
+      if (version.status === 'cancelled') {
+        throw new DomainError('INVALID_ARGUMENT', '已取消版本不能记录交付裁决', {
+          versionId: version.id,
+          status: version.status,
+        });
+      }
+      if (version.status === 'completed') {
+        throw new DomainError('INVALID_ARGUMENT', '已完成版本不能记录交付裁决', {
+          versionId: version.id,
+          status: version.status,
+        });
+      }
+      if (command.decision !== 'ship' && command.decision !== 'hold') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `裁决 decision 非法：${String(command.decision)}`,
+          { decision: command.decision },
+        );
+      }
+      const reason = command.reason.trim();
+      if (reason.length === 0 || reason.length > DELIVERY_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `裁决原因去空白后必须是 1–${DELIVERY_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: DELIVERY_REASON_MAX_LENGTH },
+        );
+      }
+      const review = buildDeliveryReview(state, version.id, { generatedAt: now });
+      const snapshot = deliveryDecisionSnapshot(review);
+      return commit(
+        state,
+        [
+          draftEvent(
+            'delivery.recorded',
+            version.id,
+            {
+              deliveryId: ctx.ids.next('delivery'),
+              versionId: version.id,
+              decision: command.decision,
+              reason,
+              reviewedRevision: state.project.revision,
+              blocking: snapshot.blocking,
+              warning: snapshot.warning,
+              findingKeys: snapshot.findingKeys,
+            },
+            reason,
           ),
         ],
         ctx,

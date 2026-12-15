@@ -1,14 +1,19 @@
 import type { BriefVersionTarget, BuildWorkBriefOptions } from './brief.js';
+import { latestDeliveryDecision } from './delivery.js';
 import { descendantItemIds } from './graph.js';
 import { buildMissionBoard, type MissionFindingCode } from './mission.js';
 import { projectProposals } from './proposal.js';
 import {
   RISK_ITEM_TYPE,
+  type DeliveryDecision,
   type ItemRecord,
   type LifecycleStatus,
   type ProjectState,
   type ProposalRecord,
 } from './types.js';
+
+// 裁决协议与交付审查同属公开交付面：index 只导出 delivery-review，这里一并转发。
+export * from './delivery.js';
 
 /**
  * 交付审查协议版本。
@@ -89,6 +94,31 @@ export interface DeliveryCounts {
 }
 
 /**
+ * 最新交付裁决摘要：只读，字段只增不改。
+ *
+ * current 用裁决事件自身的 revision 判断（与提案的 projectRevision 同口径）：
+ * 记录裁决本身会让 revision +1，不能拿 reviewedRevision 直接和当前 revision 比较。
+ */
+export interface DeliveryDecisionView {
+  deliveryId: string | null;
+  decision: DeliveryDecision | null;
+  reason: string | null;
+  /** 记录时被审查的 revision。 */
+  reviewedRevision: number | null;
+  blocking: number | null;
+  warning: number | null;
+  /** 记录时的 blocking 键（findingKeys 的 blocking 前缀）。 */
+  blockingKeys: string[];
+  /** 是否仍对应当前 revision。 */
+  current: boolean;
+  /** current 的反面：true 表示裁决已过期，只能作为历史事实参考。 */
+  stale: boolean;
+  eventId: string;
+  projectRevision: number;
+  recordedAt: string;
+}
+
+/**
  * 交付审查：版本能不能交付的统一、可解释、端到端可见的最小形态。
  *
  * blocking 全部为空才是 ready（warning 不阻断，但需要复核）。
@@ -108,6 +138,8 @@ export interface DeliveryReview {
   warning: DeliveryEntry[];
   counts: DeliveryCounts;
   completion: DeliveryCompletion;
+  /** 最新交付裁决；从未记录为 null。 */
+  decision: DeliveryDecisionView | null;
 }
 
 interface RankedEntry {
@@ -402,6 +434,14 @@ export function buildDeliveryReview(
   const blocking = entries.filter((entry) => entry.severity === 'blocking');
   const warning = entries.filter((entry) => entry.severity === 'warning');
 
+  // 最新裁决：只作为历史快照展示；revision 变化即标记过期，绝不假装裁决永远有效。
+  const latest = latestDeliveryDecision(state, version.id);
+  const decisionCurrent =
+    latest !== null &&
+    latest.decision !== null &&
+    latest.reviewedRevision !== null &&
+    latest.projectRevision === state.project.revision;
+
   return {
     schemaVersion: DELIVERY_SCHEMA_VERSION,
     generatedAt: board.generatedAt,
@@ -423,5 +463,23 @@ export function buildDeliveryReview(
       total: entries.length,
     },
     completion: { reasons: blocking.map((entry) => entry.message) },
+    decision:
+      latest === null
+        ? null
+        : {
+            deliveryId: latest.deliveryId,
+            decision: latest.decision,
+            reason: latest.reason,
+            reviewedRevision: latest.reviewedRevision,
+            blocking: latest.blocking,
+            warning: latest.warning,
+            blockingKeys:
+              latest.findingKeys === null ? [] : latest.findingKeys.slice(0, latest.blocking ?? 0),
+            current: decisionCurrent,
+            stale: !decisionCurrent,
+            eventId: latest.eventId,
+            projectRevision: latest.projectRevision,
+            recordedAt: latest.recordedAt,
+          },
   };
 }

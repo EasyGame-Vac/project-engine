@@ -291,6 +291,13 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     conclusionId: z.string().min(1),
     reason: z.string().trim().min(1),
   }),
+  z.object({
+    type: z.literal('record_delivery'),
+    versionId: z.string().min(1),
+    decision: z.enum(['ship', 'hold']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+  }),
 ]);
 
 const proposalCheckFindingSchema = z.object({

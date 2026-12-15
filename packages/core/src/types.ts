@@ -266,7 +266,8 @@ export type DomainEventType =
   | 'plan.approved'
   | 'plan.rejected'
   | 'conclusion.recorded'
-  | 'conclusion.retracted';
+  | 'conclusion.retracted'
+  | 'delivery.recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -309,6 +310,30 @@ export interface ConclusionRecordedPayload {
 export interface ConclusionRetractedPayload {
   conclusionId: string;
   reason?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// 交付裁决：delivery.recorded 事件的 payload 与只读投影
+// ---------------------------------------------------------------------------
+
+/** 人的交付决定：交付 / 暂缓。审查只是提示，裁决才是明确表态。 */
+export type DeliveryDecision = 'ship' | 'hold';
+
+/**
+ * delivery.recorded 事件 payload。
+ * 新事件写全字段；旧事件缺失字段由投影兼容为 null，不伪造默认值。
+ */
+export interface DeliveryRecordedPayload {
+  deliveryId: string;
+  versionId: string;
+  decision: DeliveryDecision;
+  reason: string;
+  /** 记录时被审查的 revision；事件自身提交后项目 revision 为 +1。 */
+  reviewedRevision: number;
+  blocking: number;
+  warning: number;
+  /** delivery/v1 条目键 `code:entityId`，固定 blocking 在前、warning 在后。 */
+  findingKeys: string[];
 }
 
 // ---------------------------------------------------------------------------
