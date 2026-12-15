@@ -74,6 +74,7 @@ export RDHUB_API_URL=http://127.0.0.1:8091
 node packages/cli/bin/rdhub.mjs projects
 node packages/cli/bin/rdhub.mjs tree
 node packages/cli/bin/rdhub.mjs next --json --limit 10
+node packages/cli/bin/rdhub.mjs intake "V0.2 提案审批 登录功能" --json
 node packages/cli/bin/rdhub.mjs show <节点>
 node packages/cli/bin/rdhub.mjs status <节点> in_progress
 node packages/cli/bin/rdhub.mjs progress <叶节点> 60
@@ -100,23 +101,26 @@ cat > proposal.json <<'JSON'
 }
 JSON
 
-# 2. 记录提案：本地先预演，有 blocking 审查项时不落库；--id 便于后续复制命令
-node packages/cli/bin/rdhub.mjs plan propose proposal.json \
-  --id demo-proposal --reason "记录一条可批准的计划"
+# 2. 先审查：--intent 只做意图覆盖提示，不改变命令合法性
+node packages/cli/bin/rdhub.mjs plan check proposal.json --intent "提案审批闭环"
 
-# 3. 查看提案，然后批准或驳回（批准只写 plan.approved，不执行命令）
+# 3. 记录提案：本地先预演，有 blocking 审查项时不落库；--id 便于后续复制命令
+node packages/cli/bin/rdhub.mjs plan propose proposal.json \
+  --id demo-proposal --reason "记录一条可批准的计划" --intent "提案审批闭环"
+
+# 4. 查看提案，然后批准或驳回（批准只写 plan.approved，不执行命令）
 node packages/cli/bin/rdhub.mjs plan proposals
 node packages/cli/bin/rdhub.mjs plan approve demo-proposal --reason "同意"
 # 驳回用：plan reject demo-proposal --reason "风险过高"
 
-# 4. 应用已批准且未应用的提案；整批原子，--dry-run 只预演
+# 5. 应用已批准且未应用的提案；整批原子，--dry-run 只预演
 node packages/cli/bin/rdhub.mjs plan apply demo-proposal --dry-run
 node packages/cli/bin/rdhub.mjs plan apply demo-proposal
 ```
 
 提案是**事实记录**，不是执行证明；批准授权的是提案里的那份命令集，不是无限权限。
 `planId` 同一项目只能应用一次，重复应用会在执行任何命令前被拒绝。命令细节见
-`pnpm rdhub --help`，协议口径见 [实现决策](docs/实现决策.md) §26。
+`pnpm rdhub --help`，协议口径见 [实现决策](docs/实现决策.md) §26、§27。
 
 节点可以用 **id / 唯一名称 / 路径** 引用；重名会返回 `AMBIGUOUS_NODE` 和候选路径。完整命令见 `pnpm rdhub --help` 或 `packages/cli`。
 
