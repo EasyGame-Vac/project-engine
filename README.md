@@ -84,6 +84,8 @@ node packages/cli/bin/rdhub.mjs memory retract <结论 id> --reason "结论已�
 node packages/cli/bin/rdhub.mjs handoff --version <版本> --limit 5
 node packages/cli/bin/rdhub.mjs delivery <版本>
 node packages/cli/bin/rdhub.mjs delivery record <版本> ship --reason "验收通过"
+node packages/cli/bin/rdhub.mjs risk dispose <风险> mitigate --reason "准备降级方案" --review-at 2026-12-31
+node packages/cli/bin/rdhub.mjs risk dispositions --risk <风险>
 node packages/cli/bin/rdhub.mjs show <节点>
 node packages/cli/bin/rdhub.mjs status <节点> in_progress
 node packages/cli/bin/rdhub.mjs progress <叶节点> 60
@@ -171,7 +173,7 @@ project-engine/
 
 ## 状态
 
-当前为 **V0.2**：领域引擎、Web 界面、后台 API 与 CLI 已可用。后续方向包括风险登记、汇报留档、MCP 工具与审批流增强。详见 [项目管理能力差距](docs/项目管理能力差距.md)。
+当前为 **V0.2**：领域引擎、Web 界面、后台 API 与 CLI 已可用。后续方向包括汇报留档、MCP 工具与审批流增强。详见 [项目管理能力差距](docs/项目管理能力差距.md)。
 
 ## 贡献
 
