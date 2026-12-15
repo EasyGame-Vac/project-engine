@@ -27,6 +27,7 @@ AI 的天然倾向是「能跑就继续跑」——沿着自己找到的方向�
 - **依赖与阻塞**：阻塞由前置计算，前置完成自动解除，并给出可执行清单；
 - **验收门禁**：`complete` 要求处于 `review`、必要验收条件全部 `met`、必要子目标完成，且验收前必须有证据；
 - **验收检查**：`check` 在本地执行命令并把命令、退出码与输出尾部记为事实；必要条件的检查失败或过期会阻断完成，没有检查时保持原行为；
+- **提案审批**：计划先记录为提案事实，批准只授权这份具体命令集、不执行；应用按 `planId` 一次性落库，Agent 的不可逆命令必须引用已批准提案；
 - **事件流**：每次写入记录 actor、原因与时间，可审计、可复盘；
 - **版本 / 目标 / 事项 / 系统**：版本管理目标，事项可关联多个系统；
 - **Web 界面**：概览、目标、版本、事项、系统、依赖、缺陷、汇报、文档等页面；
@@ -82,6 +83,41 @@ node packages/cli/bin/rdhub.mjs status <节点> review
 node packages/cli/bin/rdhub.mjs complete <节点> --reason "验收通过"
 ```
 
+### 提案：先记录，再批准，最后应用
+
+```bash
+# 1. 写一份待批准的计划；commands 为 1–49 条，可选 expectedRevision / planId / reason
+cat > proposal.json <<'JSON'
+{
+  "commands": [
+    {
+      "type": "set_project_direction",
+      "expectation": "先完成 V0.2 的提案审批闭环",
+      "reason": "示例计划"
+    }
+  ],
+  "reason": "记录一条可批准的计划"
+}
+JSON
+
+# 2. 记录提案：本地先预演，有 blocking 审查项时不落库；--id 便于后续复制命令
+node packages/cli/bin/rdhub.mjs plan propose proposal.json \
+  --id demo-proposal --reason "记录一条可批准的计划"
+
+# 3. 查看提案，然后批准或驳回（批准只写 plan.approved，不执行命令）
+node packages/cli/bin/rdhub.mjs plan proposals
+node packages/cli/bin/rdhub.mjs plan approve demo-proposal --reason "同意"
+# 驳回用：plan reject demo-proposal --reason "风险过高"
+
+# 4. 应用已批准且未应用的提案；整批原子，--dry-run 只预演
+node packages/cli/bin/rdhub.mjs plan apply demo-proposal --dry-run
+node packages/cli/bin/rdhub.mjs plan apply demo-proposal
+```
+
+提案是**事实记录**，不是执行证明；批准授权的是提案里的那份命令集，不是无限权限。
+`planId` 同一项目只能应用一次，重复应用会在执行任何命令前被拒绝。命令细节见
+`pnpm rdhub --help`，协议口径见 [实现决策](docs/实现决策.md) §26。
+
 节点可以用 **id / 唯一名称 / 路径** 引用；重名会返回 `AMBIGUOUS_NODE` 和候选路径。完整命令见 `pnpm rdhub --help` 或 `packages/cli`。
 
 `check` 在本地执行 `--` 后的命令，记录退出码与输出尾部（默认最多 2000 字符，`--no-output` 可关闭）；检查失败也会记录。它是检查事实，不是服务端的执行证明。
@@ -122,7 +158,7 @@ project-engine/
 
 ## 状态
 
-当前为 **V0.2**：领域引擎、Web 界面、后台 API 与 CLI 已可用。后续方向包括风险登记、汇报留档、MCP 工具与审批流。详见 [项目管理能力差距](docs/项目管理能力差距.md)。
+当前为 **V0.2**：领域引擎、Web 界面、后台 API 与 CLI 已可用。后续方向包括风险登记、汇报留档、MCP 工具与审批流增强。详见 [项目管理能力差距](docs/项目管理能力差距.md)。
 
 ## 贡献
 
