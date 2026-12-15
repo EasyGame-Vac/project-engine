@@ -1,9 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import type { PlanDiff } from '@project-engine/core';
+import type {
+  IntakeContext,
+  IntakeEntityKind,
+  IntakeEntityMatch,
+  PlanDiff,
+} from '@project-engine/core';
 import { ApiError } from '../src/lib/api';
 import {
   describePlanFailure,
   formatDiffValue,
+  groupIntakeEntities,
   groupPlanDiff,
   parsePlanText,
   summarizeBatch,
@@ -124,6 +130,49 @@ describe('groupPlanDiff', () => {
 
   it('没有 diff 时返回空数组，不伪造变更', () => {
     expect(groupPlanDiff(undefined)).toEqual([]);
+  });
+});
+
+describe('groupIntakeEntities', () => {
+  function entity(kind: IntakeEntityKind, id: string, name: string): IntakeEntityMatch {
+    return {
+      kind,
+      id,
+      name,
+      status: 'in_progress',
+      score: name.length,
+      matchedBy: ['name'],
+      matchedTerms: [name],
+    };
+  }
+
+  function context(entities: IntakeEntityMatch[]): Pick<IntakeContext, 'entities'> {
+    return { entities };
+  }
+
+  it('按固定类型顺序分组，并保留组内命中顺序', () => {
+    const groups = groupIntakeEntities(
+      context([
+        entity('risk', 'risk_1', '登录风险'),
+        entity('item', 'item_2', '登录功能'),
+        entity('version', 'version_1', 'V1 登录'),
+        entity('item', 'item_1', '登录'),
+        entity('goal', 'goal_1', '登录目标'),
+      ]),
+    );
+
+    expect(groups.map((group) => group.kind)).toEqual([
+      'item',
+      'version',
+      'goal',
+      'risk',
+    ]);
+    expect(groups.map((group) => group.label)).toEqual(['事项', '版本', '目标', '风险']);
+    expect(groups[0]?.entries.map((entry) => entry.id)).toEqual(['item_2', 'item_1']);
+  });
+
+  it('空上下文返回空数组，不伪造分组', () => {
+    expect(groupIntakeEntities(context([]))).toEqual([]);
   });
 });
 

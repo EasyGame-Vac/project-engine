@@ -5,11 +5,13 @@ import {
   CHECK_OUTPUT_LIMIT,
   DomainError,
   INBOX_SEVERITIES,
+  INTAKE_ENTITY_KINDS,
   PROPOSAL_COMMAND_LIMIT,
   ProjectCalculator,
   assertProposalApplicable,
   buildBrief,
   buildInbox,
+  buildIntakeContext,
   buildMissionBoard,
   buildWorkEpisode,
   buildWorkThread,
@@ -40,8 +42,11 @@ import {
   type BriefChanges,
   type BriefContext,
   type BriefGap,
+  type BriefVersionQa,
   type Inbox,
   type InboxResolvedKind,
+  type IntakeContext,
+  type IntakeEntityKind,
   type MissionBoard,
   type MissionFinding,
   type VersionBrief,
@@ -86,6 +91,8 @@ const HELP = `研发中台 CLI（rdhub）
                                        把对齐发现转成可审查的变更集骨架（带基线 revision；TODO 需先补全）
   inbox [--version <版本>] [--limit N] [--json]
                                        判断队列：跨版本聚合待判断事实（只读；默认只看未取消版本）
+  intake <文本> [--version <版本>] [--json]
+                                       意图上下文：命中事项/系统/版本/目标/风险与版本上下文（只读）
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
@@ -896,6 +903,72 @@ function renderInbox(inbox: Inbox): string {
   return lines.join('\n');
 }
 
+/** 意图上下文的固定分组标签。 */
+const INTAKE_KIND_LABEL: Record<IntakeEntityKind, string> = {
+  item: '事项',
+  system: '系统',
+  version: '版本',
+  goal: '目标',
+  risk: '风险',
+};
+
+/** 意图上下文的人读分节：命中分组 + 版本上下文，空态显式说明。 */
+function renderIntake(context: IntakeContext): string {
+  const lines: string[] = [];
+  lines.push(
+    `意图上下文：${context.schemaVersion} · revision ${context.revision} · 生成于 ${context.generatedAt}`,
+  );
+  lines.push(`意图：${context.intent.length === 0 ? '（空）' : context.intent}`);
+
+  if (!context.matched) {
+    lines.push('');
+    lines.push('未匹配任何实体：只做名称 / 词元 / 标签匹配，不推断语义。');
+    lines.push('可补充实体全名，或用 --version <版本> 手动限定版本范围。');
+  } else {
+    for (const kind of INTAKE_ENTITY_KINDS) {
+      const group = context.entities.filter((entry) => entry.kind === kind);
+      if (group.length === 0) continue;
+      lines.push('');
+      lines.push(`${INTAKE_KIND_LABEL[kind]}：${group.length} 个`);
+      for (const entry of group) {
+        lines.push(`  - ${entry.name}（${entry.id}） 状态=${entry.status}`);
+        lines.push(
+          `      命中：${entry.matchedTerms.join('、')}（来源 ${entry.matchedBy.join(' / ')}）`,
+        );
+      }
+    }
+  }
+
+  lines.push('');
+  if (context.version === null) {
+    lines.push('版本上下文：（未确定：未命中版本或命中多个版本；可用 --version 手动限定）');
+  } else {
+    const version = context.version;
+    lines.push(`版本上下文：${version.versionName}（${version.versionId}）`);
+    lines.push(`  版本预期：${version.expectation ?? '（未设置）'}`);
+    lines.push(`  版本目标：${version.goals.length} 个`);
+    for (const goal of version.goals) {
+      lines.push(`    - ${goal.name}（${goal.id}） 状态=${goal.status}`);
+    }
+    lines.push(`  开放风险：${version.openRisks.length} 条`);
+    for (const risk of version.openRisks) {
+      const severity = risk.severity ?? '未知';
+      lines.push(
+        `    - ${risk.name}（${risk.id}） 严重度=${severity} 应对=${
+          risk.mitigation ?? '（未设置）'
+        }`,
+      );
+    }
+    lines.push(`  未确认问题：${version.unconfirmedQa.length} 条`);
+    for (const qa of version.unconfirmedQa) {
+      const related = qa.relatedRef.length === 0 ? '' : `（关联：${qa.relatedRef}）`;
+      lines.push(`    - ${qa.question}${related}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
 /** 目标已独立成表，不能再用节点树解析。 */
 function resolveGoal(state: ProjectState, ref: string) {
   const goal = listGoals(state).find((item) => item.id === ref || item.name === ref);
@@ -1243,6 +1316,46 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderInbox(inbox)}\n`);
+  },
+
+  /**
+   * 意图上下文：只读、可解释的名称 / 词元 / 标签匹配。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致；
+   * --version 手动限定版本范围，未命中多版本时不猜。
+   */
+  async intake(ctx, args) {
+    const intent = args.positionals.join(' ').trim();
+    if (!intent) fail('用法：rdhub intake <文本> [--version <版本>] [--json]');
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+
+    const { project, state } = await loadModel(ctx, args);
+    const build = (versionQa: readonly BriefVersionQa[] | undefined) => {
+      try {
+        return buildIntakeContext(state, intent, {
+          generatedAt: state.project.updatedAt,
+          ...(version === undefined ? {} : { version }),
+          ...(versionQa === undefined ? {} : { versionQa }),
+        });
+      } catch (error) {
+        return failDomain(error);
+      }
+    };
+
+    let context = build(undefined);
+    // Q&A 是版本维度的事实：版本确定后再读取并注入，未确定版本时不发请求。
+    if (context.versionId !== null) {
+      const versionQa = await ctx.client.listVersionQa(project.id, context.versionId);
+      context = build(versionQa);
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderIntake(context)}\n`);
   },
 
   /**

@@ -1,11 +1,16 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  INTAKE_ENTITY_KINDS,
   PROPOSAL_COMMAND_LIMIT,
+  buildIntakeContext,
   checkPlan,
   createSystemContext,
   projectProposals,
   simulatePlan,
   type Command,
+  type IntakeContext,
+  type IntakeEntityKind,
+  type IntakeEntityMatch,
   type PlanCheckFinding,
   type PlanDiff,
   type PlanDiffCollection,
@@ -23,6 +28,7 @@ import {
   api,
   ApiError,
   type CommandBatchResult,
+  type VersionQa,
 } from '../lib/api';
 import { canWrite, type PageProps } from './shared';
 
@@ -164,6 +170,35 @@ export function groupPlanDiff(diff: PlanDiff | undefined): PlanDiffGroupView[] {
     label: DIFF_COLLECTION_LABEL[group.collection],
     total: group.added.length + group.updated.length + group.removed.length,
   }));
+}
+
+/** 意图上下文固定分组标签。 */
+export const INTAKE_KIND_LABEL: Record<IntakeEntityKind, string> = {
+  item: '事项',
+  system: '系统',
+  version: '版本',
+  goal: '目标',
+  risk: '风险',
+};
+
+export interface IntakeGroupView {
+  kind: IntakeEntityKind;
+  label: string;
+  entries: IntakeEntityMatch[];
+}
+
+/**
+ * 按核心固定类型顺序分组；只保留有命中的组。
+ * 空上下文返回空数组，页面用显式「未匹配任何实体」而不是伪造分组。
+ */
+export function groupIntakeEntities(
+  context: Pick<IntakeContext, 'entities'>,
+): IntakeGroupView[] {
+  return INTAKE_ENTITY_KINDS.map((kind) => ({
+    kind,
+    label: INTAKE_KIND_LABEL[kind],
+    entries: context.entities.filter((entry) => entry.kind === kind),
+  })).filter((group) => group.entries.length > 0);
 }
 
 export function formatDiffValue(value: unknown): string {
@@ -393,7 +428,35 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
   const [busy, setBusy] = useState<'preview' | 'apply' | 'refresh' | 'propose' | null>(null);
   const [proposalReason, setProposalReason] = useState('');
   const [proposalNotice, setProposalNotice] = useState<string | null>(null);
+  const [intent, setIntent] = useState('');
+  const [versionQa, setVersionQa] = useState<VersionQa[]>([]);
   const proposals: ProposalRecord[] = useMemo(() => projectProposals(state), [state]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .listVersionQa(projectId)
+      .then((rows) => {
+        if (!cancelled) setVersionQa(rows);
+      })
+      .catch(() => {
+        // 读取失败只影响「未确认问题」分节，不阻断意图匹配本身。
+        if (!cancelled) setVersionQa([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
+
+  const intake = useMemo(
+    () =>
+      buildIntakeContext(state, intent, {
+        generatedAt: state.project.updatedAt,
+        versionQa,
+      }),
+    [state, intent, versionQa],
+  );
+  const intakeGroups = useMemo(() => groupIntakeEntities(intake), [intake]);
 
   const resetOutcome = () => {
     setParseError(null);
@@ -582,6 +645,122 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
         }
       />
       <div className="page-body plan-review">
+        <section className="panel plan-input">
+          <div className="panel-head">
+            <h2>新意图</h2>
+            <span className="muted small">
+              只读上下文：命中事项 / 系统 / 版本 / 目标 / 风险，不写入、不产生事件
+            </span>
+          </div>
+          <label className="field">
+            <span>意图文本</span>
+            <input
+              type="text"
+              value={intent}
+              onChange={(event) => setIntent(event.target.value)}
+              placeholder="例如：下一版补齐登录与权限"
+            />
+          </label>
+          {intent.trim().length === 0 ? (
+            <p className="muted small">输入意图后显示命中的实体与版本上下文。</p>
+          ) : (
+            <div className="plan-diff">
+              {intake.matched ? (
+                intakeGroups.map((group) => (
+                  <section key={group.kind} className="plan-diff-group">
+                    <header className="plan-diff-group-head">
+                      <h3>{group.label}</h3>
+                      <span className="muted small">{group.entries.length} 个</span>
+                    </header>
+                    <ul className="plan-diff-list">
+                      {group.entries.map((entry) => (
+                        <li key={`${entry.kind}-${entry.id}`} className="plan-diff-entry">
+                          <div className="plan-diff-entry-body">
+                            <div className="plan-diff-entry-title">
+                              <strong>{entry.name}</strong>
+                              <code>{entry.id}</code>
+                            </div>
+                            <p className="muted small">
+                              命中：{entry.matchedTerms.join('、')}（来源{' '}
+                              {entry.matchedBy.join(' / ')}）
+                            </p>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                ))
+              ) : (
+                <p className="notice notice-warn">
+                  未匹配任何实体：只做名称 / 词元 / 标签匹配，不推断语义。
+                </p>
+              )}
+              {intake.version === null ? (
+                <p className="muted small">
+                  版本上下文未确定：未命中版本或命中多个版本，不做猜测。
+                </p>
+              ) : (
+                <section className="plan-diff-group">
+                  <header className="plan-diff-group-head">
+                    <h3>版本上下文：{intake.version.versionName}</h3>
+                    <code>{intake.version.versionId}</code>
+                  </header>
+                  <p className="muted small">
+                    版本预期：{intake.version.expectation ?? '（未设置）'}
+                  </p>
+
+                  <h4>版本目标（{intake.version.goals.length}）</h4>
+                  {intake.version.goals.length === 0 ? (
+                    <p className="muted small">（无）</p>
+                  ) : (
+                    <ul className="plan-diff-list">
+                      {intake.version.goals.map((goal) => (
+                        <li key={goal.id}>
+                          <strong>{goal.name}</strong> <code>{goal.id}</code>{' '}
+                          <span className="muted small">状态={goal.status}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  <h4>开放风险（{intake.version.openRisks.length}）</h4>
+                  {intake.version.openRisks.length === 0 ? (
+                    <p className="muted small">（无）</p>
+                  ) : (
+                    <ul className="plan-diff-list">
+                      {intake.version.openRisks.map((risk) => (
+                        <li key={risk.id}>
+                          <strong>{risk.name}</strong> <code>{risk.id}</code>{' '}
+                          <span className="muted small">
+                            严重度={risk.severity ?? '未知'} 应对=
+                            {risk.mitigation ?? '（未设置）'}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  <h4>未确认问题（{intake.version.unconfirmedQa.length}）</h4>
+                  {intake.version.unconfirmedQa.length === 0 ? (
+                    <p className="muted small">（无）</p>
+                  ) : (
+                    <ul className="plan-diff-list">
+                      {intake.version.unconfirmedQa.map((qa) => (
+                        <li key={qa.id}>
+                          <strong>{qa.question}</strong>{' '}
+                          <span className="muted small">
+                            {qa.relatedRef.length === 0 ? '' : `关联：${qa.relatedRef}`}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              )}
+            </div>
+          )}
+        </section>
+
         {!writable ? (
           <p className="notice notice-warn">只读成员可以查看，但不能预览或应用变更集。</p>
         ) : null}
