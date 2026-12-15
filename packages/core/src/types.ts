@@ -271,7 +271,8 @@ export type DomainEventType =
   | 'assumption.reviewed'
   | 'delivery.recorded'
   | 'risk.disposition_recorded'
-  | 'review.recorded';
+  | 'review.recorded'
+  | 'change.recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {

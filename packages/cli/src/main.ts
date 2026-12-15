@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   ASSUMPTION_SCHEMA_VERSION,
+  CHANGE_FILE_LIMIT,
+  CHANGE_SUMMARY_LIMIT,
   CHECK_OUTPUT_LIMIT,
   DomainError,
   INBOX_SEVERITIES,
@@ -22,6 +24,7 @@ import {
   buildVersionRetro,
   buildWorkEpisode,
   buildWorkThread,
+  changesForItem,
   checkPlan,
   checkVersionDraft,
   compileVersionDraftIncremental,
@@ -45,9 +48,11 @@ import {
   isItemActive,
   isRiskReviewDate,
   nextAdvances,
+  normalizeChangeCommit,
   parseVersionDraft,
   planMetaOfEvent,
   projectAssumptions,
+  projectChanges,
   projectProposals,
   projectRiskDispositions,
   riskDispositionStatus,
@@ -138,6 +143,11 @@ const HELP = `研发中台 CLI（rdhub）
   review record <事项> --verdict approve|reject --reason <原因>
          [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:说明]]...
                                        记录审查结论：只追加 review.recorded 并快照当时条件状态
+  changes [--item <节点>] [--json]
+                                       改动记录：按 revision 倒序读回 change.recorded（只读；--item 只看指定事项）
+  change record <事项> --commit <sha> --summary <说明> --file <路径>... [--json]
+                                       记录一次改动：commit 去空白后 7–64 位十六进制，summary 1–2000 字，
+                                       文件 1–200 条且路径唯一；只追加 change.recorded，不改事项字段
   retro <版本> [--json]                版本复盘：承诺（预期/修订数）、事实（交付/目标/事项/风险/检查）、
                                        未清债务（固定 code 顺序，每条带关闭提示；只读）
   inbox [--version <版本>] [--limit N] [--json]
@@ -2274,6 +2284,90 @@ const handlers: Record<string, Handler> = {
     } catch (error) {
       failDomain(error);
     }
+  },
+
+  /**
+   * 改动记录：只读投影，或记录一条改动事实。
+   * 记录只追加 change.recorded，不改事项状态、进度、验收条件或证据。
+   */
+  async changes(ctx, args) {
+    const { state, model } = await loadModel(ctx, args);
+    const itemRef = flagString(args.flags, 'item');
+    if (args.flags['item'] !== undefined && itemRef === undefined) {
+      fail('--item 需要事项 id、名称或路径');
+    }
+    let records = projectChanges(state);
+    if (itemRef !== undefined) {
+      const item = resolveNode(model, itemRef);
+      if (state.items[item.id] === undefined) fail(`不是事项：${itemRef}`);
+      records = changesForItem(state, item.id);
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print(records);
+      return;
+    }
+    if (records.length === 0) {
+      process.stdout.write('没有改动记录\n');
+      return;
+    }
+    const lines = [`改动记录（${records.length} 条，最新在前）`];
+    for (const record of records) {
+      const name = record.itemName ?? record.itemId;
+      const files = record.stats.files ?? record.files.length;
+      const additions = record.stats.additions === null ? '?' : `+${record.stats.additions}`;
+      const deletions = record.stats.deletions === null ? '?' : `-${record.stats.deletions}`;
+      lines.push(
+        `  - ${record.recordedAt} · ${name}（${record.itemId}） · ${record.commit.slice(0, 12)} · ${record.summary}`,
+        `    文件 ${files}${record.filesTruncated ? '+' : ''} · ${additions} ${deletions} · revision ${record.recordedRevision}`,
+      );
+    }
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  async 'change record'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub change record <事项> --commit <sha> --summary <说明> --file <路径>... [--json]',
+      );
+    }
+    const commit = flagString(args.flags, 'commit')?.trim();
+    if (!commit || normalizeChangeCommit(commit) === null) {
+      fail('--commit 必须是 7–64 位十六进制 sha');
+    }
+    const summary = flagString(args.flags, 'summary')?.trim();
+    if (!summary || summary.length > CHANGE_SUMMARY_LIMIT) {
+      fail(`--summary 必须是去空白后 1–${CHANGE_SUMMARY_LIMIT} 字`);
+    }
+    const paths = flagList(args.lists, 'file');
+    if (paths.length === 0) fail('至少提供一个 --file <路径>');
+    if (paths.length > CHANGE_FILE_LIMIT) fail(`--file 最多 ${CHANGE_FILE_LIMIT} 个`);
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    if (state.items[node.id] === undefined) fail(`不是事项：${ref}`);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'record_change',
+      itemId: node.id,
+      commit,
+      summary,
+      files: paths.map((path) => ({ path })),
+    });
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'change.recorded');
+    const change = event?.payload ?? {};
+    if (flagBool(args.flags, 'json')) {
+      print({ ok: true, revision: result.revision, change });
+      return;
+    }
+    process.stdout.write(
+      `已记录改动：${node.name} · ${commit.slice(0, 12)}\n` +
+        `说明：${summary}\n` +
+        `文件：${paths.length} 个\n` +
+        `revision：${result.revision}\n`,
+    );
   },
 
   /**
@@ -5031,7 +5125,7 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }

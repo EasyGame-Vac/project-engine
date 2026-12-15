@@ -349,6 +349,34 @@ const baseCommandSchema = z.discriminatedUnion('type', [
       )
       .optional(),
   }),
+  z.object({
+    type: z.literal('record_change'),
+    itemId: z.string().min(1),
+    // 与 core 同口径：去空白后 7–64 位十六进制，命令层统一转小写。
+    commit: z.string().trim().regex(/^[0-9a-fA-F]{7,64}$/, 'commit 必须是 7–64 位十六进制'),
+    // 与 core 同口径：去空白后 1–2000 字。
+    summary: z.string().trim().min(1).max(2000),
+    // 与 core 的 CHANGE_FILE_LIMIT 一致；路径规范化 / 唯一性由命令层校验。
+    files: z
+      .array(
+        z.object({
+          path: z.string().min(1),
+          status: z.enum(['added', 'modified', 'deleted', 'renamed']).optional(),
+          additions: z.number().int().min(0).nullable().optional(),
+          deletions: z.number().int().min(0).nullable().optional(),
+        }),
+      )
+      .min(1)
+      .max(200),
+    // 可选总计；totals.files 不得小于 files.length 由命令层校验。
+    totals: z
+      .object({
+        files: z.number().int().min(0).optional(),
+        additions: z.number().int().min(0).optional(),
+        deletions: z.number().int().min(0).optional(),
+      })
+      .optional(),
+  }),
 ]);
 
 const proposalCheckFindingSchema = z.object({

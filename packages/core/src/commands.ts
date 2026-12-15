@@ -10,6 +10,12 @@ import { ProjectCalculator } from './derived.js';
 import { findExpectation, requireGoal, requireVersion } from './evolution.js';
 import { DomainError } from './errors.js';
 import {
+  normalizeRecordedChange,
+  projectChanges,
+  type ChangeFileInput,
+  type ChangeTotals,
+} from './changes.js';
+import {
   childItemIds,
   getEntity,
   getItem,
@@ -296,6 +302,19 @@ export type Command =
       reason: string;
       /** 每条发现必须引用存在的验收条件，且同一条件只能出现一次。 */
       findings?: ReviewFinding[];
+    }
+  | {
+      type: 'record_change';
+      /** 必须是存在、未删除的事项。 */
+      itemId: string;
+      /** 去空白后 7–64 位十六进制，统一转小写。 */
+      commit: string;
+      /** 去空白后 1–2000 字。 */
+      summary: string;
+      /** 1–200 条；路径规范化后必须唯一，拒绝绝对路径与 ..。 */
+      files: ChangeFileInput[];
+      /** 可选总计；files 不得小于 files.length，缺省时由文件清单求和。 */
+      totals?: ChangeTotals;
     };
 
 function assertPatchKeys(patch: NodePatch): void {
@@ -2152,6 +2171,53 @@ export function execute(
               reviewedRevision: state.project.revision,
             },
             reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_change': {
+      // 改动记录是审计事实：只追加一条 change.recorded，不改事项状态或字段。
+      const item = state.items[command.itemId];
+      if (item === undefined || item.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${command.itemId}`, {
+          itemId: command.itemId,
+        });
+      }
+      const normalized = normalizeRecordedChange({
+        commit: command.commit,
+        summary: command.summary,
+        files: command.files,
+        ...(command.totals === undefined ? {} : { totals: command.totals }),
+      });
+      const duplicate = projectChanges(state).find(
+        (record) => record.itemId === item.id && record.commit === normalized.commit,
+      );
+      if (duplicate !== undefined) {
+        throw new DomainError(
+          'CHANGE_ALREADY_RECORDED',
+          `该事项已记录同一 commit：${item.name} · ${normalized.commit}`,
+          { itemId: item.id, commit: normalized.commit, changeId: duplicate.changeId },
+        );
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'change.recorded',
+            item.id,
+            {
+              changeId: ctx.ids.next('change'),
+              itemId: item.id,
+              itemName: item.name,
+              commit: normalized.commit,
+              summary: normalized.summary,
+              files: normalized.files,
+              stats: normalized.stats,
+              filesTruncated: normalized.filesTruncated,
+            },
+            normalized.summary,
           ),
         ],
         ctx,
