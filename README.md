@@ -173,6 +173,23 @@ node packages/cli/bin/rdhub.mjs review record <事项> --verdict reject --reason
 但审查本身不替代验收门禁：`approve` 也不会让未满足的验收条件通过。协议口径见
 [实现决策](docs/实现决策.md) §32。
 
+### 改动记录：提交事实，不是验收
+
+```bash
+# 1. 读回改动：只读投影，最新在前；--item 只看指定事项
+node packages/cli/bin/rdhub.mjs changes
+node packages/cli/bin/rdhub.mjs changes --item <事项> --json
+
+# 2. 记录一次改动：手工提供 commit 与文件，或从本机 git 采集
+node packages/cli/bin/rdhub.mjs change record <事项> --commit <sha> --summary "修复订单校验" --file src/order.ts
+node packages/cli/bin/rdhub.mjs change record <事项> --from-git HEAD --summary "修复订单校验"
+```
+
+改动只追加 `change.recorded`：commit、文件清单与统计是事实。**凭据是事实，判断仍由审查承担**：
+它不替代验收、依赖、ready 或交付裁决，也不是代码审查或知识库，不改变事项状态或字段。
+git 采集只在 CLI 本地执行；核心与 Web 不运行 git。协议口径见
+[实现决策](docs/实现决策.md) §33。
+
 ## 目录结构
 
 ```text
