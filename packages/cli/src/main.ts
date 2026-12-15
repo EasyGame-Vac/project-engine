@@ -29,6 +29,7 @@ import {
   draftMissionPlan,
   draftPlanFor,
   draftWorkVerdictPlan,
+  exportVersionDraft,
   listGoals,
   listProgressRecords,
   estimateGoalProgress,
@@ -161,6 +162,7 @@ const HELP = `研发中台 CLI（rdhub）
   apply <文件> [--dry-run] [--json] [--verbose] [--id <id>] [--reason <原因>]
                                         批量命令：预演或原子应用（文件内 commands 1–50 条）
   draft check <文件> [--json]           校验版本草案（结构 / 引用 / 命令上限），有 blocking 时退出码 1
+  draft export <版本> [--out <文件>]    把现有版本导出成可编辑草案（默认 stdout，只读）
   draft apply <文件> [--dry-run] [--json]
                                        两阶段落地草案：结构 draft:<id>:structure → 接线 draft:<id>:wiring；
                                        每阶段走批量命令接口，失败时报告已落地 / 未落地阶段
@@ -1014,16 +1016,30 @@ function renderGaps(gaps: readonly BriefGap[]): string {
   return lines.join('\n');
 }
 
-/** 草案缺口清单：与 plan check 同一口径，blocking 在前（核心已固定排序）。 */
+/** 草案缺口清单：按严重度分组，blocking 在前（核心已固定排序），并给出关闭提示。 */
 function renderDraftGaps(gaps: readonly VersionDraftGap[]): string {
-  const blocking = gaps.filter((gap) => gap.severity === 'blocking').length;
-  const warning = gaps.length - blocking;
-  const lines = [`草案缺口：${gaps.length} 条（blocking ${blocking} / warning ${warning}）`];
+  const blocking = gaps.filter((gap) => gap.severity === 'blocking');
+  const warning = gaps.filter((gap) => gap.severity === 'warning');
+  const lines = [
+    `草案缺口：${gaps.length} 条（blocking ${blocking.length} / warning ${warning.length}）`,
+  ];
   if (gaps.length === 0) lines.push('  （无）');
-  for (const gap of gaps) {
-    const where = gap.entityKey === null ? '' : `  (${gap.entityKey})`;
-    lines.push(`  [${gap.severity}] ${gap.code}${where}  ${gap.message}`);
+  for (const [label, entries] of [
+    ['blocking', blocking],
+    ['warning', warning],
+  ] as const) {
+    if (entries.length === 0) continue;
+    lines.push(`  ${label}：`);
+    for (const gap of entries) {
+      const where = gap.entityKey === null ? '' : `  (${gap.entityKey})`;
+      lines.push(`    ${gap.code}${where}  ${gap.message}`);
+    }
   }
+  lines.push(
+    blocking.length > 0
+      ? '  存在 blocking：draft apply 会被拒绝；修复后重跑 draft check。'
+      : '  没有 blocking：draft apply 可以继续；warning 不阻止落地，可按需处理。',
+  );
   return lines.join('\n');
 }
 
@@ -2756,6 +2772,29 @@ const handlers: Record<string, Handler> = {
       `注意：批量内每条命令各自提交，revision 增加命令条数（+${result.revisionDelta}），不是 +1。`,
     );
     process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /** 版本导出成草案：只读状态，默认 stdout，--out 写文件。 */
+  async 'draft export'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub draft export <版本> [--out <文件>]');
+    const { state } = await loadModel(ctx, args);
+    let draft: VersionDraft;
+    try {
+      draft = exportVersionDraft(state, ref);
+    } catch (error) {
+      return failDomain(error);
+    }
+    const text = `${JSON.stringify(draft, null, 2)}\n`;
+    const out = flagString(args.flags, 'out');
+    if (out) {
+      writeFileSync(out, text, 'utf8');
+      process.stdout.write(
+        `草案已导出：${out}（版本 ${draft.version}，目标 ${draft.goals.length} / 系统 ${draft.systems.length} / 事项 ${draft.items.length}）\n`,
+      );
+      return;
+    }
+    process.stdout.write(text);
   },
 
   /** 草案校验：只读当前状态并跑核心缺口规则，不发出任何命令。 */

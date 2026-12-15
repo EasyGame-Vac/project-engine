@@ -1,7 +1,7 @@
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
 import { findExpectation } from './evolution.js';
-import { childItemIds, itemParentId } from './graph.js';
+import { descendantItemIds, itemParentId, systemIdsOf } from './graph.js';
 import { PLAN_COMMAND_LIMIT, planMetaOfEvent } from './plan.js';
 import type {
   GoalKind,
@@ -579,46 +579,154 @@ export function compileVersionDraftWiring(
   return [...moves, ...goalLinks, ...systemLinks, ...dependencies];
 }
 
+/** 导出草案的 draftId：由版本 id 派生，去掉不合法字符，保证可重复。 */
+function exportDraftId(versionId: string): string {
+  const sanitized = versionId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  return `export-${sanitized.length === 0 ? 'version' : sanitized}`.slice(0, DRAFT_ID_LIMIT);
+}
+
+/**
+ * 把现有版本导出成同构草案：版本 → 目标 / 系统 / 事项（含父事项、系统归属、验收条件、依赖）。
+ * 只读：只读 state，不写回。同一 revision 输出稳定（目标按 id、系统按 id、事项按树序）。
+ *
+ * 有损边界：草案的事项只能挂一个系统，多系统事项只保留 id 最小的那个；
+ * 挂到版本外事项的目标项保留原始事项 id（草案允许引用已存在事项）。
+ */
+export function exportVersionDraft(state: ProjectState, versionId: string): VersionDraft {
+  const version = requireVersion(state, versionId);
+  const items = descendantItemIds(state, version.id).map((id) => state.items[id]!);
+  const subtree = new Set(items.map((item) => item.id));
+  const itemKey = (id: string): string => `item-${id}`;
+
+  const systemIds = new Set<string>();
+  for (const item of items) {
+    for (const systemId of systemIdsOf(state, item.id)) systemIds.add(systemId);
+  }
+  const systems: VersionDraftSystem[] = [...systemIds]
+    .sort(compareText)
+    .map((id) => ({ key: `system-${id}`, name: state.systems[id]!.name }));
+
+  const goals: VersionDraftGoal[] = Object.values(state.goals)
+    .filter(
+      (goal) =>
+        goal.status !== 'cancelled' &&
+        goal.scope === 'version' &&
+        goal.versionId === version.id,
+    )
+    .sort((a, b) => compareText(a.id, b.id))
+    .map((goal) => ({
+      key: `goal-${goal.id}`,
+      name: goal.name,
+      content: goal.content,
+      kind: goal.kind,
+      items: goal.itemIds
+        .filter((id) => state.items[id]?.deletedAt === null)
+        .map((id) => (subtree.has(id) ? itemKey(id) : id)),
+    }));
+
+  const prerequisites = new Map<string, string[]>();
+  for (const edge of state.dependencies) {
+    const refs = prerequisites.get(edge.dependentId) ?? [];
+    refs.push(edge.prerequisiteId);
+    prerequisites.set(edge.dependentId, refs);
+  }
+
+  const draftItems: VersionDraftItem[] = items.map((item) => {
+    const parentId = itemParentId(state, item.id);
+    const systemId = systemIdsOf(state, item.id).sort(compareText)[0] ?? null;
+    return {
+      key: itemKey(item.id),
+      name: item.name,
+      goal: item.goal,
+      type: item.type.length === 0 ? null : item.type,
+      parent:
+        parentId === null || parentId === version.id
+          ? null
+          : subtree.has(parentId)
+            ? itemKey(parentId)
+            : parentId,
+      system: systemId === null ? null : `system-${systemId}`,
+      criteria: item.criteria.map((criterion) => ({
+        description: criterion.description,
+        required: criterion.required,
+      })),
+      dependsOn: [...new Set(prerequisites.get(item.id) ?? [])]
+        .filter((id) => state.items[id]?.deletedAt === null)
+        .sort(compareText)
+        .map((id) => (subtree.has(id) ? itemKey(id) : id)),
+    };
+  });
+
+  const expectation = findExpectation(state, 'version', version.id)?.current ?? null;
+  return {
+    schemaVersion: VERSION_DRAFT_SCHEMA_VERSION,
+    draftId: exportDraftId(version.id),
+    version: version.id,
+    delivery: version.description.trim().length === 0 ? null : version.description,
+    expectation: expectation !== null && expectation.trim().length > 0 ? expectation : null,
+    goals,
+    systems,
+    items: draftItems,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // 草案缺口：最小、固定顺序、只提示不改命令
 // ---------------------------------------------------------------------------
 
 export type VersionDraftGapCode =
   | 'empty_draft'
-  | 'version_unresolved'
   | 'duplicate_key'
-  | 'duplicate_goal_name'
-  | 'self_parent'
+  | 'unknown_version'
+  | 'missing_delivery'
+  | 'goal_without_item'
+  | 'item_without_goal'
+  | 'item_without_system'
+  | 'item_without_required_criterion'
   | 'parent_cycle'
-  | 'unknown_parent'
-  | 'unknown_system'
-  | 'self_dependency'
+  | 'dependency_unknown'
   | 'dependency_cycle'
-  | 'unknown_dependency'
-  | 'unknown_goal_item'
-  | 'structure_command_limit'
-  | 'wiring_command_limit'
-  | 'version_container_empty'
-  | 'item_without_criteria';
+  | 'duplicate_existing_name'
+  | 'too_many_structure_commands'
+  | 'too_many_wiring_commands';
 
+/**
+ * 固定规则顺序：输出先按严重度（blocking 在前），再按这里的顺序。
+ * 只保留「无法落地」或「落地后一定缺语义」的规则；其余一律 warning。
+ */
 const GAP_ORDER: readonly VersionDraftGapCode[] = [
   'empty_draft',
-  'version_unresolved',
   'duplicate_key',
-  'duplicate_goal_name',
-  'self_parent',
+  'unknown_version',
+  'missing_delivery',
+  'goal_without_item',
+  'item_without_goal',
+  'item_without_system',
+  'item_without_required_criterion',
   'parent_cycle',
-  'unknown_parent',
-  'unknown_system',
-  'self_dependency',
+  'dependency_unknown',
   'dependency_cycle',
-  'unknown_dependency',
-  'unknown_goal_item',
-  'structure_command_limit',
-  'wiring_command_limit',
-  'version_container_empty',
-  'item_without_criteria',
+  'duplicate_existing_name',
+  'too_many_structure_commands',
+  'too_many_wiring_commands',
 ];
+
+const GAP_SEVERITY: Readonly<Record<VersionDraftGapCode, 'blocking' | 'warning'>> = {
+  empty_draft: 'warning',
+  duplicate_key: 'blocking',
+  unknown_version: 'blocking',
+  missing_delivery: 'warning',
+  goal_without_item: 'warning',
+  item_without_goal: 'warning',
+  item_without_system: 'warning',
+  item_without_required_criterion: 'warning',
+  parent_cycle: 'blocking',
+  dependency_unknown: 'blocking',
+  dependency_cycle: 'blocking',
+  duplicate_existing_name: 'warning',
+  too_many_structure_commands: 'blocking',
+  too_many_wiring_commands: 'blocking',
+};
 
 const GAP_INDEX = new Map(GAP_ORDER.map((code, index) => [code, index]));
 
@@ -632,11 +740,10 @@ export interface VersionDraftGap {
 
 function gap(
   code: VersionDraftGapCode,
-  severity: VersionDraftGap['severity'],
   message: string,
   entityKey: string | null = null,
 ): VersionDraftGap {
-  return { code, severity, message, entityKey };
+  return { code, severity: GAP_SEVERITY[code], message, entityKey };
 }
 
 function duplicates(values: readonly string[]): string[] {
@@ -647,6 +754,12 @@ function duplicates(values: readonly string[]): string[] {
     else seen.add(value);
   }
   return [...duplicated].sort(compareText);
+}
+
+function countBy(values: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
+  return counts;
 }
 
 /** 单出边成环检测（父事项）：返回含重复首尾的环路径。 */
@@ -716,6 +829,23 @@ export function checkVersionDraft(
   draft: VersionDraft,
 ): VersionDraftGap[] {
   const gaps: VersionDraftGap[] = [];
+  const push = (
+    code: VersionDraftGapCode,
+    message: string,
+    entityKey: string | null = null,
+  ): void => {
+    gaps.push(gap(code, message, entityKey));
+  };
+
+  if (
+    draft.goals.length === 0 &&
+    draft.systems.length === 0 &&
+    draft.items.length === 0 &&
+    draft.delivery === null &&
+    draft.expectation === null
+  ) {
+    push('empty_draft', '草案为空：没有目标、系统、事项，也没有交付或预期变更');
+  }
 
   for (const [collection, keys] of [
     ['items', draft.items.map((item) => item.key)],
@@ -723,20 +853,8 @@ export function checkVersionDraft(
     ['goals', draft.goals.map((goal) => goal.key)],
   ] as const) {
     for (const key of duplicates(keys)) {
-      gaps.push(
-        gap('duplicate_key', 'blocking', `${collection} 的 key 重复：${key}`, `${collection}:${key}`),
-      );
+      push('duplicate_key', `${collection} 的 key 重复：${key}`, `${collection}:${key}`);
     }
-  }
-  for (const name of duplicates(draft.goals.map((goal) => goal.name))) {
-    gaps.push(
-      gap(
-        'duplicate_goal_name',
-        'blocking',
-        `目标名称重复，接线时无法唯一解析：${name}`,
-        `goals:${name}`,
-      ),
-    );
   }
 
   let version: VersionRecord | null = null;
@@ -744,147 +862,176 @@ export function checkVersionDraft(
     version = requireVersion(state, draft.version);
   } catch (error) {
     if (!(error instanceof DomainError)) throw error;
-    gaps.push(
-      gap(
-        'version_unresolved',
-        'blocking',
-        `目标版本无法解析：${draft.version}（${error.message}）`,
-        draft.version,
-      ),
+    push(
+      'unknown_version',
+      `目标版本无法解析：${draft.version}（${error.message}）`,
+      draft.version,
     );
   }
 
+  if (version !== null) {
+    const delivery = draft.delivery ?? version.description;
+    if (delivery.trim().length === 0) {
+      push(
+        'missing_delivery',
+        `版本 ${version.name} 没有交付描述，草案也没有提供`,
+        version.id,
+      );
+    }
+  }
+
+  // 未知引用统一记 dependency_unknown（父事项 / 系统 / 前置事项 / 目标挂载事项）：
+  // 固定缺口码里没有单独的 unknown_*，按「草案依赖的实体不存在」归并。
   const itemKeys = new Set(draft.items.map((item) => item.key));
   const systemKeys = new Set(draft.systems.map((system) => system.key));
   const itemExists = (ref: string): boolean => state.items[ref]?.deletedAt === null;
   const systemExists = (ref: string): boolean => state.systems[ref]?.deletedAt === null;
+  const goalItemKeys = new Set(draft.goals.flatMap((goal) => goal.items));
 
   for (const item of draft.items) {
-    if (item.parent !== null) {
-      if (item.parent === item.key) {
-        gaps.push(
-          gap('self_parent', 'blocking', `事项不能以自身为父事项：${item.key}`, item.key),
-        );
-      } else if (!itemKeys.has(item.parent) && !itemExists(item.parent)) {
-        gaps.push(
-          gap(
-            'unknown_parent',
-            'blocking',
-            `事项 ${item.key} 的父事项不存在：${item.parent}`,
-            item.parent,
-          ),
-        );
-      }
-    }
-    if (item.system !== null && !systemKeys.has(item.system) && !systemExists(item.system)) {
-      gaps.push(
-        gap(
-          'unknown_system',
-          'blocking',
-          `事项 ${item.key} 的系统不存在：${item.system}`,
-          item.system,
-        ),
+    if (item.parent !== null && !itemKeys.has(item.parent) && !itemExists(item.parent)) {
+      push(
+        'dependency_unknown',
+        `事项 ${item.key} 的父事项不存在：${item.parent}`,
+        item.parent,
       );
+    }
+    if (item.system === null) {
+      push('item_without_system', `事项 ${item.key} 没有系统归属：落地后仍需要补`, item.key);
+    } else if (!systemKeys.has(item.system) && !systemExists(item.system)) {
+      push('dependency_unknown', `事项 ${item.key} 的系统不存在：${item.system}`, item.system);
     }
     for (const ref of item.dependsOn) {
-      if (ref === item.key) {
-        gaps.push(
-          gap('self_dependency', 'blocking', `事项不能依赖自身：${item.key}`, item.key),
-        );
-      } else if (!itemKeys.has(ref) && !itemExists(ref)) {
-        gaps.push(
-          gap(
-            'unknown_dependency',
-            'blocking',
-            `事项 ${item.key} 的前置事项不存在：${ref}`,
-            ref,
-          ),
+      if (!itemKeys.has(ref) && !itemExists(ref)) {
+        push(
+          'dependency_unknown',
+          `事项 ${item.key} 的前置事项不存在：${ref}`,
+          ref,
         );
       }
     }
-    if (item.criteria.length === 0) {
-      gaps.push(
-        gap(
-          'item_without_criteria',
-          'warning',
-          `事项 ${item.key} 没有验收条件：落地后仍需要补`,
-          item.key,
-        ),
+    if (!item.criteria.some((criterion) => criterion.required)) {
+      push(
+        'item_without_required_criterion',
+        `事项 ${item.key} 没有必要的验收条件：落地后无法通过验收`,
+        item.key,
       );
+    }
+    if (!goalItemKeys.has(item.key)) {
+      push('item_without_goal', `事项 ${item.key} 没有被任何目标挂载`, item.key);
     }
   }
 
   for (const goal of draft.goals) {
+    if (goal.items.length === 0) {
+      push('goal_without_item', `目标 ${goal.key} 没有挂载事项`, goal.key);
+    }
     for (const ref of goal.items) {
       if (!itemKeys.has(ref) && !itemExists(ref)) {
-        gaps.push(
-          gap(
-            'unknown_goal_item',
-            'blocking',
-            `目标 ${goal.key} 挂载的事项不存在：${ref}`,
-            ref,
-          ),
-        );
+        push('dependency_unknown', `目标 ${goal.key} 挂载的事项不存在：${ref}`, ref);
       }
     }
   }
 
   const parentEdges = new Map<string, string>();
   for (const item of draft.items) {
-    if (item.parent !== null && itemKeys.has(item.parent) && item.parent !== item.key) {
+    if (item.parent !== null && itemKeys.has(item.parent)) {
       parentEdges.set(item.key, item.parent);
     }
   }
   const parentCycle = findEdgeCycle(parentEdges);
   if (parentCycle !== null) {
-    gaps.push(
-      gap('parent_cycle', 'blocking', `父事项成环：${parentCycle.join(' → ')}`, parentCycle[0]!),
-    );
+    push('parent_cycle', `父事项成环：${parentCycle.join(' → ')}`, parentCycle[0]!);
   }
 
   const dependencyEdges = new Map<string, string[]>();
   for (const item of draft.items) {
-    const refs = item.dependsOn.filter((ref) => itemKeys.has(ref) && ref !== item.key);
+    const refs = item.dependsOn.filter((ref) => itemKeys.has(ref));
     if (refs.length > 0) dependencyEdges.set(item.key, refs);
   }
   const dependencyCycle = findDirectedCycle(dependencyEdges);
   if (dependencyCycle !== null) {
-    gaps.push(
-      gap(
-        'dependency_cycle',
-        'blocking',
-        `依赖成环：${dependencyCycle.join(' → ')}`,
-        dependencyCycle[0]!,
-      ),
+    push(
+      'dependency_cycle',
+      `依赖成环：${dependencyCycle.join(' → ')}`,
+      dependencyCycle[0]!,
     );
   }
 
-  if (version !== null) {
-    if (
-      draft.items.length > 0 &&
-      draft.items.every((item) => item.parent !== null) &&
-      childItemIds(state, version.id).length === 0
-    ) {
-      gaps.push(
-        gap(
-          'version_container_empty',
-          'blocking',
-          '全部事项都有父事项，接线会把版本容器搬空；请保留至少一个无父事项（当前 move_node 会拒绝搬空版本）',
-          version.id,
-        ),
-      );
+  // 同名：目标在版本内按名称复用，重名会让接线解析不唯一；系统 / 事项重名只提示。
+  const reportNameCollisions = (
+    kind: string,
+    draftNames: readonly string[],
+    existingNames: readonly string[],
+    reuseBySameName: boolean,
+  ): void => {
+    const draftCounts = countBy(draftNames);
+    const existingCounts = countBy(existingNames);
+    for (const [name, count] of [...draftCounts].sort((a, b) => compareText(a[0], b[0]))) {
+      const existing = existingCounts.get(name) ?? 0;
+      if (count > 1) {
+        push(
+          'duplicate_existing_name',
+          `草案内 ${count} 个${kind}同名：${name}`,
+          `${kind}:${name}`,
+        );
+      } else if (existing > 1) {
+        push(
+          'duplicate_existing_name',
+          `现有 ${existing} 个${kind}同名：${name}，解析不唯一`,
+          `${kind}:${name}`,
+        );
+      } else if (existing === 1 && !reuseBySameName) {
+        push(
+          'duplicate_existing_name',
+          `现有${kind}同名：${name}，落地后会再建一个`,
+          `${kind}:${name}`,
+        );
+      }
     }
+  };
 
+  const existingGoalNames =
+    version === null
+      ? []
+      : Object.values(state.goals)
+          .filter(
+            (goal) =>
+              goal.status !== 'cancelled' &&
+              goal.scope === 'version' &&
+              goal.versionId === version.id,
+          )
+          .map((goal) => goal.name);
+  reportNameCollisions(
+    '目标',
+    draft.goals.map((goal) => goal.name),
+    existingGoalNames,
+    true,
+  );
+  reportNameCollisions(
+    '系统',
+    draft.systems.map((system) => system.name),
+    Object.values(state.systems)
+      .filter((system) => system.deletedAt === null)
+      .map((system) => system.name),
+    false,
+  );
+  reportNameCollisions(
+    '事项',
+    draft.items.map((item) => item.name),
+    Object.values(state.items)
+      .filter((item) => item.deletedAt === null)
+      .map((item) => item.name),
+    false,
+  );
+
+  if (version !== null) {
     try {
       const structureCount = compileVersionDraftStructure(state, draft).length;
       if (structureCount > PLAN_COMMAND_LIMIT) {
-        gaps.push(
-          gap(
-            'structure_command_limit',
-            'blocking',
-            `结构阶段 ${structureCount} 条命令，超过单批上限 ${PLAN_COMMAND_LIMIT}`,
-            null,
-          ),
+        push(
+          'too_many_structure_commands',
+          `结构阶段 ${structureCount} 条命令，超过单批上限 ${PLAN_COMMAND_LIMIT}`,
         );
       }
       let wiringCount: number;
@@ -895,22 +1042,14 @@ export function checkVersionDraft(
         wiringCount = estimateWiringCommands(draft);
       }
       if (wiringCount > PLAN_COMMAND_LIMIT) {
-        gaps.push(
-          gap(
-            'wiring_command_limit',
-            'blocking',
-            `接线阶段 ${wiringCount} 条命令，超过单批上限 ${PLAN_COMMAND_LIMIT}`,
-            null,
-          ),
+        push(
+          'too_many_wiring_commands',
+          `接线阶段 ${wiringCount} 条命令，超过单批上限 ${PLAN_COMMAND_LIMIT}`,
         );
       }
     } catch (error) {
       if (!(error instanceof DomainError)) throw error;
     }
-  }
-
-  if (draft.goals.length === 0 && draft.systems.length === 0 && draft.items.length === 0) {
-    gaps.push(gap('empty_draft', 'warning', '草案为空：没有目标、系统或事项'));
   }
 
   // 同一 code + 同一引用只保留一条；blocking 在前，再按固定规则顺序。

@@ -7,6 +7,8 @@ import {
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  exportVersionDraft,
+  isBlockingDraftGap,
   itemParentId,
   parseVersionDraft,
   simulatePlan,
@@ -15,7 +17,7 @@ import {
   type Command,
   type VersionDraft,
 } from '../src/index.js';
-import { FIXED_START, catchDomainError, makeService } from './helpers.js';
+import { FIXED_START, addNode, catchDomainError, makeService } from './helpers.js';
 
 function planContext(planId: string, start = 1000) {
   return createSystemContext({
@@ -231,15 +233,32 @@ describe('版本草案两阶段落地', () => {
   });
 });
 
+/** 把草案两阶段落到状态上，断言每阶段可预演。 */
+function applyDraft(svc: ReturnType<typeof makeService>, draft: VersionDraft) {
+  const structure = simulatePlan(
+    svc.state,
+    compileVersionDraftStructure(svc.state, draft),
+    planContext(versionDraftPlanId(draft, 'structure'), 1000),
+  );
+  expect(structure.ok, JSON.stringify(structure.failure)).toBe(true);
+  const wiring = simulatePlan(
+    structure.state,
+    compileVersionDraftWiring(structure.state, draft),
+    planContext(versionDraftPlanId(draft, 'wiring'), 2000),
+  );
+  expect(wiring.ok, JSON.stringify(wiring.failure)).toBe(true);
+  return wiring.state;
+}
+
 describe('版本草案缺口检查', () => {
-  it('重复 key 与重复目标名称都是 blocking', () => {
+  it('重复 key 都是 blocking', () => {
     const svc = makeService();
     const draft = parseVersionDraft({
       draftId: 'dup',
       version: svc.rootId,
       goals: [
-        { key: 'g', name: '同名目标', content: '第一个' },
-        { key: 'g', name: '同名目标', content: '第二个' },
+        { key: 'g', name: '目标一', content: '第一个' },
+        { key: 'g', name: '目标二', content: '第二个' },
       ],
       systems: [
         { key: 's', name: '系统一' },
@@ -251,15 +270,18 @@ describe('版本草案缺口检查', () => {
       ],
     });
 
-    const gaps = checkVersionDraft(svc.state, draft);
-    const blocking = gaps.filter((entry) => entry.severity === 'blocking');
-
+    const blocking = checkVersionDraft(svc.state, draft).filter(isBlockingDraftGap);
     expect(blocking.filter((entry) => entry.code === 'duplicate_key')).toHaveLength(3);
-    expect(blocking.filter((entry) => entry.code === 'duplicate_goal_name')).toHaveLength(1);
   });
 
-  it('未知父事项 / 系统 / 依赖 / 目标挂载都报告', () => {
+  it('未知版本 / 父事项 / 系统 / 依赖 / 目标挂载都是 blocking', () => {
     const svc = makeService();
+    const unresolved = checkVersionDraft(
+      svc.state,
+      parseVersionDraft({ draftId: 'bad-version', version: '不存在的版本' }),
+    );
+    expect(unresolved.map((entry) => entry.code)).toContain('unknown_version');
+
     const draft = parseVersionDraft({
       draftId: 'unknown',
       version: svc.rootId,
@@ -276,28 +298,19 @@ describe('版本草案缺口检查', () => {
       ],
     });
 
-    const codes = checkVersionDraft(svc.state, draft).map((entry) => entry.code);
-    expect(codes).toContain('unknown_parent');
-    expect(codes).toContain('unknown_system');
-    expect(codes).toContain('unknown_dependency');
-    expect(codes).toContain('unknown_goal_item');
-  });
-
-  it('目标版本无法解析时报告 version_unresolved', () => {
-    const svc = makeService();
-    const draft = parseVersionDraft({
-      draftId: 'bad-version',
-      version: '不存在的版本',
-      items: [{ key: 'a', name: '事项' }],
-    });
-
-    const blocking = checkVersionDraft(svc.state, draft).filter(
-      (entry) => entry.severity === 'blocking',
+    const unknown = checkVersionDraft(svc.state, draft).filter(
+      (entry) => entry.code === 'dependency_unknown',
     );
-    expect(blocking.map((entry) => entry.code)).toContain('version_unresolved');
+    expect(unknown.map((entry) => entry.entityKey)).toEqual([
+      'missing-dep',
+      'missing-goal-item',
+      'missing-parent',
+      'missing-system',
+    ]);
+    expect(unknown.every(isBlockingDraftGap)).toBe(true);
   });
 
-  it('父事项 / 依赖成环都是 blocking', () => {
+  it('父事项 / 依赖成环都是 blocking，自引用也算环', () => {
     const svc = makeService();
     const draft = parseVersionDraft({
       draftId: 'cycle',
@@ -308,25 +321,159 @@ describe('版本草案缺口检查', () => {
       ],
     });
 
-    const codes = checkVersionDraft(svc.state, draft).map((entry) => entry.code);
-    expect(codes).toContain('parent_cycle');
-    expect(codes).toContain('dependency_cycle');
+    const gaps = checkVersionDraft(svc.state, draft);
+    expect(gaps.filter((entry) => entry.code === 'parent_cycle')).toHaveLength(1);
+    expect(gaps.filter((entry) => entry.code === 'dependency_cycle')).toHaveLength(1);
+    expect(
+      gaps
+        .filter((entry) => entry.code === 'parent_cycle' || entry.code === 'dependency_cycle')
+        .every(isBlockingDraftGap),
+    ).toBe(true);
+
+    const self = parseVersionDraft({
+      draftId: 'self-cycle',
+      version: svc.rootId,
+      items: [{ key: 'self', name: '自引用', parent: 'self', dependsOn: ['self'] }],
+    });
+    const selfGaps = checkVersionDraft(svc.state, self);
+    expect(selfGaps.find((entry) => entry.code === 'parent_cycle')?.message).toContain(
+      'self → self',
+    );
+    expect(selfGaps.find((entry) => entry.code === 'dependency_cycle')?.message).toContain(
+      'self → self',
+    );
   });
 
-  it('阶段命令超限时 blocking', () => {
+  it('缺口顺序固定：blocking 在前，同一 revision 输出稳定', () => {
     const svc = makeService();
     const draft = parseVersionDraft({
-      draftId: 'too-many',
+      draftId: 'order',
+      version: 'missing-version',
+      goals: [{ key: 'g', name: '目标', content: '内容' }],
+      items: [
+        { key: 'a', name: 'A', parent: 'b', dependsOn: ['b', 'missing'] },
+        { key: 'b', name: 'B', parent: 'a', dependsOn: ['a'] },
+        { key: 'c', name: 'C' },
+      ],
+    });
+
+    const gaps = checkVersionDraft(svc.state, draft);
+    expect(gaps.map((entry) => entry.code)).toEqual([
+      'unknown_version',
+      'parent_cycle',
+      'dependency_unknown',
+      'dependency_cycle',
+      'goal_without_item',
+      'item_without_goal',
+      'item_without_goal',
+      'item_without_goal',
+      'item_without_system',
+      'item_without_system',
+      'item_without_system',
+      'item_without_required_criterion',
+      'item_without_required_criterion',
+      'item_without_required_criterion',
+    ]);
+    expect(checkVersionDraft(svc.state, draft)).toEqual(gaps);
+  });
+
+  it('blocking 阻止 apply，warning 不阻止', () => {
+    const svc = makeService();
+    const warningOnly = parseVersionDraft({
+      draftId: 'warn-only',
+      version: svc.rootId,
+      items: [{ key: 'a', name: '事项' }],
+    });
+    const warnings = checkVersionDraft(svc.state, warningOnly);
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(warnings.filter(isBlockingDraftGap)).toEqual([]);
+
+    const blocked = parseVersionDraft({
+      draftId: 'blocked',
+      version: svc.rootId,
+      items: [{ key: 'a', name: '事项', dependsOn: ['missing'] }],
+    });
+    expect(checkVersionDraft(svc.state, blocked).some(isBlockingDraftGap)).toBe(true);
+  });
+
+  it('阶段命令超过批量上限 50 都是 blocking', () => {
+    const svc = makeService();
+    const tooManyStructure = parseVersionDraft({
+      draftId: 'too-many-structure',
       version: svc.rootId,
       items: Array.from({ length: PLAN_COMMAND_LIMIT + 1 }, (_, index) => ({
         key: `i${index}`,
         name: `事项 ${index}`,
       })),
     });
+    expect(
+      checkVersionDraft(svc.state, tooManyStructure)
+        .filter(isBlockingDraftGap)
+        .map((entry) => entry.code),
+    ).toContain('too_many_structure_commands');
 
-    const blocking = checkVersionDraft(svc.state, draft).filter(
-      (entry) => entry.severity === 'blocking',
+    const prerequisiteA = addNode(svc, svc.rootId, '前置 A');
+    const prerequisiteB = addNode(svc, svc.rootId, '前置 B');
+    const tooManyWiring = parseVersionDraft({
+      draftId: 'too-many-wiring',
+      version: svc.rootId,
+      items: Array.from({ length: 26 }, (_, index) => ({
+        key: `i${index}`,
+        name: `事项 ${index}`,
+        dependsOn: [prerequisiteA, prerequisiteB],
+      })),
+    });
+    const codes = checkVersionDraft(svc.state, tooManyWiring)
+      .filter(isBlockingDraftGap)
+      .map((entry) => entry.code);
+    expect(codes).toContain('too_many_wiring_commands');
+    expect(codes).not.toContain('too_many_structure_commands');
+  });
+
+  it('导出往返：导出的草案没有 blocking，且保留现有树的 warning', () => {
+    const svc = makeService();
+    svc.dispatch({ type: 'change_goal', nodeId: svc.rootId, goal: '支付 v1' });
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: svc.rootId,
+      expectation: '支付可用',
+    });
+    const state = applyDraft(svc, sampleDraft(svc.rootId));
+
+    const exported = exportVersionDraft(state, svc.rootId);
+    expect(exported.delivery).toBe('支付 v1');
+    expect(exported.expectation).toBe('支付可用');
+    expect(exported.goals).toHaveLength(2);
+    expect(exported.systems).toHaveLength(2);
+    expect(exported.items).toHaveLength(4);
+
+    const byName = new Map(exported.items.map((item) => [item.name, item]));
+    expect(byName.get('支付根事项')!.parent).toBeNull();
+    expect(byName.get('支付接口')!.parent).toBe(byName.get('支付根事项')!.key);
+    expect(byName.get('支付接口')!.dependsOn).toEqual([byName.get('支付页面')!.key]);
+
+    const gaps = checkVersionDraft(state, exported);
+    expect(gaps.filter(isBlockingDraftGap)).toEqual([]);
+    expect(new Set(gaps.map((entry) => entry.code))).toEqual(
+      new Set(['item_without_goal', 'duplicate_existing_name']),
     );
-    expect(blocking.map((entry) => entry.code)).toContain('structure_command_limit');
+
+    // 同一 revision 输出稳定。
+    expect(exportVersionDraft(state, svc.rootId)).toEqual(exported);
+  });
+
+  it('检查和导出只读：不改 state、不产生事件、不改 revision', () => {
+    const svc = makeService();
+    const state = applyDraft(svc, sampleDraft(svc.rootId));
+    const snapshot = JSON.parse(JSON.stringify(state)) as typeof state;
+    const revision = state.project.revision;
+    const events = state.events.length;
+
+    checkVersionDraft(state, exportVersionDraft(state, svc.rootId));
+    exportVersionDraft(state, svc.rootId);
+
+    expect(state).toEqual(snapshot);
+    expect(state.project.revision).toBe(revision);
+    expect(state.events).toHaveLength(events);
   });
 });
