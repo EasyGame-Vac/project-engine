@@ -164,6 +164,73 @@ describe('工作回合 work/v1', () => {
     });
   });
 
+  it('回合窗口内的改动事实：起始 revision 不计入，最新在前并限量；不产生事件', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '改动事项', { status: 'in_progress' });
+    const before = svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'a'.repeat(40),
+      summary: '回合前改动',
+      files: [{ path: 'before.ts', additions: 1, deletions: 1 }],
+    });
+    expect(before).toHaveLength(1);
+    // 起点 revision 本身就是「回合前」事件的 revision：窗口不含起点。
+    const roundRevision = svc.state.project.revision;
+    expect(before[0]!.projectRevision).toBe(roundRevision);
+
+    const applied = simulatePlan(
+      svc.state,
+      [
+        {
+          type: 'record_change',
+          itemId: item,
+          commit: 'b'.repeat(40),
+          summary: '回合内一',
+          files: [{ path: 'b.ts', additions: 2, deletions: 1 }],
+        },
+        {
+          type: 'record_change',
+          itemId: item,
+          commit: 'c'.repeat(40),
+          summary: '回合内二',
+          files: [{ path: 'c.ts' }],
+        },
+      ],
+      planContext(svc.state, `work:${item}:${roundRevision}`),
+    );
+    expect(applied.ok).toBe(true);
+    const eventsBefore = applied.state.events.length;
+
+    const result = episode(applied.state, item, { sinceRevision: roundRevision });
+    expect(result.changeFacts.map((change) => change.summary)).toEqual([
+      '回合内二',
+      '回合内一',
+    ]);
+    expect(result.changeCount).toBe(2);
+    expect(result.changeFacts.some((change) => change.summary === '回合前改动')).toBe(false);
+
+    // 无 --since：窗口起点退回最近一个工作回合的 revision，口径相同。
+    expect(episode(applied.state, item).changeFacts).toEqual(result.changeFacts);
+
+    // 限量只截断列表，changeCount 仍是截断前的总数。
+    const limited = episode(applied.state, item, { sinceRevision: roundRevision, limit: 1 });
+    expect(limited.changeFacts.map((change) => change.summary)).toEqual(['回合内二']);
+    expect(limited.changeCount).toBe(2);
+
+    // 窗口内没有改动时是空数组，不是 null。
+    const empty = episode(applied.state, item, {
+      sinceRevision: applied.state.project.revision,
+    });
+    expect(empty.changeFacts).toEqual([]);
+    expect(empty.changeCount).toBe(0);
+    expect(empty.changeFacts).not.toBeNull();
+
+    // 排序稳定、只读：连续两次完全一致，事件数不变。
+    expect(episode(applied.state, item, { sinceRevision: roundRevision })).toEqual(result);
+    expect(applied.state.events.length).toBe(eventsBefore);
+  });
+
   it('无 --since：changes 为 null、plans 为空，契约本身不受影响', () => {
     const svc = makeService();
     const item = addNode(svc, svc.rootId, '事项');

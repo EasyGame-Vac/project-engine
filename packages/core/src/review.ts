@@ -1,3 +1,8 @@
+import {
+  changesForItem,
+  type ChangeRecord,
+  type ChangeStats,
+} from './changes.js';
 import { projectChecks, type CheckOutcome, type CriterionCheck } from './checks.js';
 import { ProjectCalculator } from './derived.js';
 import { DomainError } from './errors.js';
@@ -231,6 +236,26 @@ export interface ReviewPacketCheck {
   occurredAt: string | null;
 }
 
+/** 审查包里改动事实的默认上限：只展示最近 N 条，聚合统计仍覆盖全部。 */
+export const REVIEW_CHANGE_LIMIT = 10;
+
+/**
+ * 审查包的改动分节：该事项的改动事实、聚合统计与截断标记。
+ *
+ * 只读事实，不是审查结论：commit / 文件 / 统计原样来自 change/v1 投影；
+ * 统计未知时保持 null，不伪造 0。
+ */
+export interface ReviewPacketChanges {
+  /** 该事项最近的改动事实，最新在前，最多 REVIEW_CHANGE_LIMIT 条。 */
+  records: ChangeRecord[];
+  /** 截断前的改动总数。 */
+  count: number;
+  /** records 是否因上限被截断。 */
+  truncated: boolean;
+  /** 全部改动的合计；任一条未知时为 null，不伪造 0。 */
+  stats: ChangeStats;
+}
+
 /** 未决问题：由当前事实派生，不是领域不变量，不阻止任何命令。 */
 export type ReviewOpenQuestionCode =
   | 'no_required_criterion'
@@ -282,6 +307,8 @@ export interface ReviewPacket {
   criteria: ReviewPacketCriterion[];
   evidence: ReviewPacketEvidence[];
   checks: ReviewPacketCheck[];
+  /** 改动事实分节：该事项的改动、聚合统计与是否截断；只读，不是审查结论。 */
+  changes: ReviewPacketChanges;
   openQuestions: ReviewOpenQuestion[];
   /** 该事项最新结论；从未审查为 null。 */
   latest: ReviewRecord | null;
@@ -321,6 +348,37 @@ function toPacketCheck(check: CriterionCheck): ReviewPacketCheck {
     durationMs: check.durationMs,
     revision: check.revision,
     occurredAt: check.occurredAt,
+  };
+}
+
+/** 改动事实快照：投影结果本身已是新对象，这里只固定嵌套结构，避免调用方共享引用。 */
+function toPacketChange(record: ChangeRecord): ChangeRecord {
+  return {
+    ...record,
+    files: record.files.map((file) => ({ ...file })),
+    stats: { ...record.stats },
+    actor: { ...record.actor },
+  };
+}
+
+/**
+ * 聚合统计：逐项求和，任一条未知则该项为 null（未知不是 0）。
+ * 空集合的合计是已知的 0。
+ */
+function aggregateChangeStats(records: readonly ChangeRecord[]): ChangeStats {
+  const sum = (pick: (record: ChangeRecord) => number | null): number | null => {
+    let total = 0;
+    for (const record of records) {
+      const value = pick(record);
+      if (value === null) return null;
+      total += value;
+    }
+    return total;
+  };
+  return {
+    files: sum((record) => record.stats.files),
+    additions: sum((record) => record.stats.additions),
+    deletions: sum((record) => record.stats.deletions),
   };
 }
 
@@ -412,6 +470,7 @@ function buildOpenQuestions(
  * - 进度、验收、阻塞、ready 复用 ProjectCalculator，检查复用 projectChecks；
  * - 条件与证据来自当前事项；审查事件只提供结论与当时的条件状态快照，
  *   名称 / 描述一律读时解析，悬空 id 显示为未知，不抛错；
+ * - 改动分节只投影该事项的 change.recorded 事实与合计，不改写任何结论；
  * - generatedAt 由调用方注入，所有列表固定排序，同一 revision 输出完全一致。
  */
 export function buildReviewPacket(
@@ -467,6 +526,15 @@ export function buildReviewPacket(
       ? allReviews
       : allReviews.filter((record) => record.projectRevision > sinceRevision);
 
+  // 改动事实：该事项的全部改动，最新在前；列表限量，统计覆盖全部。
+  const itemChanges = changesForItem(state, item.id);
+  const changes: ReviewPacketChanges = {
+    records: itemChanges.slice(0, REVIEW_CHANGE_LIMIT).map(toPacketChange),
+    count: itemChanges.length,
+    truncated: itemChanges.length > REVIEW_CHANGE_LIMIT,
+    stats: aggregateChangeStats(itemChanges),
+  };
+
   return {
     schemaVersion: REVIEW_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -502,6 +570,7 @@ export function buildReviewPacket(
     criteria,
     evidence,
     checks,
+    changes,
     openQuestions: buildOpenQuestions(state, item, criteria, checks, acceptance),
     latest,
     history,

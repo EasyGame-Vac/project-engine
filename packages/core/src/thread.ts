@@ -1,4 +1,5 @@
 import { buildWorkBrief, type WorkBrief } from './brief.js';
+import { changeOfEvent } from './changes.js';
 import type { Command } from './commands.js';
 import { ProjectCalculator } from './derived.js';
 import { DomainError } from './errors.js';
@@ -43,12 +44,14 @@ export interface ThreadGoalChange {
 /**
  * 回合的关键产出。
  *
- * 全部从事件 payload 读取：推进记录 id、证据 id、目标变化与新建风险。
+ * 全部从事件 payload 读取：推进记录 id、证据 id、改动事实 id、目标变化与新建风险。
  * 没有产出的字段保持空数组，不用 null 省略。
  */
 export interface ThreadRoundOutputs {
   recordIds: string[];
   evidenceIds: string[];
+  /** 该回合事件里的改动事实 id（changeId = 事件 id），去重并排序。 */
+  changeIds: string[];
   goalChanges: ThreadGoalChange[];
   newRiskIds: string[];
 }
@@ -389,11 +392,19 @@ function goalDeltaFacts(value: unknown): GoalDeltaFact[] {
 function roundOutputs(state: ProjectState, events: readonly DomainEvent[]): ThreadRoundOutputs {
   const recordIds = new Set<string>();
   const evidenceIds = new Set<string>();
+  const changeIds = new Set<string>();
   const newRiskIds = new Set<string>();
   const goalChanges: ThreadGoalChange[] = [];
   const seenProgress = new Set<string>();
 
   for (const event of events) {
+    if (event.type === 'change.recorded') {
+      // 与 changes.ts 同一解析：坏 payload 不进产出，changeId 就是事件 id。
+      const change = changeOfEvent(event);
+      if (change !== null) changeIds.add(change.changeId);
+      continue;
+    }
+
     if (event.type === 'progress_record.added') {
       const recordId = stringValue(event.payload['recordId']);
       if (recordId !== null) recordIds.add(recordId);
@@ -454,6 +465,7 @@ function roundOutputs(state: ProjectState, events: readonly DomainEvent[]): Thre
   return {
     recordIds: [...recordIds].sort((a, b) => a.localeCompare(b)),
     evidenceIds: [...evidenceIds].sort((a, b) => a.localeCompare(b)),
+    changeIds: [...changeIds].sort((a, b) => a.localeCompare(b)),
     goalChanges,
     newRiskIds: [...newRiskIds].sort((a, b) => a.localeCompare(b)),
   };

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  REVIEW_CHANGE_LIMIT,
   REVIEW_SCHEMA_VERSION,
   buildReviewPacket,
   latestReviewFor,
@@ -84,6 +85,75 @@ describe('审查包 review/v1', () => {
     for (const since of [-1, 1.5, svc.state.project.revision + 1]) {
       expect(catchDomainError(() => packet(svc, item, since)).code).toBe('INVALID_ARGUMENT');
     }
+  });
+
+  it('改动分节：commit / 文件 / 统计可读，未知统计保持未知，超限截断但统计覆盖全部', () => {
+    const svc = makeService();
+    const { item } = addItemWithCriteria(svc);
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'a'.repeat(40),
+      summary: '已知统计',
+      files: [{ path: 'src/a.ts', additions: 2, deletions: 1 }],
+    });
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'b'.repeat(40),
+      summary: '未知统计',
+      files: [{ path: 'assets/logo.png', additions: null, deletions: null }],
+    });
+    const eventsAfterTwo = svc.state.events.length;
+
+    const two = packet(svc, item);
+    expect(two.changes.count).toBe(2);
+    expect(two.changes.truncated).toBe(false);
+    expect(two.changes.records.map((record) => record.commit)).toEqual([
+      'b'.repeat(40),
+      'a'.repeat(40),
+    ]);
+    expect(two.changes.records[0]!.files).toEqual([
+      { path: 'assets/logo.png', status: 'modified', additions: null, deletions: null },
+    ]);
+    expect(two.changes.records[1]!.stats).toEqual({ files: 1, additions: 2, deletions: 1 });
+    // 任一条未知，合计就是未知；不把未知当 0。
+    expect(two.changes.stats).toEqual({ files: 2, additions: null, deletions: null });
+
+    // 继续记录到超过上限：列表截断，计数与统计仍是全部。
+    for (let index = 2; index <= REVIEW_CHANGE_LIMIT; index += 1) {
+      svc.dispatch({
+        type: 'record_change',
+        itemId: item,
+        commit: index.toString(16).padStart(7, '0').repeat(2),
+        summary: `批量 ${index}`,
+        files: [{ path: `src/f${index}.ts`, additions: 1, deletions: 1 }],
+      });
+    }
+    const full = packet(svc, item);
+    expect(full.changes.count).toBe(REVIEW_CHANGE_LIMIT + 1);
+    expect(full.changes.records).toHaveLength(REVIEW_CHANGE_LIMIT);
+    expect(full.changes.truncated).toBe(true);
+    expect(full.changes.records[0]!.summary).toBe(`批量 ${REVIEW_CHANGE_LIMIT}`);
+    // 截断不影响合计：未知项仍让增删为 null，文件数按全部记录求和。
+    expect(full.changes.stats.files).toBe(REVIEW_CHANGE_LIMIT + 1);
+    expect(full.changes.stats.additions).toBeNull();
+    expect(full.changes.stats.deletions).toBeNull();
+
+    // 无改动：空数组与 0，而不是 null。
+    const other = addNode(svc, svc.state.project.rootId, '无改动事项');
+    const empty = packet(svc, other);
+    expect(empty.changes.records).toEqual([]);
+    expect(empty.changes.count).toBe(0);
+    expect(empty.changes.truncated).toBe(false);
+    expect(empty.changes.stats).toEqual({ files: 0, additions: 0, deletions: 0 });
+    expect(empty.changes.records).not.toBeNull();
+
+    // 只读：构建审查包不产生事件。
+    expect(svc.state.events.length).toBeGreaterThan(eventsAfterTwo);
+    const before = svc.state.events.length;
+    packet(svc, item);
+    expect(svc.state.events.length).toBe(before);
   });
 
   it('未决问题来自当前事实：必要条件未满足、检查失败都有条目', () => {

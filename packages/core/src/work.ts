@@ -8,6 +8,7 @@ import {
   type BuildWorkBriefOptions,
   type WorkBrief,
 } from './brief.js';
+import { projectChanges, type ChangeRecord } from './changes.js';
 import { projectChecks, type CriterionCheck } from './checks.js';
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
@@ -164,6 +165,17 @@ export interface WorkEpisode {
   plans: BriefChangePlan[];
   /** 区间总体；无 --since 时为 null。 */
   changes: BriefChanges | null;
+  /**
+   * 本回合窗口内的改动事实：`recordedRevision` 落在 (回合起始, 当前] 区间，
+   * 按 revision 倒序（最新在前），最多 limit 条。
+   *
+   * 窗口起点优先用 `sinceRevision`，否则用最近一个工作回合的 revision；
+   * 都没有时为空数组。这里逐条列出 `change.recorded` 事实，
+   * 与上面的 `changes`（变更集聚合）并存，不代表审查结论。
+   */
+  changeFacts: ChangeRecord[];
+  /** 窗口内的改动总数（截断前）；`changeFacts.length < changeCount` 表示已截断。 */
+  changeCount: number;
   /** 区间起始时刻之后的推进记录（固定排序、限量）。 */
   records: BriefContextRecord[];
   /** 区间起始时刻之后的证据（固定排序、限量）。 */
@@ -836,6 +848,7 @@ export function draftMissionHandoff(
  * - 目标只解析事项；版本目标显式拒绝；
  * - 契约直接复用 buildWorkBrief，不重写验收 / 依赖 / 缺口 / --since 规则；
  * - plans / changes 只是契约里变更对照的切片；
+ * - changeFacts / changeCount 是本回合窗口内的改动事实：revision 区间、最新在前、限量；
  * - records / evidence 按区间起始时刻过滤并限量，未知进度保持 null；
  * - thread 是 buildWorkThread 的压缩摘要（与 thread 命令同口径），无 --since 也带上一回合；
  * - generatedAt 由调用方注入，所有列表固定排序。
@@ -877,6 +890,18 @@ export function buildWorkEpisode(
     buildWorkThread(state, contract.target.id, { generatedAt: options.generatedAt }),
   );
 
+  // 回合窗口：优先调用方给的 --since 起点，否则用最近一个工作回合的 revision。
+  // 起点 revision 本身不计入（projectRevision > roundStart），与 brief --since 同口径。
+  const roundStart = options.sinceRevision ?? thread.previousRound?.revision ?? null;
+  const windowChanges =
+    roundStart === null
+      ? []
+      : projectChanges(state).filter(
+          (record) =>
+            record.recordedRevision > roundStart &&
+            record.recordedRevision <= state.project.revision,
+        );
+
   return {
     schemaVersion: WORK_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -894,6 +919,8 @@ export function buildWorkEpisode(
       types: [...plan.types],
     })),
     changes: contract.changes ?? null,
+    changeFacts: windowChanges.slice(0, limit),
+    changeCount: windowChanges.length,
     records,
     evidence,
     outcome,

@@ -182,6 +182,74 @@ describe('工作线程 thread/v1', () => {
     expect(round.outputs.newRiskIds).toEqual([riskId]);
   });
 
+  it('回合产出聚合改动事实 id：回合前的不出现，无改动时为空数组', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '改动回合', { status: 'in_progress' });
+    const before = svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'a'.repeat(40),
+      summary: '回合前改动',
+      files: [{ path: 'a.ts' }],
+    });
+    const roundRevision = svc.state.project.revision;
+    const worked = applyOk(
+      svc.state,
+      [
+        {
+          type: 'record_change',
+          itemId: item,
+          commit: 'b'.repeat(40),
+          summary: '回合内一',
+          files: [{ path: 'b.ts', additions: 1 }],
+        },
+        {
+          type: 'record_change',
+          itemId: item,
+          commit: 'c'.repeat(40),
+          summary: '回合内二',
+          files: [{ path: 'c.ts' }],
+        },
+        {
+          type: 'add_progress_record',
+          nodeId: item,
+          kind: 'implementation',
+          content: '推进',
+        },
+      ],
+      `work:${item}:${roundRevision}`,
+    );
+
+    const round = thread(worked, item).rounds[0]!;
+    const recordedInRound = worked.events
+      .filter(
+        (event) => event.type === 'change.recorded' && event.projectRevision > roundRevision,
+      )
+      .map((event) => event.eventId)
+      .sort((a, b) => a.localeCompare(b));
+    expect(recordedInRound).toHaveLength(2);
+    expect(round.outputs.changeIds).toEqual(recordedInRound);
+    expect(round.outputs.changeIds).not.toContain(before[0]!.eventId);
+
+    // 没有改动事件的回合：空数组，不是 null。
+    const secondRevision = worked.project.revision;
+    const second = applyOk(
+      worked,
+      [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: '无改动' }],
+      `work:${item}:${secondRevision}`,
+      1200,
+    );
+    const emptyRound = thread(second, item).rounds[0]!;
+    expect(emptyRound.revision).toBe(secondRevision);
+    expect(emptyRound.outputs.changeIds).toEqual([]);
+    expect(emptyRound.outputs.changeIds).not.toBeNull();
+
+    // 只读：投影不改 state。
+    const snapshot = JSON.stringify(second);
+    thread(second, item);
+    expect(JSON.stringify(second)).toBe(snapshot);
+  });
+
   it('回流 applied / pending 与事件流一致', () => {
     const svc = makeService();
     const item = addNode(svc, svc.rootId, '回流事项', { status: 'in_progress' });
