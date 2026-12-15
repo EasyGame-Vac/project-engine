@@ -38,6 +38,13 @@ import {
   type PageProps,
 } from './shared';
 import {
+  CHANGE_EMPTY_TEXT,
+  changeFileText,
+  changeListView,
+  changeStatsText,
+  shortCommit,
+} from './changes';
+import {
   REVIEW_FINDING_DRAFT_STATUS_LABEL,
   REVIEW_VERDICT_LABEL,
   createReviewSubmitLock,
@@ -607,6 +614,66 @@ function ThreadPanel({
   );
 }
 
+/**
+ * 改动记录分节：只读消费 WorkEpisode 的改动事实（与 CLI `rdhub changes` 同源）。
+ *
+ * 不重新推导统计、不合并记录，也不把未知统计当成 0；
+ * 分组、短标签与截断提示全部来自 changes.ts 的纯函数。
+ */
+function ChangeFactsPanel({ episode }: { episode: WorkEpisode }) {
+  const view = changeListView(episode.changeFacts, episode.changeCount);
+  return (
+    <section className="work-section change-facts">
+      <header className="work-flags">
+        <h2>改动记录</h2>
+        <span className="muted small">
+          共 {view.total} 条 · 与 CLI <code>rdhub changes</code> 同源
+        </span>
+      </header>
+      {view.truncatedNote === null ? null : (
+        <p className="muted small">{view.truncatedNote}</p>
+      )}
+      {view.empty ? (
+        <p className="muted small">{CHANGE_EMPTY_TEXT}</p>
+      ) : (
+        view.groups.map((group) => (
+          <div key={group.itemId} className="change-group">
+            <h3 className="change-group-title">
+              {group.itemName ?? group.itemId}
+              <span className="muted small">
+                {' '}
+                {group.itemId} · {group.records.length} 条
+              </span>
+            </h3>
+            <ol className="work-check-list">
+              {group.records.map((record) => (
+                <li key={record.changeId} className="work-check">
+                  <div className="work-check-head">
+                    <code className="change-commit">{shortCommit(record.commit)}</code>
+                    <span>{record.summary}</span>
+                  </div>
+                  <p className="muted small">
+                    {changeStatsText(record.stats)} · revision {record.recordedRevision} ·{' '}
+                    {record.recordedAt}
+                    {record.filesTruncated ? ' · 文件列表已截断' : ''}
+                  </p>
+                  {record.files.length === 0 ? null : (
+                    <ul className="change-files">
+                      {record.files.map((file) => (
+                        <li key={file.path}>{changeFileText(file)}</li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </div>
+        ))
+      )}
+    </section>
+  );
+}
+
 type WorkResult =
   | { kind: 'empty' }
   | { kind: 'ready'; episode: WorkEpisode; thread: WorkThread; packet: ReviewPacket }
@@ -1077,6 +1144,7 @@ export function WorkPage({
                 ) : null}
               </section>
             ))}
+            <ChangeFactsPanel episode={episode} />
           </>
         ) : (
           <div className="work-empty">
