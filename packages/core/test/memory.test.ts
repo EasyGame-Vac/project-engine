@@ -2,13 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
   MEMORY_SCHEMA_VERSION,
   buildProjectMemory,
+  createSequentialIds,
   createSteppingClock,
   createSystemContext,
   createUuidIds,
+  execute,
   listGoals,
   simulatePlan,
+  type DomainEvent,
 } from '../src/index.js';
-import { addNode, makeService } from './helpers.js';
+import { FIXED_START, addNode, catchDomainError, makeService } from './helpers.js';
 
 /** 覆盖全部固定来源的项目：方向、版本预期历史、推进记录、提案、回合裁决、目标移除。 */
 function fullProject() {
@@ -90,7 +93,7 @@ describe('项目记忆 memory/v1', () => {
       status: 'active',
       limit: null,
     });
-    expect(memory.counts).toEqual({ total: 0, active: 0, superseded: 0 });
+    expect(memory.counts).toEqual({ total: 0, active: 0, superseded: 0, retracted: 0 });
     expect(memory.entries).toEqual([]);
     expect(memory.truncated).toBe(false);
   });
@@ -259,5 +262,297 @@ describe('项目记忆 memory/v1', () => {
       limit: all.counts.total,
     });
     expect(exact.truncated).toBe(false);
+  });
+
+  it('record_conclusion：写入事件、revision +1，并投影为 active 显式结论', () => {
+    const svc = makeService();
+    const revision = svc.revision;
+    const events = svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'decision',
+      text: '  采用方案 A  ',
+      scope: 'project',
+    });
+
+    expect(events).toHaveLength(1);
+    expect(events[0]!.type).toBe('conclusion.recorded');
+    expect(events[0]!.payload).toMatchObject({
+      kind: 'decision',
+      text: '采用方案 A',
+      scope: 'project',
+      scopeId: null,
+      supersedes: [],
+      reason: null,
+    });
+    expect(svc.revision).toBe(revision + 1);
+
+    const memory = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const entry = memory.entries.find((item) => item.kind === 'conclusion')!;
+    expect(entry.id).toBe(events[0]!.payload['conclusionId']);
+    expect(entry.text).toBe('采用方案 A');
+    expect(entry.status).toBe('active');
+    expect(entry.conclusionKind).toBe('decision');
+    expect(entry.scope).toBe('project');
+    expect(entry.scopeId).toBeNull();
+    expect(entry.supersedes).toEqual([]);
+    expect(entry.reason).toBeNull();
+  });
+
+  it('非法 scope：实体不存在 / project 带 scopeId 都 fail fast 且不增加 revision', () => {
+    const svc = makeService();
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const missing = catchDomainError(() =>
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'note',
+        text: '范围不存在',
+        scope: 'version',
+        scopeId: 'version-missing',
+      }),
+    );
+    expect(missing.code).toBe('INVALID_ARGUMENT');
+
+    const projectWithId = catchDomainError(() =>
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'note',
+        text: 'project 不接受 id',
+        scope: 'project',
+        scopeId: svc.rootId,
+      }),
+    );
+    expect(projectWithId.code).toBe('INVALID_ARGUMENT');
+
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+  });
+
+  it('取代链：被取代的结论在 active 消失，在 all 中保留 supersededBy', () => {
+    const svc = makeService();
+    const first = svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'decision',
+      text: '旧结论',
+      scope: 'project',
+    })[0]!;
+    const firstId = String(first.payload['conclusionId']);
+    const second = svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'decision',
+      text: '新结论',
+      scope: 'project',
+      supersedes: [firstId],
+      reason: '推翻旧结论',
+    })[0]!;
+    const secondId = String(second.payload['conclusionId']);
+
+    const active = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'active',
+    });
+    expect(active.entries.map((entry) => entry.id)).not.toContain(firstId);
+    expect(active.entries.map((entry) => entry.id)).toContain(secondId);
+
+    const all = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const oldEntry = all.entries.find((entry) => entry.id === firstId)!;
+    expect(oldEntry.status).toBe('superseded');
+    expect(oldEntry.supersededBy).toBe(secondId);
+    expect(all.entries.find((entry) => entry.id === secondId)?.status).toBe('active');
+  });
+
+  it('重复取代：同一个 supersedes id 出现两次 fail fast 且不增加 revision', () => {
+    const svc = makeService();
+    const first = svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'note',
+      text: 'A',
+      scope: 'project',
+    })[0]!;
+    const firstId = String(first.payload['conclusionId']);
+    const revision = svc.revision;
+
+    const error = catchDomainError(() =>
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'note',
+        text: 'B',
+        scope: 'project',
+        supersedes: [firstId, firstId],
+      }),
+    );
+    expect(error.code).toBe('DUPLICATE');
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('取代环：事件流里已有环时 fail fast', () => {
+    const svc = makeService();
+    const base = svc.state;
+    const makeEvent = (id: string, supersedes: string[]): DomainEvent => ({
+      eventId: `event-${id}`,
+      projectId: base.project.id,
+      nodeId: null,
+      actorId: 'tester',
+      actorType: 'user',
+      type: 'conclusion.recorded',
+      projectRevision: svc.revision + 1,
+      occurredAt: FIXED_START,
+      payload: {
+        conclusionId: id,
+        kind: 'note',
+        text: id,
+        scope: 'project',
+        scopeId: null,
+        supersedes,
+        reason: null,
+      },
+      correlationId: null,
+      reason: null,
+    });
+    const state = {
+      ...base,
+      events: [...base.events, makeEvent('a', ['b']), makeEvent('b', ['a'])],
+    };
+
+    const error = catchDomainError(() =>
+      execute(
+        state,
+        { type: 'record_conclusion', kind: 'note', text: 'C', scope: 'project' },
+        createSystemContext({
+          ids: createSequentialIds(),
+          clock: createSteppingClock(FIXED_START),
+          actor: { id: 'tester', type: 'user' },
+        }),
+      ),
+    );
+    expect(error.code).toBe('INVALID_ARGUMENT');
+    expect(error.message).toContain('成环');
+  });
+
+  it('撤回：原因必填、只能撤回有效结论，撤回后状态为 retracted', () => {
+    const svc = makeService();
+    const recorded = svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'assumption',
+      text: '假设缓存不会过期',
+      scope: 'project',
+    })[0]!;
+    const conclusionId = String(recorded.payload['conclusionId']);
+
+    const revision = svc.revision;
+    const emptyReason = catchDomainError(() =>
+      svc.dispatch({ type: 'retract_conclusion', conclusionId, reason: '   ' }),
+    );
+    expect(emptyReason.code).toBe('INVALID_ARGUMENT');
+    expect(svc.revision).toBe(revision);
+
+    const events = svc.dispatch({
+      type: 'retract_conclusion',
+      conclusionId,
+      reason: '缓存会过期',
+    });
+    expect(events[0]!.type).toBe('conclusion.retracted');
+    expect(events[0]!.payload).toEqual({ conclusionId, reason: '缓存会过期' });
+    expect(svc.revision).toBe(revision + 1);
+
+    const memory = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const entry = memory.entries.find((item) => item.id === conclusionId)!;
+    expect(entry.status).toBe('retracted');
+    expect(entry.retractedReason).toBe('缓存会过期');
+
+    const again = catchDomainError(() =>
+      svc.dispatch({ type: 'retract_conclusion', conclusionId, reason: '再次撤回' }),
+    );
+    expect(again.code).toBe('INVALID_ARGUMENT');
+    expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('显式结论可取代 T1 派生条目', () => {
+    const svc = makeService();
+    svc.dispatch({ type: 'set_project_direction', expectation: '旧方向' });
+    const before = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'active',
+    });
+    const derived = before.entries.find((entry) => entry.kind === 'project_direction')!;
+
+    const recorded = svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'decision',
+      text: '新方向',
+      scope: 'project',
+      supersedes: [derived.id],
+    })[0]!;
+    const conclusionId = String(recorded.payload['conclusionId']);
+
+    const all = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const replaced = all.entries.find((entry) => entry.id === derived.id)!;
+    expect(replaced.status).toBe('superseded');
+    expect(replaced.supersededBy).toBe(conclusionId);
+  });
+
+  it('旧结论事件：缺失字段兼容为 null，不伪造默认值', () => {
+    const svc = makeService();
+    const legacy: DomainEvent = {
+      eventId: 'event-legacy',
+      projectId: svc.state.project.id,
+      nodeId: null,
+      actorId: 'tester',
+      actorType: 'user',
+      type: 'conclusion.recorded',
+      projectRevision: svc.revision + 1,
+      occurredAt: FIXED_START,
+      payload: { conclusionId: 'legacy-1', text: '旧事件结论' },
+      correlationId: null,
+      reason: null,
+    };
+    const state = { ...svc.state, events: [...svc.state.events, legacy] };
+    const memory = buildProjectMemory(state, {
+      generatedAt: state.project.updatedAt,
+      status: 'all',
+    });
+    const entry = memory.entries.find((item) => item.id === 'legacy-1')!;
+    expect(entry.text).toBe('旧事件结论');
+    expect(entry.status).toBe('active');
+    expect(entry.conclusionKind).toBeNull();
+    expect(entry.scope).toBeNull();
+    expect(entry.scopeId).toBeNull();
+    expect(entry.supersedes).toBeNull();
+    expect(entry.reason).toBeNull();
+    expect(entry.retractedReason).toBeNull();
+  });
+
+  it('显式结论投影稳定：同一 revision 连续构建输出一致', () => {
+    const svc = makeService();
+    const first = svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'decision',
+      text: 'A',
+      scope: 'project',
+    })[0]!;
+    svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'note',
+      text: 'B',
+      scope: 'project',
+      supersedes: [String(first.payload['conclusionId'])],
+    });
+    const options = { generatedAt: svc.state.project.updatedAt, status: 'all' as const };
+    expect(buildProjectMemory(svc.state, options)).toEqual(
+      buildProjectMemory(svc.state, options),
+    );
   });
 });

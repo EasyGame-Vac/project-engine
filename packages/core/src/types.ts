@@ -264,7 +264,9 @@ export type DomainEventType =
   | 'project.direction_changed'
   | 'plan.proposed'
   | 'plan.approved'
-  | 'plan.rejected';
+  | 'plan.rejected'
+  | 'conclusion.recorded'
+  | 'conclusion.retracted';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -279,6 +281,34 @@ export interface DomainEvent {
   payload: Record<string, unknown>;
   correlationId: string | null;
   reason: string | null;
+}
+
+/** 显式结论的语义类型：决定 / 笔记 / 假设。 */
+export type ConclusionKind = 'decision' | 'note' | 'assumption';
+
+/** 显式结论的作用范围。 */
+export type ConclusionScope = 'project' | 'version' | 'goal' | 'item' | 'system';
+
+/**
+ * conclusion.recorded 事件 payload。
+ * 新事件写全字段；旧事件缺失字段由投影兼容为 null，不伪造默认值。
+ */
+export interface ConclusionRecordedPayload {
+  conclusionId: string;
+  kind?: ConclusionKind | null;
+  text?: string | null;
+  scope?: ConclusionScope | null;
+  /** project 范围固定为 null；其它范围指向实体 id。 */
+  scopeId?: string | null;
+  /** 被取代的结论 / 记忆条目 id；旧事件缺失时为 null。 */
+  supersedes?: string[] | null;
+  reason?: string | null;
+}
+
+/** conclusion.retracted 事件 payload。 */
+export interface ConclusionRetractedPayload {
+  conclusionId: string;
+  reason?: string | null;
 }
 
 // ---------------------------------------------------------------------------

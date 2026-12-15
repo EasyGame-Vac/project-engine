@@ -277,6 +277,20 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     expectation: z.string().min(1).max(4000),
     reason: z.string().max(500).optional(),
   }),
+  z.object({
+    type: z.literal('record_conclusion'),
+    kind: z.enum(['decision', 'note', 'assumption']),
+    text: z.string().trim().min(1).max(2000),
+    scope: z.enum(['project', 'version', 'goal', 'item', 'system']),
+    scopeId: z.string().min(1).optional(),
+    supersedes: z.array(z.string().min(1)).optional(),
+    reason: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('retract_conclusion'),
+    conclusionId: z.string().min(1),
+    reason: z.string().trim().min(1),
+  }),
 ]);
 
 const proposalCheckFindingSchema = z.object({
@@ -340,6 +354,22 @@ export const commandSchema = z
         path: ['reason'],
         message: '驳回提案必须给出原因（reason）',
       });
+    }
+    if (value.type === 'record_conclusion') {
+      if (value.scope === 'project' && value.scopeId !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['scopeId'],
+          message: 'project 范围不接受 scopeId',
+        });
+      }
+      if (value.scope !== 'project' && value.scopeId === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['scopeId'],
+          message: `${value.scope} 范围必须指定 scopeId`,
+        });
+      }
     }
   });
 

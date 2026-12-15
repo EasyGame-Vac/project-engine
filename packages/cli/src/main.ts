@@ -96,8 +96,12 @@ const HELP = `研发中台 CLI（rdhub）
                                        判断队列：跨版本聚合待判断事实（只读；默认只看未取消版本）
   intake <文本> [--version <版本>] [--json]
                                        意图上下文：命中事项/系统/版本/目标/风险与版本上下文（只读）
-  memory [--version <版本>] [--query <文本>] [--status active|superseded|all] [--limit N] [--json]
-                                       项目记忆：方向/预期/推进/提案/裁决/目标移除的只读结论账本
+  memory [--version <版本>] [--query <文本>] [--status active|superseded|retracted|all] [--limit N] [--json]
+                                       项目记忆：方向/预期/推进/提案/裁决/目标移除/显式结论的只读结论账本
+  memory add <文本> --kind decision|note|assumption --scope project|version|goal|item|system
+             [--id <实体>] [--supersedes <id,...>] [--reason <原因>]
+                                       记录一条显式结论（走命令层，留下事件）
+  memory retract <结论 id> --reason <原因>  撤回一条有效结论（必须给出原因）
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
@@ -990,6 +994,7 @@ const MEMORY_KIND_LABEL: Record<MemoryEntry['kind'], string> = {
   proposal_intent: '提案意图',
   proposal_rejection: '提案驳回',
   goal_removal: '目标移除',
+  conclusion: '显式结论',
 };
 
 /** 项目记忆的人读分节：结论 + 来源 + 状态，空态显式说明。 */
@@ -1003,7 +1008,7 @@ function renderMemory(memory: ProjectMemory): string {
       `查询=${memory.filter.query ?? '（无）'} · 上限=${memory.filter.limit ?? '不限'}`,
   );
   lines.push(
-    `结论：${memory.counts.total} 条（有效 ${memory.counts.active} / 已被取代 ${memory.counts.superseded}）`,
+    `结论：${memory.counts.total} 条（有效 ${memory.counts.active} / 已被取代 ${memory.counts.superseded} / 已撤回 ${memory.counts.retracted}）`,
   );
   if (memory.truncated) {
     lines.push(`已截断：只显示前 ${memory.entries.length} 条（--limit 调整）`);
@@ -1015,7 +1020,11 @@ function renderMemory(memory: ProjectMemory): string {
   }
   for (const entry of memory.entries) {
     lines.push('');
-    lines.push(`  - [${MEMORY_KIND_LABEL[entry.kind]}] ${entry.text}`);
+    const kindLabel =
+      entry.kind === 'conclusion' && entry.conclusionKind !== null
+        ? `${MEMORY_KIND_LABEL[entry.kind]}/${entry.conclusionKind}`
+        : MEMORY_KIND_LABEL[entry.kind];
+    lines.push(`  - [${kindLabel}] ${entry.text}`);
     lines.push(
       `      来源：${entry.source.type} ${entry.source.id} · revision ${entry.source.revision}` +
         (entry.source.time === null ? '' : ` · ${entry.source.time}`),
@@ -1023,8 +1032,14 @@ function renderMemory(memory: ProjectMemory): string {
     lines.push(
       `      状态：${entry.status}` +
         (entry.supersededBy === null ? '' : `（被 ${entry.supersededBy} 取代）`) +
-        ` · 范围：${entry.scope}`,
+        ` · 范围：${entry.scope ?? '（未知）'}` +
+        (entry.scopeId === null ? '' : `/${entry.scopeId}`),
     );
+    if (entry.supersedes !== null && entry.supersedes.length > 0) {
+      lines.push(`      取代：${entry.supersedes.join(', ')}`);
+    }
+    if (entry.reason !== null) lines.push(`      原因：${entry.reason}`);
+    if (entry.retractedReason !== null) lines.push(`      撤回原因：${entry.retractedReason}`);
   }
   return lines.join('\n');
 }
@@ -1433,10 +1448,16 @@ const handlers: Record<string, Handler> = {
     }
     const status = flagString(args.flags, 'status');
     if (args.flags['status'] !== undefined && status === undefined) {
-      fail('--status 需要 active|superseded|all');
+      fail('--status 需要 active|superseded|retracted|all');
     }
-    if (status !== undefined && status !== 'active' && status !== 'superseded' && status !== 'all') {
-      fail(`--status 必须是 active|superseded|all：${status}`);
+    if (
+      status !== undefined &&
+      status !== 'active' &&
+      status !== 'superseded' &&
+      status !== 'retracted' &&
+      status !== 'all'
+    ) {
+      fail(`--status 必须是 active|superseded|retracted|all：${status}`);
     }
     const limitRaw = flagString(args.flags, 'limit');
     if (args.flags['limit'] !== undefined && limitRaw === undefined) {
@@ -1466,6 +1487,89 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderMemory(memory)}\n`);
+  },
+
+  /**
+   * 显式结论：走核心命令层写入 conclusion.recorded 事件。
+   * project 范围不接受 --id；其它范围由命令层校验实体是否存在于同一项目。
+   */
+  async 'memory add'(ctx, args) {
+    const text = args.positionals.join(' ').trim();
+    if (!text) {
+      fail(
+        '用法：rdhub memory add <文本> --kind decision|note|assumption --scope project|version|goal|item|system [--id <实体>] [--supersedes <id,...>] [--reason <原因>]',
+      );
+    }
+    const kind = flagString(args.flags, 'kind');
+    if (kind !== 'decision' && kind !== 'note' && kind !== 'assumption') {
+      fail('--kind 必须是 decision|note|assumption');
+    }
+    const scope = flagString(args.flags, 'scope');
+    if (
+      scope !== 'project' &&
+      scope !== 'version' &&
+      scope !== 'goal' &&
+      scope !== 'item' &&
+      scope !== 'system'
+    ) {
+      fail('--scope 必须是 project|version|goal|item|system');
+    }
+    const scopeId = flagString(args.flags, 'id');
+    if (scope === 'project' && scopeId !== undefined) fail('project 范围不接受 --id');
+    if (scope !== 'project' && scopeId === undefined) fail(`${scope} 范围必须指定 --id <实体>`);
+    const supersedesRaw = flagString(args.flags, 'supersedes');
+    const supersedes =
+      supersedesRaw === undefined
+        ? undefined
+        : supersedesRaw
+            .split(',')
+            .map((entry) => entry.trim())
+            .filter((entry) => entry.length > 0);
+    const { project, state, model } = await loadModel(ctx, args);
+    let resolvedScopeId = scopeId;
+    if (scopeId !== undefined && scope !== 'project') {
+      if (scope === 'goal') {
+        const goal = listGoals(state).find(
+          (item) => item.id === scopeId || item.name === scopeId,
+        );
+        if (!goal) fail(`找不到目标「${scopeId}」`);
+        resolvedScopeId = goal.id;
+      } else {
+        resolvedScopeId = resolveNode(model, scopeId).id;
+      }
+    }
+    const result = await sendCommand(ctx, project.id, {
+      type: 'record_conclusion',
+      kind,
+      text,
+      scope,
+      ...(resolvedScopeId === undefined ? {} : { scopeId: resolvedScopeId }),
+      ...(supersedes === undefined ? {} : { supersedes }),
+      ...(flagString(args.flags, 'reason') === undefined
+        ? {}
+        : { reason: flagString(args.flags, 'reason') }),
+    });
+    const event = (result.events as Array<{ type?: string; payload?: Record<string, unknown> }>).find(
+      (entry) => entry.type === 'conclusion.recorded',
+    );
+    const conclusionId =
+      typeof event?.payload?.['conclusionId'] === 'string' ? event.payload['conclusionId'] : null;
+    print({ ok: true, conclusionId, revision: result.revision });
+  },
+
+  /** 撤回有效结论：原因必填，命令层拒绝取代 / 已撤回的结论。 */
+  async 'memory retract'(ctx, args) {
+    const conclusionId = args.positionals[0]?.trim();
+    if (!conclusionId) fail('用法：rdhub memory retract <结论 id> --reason <原因>');
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason) fail('撤回结论必须给出 --reason <原因>');
+    const { project } = await loadModel(ctx, args);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'retract_conclusion',
+      conclusionId,
+      reason,
+    });
+    print({ ok: true, conclusionId, revision: result.revision });
   },
 
   /**
@@ -3500,6 +3604,8 @@ async function main(): Promise<void> {
   }
   // work 默认是单段命令（work <事项>）；只有 work close 才是裁决子命令。
   if (first === 'work' && second === 'close') key = 'work close';
+  // memory 默认是单段只读命令；memory add / memory retract 才是写入子命令。
+  if (first === 'memory' && (second === 'add' || second === 'retract')) key = `memory ${second}`;
   // mission 默认是单段命令（mission <版本>）；只有 mission plan 才是变更集子命令。
   if (first === 'mission' && second === 'plan') key = 'mission plan';
   // active <事项> on|off 的第二个参数是事项名，只有 active system 才是双段命令。

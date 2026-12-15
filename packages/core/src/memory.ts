@@ -13,6 +13,8 @@ import { listProgressRecords } from './evolution.js';
 import { planMetaOfEvent } from './plan.js';
 import { projectProposals } from './proposal.js';
 import type {
+  ConclusionKind,
+  ConclusionScope,
   DomainEvent,
   ProjectState,
   VersionExpectationRecord,
@@ -26,11 +28,11 @@ import type {
  */
 export const MEMORY_SCHEMA_VERSION = 'memory/v1' as const;
 
-/** 结论状态：active 为当前有效，superseded 为已被同来源的下一条结论取代。 */
-export type MemoryStatus = 'active' | 'superseded';
+/** 结论状态：active 为当前有效，superseded 为被后续结论取代，retracted 为被显式撤回。 */
+export type MemoryStatus = 'active' | 'superseded' | 'retracted';
 
-/** 结论作用范围；系统维度预留给后续来源，当前不猜测语义归属。 */
-export type MemoryScope = 'project' | 'version' | 'goal' | 'item' | 'system';
+/** 结论作用范围；与显式结论命令使用同一套范围值。 */
+export type MemoryScope = ConclusionScope;
 
 /** 固定来源；顺序即同一时间下的稳定排序顺序。 */
 export type MemoryKind =
@@ -41,7 +43,8 @@ export type MemoryKind =
   | 'progress_cognition'
   | 'proposal_intent'
   | 'proposal_rejection'
-  | 'goal_removal';
+  | 'goal_removal'
+  | 'conclusion';
 
 /** 来源元信息：类型、来源 id、来源自身 revision 与事实时间。 */
 export interface MemorySource {
@@ -61,21 +64,33 @@ export interface MemorySource {
 
 /** 一条结论；字段固定，便于 CLI / Web / JSON 使用同一口径。 */
 export interface MemoryEntry {
-  /** 稳定 id：`${source.type}:${source.id}:${source.revision}`。 */
+  /** 稳定 id：派生条目为 `${source.type}:${source.id}:${source.revision}`；显式结论为 conclusionId。 */
   id: string;
   kind: MemoryKind;
   text: string;
   status: MemoryStatus;
-  scope: MemoryScope;
+  /** 作用范围；旧结论事件缺失时为 null，不猜测。 */
+  scope: MemoryScope | null;
   source: MemorySource;
-  /** 被哪条结论取代；active 条目为 null。 */
+  /** 被哪条结论取代；active / retracted 条目为 null。 */
   supersededBy: string | null;
+  /** 显式结论的语义类型；派生条目或旧事件缺失时为 null。 */
+  conclusionKind: ConclusionKind | null;
+  /** 显式结论指向的实体 id；project 范围或旧事件缺失时为 null。 */
+  scopeId: string | null;
+  /** 显式结论声明的取代目标；旧事件缺失时为 null（新事件无取代时为 []）。 */
+  supersedes: string[] | null;
+  /** 记录原因；旧事件缺失时为 null。 */
+  reason: string | null;
+  /** 撤回原因；未撤回或旧事件缺失时为 null。 */
+  retractedReason: string | null;
 }
 
 export interface MemoryCounts {
   total: number;
   active: number;
   superseded: number;
+  retracted: number;
 }
 
 /** 本次查询实际生效的过滤条件。 */
@@ -124,7 +139,7 @@ interface MemoryCandidate {
   versionId: string | null;
 }
 
-/** 固定语义顺序：方向 / 预期最通用，其次回合、推进、提案、目标移除。 */
+/** 固定语义顺序：方向 / 预期最通用，其次回合、推进、提案、目标移除、显式结论。 */
 const KIND_RANK: Record<MemoryKind, number> = {
   project_direction: 0,
   version_expectation: 1,
@@ -134,6 +149,7 @@ const KIND_RANK: Record<MemoryKind, number> = {
   proposal_intent: 5,
   proposal_rejection: 6,
   goal_removal: 7,
+  conclusion: 8,
 };
 
 /** 版本解析：先按 id，再按唯一名称；不存在 / 重名都 fail fast。 */
@@ -185,7 +201,7 @@ function sourceOf(
 function entryOf(
   kind: MemoryKind,
   text: string,
-  scope: MemoryScope,
+  scope: MemoryScope | null,
   source: MemorySource,
 ): MemoryEntry {
   return {
@@ -196,6 +212,11 @@ function entryOf(
     scope,
     source,
     supersededBy: null,
+    conclusionKind: null,
+    scopeId: null,
+    supersedes: null,
+    reason: null,
+    retractedReason: null,
   };
 }
 
@@ -417,6 +438,199 @@ function goalRemovalCandidates(state: ProjectState): MemoryCandidate[] {
   return out;
 }
 
+const CONCLUSION_KINDS: readonly ConclusionKind[] = ['decision', 'note', 'assumption'];
+const CONCLUSION_SCOPES: readonly MemoryScope[] = ['project', 'version', 'goal', 'item', 'system'];
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+function conclusionKindOf(value: unknown): ConclusionKind | null {
+  return CONCLUSION_KINDS.includes(value as ConclusionKind) ? (value as ConclusionKind) : null;
+}
+
+function conclusionScopeOf(value: unknown): MemoryScope | null {
+  return CONCLUSION_SCOPES.includes(value as MemoryScope) ? (value as MemoryScope) : null;
+}
+
+/** 显式结论事件投影：字段缺失保持 null，不伪造 kind / scope / 原因。 */
+interface ExplicitConclusion {
+  id: string;
+  kind: ConclusionKind | null;
+  text: string;
+  scope: MemoryScope | null;
+  scopeId: string | null;
+  supersedes: string[] | null;
+  reason: string | null;
+  retracted: boolean;
+  retractedReason: string | null;
+  source: MemorySource;
+}
+
+/**
+ * 只解析同一项目事件流里的显式结论。
+ * 结论 id 是字符串引用：跨项目事件一律不参与，避免 id 混用。
+ */
+function explicitConclusions(state: ProjectState): ExplicitConclusion[] {
+  const events = Array.isArray(state.events) ? state.events : [];
+  const byId = new Map<string, ExplicitConclusion>();
+
+  for (const event of events) {
+    if (event.projectId !== state.project.id) continue;
+    if (event.type !== 'conclusion.recorded') continue;
+    const payload = event.payload ?? {};
+    const id = stringOrNull(payload['conclusionId']);
+    if (id === null || id.length === 0) continue;
+    // 同一 id 只认第一次记录：重复事件不改变来源 revision / 时间。
+    if (byId.has(id)) continue;
+    const rawSupersedes = payload['supersedes'];
+    const supersedes = Array.isArray(rawSupersedes)
+      ? rawSupersedes.filter((value): value is string => typeof value === 'string')
+      : null;
+    byId.set(id, {
+      id,
+      kind: conclusionKindOf(payload['kind']),
+      text: stringOrNull(payload['text']) ?? '',
+      scope: conclusionScopeOf(payload['scope']),
+      scopeId: stringOrNull(payload['scopeId']),
+      supersedes,
+      reason: stringOrNull(payload['reason']),
+      retracted: false,
+      retractedReason: null,
+      source: sourceOf('conclusion', id, event.projectRevision, event.occurredAt),
+    });
+  }
+
+  // 撤回单独一遍：事件顺序不影响已记录结论的最终撤回状态。
+  for (const event of events) {
+    if (event.projectId !== state.project.id) continue;
+    if (event.type !== 'conclusion.retracted') continue;
+    const payload = event.payload ?? {};
+    const id = stringOrNull(payload['conclusionId']);
+    if (id === null) continue;
+    const target = byId.get(id);
+    if (target === undefined) continue;
+    target.retracted = true;
+    target.retractedReason = stringOrNull(payload['reason']);
+  }
+
+  return [...byId.values()];
+}
+
+/** 显式结论的版本归属：无法确定时按项目级处理。 */
+function conclusionVersionId(state: ProjectState, conclusion: ExplicitConclusion): string | null {
+  if (conclusion.scopeId === null) return null;
+  if (conclusion.scope === 'version') return conclusion.scopeId;
+  if (conclusion.scope === 'goal') {
+    const goal = state.goals?.[conclusion.scopeId];
+    return goal !== undefined && goal.scope === 'version' ? goal.versionId : null;
+  }
+  if (conclusion.scope === 'item') {
+    return state.items[conclusion.scopeId] === undefined
+      ? null
+      : containingVersionId(state, conclusion.scopeId);
+  }
+  return null;
+}
+
+function explicitEntry(conclusion: ExplicitConclusion): MemoryEntry {
+  return {
+    ...entryOf('conclusion', conclusion.text, conclusion.scope, conclusion.source),
+    id: conclusion.id,
+    conclusionKind: conclusion.kind,
+    scopeId: conclusion.scopeId,
+    supersedes: conclusion.supersedes,
+    reason: conclusion.reason,
+    retractedReason: conclusion.retractedReason,
+  };
+}
+
+/**
+ * 统一推导状态：派生链与显式 supersedes 边进入同一张有向图。
+ * 显式条目可以取代派生条目；派生条目携带的边也能反过来取代显式条目。
+ */
+function applyMemoryStatuses(
+  candidates: MemoryCandidate[],
+  explicit: readonly ExplicitConclusion[],
+): void {
+  const byId = new Map<string, MemoryEntry>();
+  for (const candidate of candidates) byId.set(candidate.entry.id, candidate.entry);
+
+  const incoming = new Map<string, Set<string>>();
+  const addEdge = (source: string, target: string): void => {
+    if (!byId.has(target)) return;
+    const sources = incoming.get(target) ?? new Set<string>();
+    sources.add(source);
+    incoming.set(target, sources);
+  };
+
+  // 派生链本身的取代边（例如版本预期的历史 → 当前）。
+  for (const candidate of candidates) {
+    if (candidate.entry.supersededBy !== null) {
+      addEdge(candidate.entry.supersededBy, candidate.entry.id);
+    }
+  }
+  // 显式结论声明的取代边。
+  for (const conclusion of explicit) {
+    for (const target of conclusion.supersedes ?? []) addEdge(conclusion.id, target);
+  }
+
+  for (const conclusion of explicit) {
+    const entry = byId.get(conclusion.id);
+    if (entry === undefined) continue;
+    if (conclusion.retracted) {
+      entry.status = 'retracted';
+      entry.supersededBy = null;
+      continue;
+    }
+    const sources = incoming.get(conclusion.id);
+    if (sources !== undefined && sources.size > 0) {
+      entry.status = 'superseded';
+      entry.supersededBy = [...sources].sort()[0]!;
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (candidate.entry.kind === 'conclusion') continue;
+    const sources = incoming.get(candidate.entry.id);
+    if (sources === undefined || sources.size === 0) continue;
+    candidate.entry.status = 'superseded';
+    candidate.entry.supersededBy = [...sources].sort()[0]!;
+  }
+}
+
+/** 全部记忆条目（未过滤、未排序）；命令层用它解析 supersedes / 撤回引用。 */
+export function projectMemoryEntries(state: ProjectState): MemoryEntry[] {
+  return memoryCandidates(state).map((candidate) => candidate.entry);
+}
+
+function memoryCandidates(state: ProjectState): MemoryCandidate[] {
+  const candidates: MemoryCandidate[] = [];
+  for (const record of expectationsOf(state)) {
+    if (record.ownerType === 'project' && record.ownerId === state.project.id) {
+      candidates.push(...expectationCandidates(record, 'project_direction', 'project', null));
+    } else if (record.ownerType === 'version') {
+      candidates.push(
+        ...expectationCandidates(record, 'version_expectation', 'version', record.ownerId),
+      );
+    }
+  }
+  candidates.push(...workRoundCandidates(state));
+  candidates.push(...progressCandidates(state));
+  candidates.push(...proposalCandidates(state));
+  candidates.push(...goalRemovalCandidates(state));
+
+  const explicit = explicitConclusions(state);
+  for (const conclusion of explicit) {
+    candidates.push({
+      entry: explicitEntry(conclusion),
+      versionId: conclusionVersionId(state, conclusion),
+    });
+  }
+  applyMemoryStatuses(candidates, explicit);
+  return candidates;
+}
+
 /** --version 口径：项目级结论始终适用；其余必须属于目标版本。 */
 function inVersionScope(candidate: MemoryCandidate, versionId: string | null): boolean {
   if (versionId === null) return true;
@@ -462,8 +676,8 @@ function compareMemoryEntries(left: MemoryEntry, right: MemoryEntry): number {
  *
  * 纯函数、只读：
  * - 来源固定：项目方向、版本预期、推进记录 decisions / cognition、提案 intent / 驳回原因、
- *   工作回合裁决 reason、目标 removalReason；
- * - 只有方向 / 预期的历史链做取代推断，其它来源一律 active；
+ *   工作回合裁决 reason、目标 removalReason、显式结论事件；
+ * - 方向 / 预期的历史链与显式 supersedes 在统一图上推导状态，不猜测其它语义取代；
  * - 所有列表固定排序，不写回 state、不产生事件、不改 revision。
  */
 export function buildProjectMemory(
@@ -471,10 +685,15 @@ export function buildProjectMemory(
   options: BuildProjectMemoryOptions,
 ): ProjectMemory {
   const status = options.status ?? 'active';
-  if (status !== 'active' && status !== 'superseded' && status !== 'all') {
+  if (
+    status !== 'active' &&
+    status !== 'superseded' &&
+    status !== 'retracted' &&
+    status !== 'all'
+  ) {
     throw new DomainError(
       'INVALID_ARGUMENT',
-      `status 必须是 active|superseded|all：${String(status)}`,
+      `status 必须是 active|superseded|retracted|all：${String(status)}`,
       { status },
     );
   }
@@ -486,21 +705,7 @@ export function buildProjectMemory(
     options.version === undefined ? null : resolveVersion(state, options.version);
   const query = options.query?.trim() ?? '';
 
-  const candidates: MemoryCandidate[] = [];
-  for (const record of expectationsOf(state)) {
-    if (record.ownerType === 'project' && record.ownerId === state.project.id) {
-      candidates.push(...expectationCandidates(record, 'project_direction', 'project', null));
-    } else if (record.ownerType === 'version') {
-      candidates.push(
-        ...expectationCandidates(record, 'version_expectation', 'version', record.ownerId),
-      );
-    }
-  }
-  candidates.push(...workRoundCandidates(state));
-  candidates.push(...progressCandidates(state));
-  candidates.push(...proposalCandidates(state));
-  candidates.push(...goalRemovalCandidates(state));
-
+  const candidates: MemoryCandidate[] = memoryCandidates(state);
   const scoped = candidates.filter((candidate) =>
     inVersionScope(candidate, version?.id ?? null),
   );
@@ -517,6 +722,7 @@ export function buildProjectMemory(
     total: matched.length,
     active: matched.filter((entry) => entry.status === 'active').length,
     superseded: matched.filter((entry) => entry.status === 'superseded').length,
+    retracted: matched.filter((entry) => entry.status === 'retracted').length,
   };
   const entries = limit === undefined ? matched : matched.slice(0, limit);
 
