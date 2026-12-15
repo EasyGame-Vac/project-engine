@@ -6,6 +6,12 @@ import { isItemActive } from './evolution.js';
 import { descendantItemIds } from './graph.js';
 import { buildMissionBoard, type MissionFindingCode } from './mission.js';
 import {
+  projectRiskDispositions,
+  riskDispositionStatus,
+  riskToday,
+  type RiskDispositionStatus,
+} from './risk.js';
+import {
   LIFECYCLE_STATUSES,
   RISK_ITEM_TYPE,
   type DeliveryDecision,
@@ -15,6 +21,8 @@ import {
   type LifecycleStatus,
   type ProgressResult,
   type ProjectState,
+  type RiskDispositionDecision,
+  type RiskDispositionRecord,
   type RiskView,
 } from './types.js';
 
@@ -123,6 +131,38 @@ export interface RetroChecks {
 }
 
 /**
+ * 风险分节里的最新处置摘要：只保留复盘要回答的四个字段。
+ *
+ * 没有处置时四个字段显式为 null / none，不伪造默认决策；
+ * 完整处置历史仍在 risk/v1 投影（rdhub risk dispositions）里。
+ */
+export interface RetroRiskDisposition {
+  decision: RiskDispositionDecision | null;
+  reason: string | null;
+  /** 复核日期 YYYY-MM-DD；未设置时为 null（accept 未设复核点不会自动过期）。 */
+  reviewAt: string | null;
+  /** 相对注入日期（today）的状态：none / current / expired。 */
+  status: RiskDispositionStatus;
+}
+
+/**
+ * 风险分节条目：RiskView + 最新处置摘要。
+ *
+ * 开放风险全部保留；已关闭风险只要有过处置也保留，保证接受决定的历史可见。
+ */
+export interface RetroRisk extends RiskView {
+  disposition: RetroRiskDisposition;
+}
+
+/** 风险摘要计数：已接受（最新决策 accept）与已过期（复核点早于 today）。 */
+export interface RetroRiskSummary {
+  /** 最新处置为 accept 的风险数，含已关闭风险；与 expired 可以重叠。 */
+  accepted: number;
+  /** 复核点已过期的风险数；债务另按任务台规则只列开放风险。 */
+  expired: number;
+}
+
+/**
  * 复盘债务的固定 code 顺序。
  *
  * 前 13 个与任务台发现一一对应（直接消费，不重写规则）；
@@ -181,8 +221,10 @@ export interface VersionRetro {
   /** 版本范围内的全部目标，含已取消；按状态再按 id 固定排序。 */
   goals: RetroGoal[];
   items: RetroItems;
-  /** 版本范围内的开放风险（与任务台同一范围）；与普通事项分开。 */
-  risks: RiskView[];
+  /** 版本范围内的风险（开放风险 + 有处置历史的已关闭风险）；与普通事项分开。 */
+  risks: RetroRisk[];
+  /** 风险处置计数：已接受 / 已过期；空版本显式为 0。 */
+  riskSummary: RetroRiskSummary;
   checks: RetroChecks;
   /** 未清债务：固定 code 顺序，每条都有 closeHint。 */
   debts: RetroDebt[];
@@ -260,26 +302,80 @@ function goalProgress(
   return briefProgress === undefined ? goalProgressValue : briefProgress;
 }
 
+/** 复盘选项：沿用版本开工包选项，另加复核点比较用的 today（与任务台同一口径）。 */
+export interface BuildRetroOptions extends BuildWorkBriefOptions {
+  /** 复核点比较日期 YYYY-MM-DD；缺省取 generatedAt 的日期部分，绝不读系统时钟。 */
+  today?: string;
+}
+
+interface RiskScope {
+  itemIds: ReadonlySet<string>;
+  goalIds: ReadonlySet<string>;
+}
+
+/**
+ * 版本风险范围：版本自身 + 子树事项 + 未取消版本目标。
+ * 与任务台 / 版本开工包的风险范围同一口径，只是不要求风险仍开放。
+ */
+function versionRiskScope(state: ProjectState, versionId: string): RiskScope {
+  return {
+    itemIds: new Set([versionId, ...descendantItemIds(state, versionId)]),
+    goalIds: new Set(
+      Object.values(state.goals ?? {})
+        .filter(
+          (goal) =>
+            goal.status !== 'cancelled' &&
+            goal.scope === 'version' &&
+            goal.versionId === versionId,
+        )
+        .map((goal) => goal.id),
+    ),
+  };
+}
+
+/** 风险自身、关联事项或关联目标命中版本范围。 */
+function riskInScope(risk: RiskView, scope: RiskScope): boolean {
+  return (
+    scope.itemIds.has(risk.id) ||
+    risk.relatedItemIds.some((id) => scope.itemIds.has(id)) ||
+    risk.relatedGoalIds.some((id) => scope.goalIds.has(id))
+  );
+}
+
+/** 最新处置摘要：只取一条，状态完全由 risk/v1 的 riskDispositionStatus 决定。 */
+function retroDisposition(
+  record: RiskDispositionRecord | null,
+  today: string,
+): RetroRiskDisposition {
+  return {
+    decision: record?.decision ?? null,
+    reason: record?.reason ?? null,
+    reviewAt: record?.reviewAt ?? null,
+    status: riskDispositionStatus(record, today),
+  };
+}
+
 /**
  * 生成版本复盘。
  *
  * 纯函数、只读：
  * - 版本按 id / 唯一名称解析，错误口径与任务台完全一致（复用 buildMissionBoard）；
- * - 目标与风险范围直接取任务台合同，不另写一套过滤规则；
+ * - 目标与开放风险范围直接取任务台合同，不另写一套过滤规则；
  * - 事项进度复用 ProjectCalculator，验收检查复用 projectChecks，交付状态复用 deliveryShipStatus；
  * - 未知进度保持 null，风险不进入普通事项计数；
- * - generatedAt 由调用方注入，所有列表固定排序；不写回 state、不产生事件。
+ * - generatedAt / today 由调用方注入，所有列表固定排序；不写回 state、不产生事件。
  */
 export function buildVersionRetro(
   state: ProjectState,
   target: string,
-  options: BuildWorkBriefOptions,
+  options: BuildRetroOptions,
 ): VersionRetro {
   const board = buildMissionBoard(state, target, options);
   const contract = board.contract;
   const version = contract.target;
   const calculator = new ProjectCalculator(state, options.derived);
   const delivery = deliveryOf(state, version.id);
+  const today = riskToday(options.today, board.generatedAt);
 
   // 承诺：当前预期 + 修订数（历史条数 + 1）；没有预期时显式为 0。
   const expectation = contract.expectation?.current ?? null;
@@ -342,13 +438,37 @@ export function buildVersionRetro(
     unknownProgress,
   };
 
-  // 风险：与任务台同一范围（开放风险），只复制数组，不暴露可变引用。
-  const risks: RiskView[] = contract.risks.map((risk) => ({
+  // 风险：开放风险沿用任务台合同范围；已关闭风险只在有处置历史时补回，
+  // 保证「接受」决定即使风险关闭也可见。处置摘要只取最新一条，不重复风险清单。
+  // 事件流只投影一次：每个风险取最新记录，状态仍由 risk/v1 统一判断。
+  const latestDispositions = new Map<string, RiskDispositionRecord>();
+  for (const record of projectRiskDispositions(state)) {
+    if (record.riskId !== null && !latestDispositions.has(record.riskId)) {
+      latestDispositions.set(record.riskId, record);
+    }
+  }
+  const scope = versionRiskScope(state, version.id);
+  const contractRiskIds = new Set(contract.risks.map((risk) => risk.id));
+  const closedWithDisposition = calculator
+    .risks()
+    .filter(
+      (risk) =>
+        !risk.open &&
+        !contractRiskIds.has(risk.id) &&
+        riskInScope(risk, scope) &&
+        latestDispositions.has(risk.id),
+    );
+  const risks: RetroRisk[] = [...contract.risks, ...closedWithDisposition].map((risk) => ({
     ...risk,
     relatedItemIds: [...risk.relatedItemIds],
     relatedGoalIds: [...risk.relatedGoalIds],
     ignoredMetadataKeys: [...risk.ignoredMetadataKeys],
+    disposition: retroDisposition(latestDispositions.get(risk.id) ?? null, today),
   }));
+  const riskSummary: RetroRiskSummary = {
+    accepted: risks.filter((risk) => risk.disposition.decision === 'accept').length,
+    expired: risks.filter((risk) => risk.disposition.status === 'expired').length,
+  };
 
   // 验收检查：覆盖版本子树内全部普通事项的验收条件；计数含 none，条目只列事实。
   const byOutcome = emptyCheckCounts();
@@ -441,6 +561,7 @@ export function buildVersionRetro(
     goals,
     items,
     risks,
+    riskSummary,
     checks,
     debts,
   };

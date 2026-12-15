@@ -4,15 +4,19 @@ import {
   RETRO_SCHEMA_VERSION,
   type LifecycleStatus,
   type RetroDebt,
+  type RetroRisk,
   type VersionRetro,
 } from '@project-engine/core';
 import {
   RETRO_DEBT_ENTRY_LIMIT,
+  RETRO_RISK_GROUP_ORDER,
   RETRO_TEXT_LIMIT,
   groupRetroDebts,
+  groupRetroRisks,
   retroDebtEntryView,
   retroEmptyState,
   retroItemsText,
+  retroRiskText,
   summarizeRetro,
   truncateRetroText,
 } from '../src/pages/retro';
@@ -67,12 +71,38 @@ function retro(overrides: Partial<VersionRetro> = {}): VersionRetro {
       unknownProgress: [],
     },
     risks: [],
+    riskSummary: { accepted: 0, expired: 0 },
     checks: {
       total: 0,
       byOutcome: { pass: 0, fail: 0, stale: 0, none: 0 },
       entries: [],
     },
     debts: [],
+    ...overrides,
+  };
+}
+
+function risk(overrides: Partial<RetroRisk> = {}): RetroRisk {
+  return {
+    id: 'risk_1',
+    name: '风险',
+    goal: '',
+    status: 'in_progress',
+    severity: 'high',
+    owner: null,
+    open: true,
+    mitigation: null,
+    relatedItemIds: [],
+    relatedGoalIds: [],
+    evidenceCount: 0,
+    parentId: null,
+    ignoredMetadataKeys: [],
+    disposition: {
+      decision: null,
+      reason: null,
+      reviewAt: null,
+      status: 'none',
+    },
     ...overrides,
   };
 }
@@ -103,6 +133,13 @@ describe('版本复盘摘要', () => {
     expect(summary.firstDebt).toBeNull();
     expect(summary.groups.map((group) => group.severity)).toEqual(['blocking', 'warning']);
     expect(summary.groups.every((group) => group.total === 0)).toBe(true);
+    expect(summary.riskText).toBe('风险处置：已接受 0 条 · 已过期 0 条');
+    expect(summary.riskGroups.map((group) => group.status)).toEqual([
+      'expired',
+      'current',
+      'none',
+    ]);
+    expect(summary.riskGroups.every((group) => group.total === 0)).toBe(true);
     expect(summary.expectation).toBe('预期');
     expect(summary.expectationRevisions).toBe(2);
   });
@@ -125,15 +162,71 @@ describe('版本复盘摘要', () => {
     const blockingA = debt({ entityId: 'a', message: '阻塞 A' });
     const blockingB = debt({ entityId: 'b', message: '阻塞 B' });
     const warning = debt({ severity: 'warning', entityId: 'c', message: '提醒 C' });
+    const riskDebt = debt({
+      code: 'risk_disposition_expired',
+      entityId: 'risk_1',
+      message: '风险处置过期',
+    });
 
-    const groups = groupRetroDebts([blockingA, warning, blockingB]);
+    const groups = groupRetroDebts([blockingA, warning, blockingB, riskDebt]);
     expect(groups.map((group) => group.severity)).toEqual(['blocking', 'warning']);
     expect(groups.map((group) => group.entries.map((view) => view.debt.entityId))).toEqual([
-      ['a', 'b'],
+      ['a', 'b', 'risk_1'],
       ['c'],
     ]);
     expect(groups.map((group) => group.label)).toEqual(['阻塞', '提醒']);
     expect(groups[1]?.total).toBe(1);
+    // 分组不重排：风险债务留在输入顺序的位置，只补一个可读标签。
+    expect(groups[0]?.entries[2]?.codeLabel).toBe('风险处置已过期');
+    expect(groups[0]?.entries[0]?.codeLabel).toBe('expectation_missing');
+  });
+
+  it('风险按处置状态固定分组：已过期 → 当前有效 → 未处置，摘要只转述核心计数', () => {
+    const expired = risk({
+      id: 'r_expired',
+      name: '过期风险',
+      disposition: {
+        decision: 'watch',
+        reason: '到期复核',
+        reviewAt: '2026-12-01',
+        status: 'expired',
+      },
+    });
+    // 已关闭的接受风险仍保留在风险分节里。
+    const accepted = risk({
+      id: 'r_accepted',
+      name: '已接受风险',
+      open: false,
+      status: 'completed',
+      disposition: {
+        decision: 'accept',
+        reason: '影响可控',
+        reviewAt: '2026-12-20',
+        status: 'current',
+      },
+    });
+    const none = risk({ id: 'r_none', name: '未处置风险' });
+
+    const groups = groupRetroRisks([none, accepted, expired]);
+    expect(groups.map((group) => group.status)).toEqual(RETRO_RISK_GROUP_ORDER);
+    expect(groups.map((group) => group.entries.map((entry) => entry.risk.id))).toEqual([
+      ['r_expired'],
+      ['r_accepted'],
+      ['r_none'],
+    ]);
+
+    const expiredView = groups[0]!.entries[0]!;
+    expect(expiredView.decisionLabel).toBe('观察');
+    expect(expiredView.statusLabel).toBe('已过期');
+    expect(expiredView.reviewText).toBe('复核 2026-12-01（已过期）');
+    expect(groups[1]!.entries[0]!.risk.open).toBe(false);
+    expect(groups[1]!.entries[0]!.reviewText).toBe('复核 2026-12-20');
+    expect(groups[2]!.entries[0]!.reason).toBe('（未记录原因）');
+    expect(groups[2]!.entries[0]!.reviewText).toBe('未设复核点');
+
+    expect(retroRiskText({ accepted: 1, expired: 1 })).toBe(
+      '风险处置：已接受 1 条 · 已过期 1 条',
+    );
   });
 
   it('长列表截断显示，但完整值保留在视图里', () => {

@@ -3,10 +3,15 @@ import {
   type DeliveryShipState,
   type LifecycleStatus,
   type RetroDebt,
+  type RetroDebtCode,
   type RetroDebtSeverity,
   type RetroItems,
+  type RetroRisk,
+  type RetroRiskSummary,
+  type RiskDispositionStatus,
   type VersionRetro,
 } from '@project-engine/core';
+import { riskDecisionLabel, riskDispositionStatusLabel } from './risk';
 
 /**
  * 版本复盘摘要的纯函数：
@@ -20,6 +25,19 @@ export const RETRO_DEBT_GROUP_ORDER: readonly RetroDebtSeverity[] = ['blocking',
 const RETRO_DEBT_GROUP_LABEL: Record<RetroDebtSeverity, string> = {
   blocking: '阻塞',
   warning: '提醒',
+};
+
+/** 风险处置分组的固定顺序：需要行动（已过期）在前，再当前有效、未处置。 */
+export const RETRO_RISK_GROUP_ORDER: readonly RiskDispositionStatus[] = [
+  'expired',
+  'current',
+  'none',
+];
+
+const RETRO_RISK_GROUP_LABEL: Record<RiskDispositionStatus, string> = {
+  expired: '已过期',
+  current: '当前有效',
+  none: '未处置',
 };
 
 /** 每组默认显示的债务条数。 */
@@ -47,6 +65,8 @@ const DELIVERY_STATE_LABEL: Record<DeliveryShipState, string> = {
 
 export interface RetroDebtEntryView {
   debt: RetroDebt;
+  /** code 的中文标签；没有约定时就是原 code。 */
+  codeLabel: string;
   /** 显示用（可能截断）。 */
   message: string;
   /** 完整说明，永不截断。 */
@@ -55,6 +75,19 @@ export interface RetroDebtEntryView {
   closeHint: string;
   /** 完整关闭方式，永不截断。 */
   closeHintFull: string;
+}
+
+/**
+ * 债务 code 的中文标签：只翻译已有明确语义的 code，
+ * 其余保持原 code，避免猜测或改写核心的固定规则。
+ */
+const RETRO_DEBT_CODE_LABEL: Partial<Record<RetroDebtCode, string>> = {
+  risk_disposition_expired: '风险处置已过期',
+  risk_accepted_without_review: '风险已接受但无复核点',
+};
+
+export function retroDebtCodeLabel(code: RetroDebtCode): string {
+  return RETRO_DEBT_CODE_LABEL[code] ?? code;
 }
 
 export interface RetroDebtGroupView {
@@ -75,6 +108,67 @@ export interface RetroEmptyState {
   detail: string;
 }
 
+/** 风险分节的一条展示：最新处置的中文标签与复核点文案。 */
+export interface RetroRiskEntryView {
+  risk: RetroRisk;
+  decisionLabel: string;
+  reason: string;
+  reviewAt: string | null;
+  status: RiskDispositionStatus;
+  statusLabel: string;
+  /** 复核点文案：未设置 / 有效 / 已过期；完整 reviewAt 单独保留。 */
+  reviewText: string;
+}
+
+export interface RetroRiskGroupView {
+  status: RiskDispositionStatus;
+  label: string;
+  total: number;
+  entries: RetroRiskEntryView[];
+}
+
+/** 只把最新处置转成展示文案，不重算状态（状态来自核心 risk/v1 投影）。 */
+export function retroRiskEntryView(risk: RetroRisk): RetroRiskEntryView {
+  const disposition = risk.disposition;
+  return {
+    risk,
+    decisionLabel: riskDecisionLabel(disposition.decision),
+    reason: disposition.reason ?? '（未记录原因）',
+    reviewAt: disposition.reviewAt,
+    status: disposition.status,
+    statusLabel: riskDispositionStatusLabel(disposition.status),
+    reviewText:
+      disposition.reviewAt === null
+        ? '未设复核点'
+        : disposition.status === 'expired'
+          ? `复核 ${disposition.reviewAt}（已过期）`
+          : `复核 ${disposition.reviewAt}`,
+  };
+}
+
+/**
+ * 风险按处置状态分组：固定 已过期 → 当前有效 → 未处置，空组保留。
+ * 输入顺序即核心的固定顺序，这里只过滤，不重排。
+ */
+export function groupRetroRisks(risks: readonly RetroRisk[]): RetroRiskGroupView[] {
+  return RETRO_RISK_GROUP_ORDER.map((status) => {
+    const entries = risks
+      .filter((risk) => risk.disposition.status === status)
+      .map(retroRiskEntryView);
+    return {
+      status,
+      label: RETRO_RISK_GROUP_LABEL[status],
+      total: entries.length,
+      entries,
+    };
+  });
+}
+
+/** 风险摘要文案：已接受 / 已过期，直接使用核心计数，不在页面重新判定。 */
+export function retroRiskText(summary: RetroRiskSummary): string {
+  return `风险处置：已接受 ${summary.accepted} 条 · 已过期 ${summary.expired} 条`;
+}
+
 export interface RetroSummaryView {
   /** 当前预期；未定义时为 null。 */
   expectation: string | null;
@@ -84,6 +178,10 @@ export interface RetroSummaryView {
   itemsText: string;
   deliveryLabel: string;
   deliveryDetail: string;
+  /** 风险处置计数文案：已接受 / 已过期。 */
+  riskText: string;
+  /** 固定 已过期 → 当前有效 → 未处置 分组；空组保留。 */
+  riskGroups: RetroRiskGroupView[];
   /** 固定顺序里的第一条债务；没有时为 null。 */
   firstDebt: RetroDebtEntryView | null;
   /** 固定 blocking → warning 分组；空组保留。 */
@@ -100,6 +198,7 @@ export function truncateRetroText(text: string, limit = RETRO_TEXT_LIMIT): strin
 export function retroDebtEntryView(debt: RetroDebt): RetroDebtEntryView {
   return {
     debt,
+    codeLabel: retroDebtCodeLabel(debt.code),
     message: truncateRetroText(debt.message),
     messageFull: debt.message,
     closeHint: truncateRetroText(debt.closeHint),
@@ -189,6 +288,8 @@ export function summarizeRetro(
     itemsText: retroItemsText(retro.items),
     deliveryLabel: DELIVERY_STATE_LABEL[retro.delivery.state],
     deliveryDetail: deliveryDetail(retro),
+    riskText: retroRiskText(retro.riskSummary),
+    riskGroups: groupRetroRisks(retro.risks),
     firstDebt: retro.debts.length === 0 ? null : retroDebtEntryView(retro.debts[0]!),
     groups,
     emptyState: retroEmptyState(retro),

@@ -4,18 +4,20 @@ import {
   RETRO_DEBT_CODES,
   RETRO_SCHEMA_VERSION,
   buildVersionRetro,
+  type BuildRetroOptions,
   type RetroDebtCode,
   type VersionRetro,
 } from '../src/index.js';
-import { addNode, makeService } from './helpers.js';
+import { addNode, makeService, submitForReview } from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
 function retro(
   state: Parameters<typeof buildVersionRetro>[0],
   target: string,
+  options: Partial<BuildRetroOptions> = {},
 ): VersionRetro {
-  return buildVersionRetro(state, target, { generatedAt: GENERATED_AT });
+  return buildVersionRetro(state, target, { generatedAt: GENERATED_AT, ...options });
 }
 
 function addVersion(svc: ReturnType<typeof makeService>, name: string): string {
@@ -54,9 +56,16 @@ describe('版本复盘 retro/v1', () => {
       command: 'pnpm test',
       exitCode: 1,
     });
-    addNode(svc, version, '高风险', {
+    const riskId = addNode(svc, version, '高风险', {
       type: 'risk',
       metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId,
+      decision: 'accept',
+      reason: '影响可控',
+      reviewAt: '2026-12-20',
     });
     svc.dispatch({
       type: 'create_goal',
@@ -101,6 +110,7 @@ describe('版本复盘 retro/v1', () => {
     expect(review.target.expectationRevisions).toBe(0);
     expect(review.goals).toEqual([]);
     expect(review.risks).toEqual([]);
+    expect(review.riskSummary).toEqual({ accepted: 0, expired: 0 });
     expect(review.checks.entries).toEqual([]);
     expect(review.checks.total).toBe(0);
     expect(review.checks.byOutcome).toEqual({ pass: 0, fail: 0, stale: 0, none: 0 });
@@ -138,6 +148,13 @@ describe('版本复盘 retro/v1', () => {
     expect(review.items.byStatus.in_progress).toBe(1);
     // 风险是独立分节：既不进入事项总数，也不进入状态计数。
     expect(review.risks.map((entry) => entry.id)).toEqual([risk]);
+    // 没有处置时四个字段显式为 null / none，不伪造默认决策。
+    expect(review.risks[0]?.disposition).toEqual({
+      decision: null,
+      reason: null,
+      reviewAt: null,
+      status: 'none',
+    });
     expect(review.items.byStatus).not.toHaveProperty('risk');
     expect(
       Object.values(review.items.byStatus).reduce((sum, count) => sum + count, 0),
@@ -201,5 +218,136 @@ describe('版本复盘 retro/v1', () => {
     expect(goal?.removalReason).toBe('改向新目标');
     // 已取消目标排在未取消目标之后，固定排序不依赖插入顺序。
     expect(review.goals.at(-1)?.id).toBe(goalId);
+  });
+
+  it('风险分节附带最新处置：决策 / 原因 / 复核点 / 状态，摘要给出已接受与已过期计数', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const risk = addNode(svc, version, '高风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'accept',
+      reason: '影响可控',
+      reviewAt: '2026-12-20',
+    });
+
+    const current = retro(svc.state, version, { today: '2026-12-15' });
+    expect(current.risks.find((entry) => entry.id === risk)?.disposition).toEqual({
+      decision: 'accept',
+      reason: '影响可控',
+      reviewAt: '2026-12-20',
+      status: 'current',
+    });
+    expect(current.riskSummary).toEqual({ accepted: 1, expired: 0 });
+
+    const expired = retro(svc.state, version, { today: '2026-12-21' });
+    expect(expired.risks.find((entry) => entry.id === risk)?.disposition.status).toBe(
+      'expired',
+    );
+    expect(expired.riskSummary).toEqual({ accepted: 1, expired: 1 });
+  });
+
+  it('过期判断只按注入日期：复核点当天仍有效，次日才过期', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const risk = addNode(svc, version, '中风险', {
+      type: 'risk',
+      metadata: { severity: 'medium' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'watch',
+      reason: '到期复核',
+      reviewAt: '2026-12-15',
+    });
+
+    // generatedAt 是 2026-12-01；不注入 today 时按生成日期判断，仍为有效。
+    expect(retro(svc.state, version).riskSummary.expired).toBe(0);
+    expect(retro(svc.state, version, { today: '2026-12-15' }).riskSummary.expired).toBe(0);
+    const nextDay = retro(svc.state, version, { today: '2026-12-16' });
+    expect(nextDay.riskSummary.expired).toBe(1);
+    expect(
+      nextDay.debts.find((debt) => debt.code === 'risk_disposition_expired')?.entityId,
+    ).toBe(risk);
+  });
+
+  it('已接受风险关闭后仍保留处置历史可见，但不再产生过期债务', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const risk = addNode(svc, version, '已接受风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'accept',
+      reason: '版本结束后接受',
+      reviewAt: '2026-12-10',
+    });
+    submitForReview(svc, risk);
+    svc.dispatch({ type: 'complete_node', nodeId: risk, reason: '结论：影响可接受' });
+
+    const review = retro(svc.state, version, { today: '2026-12-15' });
+    const entry = review.risks.find((candidate) => candidate.id === risk);
+    expect(entry?.open).toBe(false);
+    expect(entry?.disposition).toEqual({
+      decision: 'accept',
+      reason: '版本结束后接受',
+      reviewAt: '2026-12-10',
+      status: 'expired',
+    });
+    expect(review.riskSummary).toEqual({ accepted: 1, expired: 1 });
+    // 债务只列需要行动的开放风险事实：已关闭风险不再报过期。
+    expect(review.debts.some((debt) => debt.code === 'risk_disposition_expired')).toBe(
+      false,
+    );
+  });
+
+  it('风险债务按固定 code 顺序出现，过期与无复核点都给可执行关闭提示', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const expired = addNode(svc, version, '过期风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: expired,
+      decision: 'watch',
+      reason: '到期复核',
+      reviewAt: '2026-12-01',
+    });
+    const accepted = addNode(svc, version, '接受风险', {
+      type: 'risk',
+      metadata: { severity: 'low' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: accepted,
+      decision: 'accept',
+      reason: '暂不处理',
+    });
+
+    const review = retro(svc.state, version, { today: '2026-12-15' });
+    const ranks = review.debts.map((debt) => RETRO_DEBT_CODES.indexOf(debt.code));
+    expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+
+    const expiredDebt = review.debts.find(
+      (debt) => debt.code === 'risk_disposition_expired',
+    );
+    expect(expiredDebt?.entityId).toBe(expired);
+    expect(expiredDebt?.closeHint).toContain('risk dispose');
+
+    const acceptedDebt = review.debts.find(
+      (debt) => debt.code === 'risk_accepted_without_review',
+    );
+    expect(acceptedDebt?.entityId).toBe(accepted);
+    expect(acceptedDebt?.closeHint).toContain('--review-at');
   });
 });
