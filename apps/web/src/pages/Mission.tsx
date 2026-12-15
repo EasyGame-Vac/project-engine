@@ -6,7 +6,8 @@ import {
   draftMissionPlan,
   latestRiskDisposition,
   projectDeliveryDecisions,
-  riskDispositionStatus,
+  projectRiskDispositions,
+  RISK_DISPOSITION_DECISIONS,
   type Command,
   type DeliveryDecision,
   type DeliveryReview,
@@ -33,6 +34,14 @@ import {
   type DeliveryDecisionForm,
   type DeliverySummaryView,
 } from './delivery';
+import {
+  riskDecisionLabel,
+  riskDisposeCommand,
+  riskDispositionExpiryText,
+  riskDispositionFormError,
+  riskHistoryView,
+  type RiskDispositionForm,
+} from './risk';
 
 /**
  * 版本任务台。
@@ -59,28 +68,17 @@ const SEVERITY_LABEL: Record<'blocking' | 'warning', string> = {
   warning: '提醒',
 };
 
-/** 风险处置的中文标签；处置 ≠ 关闭，风险状态仍由 complete / cancel 决定。 */
-const RISK_DISPOSITION_LABEL: Record<RiskDispositionDecision, string> = {
-  accept: '接受',
-  mitigate: '缓解',
-  watch: '观察',
-};
-
 /** 原因只展示开头，完整内容在事件流与 CLI 投影里。 */
 function truncate(text: string, max = 40): string {
   return text.length <= max ? text : `${text.slice(0, max)}…`;
 }
 
+/** 摘要只留最新一条处置；完整历史在「处置」对话框里。 */
 function riskDispositionText(record: RiskDispositionRecord | null, today: string): string {
   if (record === null || record.decision === null) return '处置：未处置';
-  const status = riskDispositionStatus(record, today);
-  const review =
-    record.reviewAt === null
-      ? '未设复核点'
-      : `复核 ${record.reviewAt}${status === 'expired' ? '（已过期）' : ''}`;
-  return `处置：${RISK_DISPOSITION_LABEL[record.decision]} · ${truncate(
+  return `处置：${riskDecisionLabel(record.decision)} · ${truncate(
     record.reason ?? '',
-  )} · ${review}`;
+  )} · ${riskDispositionExpiryText(record, today)}`;
 }
 
 /** 回合裁决的中文标签；与工作回合页保持同一词表。 */
@@ -263,13 +261,18 @@ export function MissionPage({
   const [planError, setPlanError] = useState<string | null>(null);
   const [preview, setPreview] = useState<MissionPreview | null>(null);
   const [applyResult, setApplyResult] = useState<CommandBatchResult | null>(null);
-  const [busy, setBusy] = useState<'preview' | 'apply' | 'delivery' | null>(null);
+  const [busy, setBusy] = useState<'preview' | 'apply' | 'delivery' | 'risk' | null>(null);
   const [deliveryDecision, setDeliveryDecision] = useState<DeliveryDecision>('ship');
   const [deliveryReason, setDeliveryReason] = useState('');
   const [deliveryAcknowledge, setDeliveryAcknowledge] = useState(false);
   const [deliveryError, setDeliveryError] = useState<string | null>(null);
+  const [riskDialogId, setRiskDialogId] = useState<string | null>(null);
+  const [riskDecision, setRiskDecision] = useState<RiskDispositionDecision>('accept');
+  const [riskReason, setRiskReason] = useState('');
+  const [riskReviewAt, setRiskReviewAt] = useState('');
+  const [riskError, setRiskError] = useState<string | null>(null);
 
-  // 切版本后旧的命令、预览与裁决表单都不可信，必须清空。
+  // 切版本后旧的命令、预览与裁决/处置表单都不可信，必须清空。
   useEffect(() => {
     setPlan(null);
     setPlanError(null);
@@ -279,6 +282,11 @@ export function MissionPage({
     setDeliveryReason('');
     setDeliveryAcknowledge(false);
     setDeliveryError(null);
+    setRiskDialogId(null);
+    setRiskDecision('accept');
+    setRiskReason('');
+    setRiskReviewAt('');
+    setRiskError(null);
   }, [versionId]);
 
   const deliveryForm: DeliveryDecisionForm = {
@@ -375,9 +383,65 @@ export function MissionPage({
     })();
   };
 
+  const openRiskDialog = (riskId: string) => {
+    setRiskDialogId(riskId);
+    setRiskDecision('accept');
+    setRiskReason('');
+    setRiskReviewAt('');
+    setRiskError(null);
+  };
+
+  const closeRiskDialog = () => {
+    if (busy !== null) return;
+    setRiskDialogId(null);
+    setRiskError(null);
+  };
+
+  /**
+   * 记录风险处置：只生成 record_risk_disposition 命令，经现有命令通道写入。
+   * 成功后由 onRunCommands 刷新工作区，历史随之重算；失败展示服务端 code 与原因。
+   */
+  const submitRiskDisposition = () => {
+    if (riskDialogId === null || busy !== null || !writable) return;
+    const form: RiskDispositionForm = {
+      decision: riskDecision,
+      reason: riskReason,
+      reviewAt: riskReviewAt,
+    };
+    const invalid = riskDispositionFormError(form);
+    if (invalid !== null) {
+      setRiskError(invalid);
+      return;
+    }
+    setBusy('risk');
+    setRiskError(null);
+    void (async () => {
+      try {
+        await onRunCommands([riskDisposeCommand(riskDialogId, form)]);
+        setRiskReason('');
+        setRiskReviewAt('');
+      } catch (caught) {
+        setRiskError(errorText(caught));
+      } finally {
+        setBusy(null);
+      }
+    })();
+  };
+
   const contract = board?.contract ?? null;
   // 页面注入「今天」，与 core 的 riskDispositionStatus 分工：投影只判断，不读时钟。
   const today = new Date().toISOString().slice(0, 10);
+  const riskDialogRisk = contract?.risks.find((risk) => risk.id === riskDialogId) ?? null;
+  // 完整历史只在对话框里；与 CLI 一样直接过滤 core 的处置投影，再统一排序与计数。
+  const riskDialogHistory =
+    riskDialogRisk === null
+      ? null
+      : riskHistoryView(
+          projectRiskDispositions(state).filter(
+            (record) => record.riskId === riskDialogRisk.id,
+          ),
+          today,
+        );
 
   return (
     <>
@@ -884,6 +948,14 @@ export function MissionPage({
                       <span className="muted small">
                         {riskDispositionText(latestRiskDisposition(state, risk.id), today)}
                       </span>
+                      <button
+                        type="button"
+                        className="link-button"
+                        disabled={!writable}
+                        onClick={() => openRiskDialog(risk.id)}
+                      >
+                        处置
+                      </button>
                     </li>
                   ))}
                 </ul>
@@ -995,6 +1067,158 @@ export function MissionPage({
                 </div>
               ) : null}
             </MissionSection>
+
+            {riskDialogRisk !== null && riskDialogHistory !== null ? (
+              <div className="modal-backdrop" onClick={closeRiskDialog}>
+                <div
+                  className="modal-card modal-card-wide"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label={`风险处置：${riskDialogRisk.name}`}
+                  onClick={(event) => event.stopPropagation()}
+                >
+                  <div className="modal-head">
+                    <h2>风险处置 · {riskDialogRisk.name}</h2>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      onClick={closeRiskDialog}
+                      disabled={busy !== null}
+                      aria-label="关闭"
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <p className="muted small">
+                    处置 ≠ 关闭：只记录一条审计事实，风险状态仍由完成 / 取消决定。
+                  </p>
+
+                  <form
+                    className="form-grid"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      submitRiskDisposition();
+                    }}
+                  >
+                    <div className="field field-wide">
+                      <span>决策</span>
+                      <div className="inbox-verdict-options">
+                        {RISK_DISPOSITION_DECISIONS.map((value) => (
+                          <label key={value} className="inbox-verdict-option">
+                            <input
+                              type="radio"
+                              name="risk-decision"
+                              value={value}
+                              checked={riskDecision === value}
+                              disabled={busy !== null}
+                              onChange={() => {
+                                setRiskDecision(value);
+                                setRiskError(null);
+                              }}
+                            />
+                            <span>
+                              {riskDecisionLabel(value)}（{value}）
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <label className="field field-wide">
+                      <span>
+                        原因<em className="required">必填</em>
+                      </span>
+                      <textarea
+                        rows={3}
+                        value={riskReason}
+                        disabled={busy !== null}
+                        placeholder="为什么接受 / 缓解 / 观察这条风险…"
+                        onChange={(event) => {
+                          setRiskReason(event.target.value);
+                          setRiskError(null);
+                        }}
+                      />
+                      <span className="field-hint">
+                        与 CLI 同口径：去空白后 1–2000 字，记录进 risk.disposition_recorded 事件。
+                      </span>
+                    </label>
+
+                    <label className="field field-wide">
+                      <span>
+                        复核点<em className="muted small">可选</em>
+                      </span>
+                      <input
+                        type="date"
+                        value={riskReviewAt}
+                        disabled={busy !== null}
+                        onChange={(event) => {
+                          setRiskReviewAt(event.target.value);
+                          setRiskError(null);
+                        }}
+                      />
+                      <span className="field-hint">
+                        YYYY-MM-DD 的真实日期；留空表示不设复核点（不会过期）。
+                      </span>
+                    </label>
+
+                    {riskError ? <p className="notice notice-warn">{riskError}</p> : null}
+
+                    <div className="mission-plan-actions">
+                      <button
+                        type="submit"
+                        className="primary"
+                        disabled={busy !== null || !writable}
+                      >
+                        {busy === 'risk' ? '提交中…' : '记录处置'}
+                      </button>
+                      {!writable ? <Tag tone="neutral">只读</Tag> : null}
+                    </div>
+                  </form>
+
+                  <details className="mission-history" open>
+                    <summary>处置历史 {riskDialogHistory.total} 条（revision 倒序）</summary>
+                    {riskDialogHistory.empty ? (
+                      <EmptyLine>
+                        （还没有处置记录：记录接受 / 缓解 / 观察后会出现在这里）
+                      </EmptyLine>
+                    ) : (
+                      <ul className="mission-list">
+                        {riskDialogHistory.entries.map((item) => (
+                          <li key={item.record.eventId}>
+                            <Tag tone={item.latest ? 'ok' : 'neutral'}>
+                              {item.decisionLabel}
+                            </Tag>
+                            <span className="muted small">
+                              revision {item.record.projectRevision}
+                            </span>
+                            {item.latest ? (
+                              <Tag tone="ok">最新</Tag>
+                            ) : (
+                              <Tag tone="muted">历史</Tag>
+                            )}
+                            <Tag
+                              tone={
+                                item.status === 'expired'
+                                  ? 'warn'
+                                  : item.status === 'current'
+                                    ? 'ok'
+                                    : 'muted'
+                              }
+                            >
+                              {item.statusLabel}
+                            </Tag>
+                            <span>{item.reason}</span>
+                            <span className="muted small">
+                              {item.expiryText} · {formatDateTime(item.record.recordedAt)}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </details>
+                </div>
+              </div>
+            ) : null}
           </>
         ) : (
           <section className="mission-empty">
