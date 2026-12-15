@@ -1,4 +1,9 @@
 import type { BriefVersionQa } from './brief.js';
+import {
+  deliveryShipStatus,
+  projectDeliveryDecisions,
+  type DeliveryDecisionRecord,
+} from './delivery.js';
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import { ancestorItemIds, descendantItemIds } from './graph.js';
@@ -51,10 +56,18 @@ export const INBOX_PROJECT_SCOPE_NAME = '项目级' as const;
  * - round：没有最终裁决或回流待处理的回合；
  * - risk：版本范围内的开放风险；
  * - review：处于 review 的事项的验收审查；
+ * - delivery：处于 review 的版本缺少针对当前状态的 ship 裁决；
  * - blocked：进行中但被依赖阻塞的事项；
  * - proposal：待批提案（基线过期时为 blocking）。
  */
-export type InboxEntryType = 'finding' | 'round' | 'risk' | 'review' | 'blocked' | 'proposal';
+export type InboxEntryType =
+  | 'finding'
+  | 'round'
+  | 'risk'
+  | 'review'
+  | 'delivery'
+  | 'blocked'
+  | 'proposal';
 
 /** 固定类型顺序。 */
 export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
@@ -62,6 +75,7 @@ export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
   'round',
   'risk',
   'review',
+  'delivery',
   'blocked',
   'proposal',
 ];
@@ -349,6 +363,34 @@ function resolvedEntry(
   };
 }
 
+/**
+ * 交付裁决的最近处理条目。
+ *
+ * 复用 verdict 事实种类：ship / hold 与工作回合裁决同属「明确决定」，
+ * 不新增 resolved 协议字段；版本名从当前状态回读。
+ */
+function deliveryResolvedEntry(
+  state: ProjectState,
+  record: DeliveryDecisionRecord,
+): InboxResolved {
+  const entityName = entityNameOf(state, record.versionId);
+  const entity = entityName ?? record.versionId ?? '未知版本';
+  const decision =
+    record.decision === 'ship' ? '交付' : record.decision === 'hold' ? '暂缓' : '未知';
+  const reason = record.reason === null ? '' : `；原因：${record.reason}`;
+  return {
+    kind: 'verdict',
+    revision: record.projectRevision,
+    eventId: record.eventId,
+    occurredAt: record.recordedAt,
+    planId: null,
+    entityId: record.versionId,
+    entityName,
+    verdict: null,
+    message: `交付裁决 ${decision}：${entity}${reason}`,
+  };
+}
+
 /** 最近处理固定排序：revision 倒序，再按类型 / 变更集稳定收尾。 */
 function compareResolved(a: InboxResolved, b: InboxResolved): number {
   return (
@@ -417,6 +459,12 @@ function collectResolved(
         null,
       ),
     );
+  }
+
+  // 交付裁决：ship / hold 都是明确的决定；已被变更集吸收的事件不重复归类。
+  for (const record of projectDeliveryDecisions(state)) {
+    if (claimed.has(record.eventId)) continue;
+    resolved.push(deliveryResolvedEntry(state, record));
   }
 
   for (const proposal of proposals) {
@@ -757,6 +805,45 @@ function reviewEntry(
   };
 }
 
+/**
+ * 版本交付条目：处于 review 且没有「针对当前 revision」的 ship 裁决。
+ *
+ * 三种原因用不同文案区分：未裁决 / ship 已过期 / 被 hold。
+ * entityId 使用交付事实的合成键，避免与同一版本的 mission finding 在去重时互相吞并。
+ */
+function deliveryEntry(
+  state: ProjectState,
+  board: MissionBoard,
+  latest: DeliveryDecisionRecord | null,
+  shipState: 'missing' | 'hold' | 'stale',
+): InboxEntry {
+  const version = board.contract.target;
+  const since = latest?.recordedAt ?? state.versions[version.id]?.updatedAt ?? null;
+  const command = `rdhub delivery record ${version.name} ship --reason <原因>`;
+  const reasonSuffix =
+    latest?.reason === null || latest?.reason === undefined ? '' : `：${latest.reason}`;
+  const message =
+    shipState === 'hold'
+      ? `版本「${version.name}」处于 review，交付被 hold 暂缓${reasonSuffix}：确认交付需重新裁决 ship`
+      : shipState === 'stale'
+        ? `版本「${version.name}」处于 review，交付 ship 裁决已过期（记录于 revision ${
+            latest?.projectRevision ?? '未知'
+          }，当前 ${state.project.revision}）：请重新裁决`
+        : `版本「${version.name}」处于 review，尚未记录交付裁决：完成前必须针对当前状态给出 ship`;
+  return {
+    entityId: `delivery:${version.id}`,
+    type: 'delivery',
+    severity: 'blocking',
+    versionId: version.id,
+    versionName: version.name,
+    sourceId: latest?.eventId ?? version.id,
+    message,
+    closeHint: `${command}；rdhub delivery ${version.name} 查看审查`,
+    since,
+    ageDays: ageDaysOf(since, board.generatedAt),
+  };
+}
+
 /** 进行中但被依赖阻塞：阻塞原因复用 ProjectCalculator，不重新判定依赖规则。 */
 function blockedEntry(
   state: ProjectState,
@@ -811,6 +898,14 @@ function entriesOfBoard(
     entries.push(riskEntry(state, board, risk));
   }
 
+  // 版本处于 review 时，交付门禁要求一次针对当前 revision 的 ship 裁决。
+  if (board.contract.target.status === 'review') {
+    const ship = deliveryShipStatus(state, board.contract.target.id);
+    if (ship.state !== 'current') {
+      entries.push(deliveryEntry(state, board, ship.latest, ship.state));
+    }
+  }
+
   for (const itemId of descendantItemIds(state, board.contract.target.id)) {
     const item = state.items[itemId];
     if (item === undefined || item.deletedAt !== null || item.type === RISK_ITEM_TYPE) {
@@ -861,6 +956,7 @@ function countEntries(entries: readonly InboxEntry[]): InboxCounts {
     round: 0,
     risk: 0,
     review: 0,
+    delivery: 0,
     blocked: 0,
     proposal: 0,
   };

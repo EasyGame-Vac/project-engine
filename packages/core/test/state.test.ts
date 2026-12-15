@@ -213,6 +213,12 @@ describe('验收与完成', () => {
     expect(String(before.message)).toContain('必要子目标未完成');
 
     completeLeaf(svc, item);
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '验收通过',
+    });
     svc.dispatch({ type: 'complete_node', nodeId: version });
     expect(svc.state.versions[version]!.status).toBe('completed');
   });
@@ -225,6 +231,12 @@ describe('验收与完成', () => {
     completeLeaf(svc, first);
     completeLeaf(svc, second);
     svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '验收通过',
+    });
 
     svc.dispatch({ type: 'complete_node', nodeId: version });
     expect(svc.state.versions[version]!.status).toBe('completed');
@@ -238,6 +250,12 @@ describe('验收与完成', () => {
     completeLeaf(svc, keep);
     svc.dispatch({ type: 'cancel_node', nodeId: drop, reason: '范围缩减' });
     svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '验收通过',
+    });
 
     svc.dispatch({ type: 'complete_node', nodeId: version });
     expect(svc.state.versions[version]!.status).toBe('completed');

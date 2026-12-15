@@ -3,6 +3,7 @@ import {
   DELIVERY_RULE_CODES,
   DELIVERY_SCHEMA_VERSION,
   DomainError,
+  assertDeliveryShipCurrent,
   buildDeliveryReview,
   deliveryFindingKey,
   latestDeliveryDecision,
@@ -526,5 +527,90 @@ describe('交付裁决 record_delivery', () => {
     expect(stale.decision?.decision).toBe('ship');
     expect(stale.decision?.current).toBe(false);
     expect(stale.decision?.stale).toBe(true);
+  });
+});
+
+describe('版本完成门禁 assertDeliveryShipCurrent', () => {
+  function reviewedVersion(svc: ReturnType<typeof makeService>, name = 'V0.1'): string {
+    const version = addVersion(svc, name);
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    return version;
+  }
+
+  it('没有裁决时拒绝完成，错误信息给出下一条命令', () => {
+    const svc = makeService();
+    const version = reviewedVersion(svc);
+
+    const direct = catchDomainError(() => assertDeliveryShipCurrent(svc.state, version));
+    expect(direct.code).toBe('APPROVAL_REQUIRED');
+    expect(direct.message).toContain('rdhub delivery record');
+
+    const error = catchDomainError(() => svc.dispatch({ type: 'complete_node', nodeId: version }));
+    expect(error.code).toBe('APPROVAL_REQUIRED');
+    expect(error.message).toContain('rdhub delivery record');
+    expect(svc.state.versions[version]!.status).toBe('review');
+  });
+
+  it('hold 拒绝完成，保留原因并提示重新裁决而不是强迫 ship', () => {
+    const svc = makeService();
+    const version = reviewedVersion(svc);
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'hold',
+      reason: '还有阻塞未清',
+    });
+
+    const error = catchDomainError(() => svc.dispatch({ type: 'complete_node', nodeId: version }));
+    expect(error.code).toBe('APPROVAL_REQUIRED');
+    expect(error.message).toContain('hold');
+    expect(error.message).toContain('还有阻塞未清');
+    expect(error.message).toContain('rdhub delivery record');
+    expect(svc.state.versions[version]!.status).toBe('review');
+  });
+
+  it('ship 之后再有写入：裁决过期，完成再次被拒绝并提示重新裁决', () => {
+    const svc = makeService();
+    const version = reviewedVersion(svc);
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '第一次审查通过',
+    });
+    svc.dispatch({ type: 'update_node', nodeId: version, patch: { name: 'V0.1 修订' } });
+
+    const error = catchDomainError(() => svc.dispatch({ type: 'complete_node', nodeId: version }));
+    expect(error.code).toBe('INVARIANT_VIOLATION');
+    expect(error.message).toContain('过期');
+    expect(error.message).toContain('rdhub delivery record');
+    expect(svc.state.versions[version]!.status).toBe('review');
+  });
+
+  it('当前 ship 通过门禁，版本正常完成', () => {
+    const svc = makeService();
+    const version = reviewedVersion(svc);
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '验收通过，同意交付',
+    });
+
+    expect(assertDeliveryShipCurrent(svc.state, version).decision).toBe('ship');
+    svc.dispatch({ type: 'complete_node', nodeId: version });
+    expect(svc.state.versions[version]!.status).toBe('completed');
+  });
+
+  it('事项与系统完成不受交付门禁影响', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项');
+    completeLeaf(svc, item);
+    expect(svc.state.items[item]!.status).toBe('completed');
+
+    const system = addNode(svc, svc.state.project.rootId, '系统', { type: 'system' });
+    svc.dispatch({ type: 'change_status', nodeId: system, to: 'review' });
+    svc.dispatch({ type: 'complete_node', nodeId: system });
+    expect(svc.state.systems[system]!.status).toBe('completed');
   });
 });

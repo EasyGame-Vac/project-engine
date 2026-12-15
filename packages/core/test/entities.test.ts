@@ -95,6 +95,12 @@ describe('reopen_node 跨实体一致', () => {
     const svc = makeService();
     const version = addVersion(svc);
     svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '验收通过',
+    });
     svc.dispatch({ type: 'complete_node', nodeId: version });
 
     svc.dispatch({ type: 'reopen_node', nodeId: version, reason: '范围回滚' });

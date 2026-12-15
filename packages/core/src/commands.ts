@@ -1,6 +1,7 @@
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
 import { CHECK_OUTPUT_LIMIT } from './checks.js';
 import {
+  assertDeliveryShipCurrent,
   DELIVERY_REASON_MAX_LENGTH,
   deliveryDecisionSnapshot,
 } from './delivery.js';
@@ -647,6 +648,10 @@ export function execute(
             );
           }
         }
+      }
+      // 版本完成是交付决定：验收通过还不够，必须有一次针对当前 revision 的 ship 裁决。
+      if (kindOf(state, entity.id) === 'version') {
+        assertDeliveryShipCurrent(state, entity.id);
       }
       const next = patchEntity(
         state,

@@ -75,7 +75,15 @@ function roundContext(state: ProjectState, planId: string, idStart = 1000) {
 function expectConsistent(result: Inbox): void {
   expect(result.counts.total).toBe(result.entries.length);
   const bySeverity = { blocking: 0, warning: 0, info: 0 };
-  const byType = { finding: 0, round: 0, risk: 0, review: 0, blocked: 0, proposal: 0 };
+  const byType = {
+    finding: 0,
+    round: 0,
+    risk: 0,
+    review: 0,
+    delivery: 0,
+    blocked: 0,
+    proposal: 0,
+  };
   for (const entry of result.entries) {
     expect(entry.closeHint.trim().length).toBeGreaterThan(0);
     bySeverity[entry.severity] += 1;
@@ -99,7 +107,15 @@ describe('判断队列 inbox/v1', () => {
     expect(result.counts).toEqual({
       total: 0,
       bySeverity: { blocking: 0, warning: 0, info: 0 },
-      byType: { finding: 0, round: 0, risk: 0, review: 0, blocked: 0, proposal: 0 },
+      byType: {
+        finding: 0,
+        round: 0,
+        risk: 0,
+        review: 0,
+        delivery: 0,
+        blocked: 0,
+        proposal: 0,
+      },
     });
     // 没有可归类的闭环事件时是显式空数组。
     expect(result.resolved).toEqual([]);
@@ -215,10 +231,78 @@ describe('判断队列 inbox/v1', () => {
       expect(
         rank[previous.severity] < rank[current.severity] ||
           (rank[previous.severity] === rank[current.severity] &&
-            ['finding', 'round', 'risk', 'review', 'blocked', 'proposal'].indexOf(previous.type) <=
-              ['finding', 'round', 'risk', 'review', 'blocked', 'proposal'].indexOf(current.type)),
+            ['finding', 'round', 'risk', 'review', 'delivery', 'blocked', 'proposal'].indexOf(
+              previous.type,
+            ) <=
+              ['finding', 'round', 'risk', 'review', 'delivery', 'blocked', 'proposal'].indexOf(
+                current.type,
+              )),
       ).toBe(true);
     }
+  });
+
+  it('版本交付：review 且未裁决时 blocking，带版本归属与 ship 命令', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+
+    const result = inbox(svc.state);
+    const entry = result.entries.find((candidate) => candidate.type === 'delivery');
+    expect(entry).toMatchObject({
+      type: 'delivery',
+      severity: 'blocking',
+      versionId: version,
+      versionName: 'V0.1',
+    });
+    expect(entry?.message).toContain('尚未记录交付裁决');
+    expect(entry?.closeHint).toContain('rdhub delivery record V0.1 ship');
+    expectConsistent(result);
+  });
+
+  it('版本交付：ship 过期与 hold 分别说明原因', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '审查通过',
+    });
+    svc.dispatch({ type: 'set_version_expectation', versionId: version, expectation: '预期' });
+
+    const stale = inbox(svc.state).entries.find((candidate) => candidate.type === 'delivery');
+    expect(stale?.message).toContain('过期');
+    expect(stale?.message).toContain('请重新裁决');
+
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'hold',
+      reason: '还有阻塞',
+    });
+    const held = inbox(svc.state).entries.find((candidate) => candidate.type === 'delivery');
+    expect(held?.message).toContain('hold');
+    expect(held?.message).toContain('还有阻塞');
+  });
+
+  it('版本交付：当前 ship 后条目消失并进入最近处理', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '同意交付',
+    });
+
+    const result = inbox(svc.state);
+    expect(result.entries.some((entry) => entry.type === 'delivery')).toBe(false);
+    const resolved = result.resolved.find((entry) => entry.message.includes('交付裁决'));
+    expect(resolved).toMatchObject({ entityId: version, entityName: 'V0.1' });
+    expect(resolved?.message).toContain('交付');
+    expectConsistent(result);
   });
 
   it('回合：无裁决且回流待处理合并成一条，保留时间与年龄', () => {

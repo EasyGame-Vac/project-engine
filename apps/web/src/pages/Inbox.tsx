@@ -62,6 +62,7 @@ const TYPE_LABEL: Record<InboxEntryType, string> = {
   round: '工作回合',
   risk: '开放风险',
   review: '验收审查',
+  delivery: '版本交付',
   blocked: '依赖阻塞',
   proposal: '待批提案',
 };

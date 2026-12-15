@@ -1,3 +1,4 @@
+import { DomainError } from './errors.js';
 import type {
   ActorType,
   DeliveryDecision,
@@ -134,5 +135,85 @@ export function latestDeliveryDecision(
 ): DeliveryDecisionRecord | null {
   return (
     projectDeliveryDecisions(state).find((record) => record.versionId === versionId) ?? null
+  );
+}
+
+/** 当前 ship 裁决的四种状态：未裁决 / 被 hold / ship 已过期 / 当前有效。 */
+export type DeliveryShipState = 'missing' | 'hold' | 'stale' | 'current';
+
+export interface DeliveryShipStatus {
+  state: DeliveryShipState;
+  latest: DeliveryDecisionRecord | null;
+}
+
+/**
+ * 当前 ship 裁决口径：命令层与判断台投影共用同一判断。
+ *
+ * 只有「最新裁决为 ship，且该事件就是当前 revision」才算有效：
+ * 裁决之后任何写入都会推进 revision，让旧裁决过期，必须重新裁决。
+ */
+export function deliveryShipStatus(
+  state: ProjectState,
+  versionId: string,
+): DeliveryShipStatus {
+  const latest = latestDeliveryDecision(state, versionId);
+  if (latest === null || latest.decision === null) {
+    return { state: 'missing', latest };
+  }
+  if (latest.decision === 'hold') {
+    return { state: 'hold', latest };
+  }
+  if (latest.projectRevision === state.project.revision && latest.reviewedRevision !== null) {
+    return { state: 'current', latest };
+  }
+  return { state: 'stale', latest };
+}
+
+/**
+ * 版本完成门禁：要求最新交付裁决是 ship 且针对当前 revision。
+ *
+ * - 未裁决 / 被 hold：APPROVAL_REQUIRED（需要人的交付决定）；
+ * - ship 已过期：INVARIANT_VIOLATION（裁决不再对应当前状态）。
+ *
+ * 错误信息给出确切的下一条命令；hold 只要求重新裁决，不强迫 ship。
+ */
+export function assertDeliveryShipCurrent(
+  state: ProjectState,
+  versionId: string,
+): DeliveryDecisionRecord {
+  const version = state.versions[versionId];
+  if (version === undefined || version.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `版本不存在或已删除：${versionId}`, { versionId });
+  }
+  const { state: shipState, latest } = deliveryShipStatus(state, versionId);
+  const command = `rdhub delivery record ${version.name} ship --reason <原因>`;
+  if (shipState === 'current' && latest !== null) {
+    return latest;
+  }
+  if (shipState === 'hold') {
+    const reason = latest?.reason === null || latest?.reason === undefined ? '' : `：${latest.reason}`;
+    throw new DomainError(
+      'APPROVAL_REQUIRED',
+      `版本「${version.name}」交付被 hold 暂缓${reason}；确认交付请重新裁决：${command}`,
+      { versionId, decision: 'hold', eventId: latest?.eventId ?? null },
+    );
+  }
+  if (shipState === 'stale') {
+    throw new DomainError(
+      'INVARIANT_VIOLATION',
+      `版本「${version.name}」的交付 ship 裁决已过期（记录于 revision ${
+        latest?.projectRevision ?? '未知'
+      }，当前 ${state.project.revision}）；请针对当前状态重新裁决：${command}`,
+      {
+        versionId,
+        recordedRevision: latest?.projectRevision ?? null,
+        currentRevision: state.project.revision,
+      },
+    );
+  }
+  throw new DomainError(
+    'APPROVAL_REQUIRED',
+    `版本「${version.name}」尚未记录交付裁决；完成前必须针对当前状态记录 ship：${command}`,
+    { versionId, decision: null, eventId: latest?.eventId ?? null },
   );
 }
