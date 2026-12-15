@@ -1,24 +1,71 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import {
+  CHECK_OUTPUT_LIMIT,
+  DomainError,
+  INBOX_SEVERITIES,
+  INTAKE_ENTITY_KINDS,
+  PROPOSAL_COMMAND_LIMIT,
   ProjectCalculator,
+  assertProposalApplicable,
+  buildBrief,
+  buildHandoff,
+  buildInbox,
+  buildIntakeContext,
+  buildMissionBoard,
+  buildProjectMemory,
+  buildWorkEpisode,
+  buildWorkThread,
+  checkPlan,
+  containingVersionId,
+  createSystemContext,
+  draftMissionHandoff,
+  draftMissionPlan,
+  draftPlanFor,
+  draftWorkVerdictPlan,
   listGoals,
   listProgressRecords,
   estimateGoalProgress,
   evaluateVersion,
   findExpectation,
+  findProposal,
   isItemActive,
   nextAdvances,
+  planMetaOfEvent,
+  projectProposals,
+  simulatePlan,
   type Command,
   type NodeStatus,
+  type PlanCheckFinding,
   type ProjectState,
   type ItemReadModel,
+  type ProposalRecord,
+  type BriefChanges,
+  type BriefContext,
+  type BriefGap,
+  type BriefMemory,
+  type BriefVersionQa,
+  type Handoff,
+  type Inbox,
+  type InboxResolvedKind,
+  type IntakeContext,
+  type IntakeEntityKind,
+  type MemoryEntry,
+  type MissionBoard,
+  type MissionFinding,
+  type ProjectMemory,
+  type VersionBrief,
+  type WorkBrief,
+  type WorkEpisode,
+  type WorkThread,
 } from '@project-engine/core';
 import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/schema';
 import { flagBool, flagNumber, flagString, parseArgv, type ParsedArgs } from './args.js';
 import { HubClient, HubError, type ProjectListItem } from './client.js';
 import { configPath, loadConfig, readConfigFile, saveConfig, type CliConfig } from './config.js';
 import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
-import { renderTree } from './render.js';
+import { renderPlanDiff, renderTree } from './render.js';
 import { registerAuxNodes, resolveNode, resolveProject } from './resolve.js';
 
 const HELP = `研发中台 CLI（rdhub）
@@ -40,6 +87,32 @@ const HELP = `研发中台 CLI（rdhub）
   tree [--depth N] [--json]             目标树（默认文本，--json 输出读模型）
   next [--version <版本>] [--limit N] [--json] 下一步：活跃事项（按优先级/截止日）
   show <节点>                           节点详情（JSON）
+  brief <节点> [--json] [--check] [--since <revision>]
+                                       开工包：事项给目标/验收/依赖阻塞/下一步，版本给交付/预期/目标/风险（只读）；
+                                       --check 只列开工前缺口，有 blocking 缺口时退出码 1；
+                                       --since 按变更集对照该 revision 以来的相关事件
+  handoff [--version <版本>] [--since <revision>] [--limit N] [--json]
+                                       接手包：焦点 + 有效记忆 + 待判断 + 下一步 + 变更摘要（只读，每节限量）
+  mission <版本> [--json] [--check]     版本任务台：焦点 + 固定分节（交付/预期/目标/进度/工作/风险/下一步，只读）；
+                                       --check 只列对齐发现，有 blocking 时退出码 1
+  mission plan <版本> [--out <文件>] [--dry-run] [--json]
+                                       把对齐发现转成可审查的变更集骨架（带基线 revision；TODO 需先补全）
+  inbox [--version <版本>] [--limit N] [--json]
+                                       判断队列：跨版本聚合待判断事实（只读；默认只看未取消版本）
+  intake <文本> [--version <版本>] [--json]
+                                       意图上下文：命中事项/系统/版本/目标/风险与版本上下文（只读）
+  memory [--version <版本>] [--query <文本>] [--status active|superseded|retracted|all] [--limit N] [--json]
+                                       项目记忆：方向/预期/推进/提案/裁决/目标移除/显式结论的只读结论账本
+  memory add <文本> --kind decision|note|assumption --scope project|version|goal|item|system
+             [--id <实体>] [--supersedes <id,...>] [--reason <原因>]
+                                       记录一条显式结论（走命令层，留下事件）
+  memory retract <结论 id> --reason <原因>  撤回一条有效结论（必须给出原因）
+  work <事项> [--since <revision>] [--json]
+                                       工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
+  work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
+                                       回合裁决：接受完成 / 打回返工 / 改向；--dry-run 只预演不落库；
+                                       --handoff 额外生成并应用可逆的版本意图回流建议（独立变更集）
+  thread <事项> [--json]               工作线程：全部回合（裁决/回流/命令/产出）+ 未决清单（只读）
   state                                 完整事实状态（JSON）
   events [--limit N]                    事件流（JSON）
   export [--out <文件>]                 导出 project-engine/v1
@@ -61,6 +134,22 @@ const HELP = `研发中台 CLI（rdhub）
   add <名称> [--parent <节点>] [--type <类型>] [--weight <w>] [--owner <人>] [--due YYYY-MM-DD] [--goal <目标>] [--system <系统>]
   update <节点> [--goal <目标>] [--due YYYY-MM-DD] [--priority P0|P1|P2|P3|off]
                 [--owner <人>] [--name <名称>] [--sort <n>] [--doc-link <链接>] [--doc-link-rm <链接>] [--doc-title <标题>]
+  apply <文件> [--dry-run] [--json] [--verbose] [--id <id>] [--reason <原因>]
+                                        批量命令：预演或原子应用（文件内 commands 1–50 条）
+  plan init <节点|版本> [--out <文件>] [--dry-run]
+                                        从当前状态生成可预演的变更集骨架（默认 stdout）
+  plan check <文件> [--target <节点>] [--intent <文本>] [--json] [--id <id>] [--reason <原因>]
+                                        审查变更集：预演、基线、范围、意图覆盖、TODO、不可逆命令、planId（只读，不落库）
+  plan propose <文件> [--id <id>] [--reason <原因>] [--intent <文本>] [--json]
+                                        本地 checkPlan 预演后把计划记录成提案（1–49 条命令，落库一次）
+  plan approve <提案> [--reason <原因>] [--json]
+                                       批准提案（仅裁决，不执行；批准不等于已应用）
+  plan reject <提案> --reason <原因> [--json]
+                                       驳回提案（必须给原因，留下驳回事实）
+  plan apply <提案> [--dry-run] [--json]
+                                       应用已批准且未应用的提案（整批原子；--dry-run 只预演）
+  plan proposals [--json]               列出提案状态（只读投影，最新在前）
+  plan log [--limit N]                  按变更集 id 聚合事件流（只读审计，不支持回滚）
   move <节点> <新父节点>                移动节点到新父节点（保留历史与验收条件）
   progress <节点> <0-100>               人工进度（仅叶节点）
   status <节点> <状态>                  状态：not_started/in_progress/review/paused
@@ -77,6 +166,8 @@ const HELP = `研发中台 CLI（rdhub）
   criterion update <节点> <条件 id> <描述> [--optional|--required]  修改验收条件；改描述会退回未判定
   criterion met <节点> <条件 id>            标记条件已满足
   criterion unset <节点> <条件 id>          把条件恢复为未判定（静态证据不等于验收）
+  check <节点> --criterion <id|描述> [--timeout ms] [--no-output] [--json] -- <命令...>
+                                        本地执行检查并记录退出码与输出尾部；失败也记录，退出码 0/1
   note <节点> <内容>                        追加一条旧式推进笔记（metadata.progressNotes）
   record <节点> <内容> [--kind implementation|exploration]   结构化推进记录
          [--outcome <结果>] [--cognition <认知>] [--decision <决策>] [--delta <目标>=<0-100>]
@@ -123,8 +214,961 @@ function fail(message: string): never {
   throw new HubError('USAGE', message);
 }
 
+/** 核心领域拒绝保留原错误码，CLI 不再包装成 INTERNAL。 */
+function failDomain(error: unknown): never {
+  if (error instanceof DomainError) {
+    throw new HubError(error.code, error.message, 0, error.details);
+  }
+  throw error;
+}
+
+/** Agent 门禁错误：服务端 message 已含提案 / 缺失命令 / 下一步，这里补齐结构化字段。 */
+function renderApprovalRequired(error: HubError): string {
+  const details = (error.details ?? {}) as Record<string, unknown>;
+  const lines = [`Agent 写入门禁：${error.message}`];
+  const proposalId = typeof details['proposalId'] === 'string' ? details['proposalId'] : null;
+  if (proposalId !== null && !error.message.includes(proposalId)) {
+    lines.push(`  提案：${proposalId}`);
+  }
+  const missing = Array.isArray(details['missingCommands']) ? details['missingCommands'] : [];
+  if (missing.length > 0 && !error.message.includes('缺失命令')) {
+    const labels = missing.map((entry) => {
+      if (entry !== null && typeof entry === 'object') {
+        const record = entry as Record<string, unknown>;
+        if (typeof record['label'] === 'string') return record['label'];
+        const index = typeof record['index'] === 'number' ? `第 ${record['index'] + 1} 条 ` : '';
+        return `${index}${typeof record['type'] === 'string' ? record['type'] : '未知命令'}`;
+      }
+      return String(entry);
+    });
+    lines.push(`  缺失命令：${labels.join('；')}`);
+  }
+  const nextCommand = typeof details['nextCommand'] === 'string' ? details['nextCommand'] : null;
+  if (nextCommand !== null && !error.message.includes(nextCommand)) {
+    lines.push(`  下一步：${nextCommand}`);
+  }
+  return lines.join('\n');
+}
+
+const PROPOSAL_STATUS_LABEL: Record<ProposalRecord['status'], string> = {
+  proposed: '待批准',
+  approved: '已批准（未应用）',
+  rejected: '已驳回',
+  applied: '已应用',
+};
+
+/** 列表里的意图摘要：只截显示，完整意图仍在 --json 与事件 payload 中。 */
+function intentSummary(intent: string | null | undefined, limit = 80): string | null {
+  const text = intent?.trim() ?? '';
+  if (text.length === 0) return null;
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+function requireProposal(state: ProjectState, ref: string): ProposalRecord {
+  try {
+    return findProposal(state, ref);
+  } catch (error) {
+    return failDomain(error);
+  }
+}
+
+function requireApplicableProposal(state: ProjectState, ref: string): ProposalRecord {
+  try {
+    return assertProposalApplicable(state, findProposal(state, ref));
+  } catch (error) {
+    return failDomain(error);
+  }
+}
+
+/** brief / work 共用 --since 解析：必须是 0~当前 revision 的整数，与核心同一口径。 */
+function parseSinceRevision(state: ProjectState, args: ParsedArgs): number | undefined {
+  const sinceRaw = flagString(args.flags, 'since');
+  if (args.flags['since'] !== undefined && sinceRaw === undefined) {
+    fail('--since 需要 revision');
+  }
+  if (sinceRaw === undefined) return undefined;
+  const sinceRevision = Number(sinceRaw);
+  if (
+    !Number.isInteger(sinceRevision) ||
+    sinceRevision < 0 ||
+    sinceRevision > state.project.revision
+  ) {
+    throw new HubError(
+      'INVALID_ARGUMENT',
+      `sinceRevision 必须是 0~${state.project.revision} 之间的整数：${sinceRaw}`,
+      0,
+      { sinceRevision: sinceRaw, revision: state.project.revision },
+    );
+  }
+  return sinceRevision;
+}
+
 function print(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** 开工包的人读分节；--json 时才输出完整协议。 */
+function renderWorkBrief(brief: WorkBrief): string {
+  const lines: string[] = [];
+  const target = brief.target;
+  const progress =
+    target.progress.value === null ? '未知' : `${Math.round(target.progress.value * 100)}%`;
+
+  lines.push(`目标：${target.name}  (id=${target.id})`);
+  lines.push(
+    `  类型：${target.type}  状态：${target.status}  进度：${progress}  ready：${brief.ready ? '是' : '否'}`,
+  );
+  if (target.goal) lines.push(`  目标说明：${target.goal}`);
+  lines.push(`  父容器：${target.parentId ?? '（无）'}  叶子：${target.isLeaf ? '是' : '否'}`);
+  lines.push('');
+
+  lines.push(`验收：条件 ${brief.criteria.length} 条，证据 ${brief.evidence.length} 条`);
+  if (brief.criteria.length === 0) lines.push('  （无验收条件）');
+  for (const criterion of brief.criteria) {
+    const mark = criterion.status === 'met' ? '✓' : criterion.status === 'unmet' ? '✗' : '?';
+    lines.push(
+      `  ${mark} ${criterion.description}${criterion.required ? '（必要）' : '（可选）'}  id=${criterion.id}`,
+    );
+    for (const evidence of criterion.evidence) {
+      lines.push(
+        `      证据：${evidence.uri}${evidence.description ? ` · ${evidence.description}` : ''}`,
+      );
+    }
+  }
+  const linked = new Set(brief.criteria.flatMap((criterion) => criterion.evidenceIds));
+  for (const evidence of brief.evidence) {
+    if (!linked.has(evidence.id)) lines.push(`  · 未关联证据：${evidence.uri}`);
+  }
+  lines.push(`  验收结果：${brief.acceptance.accepted ? '通过' : '未通过'}`);
+  for (const reason of brief.acceptance.reasons) lines.push(`    - ${reason}`);
+  lines.push('');
+
+  lines.push('依赖与阻塞：');
+  if (brief.dependencies.prerequisites.length === 0) {
+    lines.push('  前置：（无）');
+  } else {
+    lines.push('  前置：');
+    for (const prerequisite of brief.dependencies.prerequisites) {
+      const status = prerequisite.status ?? '缺失';
+      const block = prerequisite.blocked
+        ? `  阻塞${prerequisite.rootCauseName ? `，根因：${prerequisite.rootCauseName}` : ''}`
+        : '  已完成';
+      lines.push(
+        `    ← ${prerequisite.name ?? prerequisite.id} (${prerequisite.id}) [${status}]${block}`,
+      );
+    }
+  }
+  if (brief.dependencies.dependents.length > 0) {
+    lines.push('  后续：');
+    for (const dependent of brief.dependencies.dependents) {
+      lines.push(
+        `    → ${dependent.name ?? dependent.id} (${dependent.id}) [${dependent.status ?? '缺失'}]`,
+      );
+    }
+  }
+  lines.push(`  阻塞：${brief.dependencies.blocked ? '是' : '否'}`);
+  lines.push('');
+
+  lines.push(...renderBriefContext(brief.context));
+  lines.push(...renderBriefMemory(brief.memory));
+  if (brief.changes) lines.push(...renderBriefChanges(brief.changes));
+
+  lines.push('下一步：');
+  lines.push(`  主要：${brief.next.primary ?? '（无）'}`);
+  lines.push('  允许：');
+  if (brief.next.allowed.length === 0) lines.push('    （无）');
+  for (const action of brief.next.allowed) lines.push(`    + ${action.id}：${action.reason}`);
+  lines.push('  禁止：');
+  if (brief.next.forbidden.length === 0) lines.push('    （无）');
+  for (const action of brief.next.forbidden) lines.push(`    - ${action.id}：${action.reason}`);
+  lines.push('');
+  lines.push(`revision：${brief.revision}（生成于 ${brief.generatedAt}）`);
+  return lines.join('\n');
+}
+
+function formatPercent(value: number | null): string {
+  return value === null ? '未知' : `${Math.round(value * 100)}%`;
+}
+
+/** 决策上下文分节：关联目标 / 版本预期修订 / 最近推进记录 / 已确认 Q&A。 */
+function renderBriefContext(context: BriefContext): string[] {
+  const lines: string[] = ['上下文：'];
+  lines.push(`  所属版本：${context.versionId ?? '（无）'}`);
+
+  lines.push(`  关联目标：${context.goals.length} 个`);
+  if (context.goals.length === 0) lines.push('    （无）');
+  for (const goal of context.goals) {
+    lines.push(
+      `    · ${goal.name} (${goal.id}) [${goal.status}] 估算：${formatPercent(goal.estimatedProgress)}`,
+    );
+    if (goal.content) lines.push(`      内容：${goal.content}`);
+  }
+
+  lines.push('  版本预期修订：');
+  if (context.expectation === null) {
+    lines.push('    （无）');
+  } else {
+    lines.push(`    当前：${context.expectation.current}`);
+    if (context.expectation.history.length === 0) lines.push('    历史：（无）');
+    for (const entry of context.expectation.history) {
+      lines.push(
+        `    - ${entry.text}  (${entry.changedAt})${entry.reason ? `  原因：${entry.reason}` : ''}`,
+      );
+    }
+  }
+
+  lines.push(`  最近推进记录：${context.recentRecords.length} 条`);
+  if (context.recentRecords.length === 0) lines.push('    （无）');
+  for (const record of context.recentRecords) {
+    lines.push(`    - [${record.kind}] ${record.content}  (${record.createdAt})`);
+    if (record.outcome) lines.push(`      结果：${record.outcome}`);
+    if (record.cognition) lines.push(`      认知：${record.cognition}`);
+    if (record.decisions) lines.push(`      决策：${record.decisions}`);
+  }
+
+  lines.push(`  已确认 Q&A：${context.confirmedQa.length} 条`);
+  if (context.confirmedQa.length === 0) lines.push('    （无）');
+  for (const entry of context.confirmedQa) {
+    lines.push(`    - Q：${entry.question}`);
+    lines.push(`      A：${entry.answer}`);
+    if (entry.relatedRef) lines.push(`      关联：${entry.relatedRef}`);
+  }
+
+  const thread = context.thread;
+  lines.push('  线程：');
+  if (thread.previousRound === null) {
+    lines.push('    上一回合：（无）');
+  } else {
+    const round = thread.previousRound;
+    lines.push(
+      `    上一回合：revision ${round.revision} · 裁决 ${round.verdict} · 回流 ${round.handoff === 'applied' ? '已处理' : '待处理'}`,
+    );
+    lines.push(`      变更集：${round.workPlanId}`);
+    lines.push(`      回流：${round.handoffPlanId}`);
+  }
+  lines.push(
+    `    待处理回流：${thread.pendingHandoffs.length === 0 ? '（无）' : thread.pendingHandoffs.join('、')}`,
+  );
+  lines.push(
+    `    未决：${thread.pending.count} 条${
+      thread.pending.count === 0 ? '' : `（${thread.pending.ids.join('、')}）`
+    }`,
+  );
+
+  lines.push('');
+  return lines;
+}
+
+/** 开工包记忆分节：只列有效结论，带来源与状态；空态显式说明。 */
+function renderBriefMemory(memory: BriefMemory): string[] {
+  const lines: string[] = [
+    `有效记忆：${memory.entries.length} 条（范围 ${memory.versionId ?? '全部'}，共 ${memory.total} 条${
+      memory.truncated ? '，已截断' : ''
+    }）`,
+  ];
+  if (memory.entries.length === 0) {
+    lines.push('  （无）');
+  }
+  for (const entry of memory.entries) {
+    lines.push(`  - [${MEMORY_KIND_LABEL[entry.kind]}] ${entry.text}`);
+    lines.push(
+      `      来源：${entry.source.type} ${entry.source.id} · revision ${entry.source.revision}` +
+        (entry.source.time === null ? '' : ` · ${entry.source.time}`),
+    );
+    lines.push(
+      `      状态：${entry.status} · 范围：${entry.scope ?? '（未知）'}` +
+        (entry.scopeId === null ? '' : `/${entry.scopeId}`),
+    );
+  }
+  lines.push('');
+  return lines;
+}
+
+/** 变更对照分节：按 planId 聚合，没有相关事件时明确写「无变更」。 */
+function renderBriefChanges(changes: BriefChanges): string[] {
+  const lines: string[] = [];
+  const range =
+    changes.startRevision === null
+      ? '（无事件）'
+      : `${changes.startRevision}–${changes.endRevision}`;
+  lines.push(
+    `变更对照（自 revision ${changes.sinceRevision} 起，不含起点；当前 ${changes.currentRevision}）：`,
+  );
+  if (changes.plans.length === 0) {
+    lines.push('  无变更');
+    lines.push('');
+    return lines;
+  }
+  lines.push(`  事件 ${changes.events} 个  revision ${range}`);
+  lines.push(`  类型：${changes.types.join(', ')}`);
+  for (const plan of changes.plans) {
+    lines.push(
+      `  - ${plan.planId}${plan.reason ? `（${plan.reason}）` : ''}：事件 ${plan.events}，revision ${plan.startRevision}–${plan.endRevision}`,
+    );
+    lines.push(`      类型：${plan.types.join(', ')}`);
+  }
+  lines.push('');
+  return lines;
+}
+
+/** 工作回合的人读分节；--json 时才输出完整协议。 */
+function renderWorkEpisode(episode: WorkEpisode): string {
+  const lines: string[] = [];
+  const contract = episode.contract;
+  const required = contract.criteria.filter((criterion) => criterion.required).length;
+
+  lines.push(`工作：${episode.target.name}  (id=${episode.target.id})`);
+  lines.push(
+    `  类型：${episode.target.type}  状态：${episode.outcome.status}  ready：${episode.outcome.ready ? '是' : '否'}`,
+  );
+  lines.push(
+    `  进度：${formatPercent(episode.outcome.progress)}  所属版本：${episode.outcome.versionId ?? '（无）'}`,
+  );
+  lines.push('');
+
+  lines.push('契约摘要：');
+  lines.push(
+    `  验收条件 ${contract.criteria.length} 条（必要 ${required}）  证据 ${contract.evidence.length} 条  缺口 ${contract.gaps.length} 条`,
+  );
+  lines.push(`  验收结果：${contract.acceptance.accepted ? '通过' : '未通过'}`);
+  for (const reason of contract.acceptance.reasons) lines.push(`    - ${reason}`);
+  lines.push(`  依赖阻塞：${contract.dependencies.blocked ? '是' : '否'}`);
+  lines.push(`  下一步：${contract.next.primary ?? '（无）'}`);
+  lines.push('');
+
+  if (episode.changes === null) {
+    lines.push('变更对照：（未提供 --since）');
+    lines.push('');
+  } else {
+    lines.push(...renderBriefChanges(episode.changes));
+  }
+
+  lines.push(`推进记录（区间内 ${episode.records.length} 条）：`);
+  if (episode.records.length === 0) lines.push('  （无）');
+  for (const record of episode.records) {
+    lines.push(`  - [${record.kind}] ${record.content}  (${record.createdAt})`);
+    if (record.outcome) lines.push(`      结果：${record.outcome}`);
+    if (record.cognition) lines.push(`      认知：${record.cognition}`);
+    if (record.decisions) lines.push(`      决策：${record.decisions}`);
+  }
+  lines.push('');
+
+  lines.push(`证据（区间内 ${episode.evidence.length} 条）：`);
+  if (episode.evidence.length === 0) lines.push('  （无）');
+  for (const evidence of episode.evidence) {
+    lines.push(
+      `  · ${evidence.uri}${evidence.description ? ` · ${evidence.description}` : ''}  (${evidence.createdAt})`,
+    );
+  }
+  lines.push('');
+
+  lines.push('当前结论：');
+  lines.push(
+    `  状态：${episode.outcome.status}  验收：${episode.outcome.acceptance.accepted ? '通过' : '未通过'}  进度：${formatPercent(episode.outcome.progress)}`,
+  );
+  lines.push(`  裁决：${episode.verdict.id} · ${episode.verdict.reason}`);
+  lines.push('');
+
+  const thread = episode.thread;
+  lines.push('线程摘要：');
+  if (thread.previousRound === null) {
+    lines.push('  上一回合：（无）');
+  } else {
+    const round = thread.previousRound;
+    lines.push(
+      `  上一回合：revision ${round.revision} · 裁决 ${round.verdict} · 回流 ${round.handoff === 'applied' ? '已处理' : '待处理'}`,
+    );
+    lines.push(`    变更集：${round.workPlanId}`);
+    lines.push(`    回流：${round.handoffPlanId}`);
+  }
+  lines.push(
+    `  待处理回流：${thread.pendingHandoffs.length === 0 ? '（无）' : thread.pendingHandoffs.join('、')}`,
+  );
+  lines.push(
+    `  未决：${thread.pending.count} 条${
+      thread.pending.count === 0 ? '' : `（${thread.pending.ids.join('、')}）`
+    }`,
+  );
+  lines.push('');
+
+  const review = episode.outcome.review;
+  const stale = new Set(review.stale);
+  const missing = new Set(review.missingEvidence);
+  const checkFailed = new Set(review.checkFailed);
+  const checkStale = new Set(review.checkStale);
+  const checkById = new Map(review.checks.map((check) => [check.criterionId, check]));
+  lines.push('验收审查：');
+  lines.push(`  现在可完成：${review.readyToComplete ? '是' : '否'}`);
+  if (review.blockingReasons.length === 0) lines.push('  阻塞原因：（无）');
+  for (const reason of review.blockingReasons) lines.push(`  - ${reason}`);
+  lines.push(`  证据过期的条件：${review.stale.length === 0 ? '（无）' : review.stale.join(', ')}`);
+  lines.push(
+    `  缺少证据的必要条件：${review.missingEvidence.length === 0 ? '（无）' : review.missingEvidence.join(', ')}`,
+  );
+  const checked = review.checks.filter((check) => check.outcome !== 'none');
+  if (checked.length > 0) {
+    const count = (outcome: (typeof checked)[number]['outcome']): number =>
+      checked.filter((check) => check.outcome === outcome).length;
+    lines.push(
+      `  检查结论：通过 ${count('pass')}  未通过 ${count('fail')}  过期 ${count('stale')}`,
+    );
+  }
+  if (review.checkFailed.length > 0) {
+    lines.push(`  检查未通过的条件：${review.checkFailed.join(', ')}`);
+  }
+  if (review.checkStale.length > 0) {
+    lines.push(`  检查过期的条件：${review.checkStale.join(', ')}`);
+  }
+  if (review.criteria.length === 0) lines.push('  （无验收条件）');
+  for (const criterion of review.criteria) {
+    const mark = criterion.status === 'met' ? '✓' : criterion.status === 'unmet' ? '✗' : '?';
+    const check = checkById.get(criterion.id);
+    const flags = [
+      criterion.required ? '必要' : '可选',
+      ...(stale.has(criterion.id) ? ['证据过期'] : []),
+      ...(missing.has(criterion.id) ? ['缺证据'] : []),
+      ...(checkFailed.has(criterion.id) ? ['检查未通过'] : []),
+      ...(checkStale.has(criterion.id) ? ['检查过期'] : []),
+    ];
+    lines.push(
+      `  ${mark} ${criterion.description}（${flags.join(' / ')}）  id=${criterion.id}`,
+    );
+    for (const evidence of criterion.evidence) {
+      const expired = stale.has(criterion.id) ? '  [早于时效锚点]' : '';
+      lines.push(
+        `      证据：${evidence.uri}${evidence.description ? ` · ${evidence.description}` : ''}  (${evidence.createdAt})${expired}`,
+      );
+    }
+    if (check !== undefined && check.outcome !== 'none') {
+      const conclusion =
+        check.outcome === 'pass' ? '通过' : check.outcome === 'fail' ? '未通过' : '已过期';
+      const details = [
+        `退出码 ${check.exitCode}`,
+        ...(check.timedOut ? ['超时'] : []),
+        ...(check.durationMs === null ? [] : [`耗时 ${check.durationMs}ms`]),
+        ...(check.revision === null ? [] : [`revision ${check.revision}`]),
+        ...(check.occurredAt === null ? [] : [check.occurredAt]),
+      ].join('，');
+      lines.push(`      检查：${conclusion}（${details}）`);
+      if (check.command !== null) {
+        lines.push(
+          `      重跑：rdhub check ${episode.target.name} --criterion ${criterion.id} -- ${check.command}`,
+        );
+      }
+    }
+  }
+  lines.push('');
+
+  lines.push(`待决问题：${episode.openQuestions.length} 条`);
+  if (episode.openQuestions.length === 0) lines.push('  （无）');
+  for (const entry of episode.openQuestions) {
+    lines.push(`  ? [${entry.source}] ${entry.question}  (entity=${entry.entityId})`);
+  }
+  lines.push('');
+  lines.push(`revision：${episode.revision}（生成于 ${episode.generatedAt}）`);
+  return lines.join('\n');
+}
+
+function formatThreadValue(value: unknown): string {
+  if (value === null || value === undefined) return '（无）';
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+/**
+ * 工作线程的人读分节：历史回合 + 当前未决。
+ * 不在这里重算裁决或回流状态，全部来自核心 thread/v1。
+ */
+function renderThread(thread: WorkThread): string {
+  const lines: string[] = [];
+  lines.push(`线程：${thread.target.name}  (id=${thread.target.id})`);
+  lines.push(
+    `  类型：${thread.target.type}  状态：${thread.target.status}  进度：${formatPercent(thread.progress)}`,
+  );
+  lines.push('');
+
+  lines.push(`回合：${thread.rounds.length} 个（revision 倒序）`);
+  if (thread.rounds.length === 0) {
+    lines.push('  （无回合：还没有 work:<事项>:<revision> 变更集）');
+  }
+  for (const round of thread.rounds) {
+    lines.push(
+      `  - revision ${round.revision} · 裁决 ${round.verdict} · 回流 ${
+        round.handoff === 'applied' ? '已应用' : '待处理'
+      }`,
+    );
+    lines.push(`      变更集：${round.workPlanId}`);
+    lines.push(`      回流：${round.handoffPlanId}`);
+    lines.push(
+      `      命令：${round.commandTypes.length === 0 ? '（无）' : round.commandTypes.join('、')}`,
+    );
+    const outputs = round.outputs;
+    lines.push(
+      `      产出：记录 ${outputs.recordIds.length} 条、证据 ${outputs.evidenceIds.length} 条、目标变更 ${outputs.goalChanges.length} 处、新建风险 ${outputs.newRiskIds.length} 个`,
+    );
+    for (const recordId of outputs.recordIds) lines.push(`      · 记录 ${recordId}`);
+    for (const evidenceId of outputs.evidenceIds) lines.push(`      · 证据 ${evidenceId}`);
+    for (const change of outputs.goalChanges) {
+      lines.push(
+        `      · 目标 ${change.goalId} ${change.field}：${formatThreadValue(change.before)} → ${formatThreadValue(change.after)}`,
+      );
+    }
+    for (const riskId of outputs.newRiskIds) lines.push(`      · 风险 ${riskId}`);
+  }
+  lines.push('');
+
+  lines.push(`未决：${thread.pending.length} 条`);
+  if (thread.pending.length === 0) {
+    lines.push('  （无未决：没有未满足条件、缺证据、开放风险、待处理回流或依赖阻塞）');
+  }
+  for (const entry of thread.pending) {
+    lines.push(`  [${entry.source}] ${entry.message}  (entity=${entry.entityId})`);
+  }
+  lines.push('');
+  lines.push(`revision：${thread.revision}（生成于 ${thread.generatedAt}）`);
+  return lines.join('\n');
+}
+
+/**
+ * 版本开工包的人读分节。
+ * 100% 只写「数字门槛已达终点」，并显式说明不代表版本完成。
+ */
+function renderVersionBrief(brief: VersionBrief): string {
+  const lines: string[] = [];
+  const target = brief.target;
+
+  lines.push(`版本：${target.name}  (id=${target.id})`);
+  lines.push(
+    `  状态：${target.status}  交付进度：${formatPercent(brief.progress.value)}  验收：${brief.progress.accepted ? '已满足' : '未满足'}`,
+  );
+  lines.push(`  交付：${target.description || '（未填写）'}`);
+  lines.push('');
+
+  lines.push('版本预期：');
+  if (brief.expectation === null) {
+    lines.push('  （未定义）');
+  } else {
+    lines.push(`  当前：${brief.expectation.current}`);
+    if (brief.expectation.history.length === 0) {
+      lines.push('  修订历史：（无）');
+    } else {
+      lines.push('  修订历史：');
+      for (const entry of brief.expectation.history) {
+        lines.push(
+          `    - ${entry.text}  (${entry.changedAt})${entry.reason ? `  原因：${entry.reason}` : ''}`,
+        );
+      }
+    }
+  }
+  lines.push('');
+
+  lines.push(
+    `版本目标：${brief.goals.length} 个  估算进度：${formatPercent(brief.estimatedProgress)}`,
+  );
+  lines.push(
+    `  数字门槛：${brief.progressComplete ? '已达终点（仅表示可进入语义评估，不代表版本完成）' : '未达终点'}`,
+  );
+  if (brief.goals.length === 0) lines.push('  （无版本目标）');
+  for (const goal of brief.goals) {
+    lines.push(
+      `  - ${goal.name} (${goal.id}) [${goal.status}] 进度：${formatPercent(goal.progress)}  活跃事项：${goal.activeItemCount}/${goal.itemIds.length}`,
+    );
+    if (goal.itemIds.length > 0) lines.push(`      事项：${goal.itemIds.join(', ')}`);
+  }
+  lines.push('');
+
+  lines.push(`可开工事项：${brief.readyItems.length} 个`);
+  if (brief.readyItems.length === 0) lines.push('  （无）');
+  for (const item of brief.readyItems) {
+    lines.push(
+      `  + ${item.name} (${item.id}) [${item.status}] 进度：${formatPercent(item.progress)}`,
+    );
+  }
+  lines.push(`被阻塞事项：${brief.blockedItems.length} 个`);
+  if (brief.blockedItems.length === 0) lines.push('  （无）');
+  for (const item of brief.blockedItems) {
+    const blockers = item.blockedBy
+      .map(
+        (reason) =>
+          `${reason.prerequisiteId}${reason.rootCauseName ? `→根因 ${reason.rootCauseName}` : ''}`,
+      )
+      .join('、');
+    lines.push(
+      `  - ${item.name} (${item.id}) [${item.status}] 进度：${formatPercent(item.progress)}  阻塞：${blockers}`,
+    );
+  }
+  lines.push('');
+
+  lines.push(`开放风险：${brief.risks.length} 条`);
+  if (brief.risks.length === 0) lines.push('  （无）');
+  for (const risk of brief.risks) {
+    lines.push(
+      `  ! ${risk.name} (${risk.id}) [${risk.status}] 严重度：${risk.severity ?? '未分级'}${risk.mitigation ? `  应对：${risk.mitigation}` : ''}`,
+    );
+    if (risk.relatedItemIds.length > 0) lines.push(`      关联事项：${risk.relatedItemIds.join(', ')}`);
+    if (risk.relatedGoalIds.length > 0) lines.push(`      关联目标：${risk.relatedGoalIds.join(', ')}`);
+  }
+  lines.push('');
+
+  lines.push('评估 notes：');
+  if (brief.notes.length === 0) lines.push('  （无）');
+  for (const note of brief.notes) lines.push(`  · ${note}`);
+  lines.push('');
+
+  lines.push(...renderBriefContext(brief.context));
+  lines.push(...renderBriefMemory(brief.memory));
+  if (brief.changes) lines.push(...renderBriefChanges(brief.changes));
+
+  lines.push('下一步建议：');
+  if (brief.nextAdvances.length === 0) lines.push('  （无）');
+  for (const suggestion of brief.nextAdvances) {
+    lines.push(
+      `  [${suggestion.kind}] ${suggestion.reason}${suggestion.nodeId ? ` → ${suggestion.nodeId}` : ''}`,
+    );
+  }
+  lines.push('');
+  lines.push(`revision：${brief.revision}（生成于 ${brief.generatedAt}）`);
+  return lines.join('\n');
+}
+
+/**
+ * 版本任务台的人读分节：先给焦点与挂载点，合同分节直接复用版本开工包。
+ * 不在这里重算进度、目标或风险，避免任务台变成第二套开工包。
+ */
+function renderMission(board: MissionBoard): string {
+  const lines: string[] = [];
+  const focusEntity = board.focus.entityId ? ` · ${board.focus.entityId}` : '';
+  lines.push(`任务台：${board.contract.target.name}  (${board.schemaVersion})`);
+  lines.push(`  焦点：${board.focus.section}${focusEntity}`);
+  lines.push(`  理由：${board.focus.reason}`);
+  lines.push(`后续挂载点：${board.mounts.length} 个`);
+  if (board.mounts.length === 0) lines.push('  （无）');
+  for (const mount of board.mounts) lines.push(`  - ${mount.kind}`);
+  lines.push(`最近回合：${board.rounds.length} 个`);
+  if (board.rounds.length === 0) lines.push('  （无）');
+  for (const round of board.rounds) {
+    lines.push(
+      `  - ${round.itemName} (${round.itemId}) · revision ${round.revision} · 裁决 ${round.verdict} · 回流 ${round.handoff === 'applied' ? '已应用' : '待处理'}`,
+    );
+  }
+  lines.push('');
+  lines.push(renderVersionBrief(board.contract));
+  return lines.join('\n');
+}
+
+/** 缺口清单：--check 的唯一输出；blocking 在前、warning 在后（核心已固定排序）。 */
+function renderGaps(gaps: readonly BriefGap[]): string {
+  const blocking = gaps.filter((gap) => gap.severity === 'blocking').length;
+  const warning = gaps.length - blocking;
+  const lines = [`缺口：${gaps.length} 条（blocking ${blocking} / warning ${warning}）`];
+  if (gaps.length === 0) lines.push('  （无）');
+  for (const gap of gaps) {
+    lines.push(`  [${gap.severity}] ${gap.code}  ${gap.message}  (entity=${gap.entityId})`);
+  }
+  return lines.join('\n');
+}
+
+/** 对齐发现清单：mission --check 的唯一输出；blocking 在前（核心已固定排序）。 */
+function renderFindings(findings: readonly MissionFinding[]): string {
+  const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
+  const warning = findings.length - blocking;
+  const lines = [`发现：${findings.length} 条（blocking ${blocking} / warning ${warning}）`];
+  if (findings.length === 0) lines.push('  （无）');
+  for (const finding of findings) {
+    lines.push(
+      `  [${finding.severity}] ${finding.code}  ${finding.message}  (entity=${finding.entityId})`,
+    );
+    lines.push(`      关闭：${finding.closeHint}`);
+  }
+  return lines.join('\n');
+}
+
+const INBOX_SEVERITY_LABEL: Record<(typeof INBOX_SEVERITIES)[number], string> = {
+  blocking: '阻塞（blocking）',
+  warning: '警告（warning）',
+  info: '提示（info）',
+};
+
+const INBOX_RESOLVED_LABEL: Record<InboxResolvedKind, string> = {
+  verdict: '裁决',
+  handoff: '回流',
+  completed: '完成',
+  reopened: '重开',
+};
+
+/** 最近处理分节：只展示核心已归类、已限量的事实，不在 CLI 里重推。 */
+function renderResolved(resolved: Inbox['resolved']): string[] {
+  const lines = ['', `最近处理：${resolved.length} 条（revision 倒序）`];
+  if (resolved.length === 0) {
+    lines.push('  （无：事件流里还没有裁决 / 回流 / 完成 / 重开事实）');
+    return lines;
+  }
+  for (const entry of resolved) {
+    const verdict = entry.verdict === null ? '' : ` · ${entry.verdict}`;
+    lines.push(
+      `  - [${INBOX_RESOLVED_LABEL[entry.kind]}${verdict}] revision ${entry.revision} · ${entry.message}`,
+    );
+    const meta = [
+      entry.planId === null ? null : `变更集=${entry.planId}`,
+      entry.entityId === null ? null : `实体=${entry.entityId}`,
+      entry.occurredAt,
+    ].filter((part): part is string => part !== null);
+    lines.push(`      ${meta.join('  ')}`);
+  }
+  return lines;
+}
+
+/** 判断队列的人读分节：按固定严重度顺序，条目的类型顺序由核心固定。 */
+function renderInbox(inbox: Inbox): string {
+  const lines: string[] = [];
+  lines.push(
+    `判断队列：${inbox.schemaVersion} · revision ${inbox.revision} · 生成于 ${inbox.generatedAt}`,
+  );
+  lines.push(`版本：${inbox.versionId === null ? '全部未取消版本' : inbox.versionId}`);
+  lines.push(
+    `条目：${inbox.counts.total} 条（blocking ${inbox.counts.bySeverity.blocking} / warning ${inbox.counts.bySeverity.warning} / info ${inbox.counts.bySeverity.info}）`,
+  );
+  if (inbox.truncated) {
+    lines.push(`已截断：去重后共 ${inbox.total} 条，只显示前 ${inbox.entries.length} 条（--limit 调整）`);
+  }
+  if (inbox.entries.length === 0) {
+    lines.push('');
+    lines.push('（队列为空：没有需要判断的事实）');
+  } else {
+    for (const severity of INBOX_SEVERITIES) {
+      const group = inbox.entries.filter((entry) => entry.severity === severity);
+      if (group.length === 0) continue;
+      lines.push('');
+      lines.push(`${INBOX_SEVERITY_LABEL[severity]}：${group.length} 条`);
+      for (const entry of group) {
+        const age = entry.ageDays === null ? '年龄未知' : `${entry.ageDays} 天`;
+        lines.push(`  - [${entry.type}] ${entry.versionName} · ${entry.message}`);
+        lines.push(`      entity=${entry.entityId}  年龄=${age}`);
+        lines.push(`      关闭：${entry.closeHint}`);
+      }
+    }
+  }
+  lines.push(...renderResolved(inbox.resolved));
+  return lines.join('\n');
+}
+
+/** 意图上下文的固定分组标签。 */
+const INTAKE_KIND_LABEL: Record<IntakeEntityKind, string> = {
+  item: '事项',
+  system: '系统',
+  version: '版本',
+  goal: '目标',
+  risk: '风险',
+};
+
+/** 意图上下文的人读分节：命中分组 + 版本上下文，空态显式说明。 */
+function renderIntake(context: IntakeContext): string {
+  const lines: string[] = [];
+  lines.push(
+    `意图上下文：${context.schemaVersion} · revision ${context.revision} · 生成于 ${context.generatedAt}`,
+  );
+  lines.push(`意图：${context.intent.length === 0 ? '（空）' : context.intent}`);
+
+  if (!context.matched) {
+    lines.push('');
+    lines.push('未匹配任何实体：只做名称 / 词元 / 标签匹配，不推断语义。');
+    lines.push('可补充实体全名，或用 --version <版本> 手动限定版本范围。');
+  } else {
+    for (const kind of INTAKE_ENTITY_KINDS) {
+      const group = context.entities.filter((entry) => entry.kind === kind);
+      if (group.length === 0) continue;
+      lines.push('');
+      lines.push(`${INTAKE_KIND_LABEL[kind]}：${group.length} 个`);
+      for (const entry of group) {
+        lines.push(`  - ${entry.name}（${entry.id}） 状态=${entry.status}`);
+        lines.push(
+          `      命中：${entry.matchedTerms.join('、')}（来源 ${entry.matchedBy.join(' / ')}）`,
+        );
+      }
+    }
+  }
+
+  lines.push('');
+  if (context.version === null) {
+    lines.push('版本上下文：（未确定：未命中版本或命中多个版本；可用 --version 手动限定）');
+  } else {
+    const version = context.version;
+    lines.push(`版本上下文：${version.versionName}（${version.versionId}）`);
+    lines.push(`  版本预期：${version.expectation ?? '（未设置）'}`);
+    lines.push(`  版本目标：${version.goals.length} 个`);
+    for (const goal of version.goals) {
+      lines.push(`    - ${goal.name}（${goal.id}） 状态=${goal.status}`);
+    }
+    lines.push(`  开放风险：${version.openRisks.length} 条`);
+    for (const risk of version.openRisks) {
+      const severity = risk.severity ?? '未知';
+      lines.push(
+        `    - ${risk.name}（${risk.id}） 严重度=${severity} 应对=${
+          risk.mitigation ?? '（未设置）'
+        }`,
+      );
+    }
+    lines.push(`  未确认问题：${version.unconfirmedQa.length} 条`);
+    for (const qa of version.unconfirmedQa) {
+      const related = qa.relatedRef.length === 0 ? '' : `（关联：${qa.relatedRef}）`;
+      lines.push(`    - ${qa.question}${related}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+const MEMORY_KIND_LABEL: Record<MemoryEntry['kind'], string> = {
+  project_direction: '项目方向',
+  version_expectation: '版本预期',
+  work_verdict: '回合裁决',
+  progress_decision: '推进决策',
+  progress_cognition: '推进认知',
+  proposal_intent: '提案意图',
+  proposal_rejection: '提案驳回',
+  goal_removal: '目标移除',
+  conclusion: '显式结论',
+};
+
+/** 项目记忆的人读分节：结论 + 来源 + 状态，空态显式说明。 */
+function renderMemory(memory: ProjectMemory): string {
+  const lines: string[] = [];
+  lines.push(
+    `项目记忆：${memory.schemaVersion} · revision ${memory.revision} · 生成于 ${memory.generatedAt}`,
+  );
+  lines.push(
+    `过滤：版本=${memory.filter.versionId ?? '全部'} · 状态=${memory.filter.status} · ` +
+      `查询=${memory.filter.query ?? '（无）'} · 上限=${memory.filter.limit ?? '不限'}`,
+  );
+  lines.push(
+    `结论：${memory.counts.total} 条（有效 ${memory.counts.active} / 已被取代 ${memory.counts.superseded} / 已撤回 ${memory.counts.retracted}）`,
+  );
+  if (memory.truncated) {
+    lines.push(`已截断：只显示前 ${memory.entries.length} 条（--limit 调整）`);
+  }
+  if (memory.entries.length === 0) {
+    lines.push('');
+    lines.push('（空：还没有可整理的结论。写下项目方向、版本预期、推进记录或提案后会自动出现。）');
+    return lines.join('\n');
+  }
+  for (const entry of memory.entries) {
+    lines.push('');
+    const kindLabel =
+      entry.kind === 'conclusion' && entry.conclusionKind !== null
+        ? `${MEMORY_KIND_LABEL[entry.kind]}/${entry.conclusionKind}`
+        : MEMORY_KIND_LABEL[entry.kind];
+    lines.push(`  - [${kindLabel}] ${entry.text}`);
+    lines.push(
+      `      来源：${entry.source.type} ${entry.source.id} · revision ${entry.source.revision}` +
+        (entry.source.time === null ? '' : ` · ${entry.source.time}`),
+    );
+    lines.push(
+      `      状态：${entry.status}` +
+        (entry.supersededBy === null ? '' : `（被 ${entry.supersededBy} 取代）`) +
+        ` · 范围：${entry.scope ?? '（未知）'}` +
+        (entry.scopeId === null ? '' : `/${entry.scopeId}`),
+    );
+    if (entry.supersedes !== null && entry.supersedes.length > 0) {
+      lines.push(`      取代：${entry.supersedes.join(', ')}`);
+    }
+    if (entry.reason !== null) lines.push(`      原因：${entry.reason}`);
+    if (entry.retractedReason !== null) lines.push(`      撤回原因：${entry.retractedReason}`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * 接手包的人读分节：固定顺序 焦点 → 有效记忆 → 待判断 → 下一步 → 变更摘要。
+ * 不在这里重算任何规则，全部来自 core 的 handoff/v1 投影。
+ */
+function renderHandoff(handoff: Handoff): string {
+  const lines: string[] = [];
+  lines.push(
+    `接手包：${handoff.schemaVersion} · revision ${handoff.revision} · 生成于 ${handoff.generatedAt}`,
+  );
+  lines.push('');
+
+  const focus = handoff.focus;
+  lines.push('焦点：');
+  lines.push(`  版本：${focus.versionName} (${focus.versionId}) [${focus.versionStatus}]`);
+  lines.push(
+    `  预期：${focus.expectation ?? '（未定义）'}  是否过期：${
+      focus.expectationStale ? '是（预期最后修订后仍有相关变更）' : '否'
+    }`,
+  );
+  if (focus.firstBlocking === null) {
+    lines.push('  首条阻断判断：（无）');
+  } else {
+    const blocking = focus.firstBlocking;
+    lines.push(
+      `  首条阻断判断：[${blocking.source}/${blocking.code}] ${blocking.message}  (entity=${blocking.entityId})`,
+    );
+    if (blocking.closeHint !== null) lines.push(`      关闭：${blocking.closeHint}`);
+  }
+  lines.push(
+    `  首个可开工事项：${
+      focus.firstReady === null
+        ? '（无）'
+        : `${focus.firstReady.name} (${focus.firstReady.id}) [${focus.firstReady.status}] 进度：${formatPercent(focus.firstReady.progress)}`
+    }`,
+  );
+  lines.push('');
+
+  lines.push(
+    `有效记忆：${handoff.memory.entries.length} 条（范围 ${handoff.memory.versionId ?? '全部'}，共 ${handoff.memory.total} 条${
+      handoff.memory.truncated ? '，已截断' : ''
+    }）`,
+  );
+  if (handoff.memory.entries.length === 0) lines.push('  （无）');
+  for (const entry of handoff.memory.entries) {
+    lines.push(`  - [${MEMORY_KIND_LABEL[entry.kind]}] ${entry.text}`);
+    lines.push(
+      `      来源：${entry.source.type} ${entry.source.id} · revision ${entry.source.revision}` +
+        (entry.source.time === null ? '' : ` · ${entry.source.time}`),
+    );
+    lines.push(
+      `      状态：${entry.status} · 范围：${entry.scope ?? '（未知）'}` +
+        (entry.scopeId === null ? '' : `/${entry.scopeId}`),
+    );
+  }
+  lines.push('');
+
+  lines.push(
+    `待判断：${handoff.pending.total} 条${handoff.pending.truncated ? '（已截断）' : ''}`,
+  );
+  if (handoff.pending.groups.length === 0) lines.push('  （无）');
+  for (const group of handoff.pending.groups) {
+    lines.push(`  ${INBOX_SEVERITY_LABEL[group.severity]}：${group.entries.length} 条`);
+    for (const entry of group.entries) {
+      lines.push(`    - [${entry.type}] ${entry.message}`);
+      lines.push(`        entity=${entry.entityId}  版本=${entry.versionName}`);
+      lines.push(`        关闭：${entry.closeHint}`);
+    }
+  }
+  lines.push('');
+
+  lines.push('下一步：');
+  lines.push(`  可开工事项：${handoff.next.totalReady} 个`);
+  if (handoff.next.readyItems.length === 0) lines.push('    （无）');
+  for (const item of handoff.next.readyItems) {
+    lines.push(
+      `    + ${item.name} (${item.id}) [${item.status}] 进度：${formatPercent(item.progress)}`,
+    );
+  }
+  lines.push(`  建议：${handoff.next.totalAdvances} 条`);
+  if (handoff.next.advances.length === 0) lines.push('    （无）');
+  for (const suggestion of handoff.next.advances) {
+    lines.push(
+      `    [${suggestion.kind}] ${suggestion.reason}${suggestion.nodeId ? ` → ${suggestion.nodeId}` : ''}`,
+    );
+  }
+  lines.push('');
+
+  if (handoff.changes === null) {
+    lines.push('变更摘要：（未提供 --since）');
+  } else {
+    lines.push(...renderBriefChanges(handoff.changes));
+  }
+  return lines.join('\n');
 }
 
 /** 目标已独立成表，不能再用节点树解析。 */
@@ -298,6 +1342,653 @@ const handlers: Record<string, Handler> = {
     if (!ref) fail('用法：rdhub show <节点>');
     const { model } = await loadModel(ctx, args);
     print(resolveNode(model, ref));
+  },
+
+  /**
+   * 开工包：一条只读命令给出事实、约束与行动空间。
+   * 事项与版本自动识别；generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   * --check 只输出缺口：存在 blocking 缺口时按业务错误退出 1，否则 0（warning 不影响退出码）。
+   */
+  async brief(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub brief <节点> [--json] [--check] [--since <revision>]');
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    const check = flagBool(args.flags, 'check');
+    const sinceRevision = parseSinceRevision(state, args);
+    // Q&A 是版本维度的事实：事项取所属版本，版本取自身；不在版本下就不注入。
+    const versionId =
+      state.versions[target.id] !== undefined
+        ? target.id
+        : containingVersionId(state, target.id);
+    // --check 只输出缺口，不读取 Q&A，避免多余的网络依赖。
+    const versionQa =
+      check || versionId === null
+        ? []
+        : await ctx.client.listVersionQa(project.id, versionId);
+    const brief = buildBrief(state, target.id, {
+      generatedAt: state.project.updatedAt,
+      versionQa,
+      ...(sinceRevision === undefined ? {} : { sinceRevision }),
+    });
+    if (check) {
+      if (flagBool(args.flags, 'json')) {
+        print(brief.gaps);
+      } else {
+        process.stdout.write(`${renderGaps(brief.gaps)}\n`);
+      }
+      if (brief.gaps.some((gap) => gap.severity === 'blocking')) process.exitCode = 1;
+      return;
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(brief);
+      return;
+    }
+    process.stdout.write(
+      `${'targetKind' in brief ? renderVersionBrief(brief) : renderWorkBrief(brief)}\n`,
+    );
+  },
+
+  /**
+   * 接手包：新会话的一条只读入口。
+   * 焦点 / 下一步复用版本开工包，待判断复用判断队列，有效记忆复用项目记忆；
+   * 每节限量，--version 聚焦，--since 追加变更对照。
+   */
+  async handoff(ctx, args) {
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      fail(`--limit 必须是正整数：${limitRaw}`);
+    }
+
+    const { project, state } = await loadModel(ctx, args);
+    const sinceRevision = parseSinceRevision(state, args);
+    // Q&A 是版本维度的事实：一次取全量，由核心按焦点版本过滤。
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    let handoff: Handoff;
+    try {
+      handoff = buildHandoff(state, {
+        generatedAt: state.project.updatedAt,
+        versionQa,
+        ...(version === undefined ? {} : { version }),
+        ...(sinceRevision === undefined ? {} : { sinceRevision }),
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(handoff);
+      return;
+    }
+    process.stdout.write(`${renderHandoff(handoff)}\n`);
+  },
+
+  /**
+   * 版本任务台：固定分节的只读投影。
+   * 合同分节复用版本开工包；焦点、对齐发现与后续挂载点是任务台新增的协议位。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   * --check 只输出对齐发现：存在 blocking 时退出码 1，但不阻止任何命令。
+   */
+  async mission(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub mission <版本> [--json] [--check]');
+    const { project, state } = await loadModel(ctx, args);
+    const generatedAt = state.project.updatedAt;
+    const base = buildMissionBoard(state, ref, { generatedAt });
+    const versionQa = await ctx.client.listVersionQa(project.id, base.contract.target.id);
+    const board =
+      versionQa.length === 0
+        ? base
+        : buildMissionBoard(state, ref, { generatedAt, versionQa });
+    if (flagBool(args.flags, 'check')) {
+      if (flagBool(args.flags, 'json')) {
+        print(board.findings);
+      } else {
+        process.stdout.write(`${renderFindings(board.findings)}\n`);
+      }
+      if (board.findings.some((finding) => finding.severity === 'blocking')) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(board);
+      return;
+    }
+    process.stdout.write(`${renderMission(board)}\n`);
+  },
+
+  /**
+   * 任务台变更集：把对齐发现转成可审查、可应用的变更集骨架。
+   * 只生成可逆命令；唯一安全动作自动填充，需要业务判断的字段保留 TODO。
+   * 计划文件带 expectedRevision 基线；默认 stdout，--out 写文件，--dry-run 只输出不落盘。
+   */
+  async 'mission plan'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub mission plan <版本> [--out <文件>] [--dry-run] [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.versions[target.id] === undefined) fail(`mission plan 只支持版本：${target.name}`);
+
+    let commands: Command[];
+    try {
+      commands = draftMissionPlan(state, target.id);
+    } catch (error) {
+      if (error instanceof DomainError) fail(error.message);
+      throw error;
+    }
+
+    const plan = { expectedRevision: state.project.revision, commands };
+    const out = flagString(args.flags, 'out');
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const json = flagBool(args.flags, 'json');
+
+    if (out && !dryRun) {
+      writeFileSync(out, `${JSON.stringify(plan, null, 2)}\n`, 'utf8');
+      if (json) {
+        print({
+          ok: true,
+          out,
+          target: { id: target.id, name: target.name },
+          expectedRevision: plan.expectedRevision,
+          commands: commands.length,
+        });
+      } else {
+        process.stdout.write(
+          `已写入任务台变更集：${out}\n版本：${target.name}（${target.id}）\n基线 revision：${plan.expectedRevision}\n命令：${commands.length} 条\n`,
+        );
+      }
+      return;
+    }
+
+    if (json) {
+      print(plan);
+      return;
+    }
+
+    const lines = [
+      `任务台变更集：${target.name}（${target.id}）${dryRun ? '（预演，不落盘）' : ''}`,
+      `基线 revision：${plan.expectedRevision}`,
+      `命令：${commands.length} 条`,
+    ];
+    for (let index = 0; index < commands.length; index += 1) {
+      lines.push(`  ${index + 1}. ${commands[index]!.type}`);
+    }
+    lines.push('提示：含 TODO: 的命令需先补全，再运行 rdhub plan check <文件>');
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 判断队列：跨版本聚合待判断事实的只读投影。
+   * 默认只看未取消版本；--version 与 mission 同口径解析；--limit 截断输出。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async inbox(ctx, args) {
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      fail(`--limit 必须是正整数：${limitRaw}`);
+    }
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+
+    const { project, state } = await loadModel(ctx, args);
+    // Q&A 一次取全量，由核心按版本过滤：与 mission 的 unconfirmed_qa 发现同口径。
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    const inbox = buildInbox(state, {
+      generatedAt: state.project.updatedAt,
+      versionQa,
+      ...(version === undefined ? {} : { version }),
+      ...(limit === undefined ? {} : { limit }),
+    });
+
+    if (flagBool(args.flags, 'json')) {
+      print(inbox);
+      return;
+    }
+    process.stdout.write(`${renderInbox(inbox)}\n`);
+  },
+
+  /**
+   * 意图上下文：只读、可解释的名称 / 词元 / 标签匹配。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致；
+   * --version 手动限定版本范围，未命中多版本时不猜。
+   */
+  async intake(ctx, args) {
+    const intent = args.positionals.join(' ').trim();
+    if (!intent) fail('用法：rdhub intake <文本> [--version <版本>] [--json]');
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+
+    const { project, state } = await loadModel(ctx, args);
+    const build = (versionQa: readonly BriefVersionQa[] | undefined) => {
+      try {
+        return buildIntakeContext(state, intent, {
+          generatedAt: state.project.updatedAt,
+          ...(version === undefined ? {} : { version }),
+          ...(versionQa === undefined ? {} : { versionQa }),
+        });
+      } catch (error) {
+        return failDomain(error);
+      }
+    };
+
+    let context = build(undefined);
+    // Q&A 是版本维度的事实：版本确定后再读取并注入，未确定版本时不发请求。
+    if (context.versionId !== null) {
+      const versionQa = await ctx.client.listVersionQa(project.id, context.versionId);
+      context = build(versionQa);
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderIntake(context)}\n`);
+  },
+
+  /**
+   * 项目记忆：把已有事实整理成带来源与状态的只读结论账本。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async memory(ctx, args) {
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+    const query = flagString(args.flags, 'query');
+    if (args.flags['query'] !== undefined && query === undefined) {
+      fail('--query 需要文本');
+    }
+    const status = flagString(args.flags, 'status');
+    if (args.flags['status'] !== undefined && status === undefined) {
+      fail('--status 需要 active|superseded|retracted|all');
+    }
+    if (
+      status !== undefined &&
+      status !== 'active' &&
+      status !== 'superseded' &&
+      status !== 'retracted' &&
+      status !== 'all'
+    ) {
+      fail(`--status 必须是 active|superseded|retracted|all：${status}`);
+    }
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      fail(`--limit 必须是正整数：${limitRaw}`);
+    }
+
+    const { state } = await loadModel(ctx, args);
+    let memory: ProjectMemory;
+    try {
+      memory = buildProjectMemory(state, {
+        generatedAt: state.project.updatedAt,
+        ...(version === undefined ? {} : { version }),
+        ...(query === undefined ? {} : { query }),
+        ...(status === undefined ? {} : { status }),
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print(memory);
+      return;
+    }
+    process.stdout.write(`${renderMemory(memory)}\n`);
+  },
+
+  /**
+   * 显式结论：走核心命令层写入 conclusion.recorded 事件。
+   * project 范围不接受 --id；其它范围由命令层校验实体是否存在于同一项目。
+   */
+  async 'memory add'(ctx, args) {
+    const text = args.positionals.join(' ').trim();
+    if (!text) {
+      fail(
+        '用法：rdhub memory add <文本> --kind decision|note|assumption --scope project|version|goal|item|system [--id <实体>] [--supersedes <id,...>] [--reason <原因>]',
+      );
+    }
+    const kind = flagString(args.flags, 'kind');
+    if (kind !== 'decision' && kind !== 'note' && kind !== 'assumption') {
+      fail('--kind 必须是 decision|note|assumption');
+    }
+    const scope = flagString(args.flags, 'scope');
+    if (
+      scope !== 'project' &&
+      scope !== 'version' &&
+      scope !== 'goal' &&
+      scope !== 'item' &&
+      scope !== 'system'
+    ) {
+      fail('--scope 必须是 project|version|goal|item|system');
+    }
+    const scopeId = flagString(args.flags, 'id');
+    if (scope === 'project' && scopeId !== undefined) fail('project 范围不接受 --id');
+    if (scope !== 'project' && scopeId === undefined) fail(`${scope} 范围必须指定 --id <实体>`);
+    const supersedesRaw = flagString(args.flags, 'supersedes');
+    const supersedes =
+      supersedesRaw === undefined
+        ? undefined
+        : supersedesRaw
+            .split(',')
+            .map((entry) => entry.trim())
+            .filter((entry) => entry.length > 0);
+    const { project, state, model } = await loadModel(ctx, args);
+    let resolvedScopeId = scopeId;
+    if (scopeId !== undefined && scope !== 'project') {
+      if (scope === 'goal') {
+        const goal = listGoals(state).find(
+          (item) => item.id === scopeId || item.name === scopeId,
+        );
+        if (!goal) fail(`找不到目标「${scopeId}」`);
+        resolvedScopeId = goal.id;
+      } else {
+        resolvedScopeId = resolveNode(model, scopeId).id;
+      }
+    }
+    const result = await sendCommand(ctx, project.id, {
+      type: 'record_conclusion',
+      kind,
+      text,
+      scope,
+      ...(resolvedScopeId === undefined ? {} : { scopeId: resolvedScopeId }),
+      ...(supersedes === undefined ? {} : { supersedes }),
+      ...(flagString(args.flags, 'reason') === undefined
+        ? {}
+        : { reason: flagString(args.flags, 'reason') }),
+    });
+    const event = (result.events as Array<{ type?: string; payload?: Record<string, unknown> }>).find(
+      (entry) => entry.type === 'conclusion.recorded',
+    );
+    const conclusionId =
+      typeof event?.payload?.['conclusionId'] === 'string' ? event.payload['conclusionId'] : null;
+    print({ ok: true, conclusionId, revision: result.revision });
+  },
+
+  /** 撤回有效结论：原因必填，命令层拒绝取代 / 已撤回的结论。 */
+  async 'memory retract'(ctx, args) {
+    const conclusionId = args.positionals[0]?.trim();
+    if (!conclusionId) fail('用法：rdhub memory retract <结论 id> --reason <原因>');
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason) fail('撤回结论必须给出 --reason <原因>');
+    const { project } = await loadModel(ctx, args);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'retract_conclusion',
+      conclusionId,
+      reason,
+    });
+    print({ ok: true, conclusionId, revision: result.revision });
+  },
+
+  /**
+   * 工作回合：把「一次工作」从现有事实里拼出来。
+   * 只读投影：契约复用 brief，--since 复用同一事件范围 / 聚合规则；
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async work(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub work <事项> [--since <revision>] [--json]');
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    const sinceRevision = parseSinceRevision(state, args);
+    // Q&A 是版本维度的事实；T1 只支持事项，版本目标交给核心显式拒绝。
+    const versionId =
+      state.items[target.id] === undefined ? null : containingVersionId(state, target.id);
+    const versionQa =
+      versionId === null ? [] : await ctx.client.listVersionQa(project.id, versionId);
+    const episode = buildWorkEpisode(state, target.id, {
+      generatedAt: state.project.updatedAt,
+      versionQa,
+      ...(sinceRevision === undefined ? {} : { sinceRevision }),
+    });
+    if (flagBool(args.flags, 'json')) {
+      print(episode);
+      return;
+    }
+    process.stdout.write(`${renderWorkEpisode(episode)}\n`);
+  },
+
+  /**
+   * 工作线程：一个事项的全部回合 + 当前未决，复用核心 thread/v1。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async thread(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub thread <事项> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    let thread: WorkThread;
+    try {
+      thread = buildWorkThread(state, target.id, {
+        generatedAt: state.project.updatedAt,
+      });
+    } catch (error) {
+      if (error instanceof DomainError) {
+        throw new HubError(error.code, error.message, 1, error.details);
+      }
+      throw error;
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(thread);
+      return;
+    }
+    process.stdout.write(`${renderThread(thread)}\n`);
+  },
+
+  /**
+   * 回合裁决：把「接受 / 打回 / 改向」组合成已有命令。
+   * 先在本地 simulatePlan 校验门禁与 planId，再走批量接口（dry-run 不落库）。
+   * planId 固定为 work:<itemId>:<revision>：同一回合重复应用会被拒绝。
+   */
+  async 'work close'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]',
+      );
+    }
+    const verdict = flagString(args.flags, 'verdict');
+    if (verdict !== 'accept' && verdict !== 'rework' && verdict !== 'redirect') {
+      fail('--verdict 必须是 accept|rework|redirect');
+    }
+    const reason = flagString(args.flags, 'reason');
+    if (reason === undefined || reason.trim().length === 0) fail('--reason 不能为空');
+    const goal = flagString(args.flags, 'goal');
+    if (verdict === 'redirect' && (goal === undefined || goal.trim().length === 0)) {
+      fail('--verdict redirect 需要 --goal <新目标>');
+    }
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`work close 只支持事项：${target.name}`);
+
+    let commands: Command[];
+    try {
+      commands = draftWorkVerdictPlan(state, target.id, {
+        verdict,
+        reason,
+        ...(goal === undefined ? {} : { goal }),
+      });
+    } catch (error) {
+      if (error instanceof DomainError) fail(error.message);
+      throw error;
+    }
+
+    const roundRevision = state.project.revision;
+    const planId = `work:${target.id}:${roundRevision}`;
+    const verdictContext = () =>
+      createSystemContext({
+        actor: { id: 'work-close', type: 'agent' },
+        plan: { id: planId, reason },
+      });
+
+    let simulation: ReturnType<typeof simulatePlan>;
+    try {
+      simulation = simulatePlan(state, commands, verdictContext());
+    } catch (error) {
+      if (error instanceof DomainError) fail(error.message);
+      throw error;
+    }
+    if (!simulation.ok) {
+      const failure = simulation.failure!;
+      fail(
+        `裁决预演失败：第 ${failure.index + 1} 条 ${failure.type}（${failure.code}）${failure.message}`,
+      );
+    }
+
+    // 回流建议基于裁决后的状态生成；planId 仍用回合起始 revision，与 work 变更集配对。
+    const withHandoff = flagBool(args.flags, 'handoff');
+    let handoff: ReturnType<typeof draftMissionHandoff> | null = null;
+    if (withHandoff) {
+      try {
+        handoff = draftMissionHandoff(
+          simulation.state,
+          target.id,
+          { verdict, reason, ...(goal === undefined ? {} : { goal }) },
+          { revision: roundRevision },
+        );
+      } catch (error) {
+        if (error instanceof DomainError) fail(error.message);
+        throw error;
+      }
+
+      if (handoff.commands.length > 0) {
+        const handoffContext = () =>
+          createSystemContext({
+            actor: { id: 'work-handoff', type: 'agent' },
+            plan: { id: handoff!.planId, reason: `回流：${reason}` },
+          });
+        const findings = checkPlan(simulation.state, handoff.commands, handoffContext(), {
+          target: target.id,
+          expectedRevision: simulation.state.project.revision,
+        });
+        const blocking = findings.filter((finding) => finding.severity === 'blocking');
+        if (blocking.length > 0) {
+          fail(
+            `回流建议未通过 plan check：${blocking
+              .map((finding) => `${finding.code} ${finding.message}`)
+              .join('；')}`,
+          );
+        }
+      }
+    }
+
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const request = {
+      commands,
+      expectedRevision: state.project.revision,
+      dryRun,
+      planId,
+      reason,
+    };
+    const result = await ctx.client.commandBatch(project.id, request);
+
+    // 回流是独立变更集：只有显式 --handoff 且非 dry-run 才应用，重复 planId 由批量接口拒绝。
+    let handoffResult: Awaited<ReturnType<typeof ctx.client.commandBatch>> | null = null;
+    if (handoff !== null && handoff.commands.length > 0 && !dryRun) {
+      const handoffRequest = {
+        commands: handoff.commands,
+        expectedRevision: result.revision,
+        dryRun: false,
+        planId: handoff.planId,
+        reason: `回流：${reason}`,
+      };
+      handoffResult = await ctx.client.commandBatch(project.id, handoffRequest);
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        dryRun: result.dryRun,
+        verdict,
+        item: { id: target.id, name: target.name },
+        plan: { id: planId, reason },
+        commands: result.commands,
+        startRevision: result.startRevision,
+        revision: result.revision,
+        revisionDelta: result.revisionDelta,
+        ...(result.diff === undefined ? {} : { diff: result.diff }),
+        ...(handoff === null
+          ? {}
+          : {
+              handoff: {
+                planId: handoff.planId,
+                revision: handoff.revision,
+                empty: handoff.commands.length === 0,
+                applied: handoffResult !== null,
+                commands: handoff.commands,
+                ...(handoffResult === null
+                  ? {}
+                  : {
+                      result: {
+                        startRevision: handoffResult.startRevision,
+                        revision: handoffResult.revision,
+                        revisionDelta: handoffResult.revisionDelta,
+                        commands: handoffResult.commands,
+                      },
+                    }),
+              },
+            }),
+      });
+      return;
+    }
+
+    const lines = [
+      result.dryRun
+        ? `预演：work close ${verdict}（${commands.length} 条命令，未落库）`
+        : `已裁决：work close ${verdict}（${commands.length} 条命令）`,
+      `事项：${target.name}（${target.id}）`,
+      `变更集：${planId}（${reason}）`,
+    ];
+    for (const step of result.commands) {
+      const events = step.events.map((event) => event.type).join('、') || '无事件';
+      lines.push(`  ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+    }
+    if (result.dryRun && result.diff) {
+      lines.push(...renderPlanDiff(result.diff, false));
+    }
+    if (handoff !== null) {
+      if (handoff.commands.length === 0) {
+        lines.push('回流建议：无（空）');
+      } else {
+        lines.push(
+          `${handoffResult === null ? '回流建议（未应用）' : '回流建议（已应用）'}：${handoff.planId}`,
+        );
+        for (let index = 0; index < handoff.commands.length; index += 1) {
+          lines.push(`  ${index + 1}. ${handoff.commands[index]!.type}`);
+        }
+        for (const step of handoffResult?.commands ?? []) {
+          const events = step.events.map((event) => event.type).join('、') || '无事件';
+          lines.push(`  ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+        }
+      }
+    }
+    const finalRevision = handoffResult?.revision ?? result.revision;
+    lines.push(
+      `最终 revision：${finalRevision}（起始 ${result.startRevision}，+${finalRevision - result.startRevision}）`,
+    );
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
   /**
@@ -591,6 +2282,589 @@ const handlers: Record<string, Handler> = {
     print({ ok: true, node: node.name, changed: Object.keys(patch), revision: result.revision });
   },
 
+  async apply(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub apply <文件> [--dry-run] [--json] [--id <id>] [--reason <原因>]');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取计划文件：${error instanceof Error ? error.message : String(error)}`);
+    }
+    // 兼容两种写法：{ "commands": [...] } 或直接是命令数组。
+    const candidate = Array.isArray(parsed) ? { commands: parsed } : parsed;
+    if (
+      candidate === null ||
+      typeof candidate !== 'object' ||
+      !Array.isArray((candidate as { commands?: unknown }).commands)
+    ) {
+      fail('计划文件必须是 { "commands": [...] }，可选 expectedRevision / dryRun');
+    }
+    const plan = candidate as {
+      commands: Command[];
+      expectedRevision?: number;
+      dryRun?: boolean;
+    };
+    const { project, state } = await loadModel(ctx, args);
+    const planId = flagString(args.flags, 'id');
+    const planReason = flagString(args.flags, 'reason');
+    if (planReason !== undefined && planId === undefined) {
+      fail('--reason 需要与 --id 一起使用');
+    }
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: plan.commands,
+      // 文件未声明基线时用刚读到的 revision，保证预演基于当前状态；并发变化由服务端乐观锁兜底。
+      expectedRevision: plan.expectedRevision ?? state.project.revision,
+      dryRun: flagBool(args.flags, 'dry-run') || plan.dryRun === true,
+      ...(planId ? { planId } : {}),
+      ...(planReason ? { reason: planReason } : {}),
+    });
+    if (flagBool(args.flags, 'json')) {
+      print(
+        planId
+          ? { ...result, plan: { id: planId, reason: planReason ?? null } }
+          : result,
+      );
+      return;
+    }
+    const lines = [
+      result.dryRun
+        ? `预演：${result.commands.length} 条命令（未落库）`
+        : `已应用：${result.commands.length} 条命令`,
+    ];
+    if (planId) {
+      lines.push(`变更集：${planId}${planReason ? `（${planReason}）` : ''}`);
+    }
+    for (const step of result.commands) {
+      const events = step.events.map((event) => event.type).join('、') || '无事件';
+      lines.push(`  ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+    }
+    // 只有预演才展开变更集：真实执行已经落库，diff 仅供 --json 审计。
+    if (result.dryRun && result.diff) {
+      lines.push(...renderPlanDiff(result.diff, flagBool(args.flags, 'verbose')));
+    }
+    lines.push(
+      `最终 revision：${result.revision}（起始 ${result.startRevision}，+${result.revisionDelta}）`,
+    );
+    lines.push(
+      `注意：批量内每条命令各自提交，revision 增加命令条数（+${result.revisionDelta}），不是 +1。`,
+    );
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 从现状生成变更集骨架：默认 stdout，--out 写文件，--dry-run 只输出不落盘。
+   * 生成后先在本地预演一遍，保证输出一定可应用（失败 fail fast，不输出半成品）。
+   */
+  async 'plan init'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub plan init <节点|版本> [--out <文件>] [--dry-run]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    const commands = draftPlanFor(state, target.id);
+    const simulation = simulatePlan(
+      state,
+      commands,
+      createSystemContext({ actor: { id: 'plan-init', type: 'agent' } }),
+    );
+    if (!simulation.ok) {
+      fail(
+        `骨架预演失败：第 ${simulation.failure!.index + 1} 条 ${simulation.failure!.type} ` +
+          `${simulation.failure!.message}`,
+      );
+    }
+
+    const out = flagString(args.flags, 'out');
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const plan = { commands };
+    if (out && !dryRun) {
+      writeFileSync(out, `${JSON.stringify(plan, null, 2)}\n`, 'utf8');
+      print({ ok: true, out, target: target.name, commands: commands.length });
+      return;
+    }
+    print(plan);
+  },
+
+  /**
+   * 变更集审查：只读取当前状态并在本地预演，不发送命令、不落库。
+   * 有 blocking finding 时退出码 1，否则 0；warning 不影响退出码。
+   */
+  async 'plan check'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) {
+      fail('用法：rdhub plan check <文件> [--target <节点>] [--intent <文本>] [--json]');
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取计划文件：${error instanceof Error ? error.message : String(error)}`);
+    }
+    // 与 apply 一致：{ commands: [...] } 或裸命令数组。
+    const candidate = Array.isArray(parsed) ? { commands: parsed } : parsed;
+    if (
+      candidate === null ||
+      typeof candidate !== 'object' ||
+      !Array.isArray((candidate as { commands?: unknown }).commands)
+    ) {
+      fail('计划文件必须是 { "commands": [...] }，可选 expectedRevision / planId / reason');
+    }
+    const plan = candidate as {
+      commands: Command[];
+      expectedRevision?: number;
+      planId?: string;
+      reason?: string;
+    };
+    if (plan.expectedRevision !== undefined && !Number.isInteger(plan.expectedRevision)) {
+      fail('expectedRevision 必须是整数');
+    }
+
+    const { state, model } = await loadModel(ctx, args);
+    const targetRef = flagString(args.flags, 'target');
+    const target = targetRef ? resolveNode(model, targetRef) : null;
+    const intentText = flagString(args.flags, 'intent');
+    if (args.flags['intent'] !== undefined && (intentText ?? '').trim().length === 0) {
+      fail('--intent 需要非空文本');
+    }
+    const intent =
+      intentText === undefined
+        ? undefined
+        : buildIntakeContext(state, intentText, {
+            generatedAt: state.project.updatedAt,
+          });
+    const planId = flagString(args.flags, 'id') ?? plan.planId;
+    const reason = flagString(args.flags, 'reason') ?? plan.reason;
+    if (reason !== undefined && planId === undefined) fail('--reason 需要与 --id 一起使用');
+
+    const context = createSystemContext({
+      actor: { id: 'plan-check', type: 'agent' },
+      ...(planId === undefined ? {} : { plan: { id: planId, reason: reason ?? null } }),
+    });
+
+    let findings: PlanCheckFinding[];
+    try {
+      findings = checkPlan(state, plan.commands, context, {
+        ...(target ? { target: target.id } : {}),
+        ...(intent === undefined ? {} : { intent }),
+        ...(plan.expectedRevision === undefined
+          ? {}
+          : { expectedRevision: plan.expectedRevision }),
+      });
+    } catch (error) {
+      if (error instanceof DomainError) fail(`目标无效：${error.message}`);
+      throw error;
+    }
+
+    const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
+    const warning = findings.length - blocking;
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: blocking === 0,
+        target: target ? { id: target.id, name: target.name } : null,
+        commands: plan.commands.length,
+        blocking,
+        warning,
+        findings,
+      });
+    } else {
+      const lines = [
+        `计划审查：${plan.commands.length} 条命令${target ? `，目标 ${target.name} (${target.id})` : ''}  blocking ${blocking} / warning ${warning}`,
+      ];
+      if (findings.length === 0) lines.push('  （无 finding）');
+      for (const finding of findings) {
+        const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+        lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+      }
+      process.stdout.write(`${lines.join('\n')}\n`);
+    }
+    if (blocking > 0) process.exitCode = 1;
+  },
+
+  /**
+   * 记录提案：先本地 checkPlan 预演（blocking 时拒绝），再把完整计划写进 plan.proposed 事件。
+   * proposalId 默认随机生成，重复显式 --id 会被命令层拒绝。
+   */
+  async 'plan propose'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub plan propose <文件> [--id <id>] [--reason <原因>] [--intent <文本>] [--json]');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取计划文件：${error instanceof Error ? error.message : String(error)}`);
+    }
+    // 与 apply / plan check 一致：{ commands: [...] } 或裸命令数组。
+    const candidate = Array.isArray(parsed) ? { commands: parsed } : parsed;
+    if (
+      candidate === null ||
+      typeof candidate !== 'object' ||
+      !Array.isArray((candidate as { commands?: unknown }).commands)
+    ) {
+      fail('计划文件必须是 { "commands": [...] }，可选 expectedRevision / planId / reason');
+    }
+    const plan = candidate as {
+      commands: Command[];
+      expectedRevision?: number;
+      planId?: string;
+      reason?: string;
+    };
+    if (
+      plan.expectedRevision !== undefined &&
+      (!Number.isInteger(plan.expectedRevision) || plan.expectedRevision < 0)
+    ) {
+      fail('expectedRevision 必须是非负整数');
+    }
+    if (plan.commands.length === 0) fail('提案必须包含至少 1 条命令');
+    if (plan.commands.length > PROPOSAL_COMMAND_LIMIT) {
+      fail(
+        `提案最多 ${PROPOSAL_COMMAND_LIMIT} 条命令：当前 ${plan.commands.length} 条（批量命令上限是 50）`,
+      );
+    }
+
+    const { project, state } = await loadModel(ctx, args);
+    const idFlag = flagString(args.flags, 'id');
+    const proposalId = idFlag?.trim() || `proposal:${randomUUID()}`;
+    const baselineRevision = plan.expectedRevision ?? state.project.revision;
+    const filePlanId = typeof plan.planId === 'string' ? plan.planId.trim() : '';
+    const planId = filePlanId || proposalId;
+    const fileReason = typeof plan.reason === 'string' ? plan.reason : '';
+    const reason = (flagString(args.flags, 'reason') ?? fileReason).trim();
+    if (!reason) fail('提案必须给出原因：--reason 或计划文件的 reason');
+    const intentFlag = flagString(args.flags, 'intent');
+    const intent = intentFlag?.trim();
+    if (intentFlag !== undefined && !intent) fail('--intent 需要非空文本');
+
+    const context = createSystemContext({
+      actor: { id: 'plan-propose', type: 'agent' },
+      plan: { id: planId, reason },
+    });
+    const findings: PlanCheckFinding[] = checkPlan(state, plan.commands, context, {
+      expectedRevision: baselineRevision,
+    });
+    const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
+    const warning = findings.length - blocking;
+    if (blocking > 0) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          proposalId,
+          planId,
+          baselineRevision,
+          commands: plan.commands.length,
+          blocking,
+          warning,
+          findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${plan.commands.length} 条命令，blocking ${blocking} / warning ${warning}`,
+        ];
+        for (const finding of findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 plan propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    // checkPlan 只返回 findings；diff 摘要单独用同一份预演取得，避免只存计数不一致。
+    const simulation = simulatePlan(
+      state,
+      plan.commands,
+      createSystemContext({
+        actor: { id: 'plan-propose', type: 'agent' },
+        plan: { id: planId, reason },
+      }),
+    );
+    if (!simulation.ok) {
+      fail(
+        `提案预演失败：第 ${simulation.failure!.index + 1} 条 ${simulation.failure!.type} ` +
+          simulation.failure!.message,
+      );
+    }
+    const command: Command = {
+      type: 'record_proposal',
+      proposalId,
+      planId,
+      baselineRevision,
+      reason,
+      ...(intent === undefined ? {} : { intent }),
+      commands: plan.commands,
+      check: { blocking, warning, findings },
+      diff: simulation.diff.summary,
+    };
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [command],
+      expectedRevision: state.project.revision,
+    });
+
+    const summary = {
+      ok: true,
+      proposalId,
+      planId,
+      baselineRevision,
+      reason,
+      intent: intent ?? null,
+      commands: plan.commands.length,
+      check: { blocking, warning },
+      diff: simulation.diff.summary,
+      startRevision: result.startRevision,
+      revision: result.revision,
+    };
+    if (flagBool(args.flags, 'json')) {
+      print(summary);
+      return;
+    }
+    const lines = [
+      `提案已记录：${proposalId}`,
+      `  变更集：${planId}（${reason}）`,
+      ...(intent === undefined ? [] : [`  意图：${intent}`]),
+      `  基线 revision：${baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${plan.commands.length} 条  blocking ${blocking} / warning ${warning}`,
+      `  diff：+${simulation.diff.summary.added} ~${simulation.diff.summary.updated} -${simulation.diff.summary.removed}`,
+      '  查看：rdhub plan proposals',
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 批准提案：只写 plan.approved，不执行提案命令。
+   * 批准与应用分开提交，界面必须把「已批准（未应用）」和「已应用」分开显示。
+   */
+  async 'plan approve'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub plan approve <提案> [--reason <原因>] [--json]');
+    const { project, state } = await loadModel(ctx, args);
+    const proposal = requireProposal(state, ref);
+    const reason = flagString(args.flags, 'reason')?.trim();
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [
+        {
+          type: 'resolve_proposal',
+          proposalId: proposal.proposalId,
+          decision: 'approve',
+          ...(reason ? { reason } : {}),
+        },
+      ],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ...result,
+        proposal: {
+          proposalId: proposal.proposalId,
+          planId: proposal.planId,
+          decision: 'approve',
+          status: 'approved',
+          applied: false,
+        },
+      });
+      return;
+    }
+    const lines = [
+      `已批准（尚未应用）：${proposal.proposalId}`,
+      `  变更集：${proposal.planId}`,
+      `  命令：${proposal.commands.length} 条（裁决只写 plan.approved，未执行）`,
+      `  应用：rdhub plan apply ${proposal.proposalId}`,
+      `  revision：${result.startRevision} → ${result.revision}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /** 驳回提案：必须给出原因；驳回同样留痕，避免同一提案反复出现。 */
+  async 'plan reject'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub plan reject <提案> --reason <原因> [--json]');
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason) fail('驳回提案必须给出原因：--reason <原因>');
+    const { project, state } = await loadModel(ctx, args);
+    const proposal = requireProposal(state, ref);
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [
+        {
+          type: 'resolve_proposal',
+          proposalId: proposal.proposalId,
+          decision: 'reject',
+          reason,
+        },
+      ],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ...result,
+        proposal: {
+          proposalId: proposal.proposalId,
+          planId: proposal.planId,
+          decision: 'reject',
+          reason,
+          status: 'rejected',
+          applied: false,
+        },
+      });
+      return;
+    }
+    const lines = [
+      `已驳回：${proposal.proposalId}`,
+      `  变更集：${proposal.planId}`,
+      `  原因：${reason}`,
+      `  驳回不等于应用；如需继续请重新提案。`,
+      `  revision：${result.startRevision} → ${result.revision}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 应用提案：只接受已批准且未应用的提案；整批一次保存，任一命令失败全部回滚。
+   * --dry-run 只做服务端预演，输出命令数与 diff，不改变 revision。
+   */
+  async 'plan apply'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub plan apply <提案> [--dry-run] [--json]');
+    const { project, state } = await loadModel(ctx, args);
+    const proposal = requireApplicableProposal(state, ref);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    // planId 复用提案 id：应用事实通过既有 plan 元信息判断，不新增存储字段。
+    const request = {
+      commands: proposal.commands,
+      expectedRevision: state.project.revision,
+      dryRun,
+      planId: proposal.planId,
+      reason: proposal.reason,
+    };
+    const result = await ctx.client.commandBatch(project.id, request);
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ...result,
+        proposal: {
+          proposalId: proposal.proposalId,
+          planId: proposal.planId,
+          status: dryRun ? 'approved' : 'applied',
+          applied: !dryRun,
+          appliedRevision: dryRun ? null : result.revision,
+        },
+      });
+      return;
+    }
+    const lines = dryRun
+      ? [`预演：${result.commands.length} 条命令（未落库）`]
+      : [`已应用：${result.commands.length} 条命令`];
+    lines.push(
+      `  提案：${proposal.proposalId}（${dryRun ? '已批准，未应用' : '已应用'}）`,
+      `  变更集：${proposal.planId}（${proposal.reason}）`,
+    );
+    for (const step of result.commands) {
+      const events = step.events.map((event) => event.type).join('、') || '无事件';
+      lines.push(`  ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+    }
+    if (result.diff) {
+      lines.push(...renderPlanDiff(result.diff, flagBool(args.flags, 'verbose')));
+    }
+    lines.push(
+      dryRun
+        ? `  当前 revision 保持 ${result.startRevision}（预演不改事实）`
+        : `  revision：${result.startRevision} → ${result.revision}`,
+    );
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /** 列出提案：状态与是否已应用都由 core 投影计算，避免两端各写一套。 */
+  async 'plan proposals'(ctx, args) {
+    const { state } = await loadModel(ctx, args);
+    const proposals = projectProposals(state);
+    if (flagBool(args.flags, 'json')) {
+      print(proposals);
+      return;
+    }
+    const lines = [`提案：${proposals.length} 条`];
+    if (proposals.length === 0) {
+      lines.push('  （无）');
+    }
+    for (const proposal of proposals) {
+      lines.push(
+        `  ${proposal.proposalId}  ${PROPOSAL_STATUS_LABEL[proposal.status]}  ` +
+          `baseline ${proposal.baselineRevision}  命令 ${proposal.commands.length}  ` +
+          `blocking ${proposal.check.blocking} / warning ${proposal.check.warning}  ` +
+          `diff +${proposal.diff.added} ~${proposal.diff.updated} -${proposal.diff.removed}`,
+      );
+      lines.push(`      变更集：${proposal.planId}  原因：${proposal.reason}`);
+      const intent = intentSummary(proposal.intent);
+      if (intent !== null) lines.push(`      意图：${intent}`);
+      if (proposal.appliedRevision !== null) {
+        lines.push(`      已应用于 revision ${proposal.appliedRevision}`);
+      }
+    }
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 按变更集 id 聚合事件流：只读审计，不重放、不回滚。
+   * 只统计 payload 保留键 plan 存在的事件；不带 plan 元信息的单命令事件不进入聚合。
+   */
+  async 'plan log'(ctx, args) {
+    const { project } = await loadModel(ctx, args);
+    const limit = flagNumber(args.flags, 'limit') ?? 200;
+    const events = (await ctx.client.events(project.id, limit)) as Array<{
+      type?: string;
+      projectRevision?: number;
+      occurredAt?: string;
+      payload?: Record<string, unknown>;
+    }>;
+    const groups = new Map<
+      string,
+      {
+        planId: string;
+        reason: string | null;
+        events: number;
+        startRevision: number;
+        endRevision: number;
+        firstAt: string | null;
+        lastAt: string | null;
+        types: Set<string>;
+      }
+    >();
+
+    for (const event of events) {
+      const meta = planMetaOfEvent({ payload: event.payload ?? {} });
+      if (!meta) continue;
+      const revision = typeof event.projectRevision === 'number' ? event.projectRevision : 0;
+      const occurredAt = typeof event.occurredAt === 'string' ? event.occurredAt : null;
+      let group = groups.get(meta.id);
+      if (!group) {
+        group = {
+          planId: meta.id,
+          reason: meta.reason,
+          events: 0,
+          startRevision: revision,
+          endRevision: revision,
+          firstAt: occurredAt,
+          lastAt: occurredAt,
+          types: new Set(),
+        };
+        groups.set(meta.id, group);
+      }
+      group.events += 1;
+      group.startRevision = Math.min(group.startRevision, revision);
+      group.endRevision = Math.max(group.endRevision, revision);
+      if (occurredAt !== null) {
+        group.firstAt =
+          group.firstAt === null || occurredAt < group.firstAt ? occurredAt : group.firstAt;
+        group.lastAt =
+          group.lastAt === null || occurredAt > group.lastAt ? occurredAt : group.lastAt;
+      }
+      if (typeof event.type === 'string') group.types.add(event.type);
+      if (group.reason === null && meta.reason !== null) group.reason = meta.reason;
+    }
+
+    const output = [...groups.values()]
+      .map(({ types, ...group }) => ({ ...group, types: [...types].sort() }))
+      .sort((a, b) => b.endRevision - a.endRevision);
+    print(output);
+  },
+
   async move(ctx, args) {
     const [nodeRef, parentRef] = args.positionals;
     if (!nodeRef || !parentRef) fail('用法：rdhub move <节点> <新父节点>');
@@ -800,6 +3074,123 @@ const handlers: Record<string, Handler> = {
       status: 'unknown',
     });
     print({ ok: true, node: node.name, criterionId, status: 'unknown', revision: result.revision });
+  },
+
+  /**
+   * 本地执行检查命令，把「命令 + 退出码 + 输出尾部」作为事实记录到验收条件。
+   *
+   * 检查失败也记录（不吞事实），退出码 0/1 只表示检查是否通过；
+   * 输出默认只存尾部 CHECK_OUTPUT_LIMIT 字符，--no-output 完全不写输出。
+   */
+  async check(ctx, args) {
+    const ref = args.positionals[0];
+    const commandParts = args.positionals.slice(1);
+    if (!ref || commandParts.length === 0) {
+      fail(
+        '用法：rdhub check <节点> --criterion <id|描述> [--timeout ms] [--no-output] [--json] -- <命令...>',
+      );
+    }
+    const criterionRef = flagString(args.flags, 'criterion');
+    if (!criterionRef) fail('rdhub check 需要 --criterion <id|描述>');
+    const timeoutRaw = flagString(args.flags, 'timeout');
+    if (args.flags['timeout'] !== undefined && timeoutRaw === undefined) {
+      fail('--timeout 需要毫秒数');
+    }
+    const timeout = timeoutRaw === undefined ? undefined : Number(timeoutRaw);
+    if (timeout !== undefined && (!Number.isInteger(timeout) || timeout < 1)) {
+      fail(`--timeout 必须是正整数毫秒：${timeoutRaw}`);
+    }
+    const recordOutput = !flagBool(args.flags, 'no-output');
+
+    const { project, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const criteria = node.criteria ?? [];
+    const byId = criteria.find((criterion) => criterion.id === criterionRef);
+    const byDescription = criteria.filter((criterion) => criterion.description === criterionRef);
+    if (byId === undefined && byDescription.length > 1) {
+      fail(
+        `验收条件描述不唯一「${criterionRef}」，请用 id：${byDescription
+          .map((criterion) => criterion.id)
+          .join(', ')}`,
+      );
+    }
+    const criterion = byId ?? byDescription[0];
+    if (criterion === undefined) {
+      fail(`节点「${node.name}」没有验收条件「${criterionRef}」`);
+    }
+
+    const [executable, ...execArgs] = commandParts;
+    const started = Date.now();
+    const result = spawnSync(executable!, execArgs, {
+      encoding: 'utf8',
+      ...(timeout === undefined ? {} : { timeout }),
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    const durationMs = Date.now() - started;
+
+    const timedOut =
+      (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' ||
+      result.signal === 'SIGTERM';
+    const stdout = result.stdout ?? '';
+    const stderr = result.stderr ?? '';
+    const rawOutput = [stdout, stderr]
+      .filter((part) => part.length > 0)
+      .join(stdout.length > 0 && stderr.length > 0 ? '\n' : '');
+    const errorText =
+      result.error !== undefined && !timedOut ? `${result.error.message}\n` : '';
+    const fullOutput = `${errorText}${rawOutput}`;
+    const exitCode =
+      typeof result.status === 'number' ? result.status : timedOut ? 124 : 1;
+    const truncated = fullOutput.length > CHECK_OUTPUT_LIMIT;
+    const tail = truncated ? fullOutput.slice(-CHECK_OUTPUT_LIMIT) : fullOutput;
+    const output = recordOutput && tail.length > 0 ? tail : undefined;
+    const commandText = commandParts.join(' ');
+
+    const recorded = await sendCommand(ctx, project.id, {
+      type: 'record_check',
+      nodeId: node.id,
+      criterionId: criterion.id,
+      command: commandText,
+      exitCode,
+      ...(output === undefined ? {} : { output }),
+      timedOut,
+      durationMs,
+    });
+
+    const passed = exitCode === 0;
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        passed,
+        node: { id: node.id, name: node.name },
+        criterion: { id: criterion.id, description: criterion.description },
+        command: commandText,
+        exitCode,
+        timedOut,
+        durationMs,
+        truncated,
+        output: output ?? null,
+        revision: recorded.revision,
+      });
+    } else {
+      const lines = [
+        `检查：${criterion.description}（${criterion.id}）`,
+        `节点：${node.name}（${node.id}）`,
+        `命令：${commandText}`,
+        `退出码：${exitCode}（${passed ? '通过' : timedOut ? '超时' : '未通过'}）  耗时：${durationMs}ms`,
+      ];
+      if (output === undefined) {
+        lines.push('输出：（未记录）');
+      } else {
+        lines.push(
+          truncated ? `输出（只保留尾部 ${CHECK_OUTPUT_LIMIT} 字符）：` : '输出：',
+        );
+        lines.push(output);
+      }
+      lines.push(`revision：${recorded.revision}`);
+      process.stdout.write(`${lines.join('\n')}\n`);
+    }
+    if (!passed) process.exitCode = 1;
   },
 
   async note(ctx, args) {
@@ -1376,10 +3767,16 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }
+  // work 默认是单段命令（work <事项>）；只有 work close 才是裁决子命令。
+  if (first === 'work' && second === 'close') key = 'work close';
+  // memory 默认是单段只读命令；memory add / memory retract 才是写入子命令。
+  if (first === 'memory' && (second === 'add' || second === 'retract')) key = `memory ${second}`;
+  // mission 默认是单段命令（mission <版本>）；只有 mission plan 才是变更集子命令。
+  if (first === 'mission' && second === 'plan') key = 'mission plan';
   // active <事项> on|off 的第二个参数是事项名，只有 active system 才是双段命令。
   if (first === 'active' && second === 'system') key = 'active system';
   if (first === 'local' && second === 'docs' && ['add', 'rm', 'scan', 'import'].includes(third ?? '')) {
@@ -1401,8 +3798,11 @@ async function main(): Promise<void> {
 
 main().catch((error: unknown) => {
   if (error instanceof HubError) {
+    const wantsJson = process.argv.some((arg) => arg === '--json' || arg.startsWith('--json='));
     process.stderr.write(
-      `${JSON.stringify({ ok: false, error: { code: error.code, message: error.message, details: error.details } }, null, 2)}\n`,
+      error.code === 'APPROVAL_REQUIRED' && !wantsJson
+        ? `${renderApprovalRequired(error)}\n`
+        : `${JSON.stringify({ ok: false, error: { code: error.code, message: error.message, details: error.details } }, null, 2)}\n`,
     );
     const exit = error.code === 'USAGE' ? 2 : error.status === 401 ? 3 : 1;
     process.exitCode = exit;

@@ -5,11 +5,17 @@ export type PageKey =
   | 'project'
   | 'projectSettings'
   | 'versions'
+  | 'mission'
+  | 'inbox'
+  | 'memory'
   | 'goalDetail'
   | 'evolution'
   | 'development'
   | 'items'
   | 'itemDetail'
+  | 'brief'
+  | 'work'
+  | 'planReview'
   | 'systemDetail'
   | 'systems'
   | 'defects'
@@ -63,6 +69,33 @@ export const PAGES: readonly PageMeta[] = [
     group: 'work',
   },
   {
+    key: 'mission',
+    label: '任务台',
+    icon: 'version',
+    title: '版本任务台',
+    subtitle: '版本交付、期望、对齐发现与任务台变更集，与 CLI mission 同源',
+    tint: '#9a7bff',
+    group: 'work',
+  },
+  {
+    key: 'inbox',
+    label: '判断台',
+    icon: 'card',
+    title: '判断台',
+    subtitle: '跨版本待判断事实：按严重度分组，只读聚合',
+    tint: '#b45309',
+    group: 'work',
+  },
+  {
+    key: 'memory',
+    label: '项目记忆',
+    icon: 'card',
+    title: '项目记忆',
+    subtitle: '只读结论账本：来源、状态与取代链，与 CLI memory 同源',
+    tint: '#0e7490',
+    group: 'work',
+  },
+  {
     key: 'goalDetail',
     label: '目标详情',
     icon: 'version',
@@ -96,6 +129,33 @@ export const PAGES: readonly PageMeta[] = [
     title: '开发事项',
     subtitle: '跨系统查看全部事项，按状态、系统、优先级筛选',
     tint: '#3fc98a',
+    group: 'execute',
+  },
+  {
+    key: 'brief',
+    label: '开工包',
+    icon: 'card',
+    title: '开工包审阅',
+    subtitle: '选择事项或版本，查看与 CLI 同源的开工包并复制 Markdown',
+    tint: '#0e7490',
+    group: 'execute',
+  },
+  {
+    key: 'work',
+    label: '工作回合',
+    icon: 'card',
+    title: '工作回合审阅',
+    subtitle: '选择事项与 --since，查看与 CLI 同源的契约、变更、验收审查与裁决',
+    tint: '#0e7490',
+    group: 'execute',
+  },
+  {
+    key: 'planReview',
+    label: '变更审阅',
+    icon: 'card',
+    title: '变更集审阅',
+    subtitle: '粘贴或上传 AI 生成的计划，预览后原子应用',
+    tint: '#0e7490',
     group: 'execute',
   },
   {

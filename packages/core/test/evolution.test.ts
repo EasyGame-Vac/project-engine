@@ -10,7 +10,7 @@ import {
   listProgressRecords,
   requireGoal,
 } from '../src/index.js';
-import { addNode, catchDomainError, completeLeaf, makeService } from './helpers.js';
+import { addNode, catchDomainError, completeLeaf, makeService, submitForReview } from './helpers.js';
 
 describe('演化式项目管理', () => {
   it('目标独立成表，不占用节点，长线目标可挂事项', () => {
@@ -300,6 +300,52 @@ describe('演化式项目管理', () => {
     const done = evaluateVersion(svc.state, versionId);
     expect(done.progressComplete).toBe(true);
     expect(done.notes.some((note) => note.includes('仍需回归版本预期'))).toBe(true);
+  });
+
+  it('开放风险按严重度或关联可推进事项进入下一步，且每个风险只出现一次', () => {
+    const svc = makeService();
+    const versionId = addNode(svc, svc.state.project.rootId, 'V0.1', { type: 'version' });
+    const readyItem = addNode(svc, versionId, '待推进事项', { status: 'in_progress' });
+    const blockedItem = addNode(svc, versionId, '被阻塞事项', { status: 'in_progress' });
+    const blocker = addNode(svc, versionId, '未完成前置');
+    svc.dispatch({ type: 'add_dependency', prerequisiteId: blocker, dependentId: blockedItem });
+
+    // 高严重度：即使没有关联事项也要提示；关联 ready 事项时仍只生成一条。
+    const severe = addNode(svc, versionId, '第三方依赖不可用', {
+      type: 'risk',
+      metadata: { severity: 'high', relatedItemIds: [readyItem], mitigation: '准备降级方案' },
+    });
+    // 非高严重度：只有关联到 ready 事项才提示。
+    const linked = addNode(svc, svc.rootId, '低风险但影响推进', {
+      type: 'risk',
+      metadata: { severity: 'low', relatedItemIds: [readyItem] },
+    });
+    // 非高严重度且只关联被阻塞事项：不提示。
+    addNode(svc, versionId, '只影响阻塞项的风险', {
+      type: 'risk',
+      metadata: { severity: 'medium', relatedItemIds: [blockedItem] },
+    });
+    // 无严重度、无关联：不提示。
+    addNode(svc, svc.rootId, '未分级孤立风险', { type: 'risk' });
+    // 已关闭的高严重度风险：不提示。
+    const closed = addNode(svc, versionId, '已关闭严重风险', {
+      type: 'risk',
+      metadata: { severity: 'critical' },
+    });
+    submitForReview(svc, closed);
+    svc.dispatch({ type: 'complete_node', nodeId: closed, reason: '评估后接受：影响可控' });
+
+    const suggestions = nextAdvances(svc.state).filter((item) => item.kind === 'risk');
+    expect(suggestions).toHaveLength(2);
+    expect(suggestions.map((item) => item.nodeId).sort()).toEqual([severe, linked].sort());
+    expect(suggestions.find((item) => item.nodeId === severe)?.reason).toContain('high');
+    expect(suggestions.find((item) => item.nodeId === severe)?.reason).toContain('准备降级方案');
+    expect(suggestions.find((item) => item.nodeId === linked)?.reason).toContain('待推进事项');
+
+    // 版本过滤只保留与该版本关联的风险：高严重度风险在版本内，关联事项也在版本内。
+    const scoped = nextAdvances(svc.state, versionId).filter((item) => item.kind === 'risk');
+    expect(scoped.map((item) => item.nodeId).sort()).toEqual([severe, linked].sort());
+    expect(scoped.every((item) => item.versionId === versionId)).toBe(true);
   });
 
   it('下一步建议覆盖预期缺失、可推进事项和进度回退重估', () => {

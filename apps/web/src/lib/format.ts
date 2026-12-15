@@ -45,6 +45,12 @@ export function formatDate(value: string | null): string {
   return value ? value.slice(0, 10) : '—';
 }
 
+/** 线程产出里的 before/after 是任意 JSON：null 显示为「无」，其它值保持原样。 */
+export function formatThreadValue(value: unknown): string {
+  if (value === null || value === undefined) return '（无）';
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
 const TYPE_LABEL: Record<string, string> = {
   goal: '目标',
   version: '版本',

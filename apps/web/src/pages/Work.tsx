@@ -1,0 +1,751 @@
+import { useMemo, useState } from 'react';
+import {
+  buildWorkEpisode,
+  buildWorkThread,
+  type BriefChangePlan,
+  type BriefChanges,
+  type BriefContextRecord,
+  type BriefEvidence,
+  type CriterionCheck,
+  type ProjectState,
+  type ThreadPendingEntry,
+  type ThreadPendingSource,
+  type ThreadRound,
+  type ThreadRoundOutputs,
+  type WorkEpisode,
+  type WorkOpenQuestion,
+  type WorkReview,
+  type WorkThread,
+  type WorkVerdictId,
+  type WorkBrief,
+} from '@project-engine/core';
+import { marked } from 'marked';
+import { PageHeader } from '../components/PageHeader';
+import { formatDateTime, formatThreadValue } from '../lib/format';
+import {
+  CHECK_OUTCOME_LABEL,
+  checkDetails,
+  checkOutputSummary,
+  copyText,
+  rerunCheckCommand,
+  type PageProps,
+} from './shared';
+
+/**
+ * 工作回合审阅页。
+ *
+ * 数据全部来自 packages/core 的 buildWorkEpisode（与 CLI 同一函数）：页面只负责选择事项、
+ * 输入 --since、分节展示与复制 Markdown，不在这里重算裁决、范围或验收规则。
+ * 回合全文只在内存里渲染，不写入 localStorage。
+ */
+
+const UNKNOWN = '未知';
+const NONE = '（无）';
+const NOT_FILLED = '（未填写）';
+
+/** 单节超过这么多行时默认折叠，避免长列表把页面撑爆。 */
+const LONG_SECTION_LINES = 24;
+
+const VERDICT_LABEL: Record<WorkVerdictId, string> = {
+  accept: '接受',
+  rework: '打回',
+  continue: '继续',
+  redirect: '改向',
+};
+
+const THREAD_SOURCE_LABEL: Record<ThreadPendingSource, string> = {
+  criterion: '验收条件',
+  missing_evidence: '缺少证据',
+  risk: '开放风险',
+  handoff: '待处理回流',
+  blocked: '依赖阻塞',
+};
+
+/** 线程回合的关键产出分组：固定顺序，空集合保留分组以便页面给出占位。 */
+export interface ThreadOutputGroup {
+  id: 'records' | 'evidence' | 'goals' | 'risks';
+  label: string;
+  values: string[];
+}
+
+/** 只投影 ThreadRound.outputs，不在页面里重新推导产出。 */
+export function threadOutputGroups(outputs: ThreadRoundOutputs): ThreadOutputGroup[] {
+  return [
+    { id: 'records', label: '记录', values: [...outputs.recordIds] },
+    { id: 'evidence', label: '证据', values: [...outputs.evidenceIds] },
+    {
+      id: 'goals',
+      label: '目标变更',
+      values: outputs.goalChanges.map(
+        (change) =>
+          `${change.goalId} ${change.field}：${formatThreadValue(change.before)} → ${formatThreadValue(change.after)}`,
+      ),
+    },
+    { id: 'risks', label: '新建风险', values: [...outputs.newRiskIds] },
+  ];
+}
+
+export interface WorkSection {
+  id: string;
+  title: string;
+  /** 不含标题的 Markdown 正文；空集合也必须给出明确占位。 */
+  lines: string[];
+}
+
+function percent(value: number | null): string {
+  return value === null ? UNKNOWN : `${Math.round(value * 100)}%`;
+}
+
+function yesNo(value: boolean): string {
+  return value ? '是' : '否';
+}
+
+function oneLine(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+function textOr(value: string, fallback: string): string {
+  return value.length === 0 ? fallback : oneLine(value);
+}
+
+/** 固定标签 + 子项；没有子项时写明确占位，而不是留空。 */
+function labeledList(label: string, entries: readonly string[]): string[] {
+  if (entries.length === 0) return [`- ${label}：${NONE}`];
+  return [`- ${label}：`, ...entries.map((entry) => `  - ${entry}`)];
+}
+
+function criterionMark(status: 'unknown' | 'unmet' | 'met'): string {
+  if (status === 'met') return '✓';
+  if (status === 'unmet') return '✗';
+  return '?';
+}
+
+function evidenceLine(evidence: BriefEvidence): string {
+  const description = evidence.description ? ` · ${oneLine(evidence.description)}` : '';
+  return `${oneLine(evidence.uri)}${description}（id=${evidence.id}，${evidence.createdAt}）`;
+}
+
+/** 契约摘要：目标事实 + 验收结果 + 缺口 + 上下文；不重复计算任何规则。 */
+function contractLines(contract: WorkBrief): string[] {
+  const target = contract.target;
+  const required = contract.criteria.filter((criterion) => criterion.required).length;
+  return [
+    `- id：${target.id}`,
+    `- 名称：${oneLine(target.name)}`,
+    `- 类型：${target.type}`,
+    `- 状态：${target.status}`,
+    `- 进度：${percent(target.progress.value)}（来源 ${target.progress.source}，策略 ${target.progress.strategyVersion}）`,
+    `- 验收：${target.progress.accepted ? '已满足' : '未满足'}`,
+    `- ready：${yesNo(contract.ready)}`,
+    `- 叶子：${yesNo(target.isLeaf)}`,
+    `- 负责人：${target.owner ?? UNKNOWN}`,
+    `- 父容器：${target.parentId ?? UNKNOWN}`,
+    `- 目标说明：${textOr(target.goal, NOT_FILLED)}`,
+    `- 验收条件：${contract.criteria.length} 条（必要 ${required}）`,
+    `- 证据：${contract.evidence.length} 条`,
+    `- 依赖阻塞：${yesNo(contract.dependencies.blocked)}`,
+    `- 下一步：${contract.next.primary ?? UNKNOWN}`,
+    '',
+    '### 验收结果',
+    `- 通过：${yesNo(contract.acceptance.accepted)}`,
+    ...labeledList(
+      `未满足的必要条件（${contract.acceptance.unmetRequiredCriteria.length}）`,
+      contract.acceptance.unmetRequiredCriteria,
+    ),
+    ...labeledList(
+      `未完成子事项（${contract.acceptance.incompleteChildren.length}）`,
+      contract.acceptance.incompleteChildren,
+    ),
+    ...labeledList('原因', contract.acceptance.reasons.map(oneLine)),
+    '',
+    `### 缺口（${contract.gaps.length}）`,
+    ...(contract.gaps.length === 0
+      ? ['（无缺口）']
+      : contract.gaps.map(
+          (gap) =>
+            `- [${gap.severity}] ${gap.code}：${oneLine(gap.message)}（entity=${gap.entityId}）`,
+        )),
+    '',
+    '### 上下文',
+    `- 所属版本：${contract.context.versionId ?? UNKNOWN}`,
+    `- 关联目标：${contract.context.goals.length} 个`,
+    ...(contract.context.goals.length === 0
+      ? [`  ${NONE}`]
+      : contract.context.goals.map(
+          (goal) =>
+            `  - ${oneLine(goal.name)}（${goal.id}）[${goal.status}] 估算：${percent(goal.estimatedProgress)}`,
+        )),
+    `- 版本预期：${contract.context.expectation === null ? UNKNOWN : oneLine(contract.context.expectation.current)}`,
+    `- 已确认 Q&A：${contract.context.confirmedQa.length} 条`,
+  ];
+}
+
+function planLines(plans: readonly BriefChangePlan[]): string[] {
+  if (plans.length === 0) return ['（无变更集）'];
+  return plans.flatMap((plan) => [
+    `- ${plan.planId}${plan.reason ? `（${oneLine(plan.reason)}）` : ''}：事件 ${plan.events}，revision ${plan.startRevision}–${plan.endRevision}`,
+    `  - 类型：${plan.types.length === 0 ? NONE : plan.types.join('、')}`,
+  ]);
+}
+
+function changesLines(changes: BriefChanges | null): string[] {
+  if (changes === null) return ['（未提供 --since）'];
+  const range =
+    changes.startRevision === null ? '（无事件）' : `${changes.startRevision}–${changes.endRevision}`;
+  return [
+    `- 起点（不含）：revision ${changes.sinceRevision}`,
+    `- 当前：revision ${changes.currentRevision}`,
+    `- 事件：${changes.events}`,
+    `- revision 范围：${range}`,
+    `- 类型：${changes.types.length === 0 ? NONE : changes.types.join('、')}`,
+    `- 变更集：${changes.plans.length} 个${changes.plans.length === 0 ? '（无变更）' : ''}`,
+  ];
+}
+
+function recordLines(records: readonly BriefContextRecord[]): string[] {
+  if (records.length === 0) return ['（无）'];
+  return records.flatMap((record) => [
+    `- [${record.kind}] ${oneLine(record.content)}（${record.createdAt}）`,
+    ...(record.outcome ? [`  - 结果：${oneLine(record.outcome)}`] : []),
+    ...(record.cognition ? [`  - 认知：${oneLine(record.cognition)}`] : []),
+    ...(record.decisions ? [`  - 决策：${oneLine(record.decisions)}`] : []),
+  ]);
+}
+
+function evidenceLines(evidence: readonly BriefEvidence[]): string[] {
+  if (evidence.length === 0) return ['（无）'];
+  return evidence.map((entry) => `- ${evidenceLine(entry)}`);
+}
+
+/** 单条检查的 Markdown 明细：状态、命令、输出摘要、时间与可复制的重跑命令。 */
+function checkLines(check: CriterionCheck, targetName: string): string[] {
+  if (check.outcome === 'none') return [];
+  const time = check.occurredAt === null ? '' : `，${check.occurredAt}`;
+  const output = checkOutputSummary(check.output);
+  return [
+    `  - 检查：${CHECK_OUTCOME_LABEL[check.outcome]}（${checkDetails(check)}${time}）`,
+    ...(output === null ? [] : [`  - 输出：${output}`]),
+    ...(check.command === null
+      ? []
+      : [`  - 重跑：${rerunCheckCommand(targetName, check.criterionId, check.command)}`]),
+  ];
+}
+
+/** 验收审查：只投影 review 已判定的事实，页面不重新判定 stale 或检查结论。 */
+function reviewLines(review: WorkReview, targetName: string): string[] {
+  const stale = new Set(review.stale);
+  const missing = new Set(review.missingEvidence);
+  const checkById = new Map(review.checks.map((check) => [check.criterionId, check]));
+  return [
+    `- 现在可完成：${yesNo(review.readyToComplete)}`,
+    ...labeledList('阻塞原因', review.blockingReasons.map(oneLine)),
+    `- 证据过期的条件：${review.stale.length === 0 ? NONE : review.stale.join('、')}`,
+    `- 缺少证据的必要条件：${review.missingEvidence.length === 0 ? NONE : review.missingEvidence.join('、')}`,
+    '',
+    `### 验收条件（${review.criteria.length}）`,
+    ...(review.criteria.length === 0
+      ? ['（无验收条件）']
+      : review.criteria.flatMap((criterion) => {
+          const flags = [
+            criterion.required ? '必要' : '可选',
+            ...(stale.has(criterion.id) ? ['证据过期'] : []),
+            ...(missing.has(criterion.id) ? ['缺证据'] : []),
+          ];
+          const check = checkById.get(criterion.id);
+          return [
+            `- ${criterionMark(criterion.status)} ${oneLine(criterion.description)}（${flags.join(' / ')}） id=${criterion.id}`,
+            ...(criterion.evidence.length === 0
+              ? []
+              : criterion.evidence.map(
+                  (entry) =>
+                    `  - 证据：${evidenceLine(entry)}${stale.has(criterion.id) ? ' [早于时效锚点]' : ''}`,
+                )),
+            ...(check === undefined ? [] : checkLines(check, targetName)),
+          ];
+        })),
+  ];
+}
+
+function outcomeLines(episode: WorkEpisode): string[] {
+  const outcome = episode.outcome;
+  return [
+    `- 状态：${outcome.status}`,
+    `- 验收：${outcome.acceptance.accepted ? '通过' : '未通过'}`,
+    `- 进度：${percent(outcome.progress)}`,
+    `- ready：${yesNo(outcome.ready)}`,
+    `- 所属版本：${outcome.versionId ?? UNKNOWN}`,
+    `- 裁决：${episode.verdict.id}（${VERDICT_LABEL[episode.verdict.id]}）· ${oneLine(episode.verdict.reason)}`,
+  ];
+}
+
+function questionLines(questions: readonly WorkOpenQuestion[]): string[] {
+  if (questions.length === 0) return ['（无待决问题）'];
+  return questions.map(
+    (entry) => `- [${entry.source}] ${oneLine(entry.question)}（entity=${entry.entityId}）`,
+  );
+}
+
+/** 分节顺序固定：契约 → 变更集 → 变更 → 证据与记录 → 验收审查 → 结果与裁决 → 待回答问题。 */
+export function workSections(episode: WorkEpisode): WorkSection[] {
+  return [
+    { id: 'contract', title: '契约', lines: contractLines(episode.contract) },
+    { id: 'plans', title: '变更集', lines: planLines(episode.plans) },
+    { id: 'changes', title: '变更', lines: changesLines(episode.changes) },
+    {
+      id: 'evidence',
+      title: '证据与记录',
+      lines: [
+        `### 推进记录（区间内 ${episode.records.length} 条）`,
+        ...recordLines(episode.records),
+        '',
+        `### 证据（区间内 ${episode.evidence.length} 条）`,
+        ...evidenceLines(episode.evidence),
+      ],
+    },
+    { id: 'review', title: '验收审查', lines: reviewLines(episode.outcome.review, episode.target.name) },
+    { id: 'outcome', title: '结果与裁决', lines: outcomeLines(episode) },
+    { id: 'questions', title: '待回答问题', lines: questionLines(episode.openQuestions) },
+  ];
+}
+
+/** 复制用的稳定 Markdown：同一 episode 永远得到同一份文本，不读时钟。 */
+export function renderWorkMarkdown(episode: WorkEpisode): string {
+  const lines: string[] = [
+    `# 工作回合：${oneLine(episode.target.name)}`,
+    '',
+    `- 目标 id：${episode.target.id}`,
+    `- revision：${episode.revision}`,
+    `- 生成时间：${episode.generatedAt}`,
+    `- 协议：${episode.schemaVersion}`,
+    `- 变更起点：${episode.changes === null ? '（未提供 --since）' : `revision ${episode.changes.sinceRevision}`}`,
+    '',
+  ];
+  for (const section of workSections(episode)) {
+    lines.push(`## ${section.title}`);
+    lines.push('');
+    lines.push(...section.lines);
+    lines.push('');
+  }
+  return `${lines.join('\n').trimEnd()}\n`;
+}
+
+/** 展示前转义原始 HTML，避免项目里的名称 / 说明注入脚本。 */
+function escapeHtml(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function renderMarkdown(text: string): string {
+  return marked.parse(escapeHtml(text), { async: false }) as string;
+}
+
+function SectionBody({ section }: { section: WorkSection }) {
+  const body = (
+    <div
+      className="markdown-body"
+      dangerouslySetInnerHTML={{ __html: renderMarkdown(section.lines.join('\n')) }}
+    />
+  );
+  if (section.lines.length <= LONG_SECTION_LINES) return body;
+  return (
+    <details className="work-collapse">
+      <summary>展开全部（{section.lines.length} 行）</summary>
+      {body}
+    </details>
+  );
+}
+
+/** 复制重跑命令：只写剪贴板，不执行命令。 */
+function CopyCommand({ value }: { value: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="work-check-rerun">
+      <code>{value}</code>
+      <button
+        type="button"
+        className="ghost"
+        onClick={() => {
+          copyText(value);
+          setCopied(true);
+        }}
+      >
+        {copied ? '已复制' : '复制重跑命令'}
+      </button>
+    </div>
+  );
+}
+
+/**
+ * 验收检查明细：只读展示 review.checks 的投影。
+ *
+ * 不在浏览器里运行命令，也不重新判定 pass / fail / stale；
+ * 没有检查时返回 null，页面与原来完全一致。
+ */
+function CheckDetails({ review, targetName }: { review: WorkReview; targetName: string }) {
+  const checks = review.checks.filter((check) => check.outcome !== 'none');
+  if (checks.length === 0) return null;
+  const criterionById = new Map(review.criteria.map((criterion) => [criterion.id, criterion]));
+  return (
+    <div className="work-checks">
+      <h3>检查明细</h3>
+      <ul className="work-check-list">
+        {checks.map((check) => {
+          const criterion = criterionById.get(check.criterionId);
+          const output = checkOutputSummary(check.output);
+          const rerun =
+            check.command === null
+              ? null
+              : rerunCheckCommand(targetName, check.criterionId, check.command);
+          return (
+            <li key={check.criterionId} className={`work-check work-check-${check.outcome}`}>
+              <div className="work-check-head">
+                <span className={`work-check-badge work-check-badge-${check.outcome}`}>
+                  {CHECK_OUTCOME_LABEL[check.outcome]}
+                </span>
+                <span className="work-check-name">
+                  {criterion?.description ?? check.criterionId}
+                </span>
+                <code className="work-check-id">{check.criterionId}</code>
+              </div>
+              <dl className="work-check-meta">
+                <dt>命令</dt>
+                <dd>{check.command === null ? '（未记录）' : <code>{check.command}</code>}</dd>
+                <dt>输出</dt>
+                <dd className="work-check-output">{output ?? '（未记录）'}</dd>
+                <dt>时间</dt>
+                <dd>
+                  {check.occurredAt === null ? '未知' : formatDateTime(check.occurredAt)}
+                  {' · '}
+                  {checkDetails(check)}
+                </dd>
+              </dl>
+              {rerun === null ? null : <CopyCommand value={rerun} />}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+function ThreadOutputs({ outputs }: { outputs: ThreadRoundOutputs }) {
+  return (
+    <dl className="thread-outputs">
+      {threadOutputGroups(outputs).map((group) => (
+        <div key={group.id} className="thread-output-group">
+          <dt>{group.label}</dt>
+          <dd>
+            {group.values.length === 0 ? (
+              <span className="muted">（无）</span>
+            ) : (
+              group.values.map((value, index) => (
+                <code key={`${group.id}-${index}`} className="thread-output-value">
+                  {value}
+                </code>
+              ))
+            )}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function ThreadRoundCard({ round }: { round: ThreadRound }) {
+  return (
+    <li className="thread-round">
+      <div className="thread-round-head">
+        <span className="thread-revision">revision {round.revision}</span>
+        <span className={`work-badge work-badge-${round.verdict}`}>
+          裁决：{VERDICT_LABEL[round.verdict]}
+        </span>
+        <span className={`thread-handoff thread-handoff-${round.handoff}`}>
+          回流{round.handoff === 'applied' ? '已应用' : '待处理'}
+        </span>
+      </div>
+      <div className="thread-round-ids">
+        <span>
+          变更集：<code>{round.workPlanId}</code>
+        </span>
+        <span>
+          回流：<code>{round.handoffPlanId}</code>
+        </span>
+      </div>
+      <div className="thread-round-commands">
+        <span className="thread-label">命令</span>
+        {round.commandTypes.length === 0 ? (
+          <span className="muted">（无）</span>
+        ) : (
+          round.commandTypes.map((command) => (
+            <span key={command} className="thread-chip">
+              {command}
+            </span>
+          ))
+        )}
+      </div>
+      <ThreadOutputs outputs={round.outputs} />
+    </li>
+  );
+}
+
+/** 只按现有实体判断是否可跳转；未知 id 原样展示，不伪装成链接。 */
+function entityExists(state: ProjectState, id: string): boolean {
+  return (
+    state.items[id] !== undefined ||
+    state.goals?.[id] !== undefined ||
+    state.systems[id] !== undefined ||
+    state.versions[id] !== undefined
+  );
+}
+
+function ThreadPendingRow({
+  entry,
+  state,
+  onOpen,
+}: {
+  entry: ThreadPendingEntry;
+  state: ProjectState;
+  onOpen: (nodeId: string) => void;
+}) {
+  return (
+    <li className={`thread-pending-item thread-pending-${entry.source}`}>
+      <span className="thread-pending-source">{THREAD_SOURCE_LABEL[entry.source]}</span>
+      <span className="thread-pending-message">{entry.message}</span>
+      {entityExists(state, entry.entityId) ? (
+        <button
+          type="button"
+          className="link-button thread-pending-open"
+          onClick={() => onOpen(entry.entityId)}
+        >
+          查看详情
+        </button>
+      ) : (
+        <code className="thread-pending-id">{entry.entityId}</code>
+      )}
+      {entry.source === 'handoff' ? (
+        <span className="thread-handoff thread-handoff-pending">待处理</span>
+      ) : null}
+    </li>
+  );
+}
+
+function ThreadPanel({
+  thread,
+  state,
+  onOpen,
+}: {
+  thread: WorkThread;
+  state: ProjectState;
+  onOpen: (nodeId: string) => void;
+}) {
+  const pendingHandoffs = thread.pending.filter((entry) => entry.source === 'handoff').length;
+  return (
+    <section className="work-section thread-section">
+      <header className="thread-head">
+        <h2>线程时间线</h2>
+        <span className="muted small">
+          回合 {thread.rounds.length} 个（revision 倒序）· 未决 {thread.pending.length} 条 ·{' '}
+          {thread.schemaVersion}
+        </span>
+        {pendingHandoffs > 0 ? (
+          <span className="thread-handoff thread-handoff-pending">
+            待处理回流 {pendingHandoffs}
+          </span>
+        ) : null}
+      </header>
+      {thread.rounds.length === 0 ? (
+        <p className="thread-empty">
+          （无回合：还没有 work:&lt;事项&gt;:&lt;revision&gt; 变更集）
+        </p>
+      ) : (
+        <ol className="thread-rounds">
+          {thread.rounds.map((round) => (
+            <ThreadRoundCard key={round.workPlanId} round={round} />
+          ))}
+        </ol>
+      )}
+      <h3 className="thread-subhead">未决线程（{thread.pending.length}）</h3>
+      {thread.pending.length === 0 ? (
+        <p className="thread-empty">
+          （无未决：没有未满足条件、缺证据、开放风险、待处理回流或依赖阻塞）
+        </p>
+      ) : (
+        <ul className="thread-pending">
+          {thread.pending.map((entry) => (
+            <ThreadPendingRow
+              key={`${entry.source}:${entry.id}:${entry.message}`}
+              entry={entry}
+              state={state}
+              onOpen={onOpen}
+            />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+type WorkResult =
+  | { kind: 'empty' }
+  | { kind: 'ready'; episode: WorkEpisode; thread: WorkThread }
+  | { kind: 'error'; message: string };
+
+export function WorkPage({
+  workspace,
+  query,
+  onQuery,
+  selectedNodeId,
+  onNavigate,
+  onOpen,
+}: PageProps) {
+  const state = workspace.service.state;
+  const [since, setSince] = useState('');
+  const [copied, setCopied] = useState(false);
+
+  const options = useMemo(
+    () =>
+      Object.values(state.items)
+        .filter((item) => item.deletedAt === null)
+        .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
+    [state],
+  );
+
+  const result = useMemo<WorkResult>(() => {
+    if (!selectedNodeId) return { kind: 'empty' };
+    try {
+      const raw = since.trim();
+      const sinceRevision = raw.length === 0 ? undefined : Number(raw);
+      const generatedAt = state.project.updatedAt;
+      return {
+        kind: 'ready',
+        episode: buildWorkEpisode(state, selectedNodeId, {
+          generatedAt,
+          ...(sinceRevision === undefined ? {} : { sinceRevision }),
+        }),
+        // 线程时间线只取 core 的同一投影，不在页面里重算回合、裁决或未决。
+        thread: buildWorkThread(state, selectedNodeId, { generatedAt }),
+      };
+    } catch (caught) {
+      return {
+        kind: 'error',
+        message: caught instanceof Error ? caught.message : String(caught),
+      };
+    }
+  }, [state, selectedNodeId, since]);
+
+  const episode = result.kind === 'ready' ? result.episode : null;
+  const thread = result.kind === 'ready' ? result.thread : null;
+  const markdown = useMemo(() => (episode ? renderWorkMarkdown(episode) : ''), [episode]);
+
+  const onSelectTarget = (value: string) => {
+    setCopied(false);
+    onNavigate('work', value.length === 0 ? undefined : value);
+  };
+
+  const onCopy = () => {
+    if (markdown.length === 0) return;
+    copyText(markdown);
+    setCopied(true);
+  };
+
+  return (
+    <>
+      <PageHeader
+        page="work"
+        query={query}
+        onQuery={onQuery}
+        searchable={false}
+        actions={
+          <div className="work-actions">
+            <label className="work-picker">
+              <span>事项</span>
+              <select
+                value={selectedNodeId ?? ''}
+                onChange={(event) => onSelectTarget(event.target.value)}
+              >
+                <option value="">选择事项</option>
+                {options.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="work-picker">
+              <span>--since</span>
+              <input
+                className="work-since"
+                type="number"
+                min={0}
+                max={state.project.revision}
+                step={1}
+                placeholder={`0~${state.project.revision}`}
+                value={since}
+                onChange={(event) => {
+                  setCopied(false);
+                  setSince(event.target.value);
+                }}
+              />
+            </label>
+            {episode ? (
+              <button type="button" className="ghost" onClick={onCopy}>
+                {copied ? '已复制 Markdown' : '复制为 Markdown'}
+              </button>
+            ) : null}
+          </div>
+        }
+        note={episode ? `revision ${episode.revision}` : undefined}
+      />
+
+      <div className="page-body">
+        {episode ? (
+          <>
+            <div className="brief-meta work-meta">
+              <span>事项：{episode.target.name}</span>
+              <span>状态：{episode.outcome.status}</span>
+              <span>revision：{episode.revision}</span>
+              <span>生成于：{formatDateTime(episode.generatedAt)}</span>
+              <span>协议：{episode.schemaVersion}</span>
+            </div>
+            <div className="work-flags">
+              <span className={`work-badge work-badge-${episode.verdict.id}`}>
+                裁决：{VERDICT_LABEL[episode.verdict.id]}
+              </span>
+              {episode.outcome.review.stale.length > 0 ? (
+                <span className="work-stale">
+                  证据过期：{episode.outcome.review.stale.length}
+                </span>
+              ) : null}
+              {episode.outcome.review.missingEvidence.length > 0 ? (
+                <span className="work-missing">
+                  缺少证据：{episode.outcome.review.missingEvidence.length}
+                </span>
+              ) : null}
+            </div>
+            {thread ? <ThreadPanel thread={thread} state={state} onOpen={onOpen} /> : null}
+            {workSections(episode).map((section) => (
+              <section key={section.id} className="work-section">
+                <h2>{section.title}</h2>
+                <SectionBody section={section} />
+                {section.id === 'review' ? (
+                  <CheckDetails
+                    review={episode.outcome.review}
+                    targetName={episode.target.name}
+                  />
+                ) : null}
+              </section>
+            ))}
+          </>
+        ) : (
+          <div className="work-empty">
+            <h2>{result.kind === 'error' ? '无法生成工作回合' : '还没有选择事项'}</h2>
+            <p className="muted">
+              {result.kind === 'error'
+                ? result.message
+                : '从上方选择事项，可选填 --since revision，查看与 CLI 同源的工作回合。'}
+            </p>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}

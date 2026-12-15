@@ -11,6 +11,7 @@ import {
   versionItemIds,
 } from './graph.js';
 import { findExpectation } from './evolution.js';
+import { projectChecks } from './checks.js';
 import type {
   AcceptanceResult,
   BlockedReason,
@@ -345,13 +346,36 @@ export class ProjectCalculator {
         unmetDescriptions.push(criterion.description);
       }
     }
+    // 检查是追加事实：没有检查记录的条件完全沿用原有状态口径。
+    const checked = kind === 'item' || kind === 'system' ? projectChecks(this.state, entityId) : [];
+    const checkById = new Map(checked.map((entry) => [entry.criterionId, entry]));
+    const failedCheckDescriptions: string[] = [];
+    const staleCheckDescriptions: string[] = [];
+    for (const criterion of criteria) {
+      if (!criterion.required) continue;
+      const check = checkById.get(criterion.id);
+      if (check === undefined) continue;
+      const descriptions =
+        check.outcome === 'fail'
+          ? failedCheckDescriptions
+          : check.outcome === 'stale'
+            ? staleCheckDescriptions
+            : null;
+      if (descriptions === null) continue;
+      descriptions.push(criterion.description);
+      if (!unmetRequiredCriteria.includes(criterion.id)) unmetRequiredCriteria.push(criterion.id);
+    }
     const incompleteChildren: string[] = [];
     const incompleteNames: string[] = [];
-    const relevantChildren = kind === 'system'
-      ? linkedItemIds(this.state, entityId)
-      : kind === 'item'
-        ? childItemIds(this.state, entityId)
-        : [];
+    // 版本只统计直接归属的事项；系统关联不能重复计入，也不递归展开子事项。
+    const relevantChildren =
+      kind === 'system'
+        ? linkedItemIds(this.state, entityId)
+        : kind === 'item'
+          ? childItemIds(this.state, entityId)
+          : kind === 'version'
+            ? versionItemIds(this.state, entityId)
+            : [];
     for (const kid of relevantChildren) {
       const child = getItem(this.state, kid);
       if (child.status === 'cancelled') continue;
@@ -366,6 +390,12 @@ export class ProjectCalculator {
     }
     if (incompleteNames.length > 0) {
       reasons.push(`必要子目标未完成：${incompleteNames.join('、')}`);
+    }
+    if (failedCheckDescriptions.length > 0) {
+      reasons.push(`必要验收条件的检查未通过：${failedCheckDescriptions.join('、')}`);
+    }
+    if (staleCheckDescriptions.length > 0) {
+      reasons.push(`必要验收条件的检查已过期：${staleCheckDescriptions.join('、')}`);
     }
     const result: AcceptanceResult = {
       accepted: reasons.length === 0,
@@ -640,13 +670,25 @@ export class ProjectCalculator {
     ) as Record<LifecycleStatus, number>;
     let itemCount = 0;
     let leafItemCount = 0;
+    let unknownLeafCount = 0;
     const readyIds: string[] = [];
     const blockedIds: string[] = [];
     for (const item of Object.values(this.state.items)) {
       if (item.deletedAt !== null) continue;
       itemCount += 1;
       statusCounts[item.status] += 1;
-      if (childItemIds(this.state, item.id).length === 0) leafItemCount += 1;
+      if (childItemIds(this.state, item.id).length === 0) {
+        leafItemCount += 1;
+        // 与 aggregate 一致：风险不参与交付进度，取消项不算未知；
+        // 复用 progress memo，避免为统计重复递归。
+        if (
+          item.status !== 'cancelled' &&
+          item.type !== RISK_ITEM_TYPE &&
+          this.progress(item.id).value === null
+        ) {
+          unknownLeafCount += 1;
+        }
+      }
       if (this.isReady(item.id)) readyIds.push(item.id);
       if (this.blockedBy(item.id).length > 0) blockedIds.push(item.id);
     }
@@ -660,7 +702,7 @@ export class ProjectCalculator {
       statusCounts,
       nodeCount: itemCount,
       leafCount: leafItemCount,
-      unknownLeafCount: 0,
+      unknownLeafCount,
       readyIds,
       blockedIds,
       openRiskIds: this.risks()

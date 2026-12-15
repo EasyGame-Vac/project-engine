@@ -1,4 +1,5 @@
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
+import { CHECK_OUTPUT_LIMIT } from './checks.js';
 import { ProjectCalculator } from './derived.js';
 import { findExpectation, requireGoal, requireVersion } from './evolution.js';
 import { DomainError } from './errors.js';
@@ -7,11 +8,14 @@ import {
   getEntity,
   getItem,
   getSystem,
+  getVersion,
   isAncestorOf,
   isSystemNode,
   itemParentId,
   tryGetItem,
 } from './graph.js';
+import { assertProposalDraft, assertProposalResolution } from './proposal.js';
+import { projectMemoryEntries } from './memory.js';
 import {
   buildCriteria,
   createItemRecord,
@@ -34,6 +38,8 @@ import {
 import type { CommandResult, DraftEvent } from './transaction.js';
 import { RISK_ITEM_TYPE } from './types.js';
 import type {
+  ConclusionKind,
+  ConclusionScope,
   CriterionStatus,
   EvaluationConfig,
   GoalDelta,
@@ -47,6 +53,9 @@ import type {
   ProgressKind,
   ProgressRecord,
   ProjectState,
+  ProposalCheckSummary,
+  ProposalDiffSummary,
+  ProposalResolutionDecision,
   SystemRecord,
   VersionExpectationRecord,
   VersionRecord,
@@ -126,6 +135,19 @@ export type Command =
       required?: boolean;
     }
   | {
+      type: 'record_check';
+      nodeId: string;
+      criterionId: string;
+      /** 实际执行的命令文本；只作为可复核事实保存，不在服务端重跑。 */
+      command: string;
+      /** 进程退出码；0 视为通过。 */
+      exitCode: number;
+      /** 截断后的输出尾部；不传表示不记录输出。 */
+      output?: string;
+      timedOut?: boolean;
+      durationMs?: number;
+    }
+  | {
       type: 'create_goal';
       parentGoalId?: string | null;
       name: string;
@@ -175,7 +197,43 @@ export type Command =
       decisions?: string;
       goalDeltas?: GoalDelta[];
     }
-  | { type: 'set_version_expectation'; versionId: string; expectation: string; reason?: string };
+  | { type: 'set_version_expectation'; versionId: string; expectation: string; reason?: string }
+  | {
+      type: 'record_proposal';
+      proposalId: string;
+      planId: string;
+      baselineRevision: number;
+      reason: string;
+      /** 这组命令要解决什么；可选，去空白后 1–2000 字。 */
+      intent?: string;
+      commands: Command[];
+      check: ProposalCheckSummary;
+      diff: ProposalDiffSummary;
+    }
+  | {
+      type: 'resolve_proposal';
+      proposalId: string;
+      decision: ProposalResolutionDecision;
+      /** 驳回必填；批准可选。 */
+      reason?: string;
+    }
+  | {
+      type: 'record_conclusion';
+      kind: ConclusionKind;
+      text: string;
+      scope: ConclusionScope;
+      /** project 范围不接受；其它范围必须是存在的实体 id。 */
+      scopeId?: string;
+      /** 只能引用当前有效结论；禁止自引用、重复与环。 */
+      supersedes?: string[];
+      reason?: string;
+    }
+  | {
+      type: 'retract_conclusion';
+      conclusionId: string;
+      /** 必须给出原因，且只能撤回有效结论。 */
+      reason: string;
+    };
 
 function assertPatchKeys(patch: NodePatch): void {
   for (const key of Object.keys(patch)) {
@@ -605,21 +663,18 @@ export function execute(
           status: entity.status,
         });
       }
-      const next = patchEntity(
-        state,
-        entity.id,
-        {
-          status: 'in_progress',
-          completedAt: null,
-          reopenedCount: (entity as ItemRecord).reopenedCount + 1 || 1,
-        },
-        now,
-      );
+      const kind = kindOf(state, entity.id);
+      const patch: Record<string, unknown> = { status: 'in_progress', completedAt: null };
+      // 返工次数只属于事项；系统与版本没有该字段，写入会在重载后丢失。
+      if (kind === 'item') {
+        patch.reopenedCount = getItem(state, entity.id).reopenedCount + 1;
+      }
+      const next = patchEntity(state, entity.id, patch, now);
       return commit(
         next,
         [
           draftEvent(
-            entityEvent(kindOf(state, entity.id), 'reopened'),
+            entityEvent(kind, 'reopened'),
             entity.id,
             {},
             command.reason ?? null,
@@ -639,7 +694,8 @@ export function execute(
       }
       const kind = kindOf(state, entity.id);
       const targets = [entity.id];
-      if ((command.cascade ?? true) && kind === 'item') {
+      // 版本是事项容器，取消版本时必须一并取消其下的事项（逐节点产生事件）。
+      if ((command.cascade ?? true) && (kind === 'item' || kind === 'version')) {
         const stack = [...childItemIds(state, entity.id)];
         while (stack.length > 0) {
           const current = stack.pop();
@@ -693,6 +749,12 @@ export function execute(
             nodeId: entity.id,
           });
         }
+      }
+      // 版本与事项口径一致：仍有子事项时拒绝删除，避免留下悬空的 item_parents。
+      if (kind === 'version' && childItemIds(state, entity.id).length > 0) {
+        throw new DomainError('INVARIANT_VIOLATION', '不能删除仍有子事项的版本', {
+          nodeId: entity.id,
+        });
       }
       const refs = state.dependencies.filter(
         (edge) => edge.prerequisiteId === entity.id || edge.dependentId === entity.id,
@@ -776,14 +838,27 @@ export function execute(
       if (goal.length === 0) {
         throw new DomainError('INVALID_ARGUMENT', '目标不能为空', { nodeId: entity.id });
       }
-      const next = patchItem(state, entity.id, { goal }, now);
+      const kind = kindOf(state, entity.id);
+      let from: string;
+      let next: ProjectState;
+      if (kind === 'item') {
+        from = getItem(state, entity.id).goal;
+        next = patchItem(state, entity.id, { goal }, now);
+      } else {
+        // 系统 / 版本没有 goal 字段，用描述承载「一句话目标」。
+        from =
+          kind === 'system'
+            ? getSystem(state, entity.id).description
+            : getVersion(state, entity.id).description;
+        next = patchEntity(state, entity.id, { description: goal }, now);
+      }
       return commit(
         next,
         [
           draftEvent(
             'goal.changed',
             entity.id,
-            { from: (entity as ItemRecord).goal ?? '', to: goal },
+            { kind, from, to: goal },
             command.reason ?? null,
           ),
         ],
@@ -1169,6 +1244,74 @@ export function execute(
       );
     }
 
+    case 'record_check': {
+      const entity = requireActiveEntity(state, command.nodeId);
+      const kind = kindOf(state, entity.id);
+      if (kind === 'version') {
+        throw new DomainError('INVALID_ARGUMENT', '版本没有验收条件', { nodeId: entity.id });
+      }
+      const criteria =
+        kind === 'item' ? getItem(state, entity.id).criteria : getSystem(state, entity.id).criteria;
+      const criterion = criteria.find((entry) => entry.id === command.criterionId);
+      if (!criterion) {
+        throw new DomainError('NODE_NOT_FOUND', `验收条件不存在：${command.criterionId}`, {
+          nodeId: entity.id,
+          criterionId: command.criterionId,
+        });
+      }
+      const checkCommand = command.command.trim();
+      if (checkCommand.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '检查命令不能为空', {
+          nodeId: entity.id,
+          criterionId: criterion.id,
+        });
+      }
+      if (!Number.isInteger(command.exitCode)) {
+        throw new DomainError('INVALID_ARGUMENT', `检查退出码必须是整数：${command.exitCode}`, {
+          nodeId: entity.id,
+          criterionId: criterion.id,
+          exitCode: command.exitCode,
+        });
+      }
+      if (command.output !== undefined && command.output.length > CHECK_OUTPUT_LIMIT) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `检查输出不能超过 ${CHECK_OUTPUT_LIMIT} 字符（CLI 只保留尾部；--no-output 可关闭）`,
+          {
+            nodeId: entity.id,
+            criterionId: criterion.id,
+            length: command.output.length,
+            limit: CHECK_OUTPUT_LIMIT,
+          },
+        );
+      }
+      if (
+        command.durationMs !== undefined &&
+        (!Number.isInteger(command.durationMs) || command.durationMs < 0)
+      ) {
+        throw new DomainError('INVALID_ARGUMENT', `检查耗时必须是非负整数：${command.durationMs}`, {
+          nodeId: entity.id,
+          criterionId: criterion.id,
+          durationMs: command.durationMs,
+        });
+      }
+      return commit(
+        state,
+        [
+          draftEvent('criterion.checked', entity.id, {
+            criterionId: criterion.id,
+            command: checkCommand,
+            exitCode: command.exitCode,
+            passed: command.exitCode === 0,
+            output: command.output ?? null,
+            timedOut: command.timedOut === true,
+            durationMs: command.durationMs ?? null,
+          }),
+        ],
+        ctx,
+      );
+    }
+
     case 'create_goal': {
       const content = command.content.trim();
       if (!content) throw new DomainError('INVALID_ARGUMENT', '目标内容不能为空', {});
@@ -1511,11 +1654,248 @@ export function execute(
       );
     }
 
+    case 'record_proposal': {
+      // 提案只追加事实事件，不改任何实体；完整命令留在 payload，供后续批准复查。
+      const payload = assertProposalDraft(command, state.events);
+      return commit(state, [draftEvent('plan.proposed', null, { ...payload }, payload.reason)], ctx);
+    }
+
+    case 'resolve_proposal': {
+      // 裁决与应用分开提交：这里只写 plan.approved / plan.rejected，不执行提案命令。
+      if (ctx.plan) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          '裁决命令必须单独提交，不能携带 planId（裁决与应用分开）',
+          { planId: ctx.plan.id },
+        );
+      }
+      const resolution = assertProposalResolution(state, command);
+      return commit(
+        state,
+        [draftEvent(resolution.eventType, null, resolution.payload, resolution.reason)],
+        ctx,
+      );
+    }
+
+    case 'record_conclusion': {
+      const text = command.text.trim();
+      if (text.length === 0 || text.length > 2000) {
+        throw new DomainError('INVALID_ARGUMENT', `结论文本去空白后必须是 1–2000 字：${text.length}`, {
+          length: text.length,
+        });
+      }
+      if (!CONCLUSION_KINDS.has(command.kind)) {
+        throw new DomainError('INVALID_ARGUMENT', `结论 kind 非法：${String(command.kind)}`, {
+          kind: command.kind,
+        });
+      }
+      const scopeId = assertConclusionScope(state, command.scope, command.scopeId);
+      const conclusionId = ctx.ids.next('conclusion');
+      const targets: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of command.supersedes ?? []) {
+        const id = raw.trim();
+        if (id.length === 0) {
+          throw new DomainError('INVALID_ARGUMENT', 'supersedes 不能包含空 id', {});
+        }
+        if (id === conclusionId) {
+          throw new DomainError('INVALID_ARGUMENT', '结论不能取代自身', {
+            conclusionId,
+          });
+        }
+        if (seen.has(id)) {
+          throw new DomainError('DUPLICATE', `supersedes 重复引用：${id}`, { conclusionId: id });
+        }
+        seen.add(id);
+        targets.push(id);
+      }
+      assertNoConclusionCycle(state, conclusionId, targets);
+      if (targets.length > 0) {
+        const entries = new Map(projectMemoryEntries(state).map((entry) => [entry.id, entry]));
+        for (const id of targets) {
+          const entry = entries.get(id);
+          if (entry === undefined) {
+            throw new DomainError(
+              'NODE_NOT_FOUND',
+              `结论不存在：${id}（只能引用当前项目的有效结论）`,
+              { conclusionId: id },
+            );
+          }
+          if (entry.status !== 'active') {
+            throw new DomainError(
+              'INVALID_ARGUMENT',
+              `只能取代有效结论：${id}（当前 ${entry.status}）`,
+              { conclusionId: id, status: entry.status },
+            );
+          }
+        }
+      }
+      const reason = command.reason?.trim() ?? '';
+      const eventReason = reason.length === 0 ? null : reason;
+      return commit(
+        state,
+        [
+          draftEvent(
+            'conclusion.recorded',
+            scopeId,
+            {
+              conclusionId,
+              kind: command.kind,
+              text,
+              scope: command.scope,
+              scopeId,
+              supersedes: targets,
+              reason: eventReason,
+            },
+            eventReason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'retract_conclusion': {
+      const reason = command.reason.trim();
+      if (reason.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '撤回结论必须给出原因', {});
+      }
+      const entries = new Map(projectMemoryEntries(state).map((entry) => [entry.id, entry]));
+      const entry = entries.get(command.conclusionId);
+      if (entry === undefined) {
+        throw new DomainError(
+          'NODE_NOT_FOUND',
+          `结论不存在：${command.conclusionId}（只能引用当前项目的结论）`,
+          { conclusionId: command.conclusionId },
+        );
+      }
+      if (entry.kind !== 'conclusion') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `只能撤回显式结论：${command.conclusionId}（来源 ${entry.source.type}）`,
+          { conclusionId: command.conclusionId, source: entry.source.type },
+        );
+      }
+      if (entry.status !== 'active') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `只能撤回有效结论：${command.conclusionId}（当前 ${entry.status}）`,
+          { conclusionId: command.conclusionId, status: entry.status },
+        );
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'conclusion.retracted',
+            null,
+            { conclusionId: entry.id, reason },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
     default: {
       const exhaustive: never = command;
       throw new DomainError('INVALID_ARGUMENT', '未知命令', { command: exhaustive });
     }
   }
+}
+
+const CONCLUSION_KINDS: ReadonlySet<string> = new Set(['decision', 'note', 'assumption']);
+const CONCLUSION_SCOPES: ReadonlySet<string> = new Set([
+  'project',
+  'version',
+  'goal',
+  'item',
+  'system',
+]);
+
+/** 结论范围必须指向同一项目里存在的实体；project 不接受 scopeId。 */
+function assertConclusionScope(
+  state: ProjectState,
+  scope: ConclusionScope,
+  rawScopeId: string | undefined,
+): string | null {
+  if (!CONCLUSION_SCOPES.has(scope)) {
+    throw new DomainError('INVALID_ARGUMENT', `结论 scope 非法：${String(scope)}`, { scope });
+  }
+  const provided = rawScopeId?.trim() ?? '';
+  if (scope === 'project') {
+    if (provided.length > 0) {
+      throw new DomainError('INVALID_ARGUMENT', 'project 范围不接受 scopeId', {
+        scopeId: rawScopeId,
+      });
+    }
+    return null;
+  }
+  if (provided.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', `${scope} 范围必须指定 scopeId`, { scope });
+  }
+  if (scope === 'version') {
+    const version = requireVersion(state, provided);
+    if (version.deletedAt !== null) {
+      throw new DomainError('NODE_NOT_FOUND', `版本已删除：${provided}`, { versionId: provided });
+    }
+    return version.id;
+  }
+  if (scope === 'goal') {
+    return requireGoal(state, provided).id;
+  }
+  if (scope === 'item') {
+    return requireActiveItem(state, provided).id;
+  }
+  const system = getSystem(state, provided);
+  if (system.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `系统已删除：${provided}`, { systemId: provided });
+  }
+  return system.id;
+}
+
+/** 把全部显式取代边（含本次新增）当有向图检查环；旧事件里的环也 fail fast。 */
+function assertNoConclusionCycle(
+  state: ProjectState,
+  newId: string,
+  newTargets: readonly string[],
+): void {
+  const adjacency = new Map<string, Set<string>>();
+  const addEdge = (from: string, to: string): void => {
+    const targets = adjacency.get(from) ?? new Set<string>();
+    targets.add(to);
+    adjacency.set(from, targets);
+  };
+  const events = Array.isArray(state.events) ? state.events : [];
+  for (const event of events) {
+    if (event.projectId !== state.project.id) continue;
+    if (event.type !== 'conclusion.recorded') continue;
+    const payload = event.payload ?? {};
+    const id = payload['conclusionId'];
+    if (typeof id !== 'string' || id.length === 0) continue;
+    const raw = payload['supersedes'];
+    if (!Array.isArray(raw)) continue;
+    for (const target of raw) {
+      if (typeof target === 'string' && target.length > 0) addEdge(id, target);
+    }
+  }
+  for (const target of newTargets) addEdge(newId, target);
+
+  const visiting = new Set<string>();
+  const done = new Set<string>();
+  const visit = (node: string, path: string[]): void => {
+    if (done.has(node)) return;
+    if (visiting.has(node)) {
+      const cycle = [...path.slice(path.indexOf(node)), node];
+      throw new DomainError('INVALID_ARGUMENT', `结论取代关系成环：${cycle.join(' → ')}`, {
+        cycle,
+      });
+    }
+    visiting.add(node);
+    for (const next of adjacency.get(node) ?? []) visit(next, [...path, node]);
+    visiting.delete(node);
+    done.add(node);
+  };
+  for (const node of adjacency.keys()) visit(node, []);
 }
 
 function assertGoalPlacement(

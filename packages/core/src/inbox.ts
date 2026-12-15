@@ -1,0 +1,949 @@
+import type { BriefVersionQa } from './brief.js';
+import { ProjectCalculator, type DerivedOptions } from './derived.js';
+import { DomainError } from './errors.js';
+import { ancestorItemIds, descendantItemIds } from './graph.js';
+import {
+  buildMissionBoard,
+  type MissionBoard,
+  type MissionFinding,
+  type MissionRound,
+} from './mission.js';
+import { planMetaOfEvent } from './plan.js';
+import { projectProposals } from './proposal.js';
+import { parseHandoffPlanId, parseWorkPlanId, roundVerdict } from './thread.js';
+import {
+  RISK_ITEM_TYPE,
+  type DomainEvent,
+  type ProjectState,
+  type ProposalRecord,
+  type RiskView,
+} from './types.js';
+import { buildWorkEpisode, type WorkVerdictId } from './work.js';
+
+/**
+ * 判断队列协议版本。
+ *
+ * 只读投影：字段一旦发布就向后兼容，只能新增；破坏性变更才升级版本号。
+ * 这里不写回任何派生值，也不产生事件。
+ */
+export const INBOX_SCHEMA_VERSION = 'inbox/v1' as const;
+
+/**
+ * 判断队列的严重度。
+ *
+ * 只按「要不要在交付前处理」分级：
+ * - blocking：不处理就可能把未对齐的事实当成可交付；
+ * - warning：不会直接误判，但需要判断或复核；
+ * - info：只需知晓，不阻断。
+ */
+export type InboxSeverity = 'blocking' | 'warning' | 'info';
+
+/** 固定严重度顺序：越靠前越需要先判断。 */
+export const INBOX_SEVERITIES: readonly InboxSeverity[] = ['blocking', 'warning', 'info'];
+
+/** 项目级归属的展示名称：无法确定版本的提案明确归到项目级，不猜版本。 */
+export const INBOX_PROJECT_SCOPE_NAME = '项目级' as const;
+
+/**
+ * 条目来源类型；固定顺序即同一严重度下的输出顺序。
+ *
+ * - finding：版本任务台的对齐发现（原样聚合，不重算规则）；
+ * - round：没有最终裁决或回流待处理的回合；
+ * - risk：版本范围内的开放风险；
+ * - review：处于 review 的事项的验收审查；
+ * - blocked：进行中但被依赖阻塞的事项；
+ * - proposal：待批提案（基线过期时为 blocking）。
+ */
+export type InboxEntryType = 'finding' | 'round' | 'risk' | 'review' | 'blocked' | 'proposal';
+
+/** 固定类型顺序。 */
+export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
+  'finding',
+  'round',
+  'risk',
+  'review',
+  'blocked',
+  'proposal',
+];
+
+/** 默认条目上限：跨版本聚合可能很重，默认截断；--limit 可调整。 */
+export const INBOX_ENTRY_LIMIT = 20;
+
+/**
+ * 未确认版本 Q&A 进入判断队列的年龄阈值（天）。
+ *
+ * 刚提出的讨论先留在版本页；只有超过该天数仍未确认的结论才需要人判断。
+ * 阈值是产品判断而非领域不变量：导出常量便于统一调整，年龄无法解析时不进入。
+ */
+export const INBOX_QA_AGE_DAYS = 30;
+
+/** 最近处理事实的上限：只回读最近闭环记忆，不复制完整事件流。 */
+export const INBOX_RESOLVED_LIMIT = 10;
+
+/**
+ * 最近处理事实的来源；固定规则见 collectResolved。
+ *
+ * - verdict：work:<事项>:<revision> 变更集里的明确裁决（accept / rework / redirect），
+ *   以及提案的 plan.approved / plan.rejected 裁决（message 明确写提案）；
+ * - completed：未被上述变更集吸收的完成事件；
+ * - reopened：未被上述变更集吸收的重开事件。
+ */
+export type InboxResolvedKind = 'verdict' | 'handoff' | 'completed' | 'reopened';
+
+/** 固定类型顺序：同一 revision 下的稳定排序。 */
+export const INBOX_RESOLVED_KINDS: readonly InboxResolvedKind[] = [
+  'verdict',
+  'handoff',
+  'completed',
+  'reopened',
+];
+
+/**
+ * 一条最近处理事实。
+ *
+ * 全部从事件流回读：不新增存储、不写回状态；无法归类的事件不进入。
+ */
+export interface InboxResolved {
+  kind: InboxResolvedKind;
+  /** 锚点事件的 revision；列表按它倒序。 */
+  revision: number;
+  /** 锚点事件 id：同一 revision 的稳定排序键。 */
+  eventId: string;
+  /** 锚点事件时间。 */
+  occurredAt: string;
+  /** 变更集 id；独立完成 / 重开事件为 null。 */
+  planId: string | null;
+  /** 相关实体（事项 / 风险 / 目标 / 版本）；无法确定时为 null。 */
+  entityId: string | null;
+  /** 实体当前名称；实体不存在时为 null。 */
+  entityName: string | null;
+  /** 只有 verdict 有值：work 回合的固定裁决（continue 不进入）。 */
+  verdict: WorkVerdictId | null;
+  /** 人读说明：哪条事实已经处理完。 */
+  message: string;
+}
+
+/**
+ * 一条待判断事实。
+ *
+ * 每条都必须说明「为什么需要判断」并给出非空的关闭方式；
+ * entityId 是去重键：同一实体只保留优先级最高的一条。
+ */
+export interface InboxEntry {
+  /** 去重实体 id（版本、目标、事项、风险、Q&A、验收条件、回合变更集、提案…）。 */
+  entityId: string;
+  type: InboxEntryType;
+  severity: InboxSeverity;
+  /**
+   * 所属版本；跨版本事实去重后保留排序最前的一条。
+   * 项目级归属（例如无法确定所属版本的待批提案）为 null，不猜一个版本。
+   */
+  versionId: string | null;
+  /** 版本名称；项目级归属时为 INBOX_PROJECT_SCOPE_NAME。 */
+  versionName: string;
+  /** 来源内部的具体标记（finding code / work planId / 风险或事项 id）。 */
+  sourceId: string;
+  /** 人读说明：哪条事实、为什么需要判断。 */
+  message: string;
+  /** 关闭方式：可执行命令或明确操作；保证非空。 */
+  closeHint: string;
+  /** 事实时间锚点；无法确定时为 null。 */
+  since: string | null;
+  /** 相对 generatedAt 的天数；since 或 generatedAt 无法解析时为 null。 */
+  ageDays: number | null;
+}
+
+/** 条目统计；永远与 entries 一一对应（total 等于 entries.length）。 */
+export interface InboxCounts {
+  total: number;
+  bySeverity: Record<InboxSeverity, number>;
+  byType: Record<InboxEntryType, number>;
+}
+
+/** 判断队列：跨版本待判断事实的统一只读出口。 */
+export interface Inbox {
+  schemaVersion: typeof INBOX_SCHEMA_VERSION;
+  /** 由调用方注入；同一 revision 输出稳定。 */
+  generatedAt: string;
+  projectId: string;
+  revision: number;
+  /** 只处理该版本时为目标 id；跨版本聚合为 null。 */
+  versionId: string | null;
+  /** 去重后、截断前的条目总数。 */
+  total: number;
+  /** entries 是否被 limit 截断。 */
+  truncated: boolean;
+  /** 固定排序并截断后的条目；counts 就是这些条目的统计。 */
+  entries: InboxEntry[];
+  counts: InboxCounts;
+  /**
+   * 最近处理：从事件流回读的裁决 / 回流 / 完成 / 重开事实。
+   *
+   * revision 倒序、最多 INBOX_RESOLVED_LIMIT 条；与 entries / counts 完全独立。
+   */
+  resolved: InboxResolved[];
+}
+
+/**
+ * 判断队列使用的版本 Q&A：复用 BriefVersionQa 口径，另带年龄锚点。
+ *
+ * `updatedAt` 缺省时退回所属版本的 updatedAt；两者都无法解析时不进入队列
+ * （未知年龄不等于超龄，绝不按 0 天兜底）。
+ */
+export interface InboxVersionQa extends BriefVersionQa {
+  /** 条目更新时间；CLI / Web 注入的 VersionQa 自带该字段。 */
+  updatedAt?: string;
+}
+
+export interface BuildInboxOptions {
+  /** 必须显式注入，保证纯函数不读系统时钟、同 revision 可复现。 */
+  generatedAt: string;
+  /** 与 ProjectCalculator 相同的派生策略。 */
+  derived?: DerivedOptions;
+  /**
+   * 调用方读取并注入的版本 Q&A。
+   *
+   * 只收「未确认」且年龄超过 INBOX_QA_AGE_DAYS 的条目；按版本过滤，
+   * 条目只保留问题与关联，不复制答案全文。不传等价于没有 Q&A。
+   */
+  versionQa?: readonly InboxVersionQa[];
+  /** 只处理该版本（id 或唯一名称）；解析错误与 mission 完全一致。 */
+  version?: string;
+  /** 条目上限；必须是正整数，默认 INBOX_ENTRY_LIMIT。 */
+  limit?: number;
+}
+
+const DAY_MS = 86_400_000;
+
+const SEVERITY_RANK: Record<InboxSeverity, number> = {
+  blocking: 0,
+  warning: 1,
+  info: 2,
+};
+
+/**
+ * 年龄：事实时间锚点到 generatedAt 的天数。
+ *
+ * 只做解析与相减：任一时刻无法解析就返回 null，绝不按 0 天兜底。
+ */
+function ageDaysOf(since: string | null, generatedAt: string): number | null {
+  if (since === null) return null;
+  const then = Date.parse(since);
+  const now = Date.parse(generatedAt);
+  if (Number.isNaN(then) || Number.isNaN(now)) return null;
+  return Math.max(0, Math.floor((now - then) / DAY_MS));
+}
+
+/**
+ * 活跃版本：未删除且未取消，按 id 固定排序（不遍历已取消版本）。
+ *
+ * 项目锚点版本（project.rootId）只是历史容器，不是交付版本；默认不遍历它，
+ * 否则每个项目都会带上「锚点版本未定义预期」之类的噪声。显式 --version 仍可指定。
+ */
+function activeVersions(state: ProjectState) {
+  return Object.values(state.versions)
+    .filter(
+      (version) =>
+        version.id !== state.project.rootId &&
+        version.deletedAt === null &&
+        version.status !== 'cancelled',
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/** 实体自己的时间锚点：事项 / 目标 / 版本；找不到时为 null。 */
+function entityUpdatedAt(state: ProjectState, entityId: string): string | null {
+  return (
+    state.items[entityId]?.updatedAt ??
+    state.goals?.[entityId]?.updatedAt ??
+    state.versions[entityId]?.updatedAt ??
+    null
+  );
+}
+
+/**
+ * 回合的时间锚点：该变更集最后一个事件的时间。
+ *
+ * 事件先后按 projectRevision、再按 eventId，不依赖数组顺序；
+ * 没有事件时返回 null。
+ */
+function roundTime(state: ProjectState, planId: string): string | null {
+  let latest: DomainEvent | null = null;
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id) continue;
+    if (planMetaOfEvent(event)?.id !== planId) continue;
+    if (
+      latest === null ||
+      event.projectRevision > latest.projectRevision ||
+      (event.projectRevision === latest.projectRevision && event.eventId > latest.eventId)
+    ) {
+      latest = event;
+    }
+  }
+  return latest?.occurredAt ?? null;
+}
+
+/** 两个事件里较晚的一个：先比 revision，再比 eventId，不依赖数组顺序。 */
+function laterEvent(a: DomainEvent, b: DomainEvent): DomainEvent {
+  if (a.projectRevision !== b.projectRevision) {
+    return a.projectRevision > b.projectRevision ? a : b;
+  }
+  return a.eventId >= b.eventId ? a : b;
+}
+
+/** 实体当前名称；不存在时为 null（已删除实体仍保留名称）。 */
+function entityNameOf(state: ProjectState, entityId: string | null): string | null {
+  if (entityId === null) return null;
+  return (
+    state.items[entityId]?.name ??
+    state.goals?.[entityId]?.name ??
+    state.versions[entityId]?.name ??
+    state.systems[entityId]?.name ??
+    null
+  );
+}
+
+const RESOLVED_VERDICT_LABEL: Record<WorkVerdictId, string> = {
+  accept: '受理',
+  rework: '打回',
+  redirect: '改向',
+  continue: '继续',
+};
+
+const RESOLVED_KIND_RANK: Record<InboxResolvedKind, number> = {
+  verdict: 0,
+  handoff: 1,
+  completed: 2,
+  reopened: 3,
+};
+
+function resolvedEntry(
+  state: ProjectState,
+  kind: InboxResolvedKind,
+  anchor: DomainEvent,
+  planId: string | null,
+  entityId: string | null,
+  verdict: WorkVerdictId | null,
+): InboxResolved {
+  const entityName = entityNameOf(state, entityId);
+  const entity = entityName ?? entityId ?? '未知实体';
+  const plan = planId === null ? '' : `（${planId}）`;
+  const message =
+    kind === 'verdict'
+      ? `回合裁决 ${verdict === null ? '未知' : RESOLVED_VERDICT_LABEL[verdict]}：${entity}${plan}`
+      : kind === 'handoff'
+        ? `回流已应用：${entity}${plan}`
+        : kind === 'completed'
+          ? `完成：${entity}`
+          : `重开：${entity}`;
+  return {
+    kind,
+    revision: anchor.projectRevision,
+    eventId: anchor.eventId,
+    occurredAt: anchor.occurredAt,
+    planId,
+    entityId,
+    entityName,
+    verdict,
+    message,
+  };
+}
+
+/** 最近处理固定排序：revision 倒序，再按类型 / 变更集稳定收尾。 */
+function compareResolved(a: InboxResolved, b: InboxResolved): number {
+  return (
+    b.revision - a.revision ||
+    b.eventId.localeCompare(a.eventId) ||
+    RESOLVED_KIND_RANK[a.kind] - RESOLVED_KIND_RANK[b.kind] ||
+    (a.planId ?? '').localeCompare(b.planId ?? '') ||
+    (a.entityId ?? '').localeCompare(b.entityId ?? '')
+  );
+}
+
+/**
+ * 最近处理：从事件流回读闭环事实。
+ *
+ * 固定规则（按优先级）：
+ * 1. `handoff:<事项>:<revision>` 变更集 → 一条 handoff（锚点取该变更集最后一条事件）；
+ * 2. `work:<事项>:<revision>` 变更集 → 复用 roundVerdict；continue 表示还没有裁决，不进入；
+ * 3. 其余事件里只认 `item.completed` / `item.reopened`；
+ * 4. 其它事件一律不进入，不猜测「已处理」。
+ *
+ * 同一变更集只产生一条；revision 倒序，最多 INBOX_RESOLVED_LIMIT。
+ * 只读事件流：不改变 entries、counts 或任何存储字段。
+ */
+function collectResolved(
+  state: ProjectState,
+  proposals: readonly ProposalRecord[],
+): InboxResolved[] {
+  const groups = new Map<string, DomainEvent[]>();
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id) continue;
+    const planId = planMetaOfEvent(event)?.id;
+    if (planId === undefined) continue;
+    const group = groups.get(planId);
+    if (group === undefined) groups.set(planId, [event]);
+    else group.push(event);
+  }
+
+  const resolved: InboxResolved[] = [];
+  const claimed = new Set<string>();
+  for (const [planId, events] of groups) {
+    const anchor = events.reduce(laterEvent);
+    const handoff = parseHandoffPlanId(planId);
+    if (handoff !== null) {
+      resolved.push(resolvedEntry(state, 'handoff', anchor, planId, handoff.itemId, null));
+      for (const event of events) claimed.add(event.eventId);
+      continue;
+    }
+    const work = parseWorkPlanId(planId);
+    if (work === null) continue;
+    const verdict = roundVerdict(state, events);
+    if (verdict === 'continue') continue;
+    resolved.push(resolvedEntry(state, 'verdict', anchor, planId, work.itemId, verdict));
+    for (const event of events) claimed.add(event.eventId);
+  }
+
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id || claimed.has(event.eventId)) continue;
+    if (event.type !== 'item.completed' && event.type !== 'item.reopened') continue;
+    resolved.push(
+      resolvedEntry(
+        state,
+        event.type === 'item.completed' ? 'completed' : 'reopened',
+        event,
+        null,
+        event.nodeId,
+        null,
+      ),
+    );
+  }
+
+  for (const proposal of proposals) {
+    const resolution = proposal.resolution;
+    if (resolution === null) continue;
+    const reasonText = resolution.reason === null ? '' : `；原因：${resolution.reason}`;
+    resolved.push({
+      // 复用 verdict 事实种类：提案裁决与工作回合裁决同属「明确决定」。
+      kind: 'verdict',
+      revision: resolution.projectRevision,
+      eventId: resolution.eventId,
+      occurredAt: resolution.resolvedAt,
+      planId: proposal.planId,
+      entityId: proposal.proposalId,
+      entityName: null,
+      verdict: null,
+      message:
+        resolution.decision === 'approve'
+          ? `提案已批准：${proposal.proposalId}（${proposal.reason}）${reasonText}`
+          : `提案已驳回：${proposal.proposalId}（${proposal.reason}）${reasonText}`,
+    });
+  }
+
+  return resolved.sort(compareResolved).slice(0, INBOX_RESOLVED_LIMIT);
+}
+
+
+/** 提案命令中引用实体 id 的结构化字段；不扫描 metadata，避免把任意文本当成实体引用。 */
+const PROPOSAL_REFERENCE_KEYS: ReadonlySet<string> = new Set([
+  'nodeId',
+  'parentId',
+  'newParentId',
+  'goalId',
+  'parentGoalId',
+  'versionId',
+  'systemId',
+  'fromSystemId',
+  'toSystemId',
+  'prerequisiteId',
+  'dependentId',
+  'itemId',
+  'itemIds',
+]);
+
+interface ProposalReferenceScan {
+  ids: string[];
+  /** 命令显式写成 versionId: null（例如改成长期目标）：明确是项目级，不靠其它引用猜版本。 */
+  explicitProject: boolean;
+}
+
+function scanProposalReferences(value: unknown, out: ProposalReferenceScan): void {
+  if (Array.isArray(value)) {
+    for (const entry of value) scanProposalReferences(entry, out);
+    return;
+  }
+  if (value === null || typeof value !== 'object') return;
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (key === 'metadata') continue;
+    if (PROPOSAL_REFERENCE_KEYS.has(key)) {
+      if (typeof entry === 'string' && entry.length > 0) {
+        out.ids.push(entry);
+      } else if (Array.isArray(entry)) {
+        for (const item of entry) {
+          if (typeof item === 'string' && item.length > 0) out.ids.push(item);
+        }
+      } else if (key === 'versionId' && entry === null) {
+        out.explicitProject = true;
+      }
+      continue;
+    }
+    if (entry !== null && typeof entry === 'object') scanProposalReferences(entry, out);
+  }
+}
+
+type ProposalRefVersion =
+  | { kind: 'version'; versionId: string }
+  | { kind: 'project' }
+  | { kind: 'unknown' };
+
+/** 把单个引用保守解析为版本 / 项目级 / 未知；系统、长期目标与根锚点都按项目级处理。 */
+function versionOfProposalRef(state: ProjectState, ref: string): ProposalRefVersion {
+  if (ref === state.project.rootId) return { kind: 'project' };
+  if (state.versions[ref] !== undefined) return { kind: 'version', versionId: ref };
+  if (state.items[ref] !== undefined) {
+    const ancestor = ancestorItemIds(state, ref).find(
+      (id) => id !== state.project.rootId && state.versions[id] !== undefined,
+    );
+    return ancestor === undefined
+      ? { kind: 'project' }
+      : { kind: 'version', versionId: ancestor };
+  }
+  if (state.goals[ref] !== undefined) {
+    const goal = state.goals[ref];
+    if (
+      goal.scope === 'version' &&
+      goal.versionId !== null &&
+      goal.versionId !== state.project.rootId &&
+      state.versions[goal.versionId] !== undefined
+    ) {
+      return { kind: 'version', versionId: goal.versionId };
+    }
+    return { kind: 'project' };
+  }
+  if (state.systems[ref] !== undefined) return { kind: 'project' };
+  return { kind: 'unknown' };
+}
+
+/**
+ * 提案所属版本：只由命令里的结构化引用确定。
+ *
+ * - 所有引用都明确落在同一个版本 → 该版本；
+ * - 没有引用、混合多个版本、引用项目级实体（系统 / 长期目标 / 根锚点）或存在无法解析的引用
+ *   → 明确返回 null（项目级），绝不猜一个版本。
+ * - 同一提案引用同一版本的多个事项只算一个候选，不会产生多条条目。
+ */
+function proposalVersionId(state: ProjectState, proposal: ProposalRecord): string | null {
+  const scan: ProposalReferenceScan = { ids: [], explicitProject: false };
+  for (const command of proposal.commands) scanProposalReferences(command, scan);
+  if (scan.explicitProject || scan.ids.length === 0) return null;
+  const versions = new Set<string>();
+  for (const id of scan.ids) {
+    const resolved = versionOfProposalRef(state, id);
+    if (resolved.kind !== 'version') return null;
+    versions.add(resolved.versionId);
+  }
+  if (versions.size !== 1) return null;
+  return [...versions][0] ?? null;
+}
+
+/** 待批提案条目：基线（记录提案时的 revision）过期时 blocking，并提示重新提案。 */
+function proposalEntry(
+  state: ProjectState,
+  proposal: ProposalRecord,
+  generatedAt: string,
+  versionId: string | null,
+): InboxEntry {
+  // 与 assertProposalResolution 同口径：批准要求记录提案时的 revision 仍是当前 revision。
+  const expired = proposal.projectRevision !== state.project.revision;
+  const versionName =
+    versionId === null
+      ? INBOX_PROJECT_SCOPE_NAME
+      : (state.versions[versionId]?.name ?? versionId);
+  const summary =
+    `待批提案「${proposal.reason}」：基线 revision ${proposal.baselineRevision}，` +
+    `命令 ${proposal.commands.length} 条，检查 blocking ${proposal.check.blocking} / warning ${proposal.check.warning}，` +
+    `diff +${proposal.diff.added} ~${proposal.diff.updated} -${proposal.diff.removed}`;
+  return {
+    entityId: proposal.proposalId,
+    type: 'proposal',
+    severity: expired ? 'blocking' : 'warning',
+    versionId,
+    versionName,
+    sourceId: proposal.proposalId,
+    message: expired
+      ? `${summary}；基线已过期：当前 revision ${state.project.revision}，请重新提案`
+      : summary,
+    closeHint: expired
+      ? `重新提案：rdhub plan propose <计划文件> --reason <原因>；或 rdhub plan reject ${proposal.proposalId} --reason <原因> 驳回旧提案`
+      : `rdhub plan approve ${proposal.proposalId} 或 rdhub plan reject ${proposal.proposalId} --reason <原因>；也可在判断台审查后批准/驳回`,
+    since: proposal.proposedAt,
+    ageDays: ageDaysOf(proposal.proposedAt, generatedAt),
+  };
+}
+
+function findingEntry(
+  state: ProjectState,
+  board: MissionBoard,
+  finding: MissionFinding,
+): InboxEntry {
+  const since = entityUpdatedAt(state, finding.entityId);
+  return {
+    entityId: finding.entityId,
+    type: 'finding',
+    severity: finding.severity,
+    versionId: board.contract.target.id,
+    versionName: board.contract.target.name,
+    sourceId: finding.code,
+    message: finding.message,
+    closeHint: finding.closeHint,
+    since,
+    ageDays: ageDaysOf(since, board.generatedAt),
+  };
+}
+
+/**
+ * 未确认且超龄的版本 Q&A：只保留问题与关联，不复制答案全文。
+ *
+ * 年龄锚点优先取条目自己的 updatedAt，缺省时退回版本 updatedAt；
+ * 无法解析或未超过 INBOX_QA_AGE_DAYS 时返回 null（不进入队列）。
+ */
+function qaEntry(
+  state: ProjectState,
+  board: MissionBoard,
+  qa: InboxVersionQa,
+): InboxEntry | null {
+  if (qa.versionId !== board.contract.target.id || qa.confirmed) return null;
+  const since = qa.updatedAt ?? state.versions[qa.versionId]?.updatedAt ?? null;
+  const ageDays = ageDaysOf(since, board.generatedAt);
+  if (ageDays === null || ageDays <= INBOX_QA_AGE_DAYS) return null;
+  const related =
+    qa.relatedRef === undefined || qa.relatedRef.length === 0 ? '' : `（关联：${qa.relatedRef}）`;
+  return {
+    entityId: qa.id,
+    type: 'finding',
+    severity: 'warning',
+    versionId: board.contract.target.id,
+    versionName: board.contract.target.name,
+    sourceId: 'unconfirmed_qa',
+    message: `版本 Q&A「${qa.question}」已 ${ageDays} 天未确认${related}：讨论中的结论不能作为交付依据`,
+    closeHint: `rdhub qa confirm ${qa.id}`,
+    since,
+    ageDays,
+  };
+}
+
+/**
+ * 回合条目：无裁决（verdict 为 continue，没有最终判断）或回流待处理。
+ *
+ * 同一回合的两种原因合并成一条；实体是 work 变更集 id，不同回合不互相吞并。
+ */
+function roundEntry(state: ProjectState, board: MissionBoard, round: MissionRound): InboxEntry {
+  const noVerdict = round.verdict === 'continue';
+  const pending = round.handoff === 'pending';
+  const parts: string[] = [];
+  if (noVerdict) parts.push('没有最终裁决（continue）');
+  if (pending) parts.push(`回流待处理：${round.handoffPlanId}`);
+  const since = roundTime(state, round.workPlanId);
+  return {
+    entityId: round.workPlanId,
+    type: 'round',
+    severity: 'warning',
+    versionId: board.contract.target.id,
+    versionName: board.contract.target.name,
+    sourceId: round.workPlanId,
+    message: `事项「${round.itemName}」的回合 revision ${round.revision}：${parts.join('；')}`,
+    closeHint: pending
+      ? `rdhub mission plan ${board.contract.target.name} 生成回流建议；或 rdhub work close ${round.itemName} --verdict <accept|rework|redirect> --reason <原因> --handoff`
+      : `rdhub work ${round.itemName} 查看回合后裁决：rdhub work close ${round.itemName} --verdict <accept|rework|redirect> --reason <原因>`,
+    since,
+    ageDays: ageDaysOf(since, board.generatedAt),
+  };
+}
+
+/**
+ * 风险严重度映射：低 / 未知只提示，中 / 高 / 危急需要复核。
+ *
+ * 不重新判定风险等级：severity 直接来自 RiskView。
+ */
+function riskSeverity(risk: RiskView): InboxSeverity {
+  return risk.severity === null || risk.severity === 'low' ? 'info' : 'warning';
+}
+
+function riskEntry(state: ProjectState, board: MissionBoard, risk: RiskView): InboxEntry {
+  const since = state.items[risk.id]?.updatedAt ?? null;
+  const severityText = risk.severity === null ? '严重度未知' : risk.severity;
+  return {
+    entityId: risk.id,
+    type: 'risk',
+    severity: riskSeverity(risk),
+    versionId: board.contract.target.id,
+    versionName: board.contract.target.name,
+    sourceId: risk.id,
+    message: `开放风险「${risk.name}」（${severityText}）${
+      risk.mitigation === null ? '没有应对措施' : '已有应对措施'
+    }`,
+    closeHint: `rdhub complete ${risk.name} --reason <结论> 或 rdhub cancel ${risk.name} --reason <原因>${
+      risk.mitigation === null ? '；也可在 metadata.mitigation 补充应对' : ''
+    }`,
+    since,
+    ageDays: ageDaysOf(since, board.generatedAt),
+  };
+}
+
+/**
+ * 验收审查条目：复用 work/v1 的 buildWorkEpisode，不重写验收 / 证据时效规则。
+ *
+ * 可完成时仍需要人裁决，所以是 warning；不可完成是 blocking 并列出固定阻断原因。
+ */
+function reviewEntry(
+  state: ProjectState,
+  board: MissionBoard,
+  itemId: string,
+  options: BuildInboxOptions,
+): InboxEntry {
+  const item = state.items[itemId]!;
+  const episode = buildWorkEpisode(state, itemId, {
+    generatedAt: options.generatedAt,
+    ...(options.derived === undefined ? {} : { derived: options.derived }),
+  });
+  const review = episode.outcome.review;
+  const ready = review.readyToComplete;
+  const since = item.updatedAt;
+
+  const criterionById = new Map(
+    review.criteria.map((criterion) => [criterion.id, criterion] as const),
+  );
+  const checkNotes: string[] = [];
+  const reruns: string[] = [];
+  for (const check of review.checks) {
+    if (check.outcome !== 'fail' && check.outcome !== 'stale') continue;
+    const criterion = criterionById.get(check.criterionId);
+    const description = criterion?.description ?? check.criterionId;
+    // 必要条件的结论已经写进 blockingReasons，不再重复；可选条件在这里补充。
+    if (criterion?.required !== true) {
+      checkNotes.push(
+        `${check.outcome === 'fail' ? '检查未通过' : '检查已过期'}（可选）：${description}`,
+      );
+    }
+    reruns.push(
+      `rdhub check ${item.name} --criterion ${check.criterionId} -- ${check.command ?? '<命令>'}`,
+    );
+  }
+  const checkSuffix = checkNotes.length === 0 ? '' : `；${checkNotes.join('；')}`;
+  const rerunSuffix = reruns.length === 0 ? '' : `；重跑检查：${reruns.join('；')}`;
+
+  return {
+    entityId: itemId,
+    type: 'review',
+    severity: ready ? 'warning' : 'blocking',
+    versionId: board.contract.target.id,
+    versionName: board.contract.target.name,
+    sourceId: itemId,
+    message:
+      (ready
+        ? `事项「${item.name}」处于 review，验收审查可完成，等待裁决`
+        : `事项「${item.name}」处于 review，验收审查未通过：${
+            review.blockingReasons.length === 0
+              ? '存在未知阻断'
+              : review.blockingReasons.join('；')
+          }`) + checkSuffix,
+    closeHint:
+      (ready
+        ? `rdhub work close ${item.name} --verdict accept --reason <原因>；或 rdhub work ${item.name} 复核`
+        : `rdhub work ${item.name} 查看验收审查；补齐证据或验收条件后 rdhub complete ${item.name}`) +
+      rerunSuffix,
+    since,
+    ageDays: ageDaysOf(since, options.generatedAt),
+  };
+}
+
+/** 进行中但被依赖阻塞：阻塞原因复用 ProjectCalculator，不重新判定依赖规则。 */
+function blockedEntry(
+  state: ProjectState,
+  calculator: ProjectCalculator,
+  board: MissionBoard,
+  itemId: string,
+): InboxEntry {
+  const item = state.items[itemId]!;
+  const blockers = calculator.blockedBy(itemId);
+  const names = blockers.map(
+    (reason) => state.items[reason.prerequisiteId]?.name ?? reason.prerequisiteId,
+  );
+  const since = item.updatedAt;
+  return {
+    entityId: itemId,
+    type: 'blocked',
+    severity: 'warning',
+    versionId: board.contract.target.id,
+    versionName: board.contract.target.name,
+    sourceId: itemId,
+    message: `事项「${item.name}」正在推进但被 ${blockers.length} 个前置阻塞：${names.join('、')}`,
+    closeHint: `完成或取消前置，或 rdhub dep rm <前置> ${item.name}；rdhub brief ${item.name} 查看依赖`,
+    since,
+    ageDays: ageDaysOf(since, board.generatedAt),
+  };
+}
+
+/** 一个版本任务台的待判断事实；全部复用既有投影，不重算 mission / work 规则。 */
+function entriesOfBoard(
+  state: ProjectState,
+  calculator: ProjectCalculator,
+  board: MissionBoard,
+  options: BuildInboxOptions,
+): InboxEntry[] {
+  const entries: InboxEntry[] = [];
+
+  for (const finding of board.findings) {
+    entries.push(findingEntry(state, board, finding));
+  }
+
+  for (const qa of options.versionQa ?? []) {
+    const entry = qaEntry(state, board, qa);
+    if (entry !== null) entries.push(entry);
+  }
+
+  for (const round of board.rounds) {
+    if (round.verdict !== 'continue' && round.handoff !== 'pending') continue;
+    entries.push(roundEntry(state, board, round));
+  }
+
+  for (const risk of board.contract.risks) {
+    entries.push(riskEntry(state, board, risk));
+  }
+
+  for (const itemId of descendantItemIds(state, board.contract.target.id)) {
+    const item = state.items[itemId];
+    if (item === undefined || item.deletedAt !== null || item.type === RISK_ITEM_TYPE) {
+      continue;
+    }
+    if (item.status === 'review') {
+      entries.push(reviewEntry(state, board, itemId, options));
+    }
+    if (item.status === 'in_progress' && calculator.blockedBy(itemId).length > 0) {
+      entries.push(blockedEntry(state, calculator, board, itemId));
+    }
+  }
+
+  return entries;
+}
+
+/** 固定排序：严重度 → 类型 → 实体 → 来源 → 说明。 */
+function compareEntries(a: InboxEntry, b: InboxEntry): number {
+  return (
+    SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] ||
+    INBOX_ENTRY_TYPES.indexOf(a.type) - INBOX_ENTRY_TYPES.indexOf(b.type) ||
+    a.entityId.localeCompare(b.entityId) ||
+    a.sourceId.localeCompare(b.sourceId) ||
+    a.message.localeCompare(b.message)
+  );
+}
+
+/**
+ * 按实体去重：排序后的第一条即该实体的最高优先级事实。
+ *
+ * 典型例子：高严重度风险同时出现在 mission finding 与开放风险里，只保留一条。
+ */
+function dedupeByEntity(entries: readonly InboxEntry[]): InboxEntry[] {
+  const seen = new Set<string>();
+  const out: InboxEntry[] = [];
+  for (const entry of entries) {
+    if (seen.has(entry.entityId)) continue;
+    seen.add(entry.entityId);
+    out.push(entry);
+  }
+  return out;
+}
+
+function countEntries(entries: readonly InboxEntry[]): InboxCounts {
+  const bySeverity: Record<InboxSeverity, number> = { blocking: 0, warning: 0, info: 0 };
+  const byType: Record<InboxEntryType, number> = {
+    finding: 0,
+    round: 0,
+    risk: 0,
+    review: 0,
+    blocked: 0,
+    proposal: 0,
+  };
+  for (const entry of entries) {
+    bySeverity[entry.severity] += 1;
+    byType[entry.type] += 1;
+  }
+  return { total: entries.length, bySeverity, byType };
+}
+
+/**
+ * 生成判断队列。
+ *
+ * 纯函数、只读：
+ * - 默认遍历全部未取消版本；显式 --version 时只处理该版本，解析错误与 mission 一致；
+ * - 聚合全部来自既有投影：任务台发现 / 回合 / 风险、work 验收审查、依赖阻塞，
+ *   以及未确认且超龄的版本 Q&A（只保留问题与关联，closeHint 指向 qa confirm）；
+ * - 固定严重度与类型排序，按实体去重；limit 只截断输出，counts 与 entries 一致；
+ * - generatedAt 由调用方注入，年龄无法解析时为 null；
+ * - resolved 只回读事件流里的裁决 / 回流 / 完成 / 重开，与 entries / counts 独立；
+ * - 不产生事件、不改 revision。
+ */
+export function buildInbox(state: ProjectState, options: BuildInboxOptions): Inbox {
+  const limit = options.limit ?? INBOX_ENTRY_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new DomainError('INVALID_ARGUMENT', `limit 必须是正整数：${limit}`, { limit });
+  }
+
+  // 提案事件合法性与状态统一由 projectProposals 投影收口；重复 / 畸形事件 fail fast。
+  const proposals = projectProposals(state);
+
+  // Q&A 由判断队列自己按年龄阈值收口，不再交给 mission 的 unconfirmed_qa 发现，
+  // 否则未超龄的讨论也会混进队列。
+  const briefOptions = {
+    generatedAt: options.generatedAt,
+    ...(options.derived === undefined ? {} : { derived: options.derived }),
+  };
+
+  const boards: MissionBoard[] = [];
+  if (options.version !== undefined) {
+    // 与 mission 共用同一入口：未知 / 已删除 / 重名版本的错误完全同口径。
+    boards.push(buildMissionBoard(state, options.version, briefOptions));
+  } else {
+    for (const version of activeVersions(state)) {
+      boards.push(buildMissionBoard(state, version.id, briefOptions));
+    }
+  }
+
+  const calculator = new ProjectCalculator(state, options.derived);
+  const entries: InboxEntry[] = [];
+  for (const board of boards) {
+    entries.push(...entriesOfBoard(state, calculator, board, options));
+  }
+
+  // 提案独立于版本任务台收集一次：同一提案只出现一条，不会按版本重复。
+  // 显式 --version 时保留该版本提案与项目级提案，其它版本的提案不混入。
+  const targetVersionId = options.version === undefined ? null : (boards[0]?.contract.target.id ?? null);
+  for (const proposal of proposals) {
+    if (proposal.status !== 'proposed') continue;
+    const versionId = proposalVersionId(state, proposal);
+    if (
+      options.version !== undefined &&
+      versionId !== null &&
+      versionId !== targetVersionId
+    ) {
+      continue;
+    }
+    entries.push(proposalEntry(state, proposal, options.generatedAt, versionId));
+  }
+
+  const deduped = dedupeByEntity(entries.sort(compareEntries));
+  const limited = deduped.slice(0, limit);
+
+  return {
+    schemaVersion: INBOX_SCHEMA_VERSION,
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    versionId: targetVersionId,
+    total: deduped.length,
+    truncated: limited.length < deduped.length,
+    entries: limited,
+    counts: countEntries(limited),
+    resolved: collectResolved(state, proposals),
+  };
+}

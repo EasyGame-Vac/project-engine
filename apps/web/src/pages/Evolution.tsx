@@ -186,8 +186,8 @@ export function EvolutionPage(props: PageProps) {
                   <div key={`${item.kind}-${item.goalId ?? ''}-${item.nodeId ?? ''}-${index}`} className="panel evo-card">
                     <div className="evo-card-head">
                       <b>{item.reason}</b>
-                      <Tag tone={item.kind === 'reevaluate' ? 'warn' : 'accent'}>
-                        {item.kind === 'define_expectation' ? '定义预期' : item.kind === 'advance' ? '推进' : item.kind === 'explore' ? '探索' : '重估'}
+                      <Tag tone={item.kind === 'reevaluate' ? 'warn' : item.kind === 'risk' ? 'danger' : 'accent'}>
+                        {item.kind === 'define_expectation' ? '定义预期' : item.kind === 'advance' ? '推进' : item.kind === 'explore' ? '探索' : item.kind === 'risk' ? '风险' : '重估'}
                       </Tag>
                     </div>
                     {item.nodeId ? <p className="muted small">事项：{state.items[item.nodeId]?.name ?? item.nodeId}</p> : null}

@@ -46,7 +46,7 @@ const nodePatchSchema = z
   })
   .strict();
 
-export const commandSchema = z.discriminatedUnion('type', [
+const baseCommandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('create_node'), parentId: z.string().min(1), input: newNodeSchema }),
   z.object({
     type: z.literal('update_node'),
@@ -176,6 +176,17 @@ export const commandSchema = z.discriminatedUnion('type', [
     description: z.string().min(1).max(500).optional(),
     required: z.boolean().optional(),
   }),
+  z.object({
+    type: z.literal('record_check'),
+    nodeId: z.string().min(1),
+    criterionId: z.string().min(1),
+    command: z.string().min(1).max(4000),
+    exitCode: z.number().int(),
+    // 与 core 的 CHECK_OUTPUT_LIMIT 一致：只接受截断后的尾部，超限由命令层拒绝。
+    output: z.string().max(2000).optional(),
+    timedOut: z.boolean().optional(),
+    durationMs: z.number().int().min(0).optional(),
+  }),
   // 演化式项目管理
   z.object({
     type: z.literal('create_goal'),
@@ -266,7 +277,101 @@ export const commandSchema = z.discriminatedUnion('type', [
     expectation: z.string().min(1).max(4000),
     reason: z.string().max(500).optional(),
   }),
+  z.object({
+    type: z.literal('record_conclusion'),
+    kind: z.enum(['decision', 'note', 'assumption']),
+    text: z.string().trim().min(1).max(2000),
+    scope: z.enum(['project', 'version', 'goal', 'item', 'system']),
+    scopeId: z.string().min(1).optional(),
+    supersedes: z.array(z.string().min(1)).optional(),
+    reason: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('retract_conclusion'),
+    conclusionId: z.string().min(1),
+    reason: z.string().trim().min(1),
+  }),
 ]);
+
+const proposalCheckFindingSchema = z.object({
+  code: z.string().min(1).max(64),
+  severity: z.enum(['blocking', 'warning']),
+  message: z.string().min(1).max(2000),
+  commandIndex: z.number().int().min(0).nullable(),
+  entityId: z.string().min(1).nullable(),
+});
+
+const proposalCheckSchema = z.object({
+  blocking: z.number().int().min(0),
+  warning: z.number().int().min(0),
+  findings: z.array(proposalCheckFindingSchema),
+});
+
+const proposalDiffSchema = z.object({
+  added: z.number().int().min(0),
+  updated: z.number().int().min(0),
+  removed: z.number().int().min(0),
+});
+
+/**
+ * 提案内嵌的是同一套命令协议：用 z.lazy 延迟引用 baseCommandSchema，
+ * 不再手写第二套命令结构。上限 49 与 core 的 PROPOSAL_COMMAND_LIMIT 一致。
+ */
+const proposalCommandSchema = z.object({
+  type: z.literal('record_proposal'),
+  proposalId: z.string().min(1).max(128),
+  planId: z.string().min(1).max(128),
+  baselineRevision: z.number().int().min(0),
+  reason: z.string().min(1).max(500),
+  /** 可选意图：去空白后 1–2000 字；与 core 的 requireIntent 同口径。 */
+  intent: z.string().trim().min(1).max(2000).optional(),
+  commands: z.array(z.lazy(() => baseCommandSchema)).min(1).max(49),
+  check: proposalCheckSchema,
+  diff: proposalDiffSchema,
+});
+
+const resolveProposalSchema = z.object({
+  type: z.literal('resolve_proposal'),
+  proposalId: z.string().min(1).max(128),
+  decision: z.enum(['approve', 'reject']),
+  reason: z.string().max(500).optional(),
+});
+
+export const commandSchema = z
+  .discriminatedUnion('type', [
+    ...baseCommandSchema.options,
+    proposalCommandSchema,
+    resolveProposalSchema,
+  ])
+  .superRefine((value, ctx) => {
+    if (
+      value.type === 'resolve_proposal' &&
+      value.decision === 'reject' &&
+      (value.reason === undefined || value.reason.trim().length === 0)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['reason'],
+        message: '驳回提案必须给出原因（reason）',
+      });
+    }
+    if (value.type === 'record_conclusion') {
+      if (value.scope === 'project' && value.scopeId !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['scopeId'],
+          message: 'project 范围不接受 scopeId',
+        });
+      }
+      if (value.scope !== 'project' && value.scopeId === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['scopeId'],
+          message: `${value.scope} 范围必须指定 scopeId`,
+        });
+      }
+    }
+  });
 
 /** 编译期保证协议与核心命令类型一致；新加命令会在这里报错。 */
 export type ParsedCommand = z.infer<typeof commandSchema>;
@@ -286,6 +391,51 @@ export const commandRequestSchema = z
     expectedRevision: z.number().int().min(0).optional(),
   })
   .strict();
+
+/** 变更集 id 会进入 correlationId（`plan:<id>`）与事件 payload，限制长度与字符。 */
+export const planIdSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9._:-]+$/, 'planId 只能包含字母、数字、点、下划线、冒号和连字符');
+
+/** 变更集原因与单命令 reason 保持同样的长度上限。 */
+export const planReasonSchema = z.string().min(1).max(500);
+
+/** 批量命令：一次提交 1–50 条，可预演；真实执行要么全部成功，要么不落库。 */
+export const commandBatchRequestSchema = z
+  .object({
+    commands: z.array(commandSchema).min(1).max(50),
+    expectedRevision: z.number().int().min(0).optional(),
+    dryRun: z.boolean().optional(),
+    /** 变更集 id：携带时事件 payload 写保留键 plan，correlationId 改为 plan:<id>。 */
+    planId: planIdSchema.optional(),
+    /** 变更集原因：必须与 planId 一起使用。 */
+    reason: planReasonSchema.optional(),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.reason !== undefined && value.planId === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['reason'],
+        message: 'reason 需要与 planId 一起使用',
+      });
+    }
+    // 裁决与应用分开提交：提案最多 49 条，再加 1 条裁决就会超过批量上限 50。
+    if (
+      value.commands.length > 1 &&
+      value.commands.some((command) => command.type === 'resolve_proposal')
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['commands'],
+        message: 'resolve_proposal 必须单独提交，不能与其它命令同批（裁决与应用分开）',
+      });
+    }
+  });
+
+export type CommandBatchRequest = z.infer<typeof commandBatchRequestSchema>;
 
 export const updateProjectSchema = z
   .object({

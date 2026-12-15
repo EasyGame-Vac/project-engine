@@ -11,7 +11,8 @@ export type ErrorCode =
   | 'DUPLICATE'
   | 'VERSION_CONFLICT'
   | 'ACCEPTANCE_NOT_MET'
-  | 'ROOT_CONSTRAINT';
+  | 'ROOT_CONSTRAINT'
+  | 'APPROVAL_REQUIRED';
 
 export class DomainError extends Error {
   readonly code: ErrorCode;

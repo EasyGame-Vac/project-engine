@@ -1,0 +1,252 @@
+import { describe, expect, it } from 'vitest';
+import {
+  HANDOFF_SCHEMA_VERSION,
+  HANDOFF_SECTIONS,
+  buildHandoff,
+  createSequentialIds,
+  createSteppingClock,
+  createSystemContext,
+  simulatePlan,
+} from '../src/index.js';
+import { FIXED_START, addNode, catchDomainError, makeService } from './helpers.js';
+
+const GENERATED_AT = '2026-12-01T00:00:00.000Z';
+
+function planContext(planId: string, idStart = 1000) {
+  return createSystemContext({
+    ids: createSequentialIds(idStart),
+    clock: createSteppingClock(FIXED_START),
+    actor: { id: 'agent', type: 'agent' },
+    plan: { id: planId, reason: '接手包测试' },
+  });
+}
+
+function addVersion(svc: ReturnType<typeof makeService>, name: string): string {
+  return addNode(svc, svc.state.project.rootId, name, { type: 'version' });
+}
+
+describe('接手包 handoff/v1', () => {
+  it('空项目：固定分节与显式空态，同一 revision 输出稳定', () => {
+    const svc = makeService();
+    const first = buildHandoff(svc.state, { generatedAt: GENERATED_AT });
+    const second = buildHandoff(svc.state, { generatedAt: GENERATED_AT });
+
+    expect(HANDOFF_SECTIONS).toEqual(['focus', 'memory', 'pending', 'next', 'changes']);
+    expect(first.schemaVersion).toBe(HANDOFF_SCHEMA_VERSION);
+    expect(first.projectId).toBe(svc.state.project.id);
+    expect(first.revision).toBe(svc.state.project.revision);
+    expect(first.versionId).toBe(svc.state.project.rootId);
+    expect(first.memory.entries).toEqual([]);
+    expect(first.memory.total).toBe(0);
+    expect(first.next.readyItems).toEqual([]);
+    // 空项目仍会给出「先定义预期」的建议，不是伪造工作项。
+    expect(first.next.advances.every((entry) => entry.kind === 'define_expectation')).toBe(
+      true,
+    );
+    expect(first.next.totalAdvances).toBe(first.next.advances.length);
+    expect(first.changes).toBeNull();
+    expect(first.focus.firstReady).toBeNull();
+    expect(first.focus.expectation).toBeNull();
+    expect(first.focus.expectationStale).toBe(false);
+    // 根版本未定义预期：作为阻断判断出现，但只是提示，不阻止任何命令。
+    expect(first.focus.firstBlocking?.source).toBe('inbox');
+
+    expect(Object.keys(first)).toEqual([
+      'schemaVersion',
+      'generatedAt',
+      'projectId',
+      'revision',
+      'versionId',
+      ...HANDOFF_SECTIONS,
+    ]);
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+  });
+
+  it('版本范围：记忆 / 待判断 / 下一步只取聚焦版本，--version 可切换', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1');
+    const v2 = addVersion(svc, 'V2');
+    const item1 = addNode(svc, v1, '事项一', { status: 'in_progress' });
+    const item2 = addNode(svc, v2, '事项二', { status: 'in_progress' });
+    svc.dispatch({ type: 'set_version_expectation', versionId: v1, expectation: 'V1 预期' });
+    svc.dispatch({ type: 'set_version_expectation', versionId: v2, expectation: 'V2 预期' });
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item1,
+      kind: 'implementation',
+      content: '推进一',
+      decisions: 'V1 决策',
+    });
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item2,
+      kind: 'implementation',
+      content: '推进二',
+      decisions: 'V2 决策',
+    });
+    const risk2 = addNode(svc, v2, 'V2 风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+
+    const expectedDefault = [v1, v2].sort((a, b) => a.localeCompare(b))[0]!;
+    expect(buildHandoff(svc.state, { generatedAt: GENERATED_AT }).versionId).toBe(
+      expectedDefault,
+    );
+
+    const one = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version: v1 });
+    expect(one.versionId).toBe(v1);
+    expect(one.focus.versionName).toBe('V1');
+    const texts = one.memory.entries.map((entry) => entry.text);
+    expect(texts).toContain('V1 预期');
+    expect(texts).toContain('V1 决策');
+    expect(texts).not.toContain('V2 预期');
+    expect(texts).not.toContain('V2 决策');
+    expect(one.next.readyItems.map((item) => item.id)).toContain(item1);
+    expect(one.next.readyItems.map((item) => item.id)).not.toContain(item2);
+    expect(JSON.stringify(one.pending)).not.toContain(risk2);
+
+    const two = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version: v2 });
+    expect(two.memory.entries.map((entry) => entry.text)).not.toContain('V1 决策');
+    expect(JSON.stringify(two.pending)).toContain(risk2);
+  });
+
+  it('焦点：首个可开工事项与预期过期提示都来自既有投影', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '可开工事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+
+    const fresh = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+    expect(fresh.focus.firstReady?.id).toBe(item);
+    expect(fresh.focus.expectation).toBe('预期');
+    expect(fresh.focus.expectationStale).toBe(false);
+    expect(fresh.focus.firstBlocking?.source).toBe('gap');
+    expect(fresh.focus.firstBlocking?.code).toBe('missing_goal');
+
+    const applied = simulatePlan(
+      svc.state,
+      [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: '推进' }],
+      planContext('p-stale'),
+    );
+    expect(applied.ok).toBe(true);
+    const stale = buildHandoff(applied.state, { generatedAt: GENERATED_AT, version });
+    expect(stale.focus.expectationStale).toBe(true);
+  });
+
+  it('--since：只聚合范围内的带 plan 变更，计划列表按上限截断', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    const since = svc.state.project.revision;
+
+    const first = simulatePlan(
+      svc.state,
+      [{ type: 'set_progress', nodeId: item, value: 0.5 }],
+      planContext('p-1'),
+    );
+    expect(first.ok).toBe(true);
+    const second = simulatePlan(
+      first.state,
+      [{ type: 'add_criterion', nodeId: item, description: '条件' }],
+      planContext('p-2', 1200),
+    );
+    expect(second.ok).toBe(true);
+
+    const result = buildHandoff(second.state, {
+      generatedAt: GENERATED_AT,
+      version,
+      sinceRevision: since,
+    });
+    expect(result.changes).not.toBeNull();
+    expect(result.changes!.sinceRevision).toBe(since);
+    expect(result.changes!.currentRevision).toBe(second.state.project.revision);
+    expect(result.changes!.events).toBe(2);
+    expect(result.changes!.plans.map((plan) => plan.planId).sort()).toEqual(['p-1', 'p-2']);
+    expect(result.changes!.truncated).toBe(false);
+
+    const limited = buildHandoff(second.state, {
+      generatedAt: GENERATED_AT,
+      version,
+      sinceRevision: since,
+      limit: 1,
+    });
+    expect(limited.changes!.plans).toHaveLength(1);
+    expect(limited.changes!.truncated).toBe(true);
+  });
+
+  it('--limit：每节限量且保留截断前总数', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    for (let index = 0; index < 7; index += 1) {
+      svc.dispatch({
+        type: 'add_progress_record',
+        nodeId: item,
+        kind: 'implementation',
+        content: `推进 ${index}`,
+        decisions: `决策 ${index}`,
+      });
+    }
+
+    const full = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+    const limited = buildHandoff(svc.state, {
+      generatedAt: GENERATED_AT,
+      version,
+      limit: 2,
+    });
+    expect(limited.memory.entries).toHaveLength(2);
+    expect(limited.memory.total).toBe(full.memory.total);
+    expect(limited.memory.truncated).toBe(true);
+    expect(limited.next.readyItems.length).toBeLessThanOrEqual(2);
+    expect(limited.next.advances.length).toBeLessThanOrEqual(2);
+    expect(limited.pending.groups.flatMap((group) => group.entries).length).toBeLessThanOrEqual(2);
+  });
+
+  it('只读：不修改 state、不产生事件、revision 不变', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item,
+      kind: 'implementation',
+      content: '推进',
+      decisions: '决策',
+    });
+    const before = JSON.parse(JSON.stringify(svc.state)) as typeof svc.state;
+    const events = svc.state.events.length;
+    const revision = svc.state.project.revision;
+
+    buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+
+    expect(svc.state).toEqual(before);
+    expect(svc.state.events).toHaveLength(events);
+    expect(svc.state.project.revision).toBe(revision);
+  });
+
+  it('参数非法 fail fast：limit、since、版本', () => {
+    const svc = makeService();
+    expect(
+      catchDomainError(() => buildHandoff(svc.state, { generatedAt: GENERATED_AT, limit: 0 }))
+        .code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() =>
+        buildHandoff(svc.state, {
+          generatedAt: GENERATED_AT,
+          sinceRevision: svc.state.project.revision + 1,
+        }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() =>
+        buildHandoff(svc.state, { generatedAt: GENERATED_AT, version: '不存在的版本' }),
+      ).code,
+    ).toBe('NODE_NOT_FOUND');
+  });
+});

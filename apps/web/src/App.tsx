@@ -17,15 +17,21 @@ import { DevDocsPage } from './pages/DevDocs';
 import { DevelopmentPage } from './pages/Development';
 import { EvolutionPage } from './pages/Evolution';
 import { GoalDetailPage } from './pages/GoalDetail';
+import { InboxPage } from './pages/Inbox';
 import { ItemsPage } from './pages/Items';
+import { BriefPage } from './pages/Brief';
+import { MissionPage } from './pages/Mission';
+import { MemoryPage } from './pages/Memory';
 import { ItemDetailPage } from './pages/ItemDetail';
 import { OverviewPage } from './pages/Overview';
+import { PlanReviewPage } from './pages/PlanReview';
 import { ProjectInfoPage } from './pages/ProjectInfo';
 import { ReportsPage } from './pages/Reports';
 import { SettingsPage } from './pages/Settings';
 import { SystemDetailPage } from './pages/SystemDetail';
 import { SystemsPage } from './pages/Systems';
 import { VersionsPage } from './pages/Versions';
+import { WorkPage } from './pages/Work';
 import { allVersionViews, type PageProps } from './pages/shared';
 import type { CreateNodeSpec, NodePatch, ProjectInfoInput } from './pages/shared';
 
@@ -34,7 +40,16 @@ type AuthState = 'checking' | 'anonymous' | 'ready';
 /** 侧边栏可见页签是根视图；其它页面（详情、设置、带系统的开发视图）都进导航栈。 */
 const ROOT_PAGES = new Set<PageKey>(PAGES.filter((item) => !item.hidden).map((item) => item.key));
 /** 这些页面自身就是实体详情，selectedId 由页面消费，不能再叠一层 Drawer。 */
-const DETAIL_PAGES = new Set<PageKey>(['itemDetail', 'goalDetail', 'systemDetail', 'versions']);
+const DETAIL_PAGES = new Set<PageKey>([
+  'itemDetail',
+  'goalDetail',
+  'systemDetail',
+  'versions',
+  'mission',
+  'planReview',
+  'brief',
+  'work',
+]);
 
 interface NavEntry {
   page: PageKey;
@@ -499,6 +514,36 @@ export default function App() {
     await loadMembers();
   };
 
+  /**
+   * 顺序执行多条命令。前一条成功、后一条失败时，已写入的步骤不会自动撤销；
+   * 错误上带 applied（已成功步数），由调用页面决定是否发补偿命令并提示。
+   */
+  const onRunCommands = async (commands: readonly Command[]): Promise<void> => {
+    if (!projectId) throw new ApiError('NO_PROJECT', '还没有项目，无法执行命令', 0);
+    let applied = 0;
+    try {
+      for (const command of commands) {
+        await api.sendCommand(projectId, command);
+        applied += 1;
+      }
+      const state = await api.loadState(projectId);
+      setWorkspace(toWorkspace(state));
+      setError(null);
+      bump();
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 401) {
+        setAuthState('anonymous');
+      } else {
+        setError(describeError(caught));
+        await onReload().catch(() => undefined);
+        bump();
+      }
+      const wrapped = caught instanceof Error ? caught : new Error(String(caught));
+      (wrapped as Error & { applied?: number }).applied = applied;
+      throw wrapped;
+    }
+  };
+
   const onToggleGoalFollow = async (goalId: string, followed: boolean): Promise<void> => {
     if (!projectId) throw new ApiError('NO_PROJECT', '还没有项目，无法设置跟进目标', 0);
     try {
@@ -658,6 +703,7 @@ export default function App() {
       setDevSystemId(target.systemId);
     },
     onCommand,
+    onRunCommands,
     onImport,
     followedGoalIds,
     onToggleGoalFollow,
@@ -699,6 +745,12 @@ export default function App() {
         return <ProjectInfoPage {...pageProps} mode="settings" />;
       case 'versions':
         return <VersionsPage {...pageProps} />;
+      case 'mission':
+        return <MissionPage {...pageProps} />;
+      case 'inbox':
+        return <InboxPage {...pageProps} />;
+      case 'memory':
+        return <MemoryPage {...pageProps} />;
       case 'goalDetail':
         return <GoalDetailPage {...pageProps} />;
       case 'systemDetail':
@@ -711,6 +763,12 @@ export default function App() {
         return <DevelopmentPage {...pageProps} />;
       case 'items':
         return <ItemsPage {...pageProps} />;
+      case 'brief':
+        return <BriefPage {...pageProps} />;
+      case 'work':
+        return <WorkPage {...pageProps} />;
+      case 'planReview':
+        return <PlanReviewPage {...pageProps} />;
       case 'itemDetail':
         return <ItemDetailPage {...pageProps} />;
       case 'systems':

@@ -1,4 +1,4 @@
-import type { Command, ProjectState, ItemReadModel } from '@project-engine/core';
+import type { Command, PlanDiff, ProjectState, ItemReadModel } from '@project-engine/core';
 import type {
   DataStructure,
   DataStructureInput,
@@ -29,6 +29,24 @@ export interface ClientOptions {
   apiUrl: string;
   token?: string;
   cookie?: string;
+}
+
+export interface CommandBatchStep {
+  index: number;
+  type: string;
+  revision: number;
+  events: Array<{ type: string; nodeId: string | null; projectRevision: number }>;
+}
+
+export interface CommandBatchResult {
+  ok: boolean;
+  dryRun: boolean;
+  startRevision: number;
+  revision: number;
+  revisionDelta: number;
+  commands: CommandBatchStep[];
+  /** 实体级 before/after 变更集；旧版服务端可能不返回。 */
+  diff?: PlanDiff;
 }
 
 interface RequestOptions {
@@ -144,6 +162,16 @@ export class HubClient {
       method: 'POST',
       body: { command, ...(expectedRevision === undefined ? {} : { expectedRevision }) },
     }).then((r) => r.data as { revision: number; events: unknown[] });
+  }
+
+  async commandBatch(
+    id: string,
+    body: { commands: Command[]; expectedRevision?: number; dryRun?: boolean },
+  ): Promise<CommandBatchResult> {
+    return this.request<CommandBatchResult>(`/v1/projects/${id}/commands/batch`, {
+      method: 'POST',
+      body,
+    }).then((r) => r.data);
   }
 
   async exportProject(id: string): Promise<unknown> {

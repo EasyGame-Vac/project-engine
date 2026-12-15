@@ -7,6 +7,8 @@
  * 3. 实体之间的关系一律用独立的边表表达，不靠 type 字段区分同表行。
  */
 
+import type { Command } from './commands.js';
+
 // ---------------------------------------------------------------------------
 // 通用值类型（生命周期状态值可复用，但实体各自独立定义，不共用实体结构）
 // ---------------------------------------------------------------------------
@@ -244,6 +246,7 @@ export type DomainEventType =
   | 'dependency.removed'
   | 'evidence.submitted'
   | 'criterion.updated'
+  | 'criterion.checked'
   | 'item.system_linked'
   | 'item.system_unlinked'
   | 'system.relation_added'
@@ -258,7 +261,12 @@ export type DomainEventType =
   | 'progress_record.added'
   | 'version.expectation_changed'
   | 'item.active_in_system_changed'
-  | 'project.direction_changed';
+  | 'project.direction_changed'
+  | 'plan.proposed'
+  | 'plan.approved'
+  | 'plan.rejected'
+  | 'conclusion.recorded'
+  | 'conclusion.retracted';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -273,6 +281,115 @@ export interface DomainEvent {
   payload: Record<string, unknown>;
   correlationId: string | null;
   reason: string | null;
+}
+
+/** 显式结论的语义类型：决定 / 笔记 / 假设。 */
+export type ConclusionKind = 'decision' | 'note' | 'assumption';
+
+/** 显式结论的作用范围。 */
+export type ConclusionScope = 'project' | 'version' | 'goal' | 'item' | 'system';
+
+/**
+ * conclusion.recorded 事件 payload。
+ * 新事件写全字段；旧事件缺失字段由投影兼容为 null，不伪造默认值。
+ */
+export interface ConclusionRecordedPayload {
+  conclusionId: string;
+  kind?: ConclusionKind | null;
+  text?: string | null;
+  scope?: ConclusionScope | null;
+  /** project 范围固定为 null；其它范围指向实体 id。 */
+  scopeId?: string | null;
+  /** 被取代的结论 / 记忆条目 id；旧事件缺失时为 null。 */
+  supersedes?: string[] | null;
+  reason?: string | null;
+}
+
+/** conclusion.retracted 事件 payload。 */
+export interface ConclusionRetractedPayload {
+  conclusionId: string;
+  reason?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// 提案：plan.proposed 事件的 payload 与只读投影
+// ---------------------------------------------------------------------------
+
+/** 提案记录时保存的检查摘要（来自 checkPlan 的固定 finding 结构）。 */
+export interface ProposalCheckFindingSummary {
+  code: string;
+  severity: 'blocking' | 'warning';
+  message: string;
+  /** 0 基命令下标；计划级问题为 null。 */
+  commandIndex: number | null;
+  entityId: string | null;
+}
+
+export interface ProposalCheckSummary {
+  blocking: number;
+  warning: number;
+  findings: ProposalCheckFindingSummary[];
+}
+
+/** 提案记录时保存的变更集摘要；只存计数，不复制完整 diff。 */
+export interface ProposalDiffSummary {
+  added: number;
+  updated: number;
+  removed: number;
+}
+
+/**
+ * plan.proposed 事件 payload。
+ * 完整命令保存在事件里，便于后续批准时按同一事实复查；上限 49 条由命令层校验。
+ */
+export interface ProposalPayload {
+  proposalId: string;
+  /** 提案对应的变更集 id；文件未提供时由记录方生成。 */
+  planId: string;
+  /** 提案所基于的项目 revision；必须是非负整数。 */
+  baselineRevision: number;
+  /** 为什么提出这份计划；必须非空。 */
+  reason: string;
+  /** 这组命令要解决什么；可选，去空白后 1–2000 字。旧事件缺失时为 null。 */
+  intent?: string | null;
+  commands: Command[];
+  check: ProposalCheckSummary;
+  diff: ProposalDiffSummary;
+}
+
+/** 提案投影：事件事实 + 事件元信息，不进入事实表。 */
+export type ProposalResolutionDecision = 'approve' | 'reject';
+
+/** 提案状态由事件事实派生：提出 → （批准 → 已应用）或 驳回。 */
+export type ProposalStatus = 'proposed' | 'approved' | 'rejected' | 'applied';
+
+/** 裁决事件（plan.approved / plan.rejected）的事实投影。 */
+export interface ProposalResolution {
+  decision: ProposalResolutionDecision;
+  /** 驳回必填；批准可选。 */
+  reason: string | null;
+  eventId: string;
+  projectRevision: number;
+  resolvedAt: string;
+  actorId: string;
+  actorType: ActorType;
+}
+
+/**
+ * 提案投影：事件事实 + 事件元信息，不进入事实表。
+ * status / appliedRevision 都由事件流计算，不落额外存储字段。
+ */
+export interface ProposalRecord extends ProposalPayload {
+  projectId: string;
+  eventId: string;
+  projectRevision: number;
+  proposedAt: string;
+  actorId: string;
+  actorType: ActorType;
+  status: ProposalStatus;
+  resolution: ProposalResolution | null;
+  /** 同一 planId 首次出现在非提案事件流中的 revision；未应用为 null。 */
+  appliedRevision: number | null;
 }
 
 // ---------------------------------------------------------------------------

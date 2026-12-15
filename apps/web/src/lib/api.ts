@@ -1,4 +1,4 @@
-import type { Command, ProjectState } from '@project-engine/core';
+import type { Command, PlanDiff, PlanStep, ProjectState } from '@project-engine/core';
 import type {
   CommandEvent,
   CommandResult,
@@ -45,6 +45,8 @@ export class ApiError extends Error {
     readonly code: string,
     message: string,
     readonly status: number,
+    /** 后端错误里的结构化细节，例如批量命令失败的 commandIndex / commandType。 */
+    readonly details?: unknown,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -78,11 +80,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   if (!response.ok) {
-    const error = (body as { error?: { code?: string; message?: string } } | null)?.error;
+    const error = (body as { error?: { code?: string; message?: string; details?: unknown } } | null)
+      ?.error;
     throw new ApiError(
       error?.code ?? 'HTTP_ERROR',
       error?.message ?? `请求失败（HTTP ${response.status}）`,
       response.status,
+      error?.details,
     );
   }
   return body as T;
@@ -156,6 +160,18 @@ export function scanLocalDocs(dir: string): Promise<LocalScanFile[]> {
   return localDocAction({ action: 'scan', dir }).then((result) => (result.files as LocalScanFile[]) ?? []);
 }
 
+/** 批量命令的响应：与 CLI `rdhub apply --json` 是同一份服务端结果。 */
+export interface CommandBatchResult {
+  ok: boolean;
+  dryRun: boolean;
+  startRevision: number;
+  revision: number;
+  revisionDelta: number;
+  commands: PlanStep[];
+  /** 实体级 before/after 变更集；旧版服务端可能不返回。 */
+  diff?: PlanDiff;
+}
+
 export const api = {
   me(): Promise<SessionUser> {
     return request<{ user: SessionUser }>('/v1/auth/me').then((result) => result.user);
@@ -224,6 +240,20 @@ export const api = {
     return request<CommandResult>(`/v1/projects/${projectId}/commands`, {
       method: 'POST',
       body: JSON.stringify({ command, ...(expectedRevision === undefined ? {} : { expectedRevision }) }),
+    });
+  },
+
+  /**
+   * 批量命令：dryRun 只做服务端预览，不落库。
+   * 应用时必须传与预览相同的 expectedRevision，由服务端乐观锁兜住预览后的并发写入。
+   */
+  commandBatch(
+    projectId: string,
+    body: { commands: Command[]; expectedRevision?: number; dryRun?: boolean },
+  ): Promise<CommandBatchResult> {
+    return request<CommandBatchResult>(`/v1/projects/${projectId}/commands/batch`, {
+      method: 'POST',
+      body: JSON.stringify(body),
     });
   },
 

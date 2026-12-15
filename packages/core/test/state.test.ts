@@ -201,4 +201,45 @@ describe('验收与完成', () => {
     svc.dispatch({ type: 'complete_node', nodeId: parent });
     expect(svc.state.items[parent]!.status).toBe('completed');
   });
+
+  it('版本必须等直接归属事项完成才能完成', () => {
+    const svc = makeService();
+    const version = addNode(svc, svc.rootId, 'V1.0', { type: 'version' });
+    const item = addNode(svc, version, '版本任务');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+
+    const before = catchDomainError(() => svc.dispatch({ type: 'complete_node', nodeId: version }));
+    expect(before.code).toBe('ACCEPTANCE_NOT_MET');
+    expect(String(before.message)).toContain('必要子目标未完成');
+
+    completeLeaf(svc, item);
+    svc.dispatch({ type: 'complete_node', nodeId: version });
+    expect(svc.state.versions[version]!.status).toBe('completed');
+  });
+
+  it('全部完成的版本可以通过验收', () => {
+    const svc = makeService();
+    const version = addNode(svc, svc.rootId, 'V1.0', { type: 'version' });
+    const first = addNode(svc, version, '任务一');
+    const second = addNode(svc, version, '任务二');
+    completeLeaf(svc, first);
+    completeLeaf(svc, second);
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+
+    svc.dispatch({ type: 'complete_node', nodeId: version });
+    expect(svc.state.versions[version]!.status).toBe('completed');
+  });
+
+  it('已取消事项不再阻塞版本验收', () => {
+    const svc = makeService();
+    const version = addNode(svc, svc.rootId, 'V1.0', { type: 'version' });
+    const keep = addNode(svc, version, '保留');
+    const drop = addNode(svc, version, '砍掉');
+    completeLeaf(svc, keep);
+    svc.dispatch({ type: 'cancel_node', nodeId: drop, reason: '范围缩减' });
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+
+    svc.dispatch({ type: 'complete_node', nodeId: version });
+    expect(svc.state.versions[version]!.status).toBe('completed');
+  });
 });

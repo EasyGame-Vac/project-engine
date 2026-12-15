@@ -2,17 +2,22 @@ import { Inject, Injectable, Logger, NotFoundException, ConflictException, BadRe
 import {
   DomainError,
   ProjectCalculator,
+  assertAgentBatchApproved,
   commit,
   createProject,
   createSystemContext,
   draftEvent,
   execute,
   exportProject,
+  simulatePlan,
   type ItemReadModel,
+  type PlanDiff,
+  type PlanStep,
   type ProjectReadModel,
   type ProjectState,
 } from '@project-engine/core';
 import {
+  commandBatchRequestSchema,
   commandRequestSchema,
   createProjectSchema,
   parseProjectExport,
@@ -37,6 +42,19 @@ export interface ProjectView {
 
 export type CreateProjectInput = z.infer<typeof createProjectSchema>;
 export type CommandRequestInput = z.infer<typeof commandRequestSchema>;
+export type CommandBatchInput = z.infer<typeof commandBatchRequestSchema>;
+
+export interface CommandBatchResult {
+  ok: true;
+  dryRun: boolean;
+  startRevision: number;
+  /** 批量内每条命令各自 commit，因此通常为 startRevision + 命令条数。 */
+  revision: number;
+  revisionDelta: number;
+  commands: PlanStep[];
+  /** 实体级 before/after 变更集；dry-run 时供 CLI 审阅，真实执行也返回便于审计。 */
+  diff: PlanDiff;
+}
 
 type RevisionListener = (revision: number) => void;
 
@@ -217,6 +235,79 @@ export class ProjectsService {
     }
     this.notify(projectId, result.state.project.revision);
     return { ...this.toView(result.state), events: result.events };
+  }
+
+  /**
+   * 批量命令：一次 load，内存顺序执行；dryRun 不落库、不通知 SSE。
+   * 真实执行只有一次 repository.save，由它的乐观锁兜底并发写入；
+   * expectedRevision 只在开始时校验，避免把过期状态当作预演基线。
+   * 批量内每条命令各自 commit，所以成功 N 条时 revision 增加 N，而不是 +1。
+   */
+  async commandBatch(
+    projectId: string,
+    input: CommandBatchInput,
+    actor: AuthenticatedActor,
+    correlationId: string | null,
+  ): Promise<CommandBatchResult> {
+    this.requireWrite(actor);
+    const state = await this.requireProject(projectId);
+    const expected = input.expectedRevision ?? state.project.revision;
+    if (expected !== state.project.revision) {
+      throw new ConflictException({
+        code: 'VERSION_CONFLICT',
+        message: `修订号冲突：期望 ${expected}，实际 ${state.project.revision}`,
+        details: { expected, actual: state.project.revision },
+      });
+    }
+
+    // Agent 写入门禁：含不可逆命令的批次必须引用已批准、未应用且命令完全匹配的提案。
+    // 人类 actor 不受影响；无不可逆命令的 Agent 批次保持原行为。
+    if (actor.type === 'agent') {
+      assertAgentBatchApproved(state, {
+        planRef: input.planId ?? null,
+        commands: input.commands,
+      });
+    }
+
+    // 变更集元信息只影响事件审计字段；单命令端点不传 plan，行为保持不变。
+    const plan = input.planId
+      ? { id: input.planId, reason: input.reason ?? null }
+      : undefined;
+    const ctx = createSystemContext({
+      actor,
+      correlationId,
+      ...(plan ? { plan } : {}),
+    });
+    const simulation = simulatePlan(state, input.commands, ctx);
+    if (!simulation.ok && simulation.failure) {
+      const failure = simulation.failure;
+      throw new DomainError(
+        failure.code,
+        `批量命令第 ${failure.index + 1} 条（${failure.type}）执行失败：${failure.message}`,
+        {
+          ...failure.details,
+          commandIndex: failure.index,
+          commandType: failure.type,
+        },
+      );
+    }
+
+    const dryRun = input.dryRun === true;
+    if (!dryRun) {
+      // 只保存一次：模拟成功后的最终状态整体落库；失败时上面已经抛出，不会留下半成品。
+      await this.repository.save(state, simulation.state, expected);
+      this.notify(projectId, simulation.state.project.revision);
+    }
+
+    return {
+      ok: true,
+      dryRun,
+      startRevision: simulation.startRevision,
+      revision: simulation.finalRevision,
+      revisionDelta: simulation.finalRevision - simulation.startRevision,
+      commands: simulation.steps,
+      diff: simulation.diff,
+    };
   }
 
   async exportProject(projectId: string) {

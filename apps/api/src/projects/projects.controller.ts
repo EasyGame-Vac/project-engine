@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   HttpCode,
   Param,
@@ -11,6 +12,7 @@ import {
   Req,
   Res,
 } from '@nestjs/common';
+import { DomainError } from '@project-engine/core';
 import type { ServerResponse } from 'node:http';
 
 /** FastifyReply 的最小形状：避免为类型直接依赖 fastify 包。 */
@@ -21,6 +23,7 @@ interface StreamReply {
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   createProjectSchema,
+  commandBatchRequestSchema,
   commandRequestSchema,
   deleteProjectSchema,
   updateProjectSchema,
@@ -28,7 +31,7 @@ import {
 import type { DeleteProjectInput, UpdateProjectInput } from '@project-engine/schema';
 import { ZodBodyPipe } from '../common/zod.pipe.js';
 import { CurrentActor, type ApiRequest } from '../common/actor.js';
-import { ProjectsService, type CommandRequestInput, type CreateProjectInput } from './projects.service.js';
+import { ProjectsService, type CommandBatchInput, type CommandRequestInput, type CreateProjectInput } from './projects.service.js';
 import type { AuthenticatedActor } from '../auth/types.js';
 
 @ApiTags('projects')
@@ -121,6 +124,30 @@ export class ProjectsController {
     @Query('sinceRevision') sinceRevision?: string,
   ) {
     return this.projects.events(id, Number(limit ?? 200) || 200, Number(sinceRevision ?? 0) || 0);
+  }
+
+  @Post(':id/commands/batch')
+  @HttpCode(200)
+  @ApiOperation({ summary: '批量命令（预演或原子应用；revision 按命令条数递增）' })
+  async commandBatch(
+    @Param('id') id: string,
+    @Body(new ZodBodyPipe(commandBatchRequestSchema)) body: CommandBatchInput,
+    @CurrentActor() actor: AuthenticatedActor,
+    @Req() request: ApiRequest,
+  ) {
+    try {
+      return await this.projects.commandBatch(id, body, actor, request.id);
+    } catch (error) {
+      // 领域门禁映射为 403：客户端据 code 定位提案与缺失命令，不再落到通用 400。
+      if (error instanceof DomainError && error.code === 'APPROVAL_REQUIRED') {
+        throw new ForbiddenException({
+          code: error.code,
+          message: error.message,
+          details: error.details,
+        });
+      }
+      throw error;
+    }
   }
 
   @Post(':id/commands')
