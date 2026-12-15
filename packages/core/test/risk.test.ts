@@ -1,4 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import {
+  ProjectCalculator,
+  RISK_SCHEMA_VERSION,
+  latestRiskDisposition,
+  projectRiskDispositions,
+  riskDispositionStatus,
+  type DomainEvent,
+  type ProjectState,
+} from '../src/index.js';
 import { addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
 
 describe('风险视图', () => {
@@ -141,5 +150,245 @@ describe('下一步判断与风险关闭', () => {
     svc.dispatch({ type: 'complete_node', nodeId: risk });
     expect(svc.state.items[risk]!.status).toBe('completed');
     expect(svc.state.items[risk]!.evidence).toHaveLength(1);
+  });
+});
+
+const TODAY = '2026-12-15';
+
+function addRisk(
+  svc: ReturnType<typeof makeService>,
+  name = '开放风险',
+  metadata: Record<string, unknown> = { severity: 'high' },
+): string {
+  return addNode(svc, svc.state.project.rootId, name, { type: 'risk', metadata });
+}
+
+function revisionOf(svc: ReturnType<typeof makeService>): number {
+  return svc.state.project.revision;
+}
+
+function eventCountOf(svc: ReturnType<typeof makeService>): number {
+  return svc.state.events.length;
+}
+
+describe('风险处置 risk/v1', () => {
+  it('写入一条处置事件：revision 恰好 +1，投影可见，风险实体不被修改', () => {
+    const svc = makeService();
+    const risk = addRisk(svc, '供应链风险');
+    const before = svc.state.items[risk]!;
+    const revisionBefore = revisionOf(svc);
+    const eventsBefore = eventCountOf(svc);
+
+    const events = svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'mitigate',
+      reason: '  提前锁定备选供应商  ',
+      reviewAt: '2026-12-20',
+    });
+
+    expect(events).toHaveLength(1);
+    expect(events[0]!.type).toBe('risk.disposition_recorded');
+    expect(revisionOf(svc)).toBe(revisionBefore + 1);
+    expect(eventCountOf(svc)).toBe(eventsBefore + 1);
+    expect(svc.state.items[risk]).toEqual(before);
+
+    const records = projectRiskDispositions(svc.state);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      riskId: risk,
+      decision: 'mitigate',
+      reason: '提前锁定备选供应商',
+      reviewAt: '2026-12-20',
+      projectRevision: revisionBefore + 1,
+    });
+    expect(records[0]!.dispositionId).toMatch(/^riskdisposition/);
+    expect(records[0]!.eventId).toBe(events[0]!.eventId);
+    expect(RISK_SCHEMA_VERSION).toBe('risk/v1');
+
+    // 处置 ≠ 关闭：风险仍在开放风险里。
+    const view = new ProjectCalculator(svc.state).risks().find((entry) => entry.id === risk);
+    expect(view?.open).toBe(true);
+    expect(view?.status).toBe(before.status);
+  });
+
+  it('非风险 / 不存在 / 已取消 / 已删除的风险都 fail fast，且不增 revision', () => {
+    const svc = makeService();
+    const task = addNode(svc, svc.state.project.rootId, '普通事项');
+    const cancelled = addRisk(svc, '已取消风险');
+    svc.dispatch({ type: 'cancel_node', nodeId: cancelled, reason: '不再关注' });
+    const deleted = addRisk(svc, '已删除风险');
+    svc.dispatch({ type: 'delete_node', nodeId: deleted, reason: '误建' });
+
+    const revisionBefore = revisionOf(svc);
+    const eventsBefore = eventCountOf(svc);
+    const cases: Array<{ riskId: string; code: string }> = [
+      { riskId: task, code: 'INVALID_ARGUMENT' },
+      { riskId: 'missing-risk', code: 'NODE_NOT_FOUND' },
+      { riskId: cancelled, code: 'INVALID_ARGUMENT' },
+      { riskId: deleted, code: 'NODE_NOT_FOUND' },
+    ];
+    for (const entry of cases) {
+      const error = catchDomainError(() =>
+        svc.dispatch({
+          type: 'record_risk_disposition',
+          riskId: entry.riskId,
+          decision: 'accept',
+          reason: '记录处置',
+        }),
+      );
+      expect(error.code).toBe(entry.code);
+      expect(revisionOf(svc)).toBe(revisionBefore);
+      expect(eventCountOf(svc)).toBe(eventsBefore);
+    }
+  });
+
+  it('非法 decision / 空原因 / 超长原因 / 非法日期都拒绝，且不增 revision', () => {
+    const svc = makeService();
+    const risk = addRisk(svc);
+    const revisionBefore = revisionOf(svc);
+    const eventsBefore = eventCountOf(svc);
+
+    const invalid: Array<() => unknown> = [
+      () =>
+        svc.dispatch({
+          type: 'record_risk_disposition',
+          riskId: risk,
+          decision: 'close' as never,
+          reason: '误把处置当关闭',
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_risk_disposition',
+          riskId: risk,
+          decision: 'watch',
+          reason: '   ',
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_risk_disposition',
+          riskId: risk,
+          decision: 'watch',
+          reason: 'x'.repeat(2001),
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_risk_disposition',
+          riskId: risk,
+          decision: 'watch',
+          reason: '复核点非法',
+          reviewAt: '2026-02-30',
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_risk_disposition',
+          riskId: risk,
+          decision: 'watch',
+          reason: '复核点格式非法',
+          reviewAt: '2026-2-1',
+        }),
+    ];
+
+    for (const run of invalid) {
+      const error = catchDomainError(run);
+      expect(error.code).toBe('INVALID_ARGUMENT');
+      expect(revisionOf(svc)).toBe(revisionBefore);
+      expect(eventCountOf(svc)).toBe(eventsBefore);
+    }
+    expect(projectRiskDispositions(svc.state)).toEqual([]);
+  });
+
+  it('同一风险连续两次处置：投影按 revision 倒序，最新一条在前，历史不丢', () => {
+    const svc = makeService();
+    const risk = addRisk(svc, '连续处置风险');
+
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'watch',
+      reason: '先观察',
+    });
+    const firstRevision = svc.state.project.revision;
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'accept',
+      reason: '确认接受',
+    });
+    const secondRevision = svc.state.project.revision;
+    expect(secondRevision).toBe(firstRevision + 1);
+
+    const records = projectRiskDispositions(svc.state);
+    expect(records.map((record) => record.decision)).toEqual(['accept', 'watch']);
+    expect(records.map((record) => record.projectRevision)).toEqual([
+      secondRevision,
+      firstRevision,
+    ]);
+    expect(latestRiskDisposition(svc.state, risk)?.decision).toBe('accept');
+    expect(latestRiskDisposition(svc.state, 'other-risk')).toBeNull();
+  });
+
+  it('过期口径由调用方注入 today：未设复核点不过期，复核点早于今天才过期', () => {
+    const svc = makeService();
+    const risk = addRisk(svc);
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'mitigate',
+      reason: '带复核点',
+      reviewAt: '2026-12-20',
+    });
+    const withReview = latestRiskDisposition(svc.state, risk);
+    expect(withReview).not.toBeNull();
+    expect(riskDispositionStatus(null, TODAY)).toBe('none');
+    expect(riskDispositionStatus(withReview, '2026-12-20')).toBe('current');
+    expect(riskDispositionStatus(withReview, '2026-12-21')).toBe('expired');
+
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'watch',
+      reason: '不设复核点',
+    });
+    const noReview = latestRiskDisposition(svc.state, risk);
+    expect(noReview?.reviewAt).toBeNull();
+    expect(riskDispositionStatus(noReview, '2099-01-01')).toBe('current');
+  });
+
+  it('旧事件缺字段兼容：不崩溃，缺失字段为 null，状态为未处置', () => {
+    const svc = makeService();
+    const risk = addRisk(svc);
+    const legacy: DomainEvent = {
+      eventId: 'event-legacy',
+      projectId: svc.state.project.id,
+      nodeId: risk,
+      actorId: 'legacy-actor',
+      actorType: 'user',
+      type: 'risk.disposition_recorded',
+      projectRevision: svc.state.project.revision + 1,
+      occurredAt: '2026-12-01T00:00:00.000Z',
+      payload: {},
+      correlationId: null,
+      reason: null,
+    };
+    const state: ProjectState = {
+      ...svc.state,
+      events: [...svc.state.events, legacy],
+    };
+
+    const records = projectRiskDispositions(state);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      dispositionId: null,
+      riskId: null,
+      decision: null,
+      reason: null,
+      reviewAt: null,
+      eventId: 'event-legacy',
+      actorId: 'legacy-actor',
+      projectRevision: svc.state.project.revision + 1,
+    });
+    expect(riskDispositionStatus(records[0]!, TODAY)).toBe('none');
+    expect(latestRiskDisposition(state, risk)).toBeNull();
   });
 });

@@ -33,9 +33,12 @@ import {
   findExpectation,
   findProposal,
   isItemActive,
+  isRiskReviewDate,
   nextAdvances,
   planMetaOfEvent,
   projectProposals,
+  projectRiskDispositions,
+  riskDispositionStatus,
   simulatePlan,
   type Command,
   type NodeStatus,
@@ -58,6 +61,7 @@ import {
   type MissionBoard,
   type MissionFinding,
   type ProjectMemory,
+  type RiskDispositionDecision,
   type VersionBrief,
   type VersionRetro,
   type WorkBrief,
@@ -104,6 +108,10 @@ const HELP = `研发中台 CLI（rdhub）
   delivery <版本> [--json]              交付审查：任务台发现 + 交付级规则，给出 ready / blocking / warning 与结论（只读）
   delivery record <版本> ship|hold --reason <原因> [--json]
                                        记录交付裁决：只追加 delivery.recorded 事件并快照当时审查
+  risk dispose <风险> accept|mitigate|watch --reason <原因> [--review-at YYYY-MM-DD] [--json]
+                                       记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
+  risk dispositions [--risk <风险>] [--json]
+                                       风险处置投影（最新在前，只读；处置 ≠ 关闭，风险状态不变）
   retro <版本> [--json]                版本复盘：承诺（预期/修订数）、事实（交付/目标/事项/风险/检查）、
                                        未清债务（固定 code 顺序，每条带关闭提示；只读）
   inbox [--version <版本>] [--limit N] [--json]
@@ -901,6 +909,12 @@ function renderDelivery(review: DeliveryReview): string {
 }
 
 /** 交付裁决状态的中文标签；与 core 的 DeliveryShipState 一一对应。 */
+const RISK_DISPOSITION_LABEL: Record<RiskDispositionDecision, string> = {
+  accept: '接受',
+  mitigate: '缓解',
+  watch: '观察',
+};
+
 const RETRO_DELIVERY_STATE_LABEL: Record<VersionRetro['delivery']['state'], string> = {
   missing: '未裁决',
   hold: '暂缓（hold）',
@@ -1703,6 +1717,108 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderDelivery(review)}\n`);
+  },
+
+  /**
+   * 风险处置：写入一条审计事实，或只读列出处置投影。
+   * 处置 ≠ 关闭：命令层与投影都不修改风险的状态、字段、进度或归属。
+   */
+  async risk(ctx, args) {
+    const sub = args.positionals[0];
+
+    if (sub === 'dispose') {
+      const ref = args.positionals[1];
+      const decision = args.positionals[2];
+      if (
+        !ref ||
+        (decision !== 'accept' && decision !== 'mitigate' && decision !== 'watch')
+      ) {
+        fail(
+          '用法：rdhub risk dispose <风险> accept|mitigate|watch --reason <原因> [--review-at YYYY-MM-DD] [--json]',
+        );
+      }
+      const reason = flagString(args.flags, 'reason')?.trim();
+      if (!reason || reason.length > 2000) {
+        fail('--reason 必须是去空白后 1–2000 字');
+      }
+      const reviewAtRaw = flagString(args.flags, 'review-at');
+      if (args.flags['review-at'] !== undefined && reviewAtRaw === undefined) {
+        fail('--review-at 需要 YYYY-MM-DD');
+      }
+      const reviewAt = reviewAtRaw?.trim();
+      if (reviewAt !== undefined && !isRiskReviewDate(reviewAt)) {
+        fail('--review-at 必须是 YYYY-MM-DD 的真实日期');
+      }
+      const { project, model } = await loadModel(ctx, args);
+      const risk = resolveNode(model, ref);
+      const result = await sendCommand(ctx, project.id, {
+        type: 'record_risk_disposition',
+        riskId: risk.id,
+        decision,
+        reason,
+        ...(reviewAt === undefined ? {} : { reviewAt }),
+      });
+      const event = (
+        result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+      ).find((entry) => entry.type === 'risk.disposition_recorded');
+      const disposition = event?.payload ?? {};
+      if (flagBool(args.flags, 'json')) {
+        print({ ok: true, revision: result.revision, disposition });
+        return;
+      }
+      process.stdout.write(
+        `已记录风险处置：${risk.name} · ${RISK_DISPOSITION_LABEL[decision]}（${decision}）\n` +
+          `原因：${reason}\n` +
+          `复核：${reviewAt ?? '未设置'}\n` +
+          `revision：${result.revision}\n` +
+          '处置 ≠ 关闭：风险仍保持开放\n',
+      );
+      return;
+    }
+
+    if (sub === 'dispositions') {
+      const { state, model } = await loadModel(ctx, args);
+      const riskRef = flagString(args.flags, 'risk');
+      let filterId: string | null = null;
+      if (riskRef !== undefined) {
+        const resolved = resolveNode(model, riskRef);
+        const item = state.items[resolved.id];
+        if (item === undefined || item.type !== 'risk') {
+          fail(`不是风险事项：${riskRef}`);
+        }
+        filterId = resolved.id;
+      }
+      const records = projectRiskDispositions(state).filter(
+        (record) => filterId === null || record.riskId === filterId,
+      );
+      if (flagBool(args.flags, 'json')) {
+        print(records);
+        return;
+      }
+      const today = new Date().toISOString().slice(0, 10);
+      const lines = [`风险处置：${records.length} 条（最新在前；处置 ≠ 关闭）`];
+      if (records.length === 0) lines.push('  （无）');
+      for (const record of records) {
+        const name =
+          record.riskId === null
+            ? '未知风险'
+            : (state.items[record.riskId]?.name ?? record.riskId);
+        const status = riskDispositionStatus(record, today);
+        const review =
+          record.reviewAt === null
+            ? '未设复核点'
+            : `复核 ${record.reviewAt}${status === 'expired' ? '（已过期）' : ''}`;
+        const label =
+          record.decision === null ? '未知决策' : RISK_DISPOSITION_LABEL[record.decision];
+        lines.push(
+          `  - ${name}（${record.riskId ?? '?'}） ${label} · ${record.reason ?? '（无原因）'} · ${review} · revision ${record.projectRevision}`,
+        );
+      }
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    fail('用法：rdhub risk dispose <风险> accept|mitigate|watch --reason <原因> | rdhub risk dispositions [--risk <风险>] [--json]');
   },
 
   /**

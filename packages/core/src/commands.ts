@@ -23,6 +23,11 @@ import {
 import { assertProposalDraft, assertProposalResolution } from './proposal.js';
 import { projectMemoryEntries } from './memory.js';
 import {
+  RISK_DISPOSITION_DECISIONS,
+  RISK_REASON_MAX_LENGTH,
+  isRiskReviewDate,
+} from './risk.js';
+import {
   buildCriteria,
   createItemRecord,
   createSystemRecord,
@@ -63,6 +68,7 @@ import type {
   ProposalCheckSummary,
   ProposalDiffSummary,
   ProposalResolutionDecision,
+  RiskDispositionDecision,
   SystemRecord,
   VersionExpectationRecord,
   VersionRecord,
@@ -247,6 +253,16 @@ export type Command =
       decision: DeliveryDecision;
       /** 去空白后 1–2000 字。 */
       reason: string;
+    }
+  | {
+      type: 'record_risk_disposition';
+      /** 必须是存在、未删除、未完成/取消的风险事项。 */
+      riskId: string;
+      decision: RiskDispositionDecision;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+      /** 可选复核日期 YYYY-MM-DD，必须是真实日期。 */
+      reviewAt?: string;
     };
 
 function assertPatchKeys(patch: NodePatch): void {
@@ -1824,6 +1840,71 @@ export function execute(
               blocking: snapshot.blocking,
               warning: snapshot.warning,
               findingKeys: snapshot.findingKeys,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_risk_disposition': {
+      // 处置是审计事实：只追加一条 risk.disposition_recorded，不改风险字段或状态。
+      const risk = state.items[command.riskId];
+      if (risk === undefined || risk.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `风险不存在或已删除：${command.riskId}`, {
+          riskId: command.riskId,
+        });
+      }
+      if (risk.type !== RISK_ITEM_TYPE) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `只有风险事项可以记录处置：${command.riskId}（type=${risk.type}）`,
+          { riskId: risk.id, type: risk.type },
+        );
+      }
+      if (risk.status === 'completed' || risk.status === 'cancelled') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `已完成或已取消的风险不能再记录处置：${risk.name}（${risk.status}）`,
+          { riskId: risk.id, status: risk.status },
+        );
+      }
+      if (!RISK_DISPOSITION_DECISIONS.includes(command.decision)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `处置 decision 非法：${String(command.decision)}（可选 accept / mitigate / watch）`,
+          { decision: command.decision },
+        );
+      }
+      const reason = command.reason.trim();
+      if (reason.length === 0 || reason.length > RISK_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `处置原因去空白后必须是 1–${RISK_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: RISK_REASON_MAX_LENGTH },
+        );
+      }
+      const reviewAt = command.reviewAt === undefined ? null : command.reviewAt.trim();
+      if (reviewAt !== null && !isRiskReviewDate(reviewAt)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `复核日期必须是 YYYY-MM-DD 的真实日期：${command.reviewAt}`,
+          { reviewAt: command.reviewAt },
+        );
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'risk.disposition_recorded',
+            risk.id,
+            {
+              dispositionId: ctx.ids.next('riskdisposition'),
+              riskId: risk.id,
+              decision: command.decision,
+              reason,
+              reviewAt,
             },
             reason,
           ),

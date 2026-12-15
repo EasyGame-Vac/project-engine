@@ -267,7 +267,8 @@ export type DomainEventType =
   | 'plan.rejected'
   | 'conclusion.recorded'
   | 'conclusion.retracted'
-  | 'delivery.recorded';
+  | 'delivery.recorded'
+  | 'risk.disposition_recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -334,6 +335,46 @@ export interface DeliveryRecordedPayload {
   warning: number;
   /** delivery/v1 条目键 `code:entityId`，固定 blocking 在前、warning 在后。 */
   findingKeys: string[];
+}
+
+// ---------------------------------------------------------------------------
+// 风险处置：risk.disposition_recorded 事件的 payload 与只读投影
+// ---------------------------------------------------------------------------
+
+/**
+ * 人对风险的态度：接受 / 缓解 / 观察。
+ * 处置只是可审计的事实，不是关闭风险；风险仍由 complete_node / cancel_node 结束。
+ */
+export type RiskDispositionDecision = 'accept' | 'mitigate' | 'watch';
+
+/**
+ * risk.disposition_recorded 事件 payload。
+ * 新事件写全字段；旧事件缺失字段由投影兼容为 null，不伪造默认值。
+ */
+export interface RiskDispositionRecordedPayload {
+  dispositionId: string;
+  riskId: string;
+  decision: RiskDispositionDecision;
+  reason: string;
+  /** 复核日期 YYYY-MM-DD；未设置时为 null。 */
+  reviewAt: string | null;
+}
+
+/**
+ * 一条风险处置事实：事件 payload + 事件元信息。
+ * 旧事件缺失的 payload 字段为 null；eventId / revision / 时间 / actor 来自事件本身。
+ */
+export interface RiskDispositionRecord {
+  dispositionId: string | null;
+  riskId: string | null;
+  decision: RiskDispositionDecision | null;
+  reason: string | null;
+  reviewAt: string | null;
+  eventId: string;
+  projectRevision: number;
+  recordedAt: string;
+  actorId: string;
+  actorType: ActorType;
 }
 
 // ---------------------------------------------------------------------------

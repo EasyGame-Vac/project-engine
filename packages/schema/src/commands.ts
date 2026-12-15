@@ -12,6 +12,19 @@ const evaluationSchema = z.object({
   config: z.record(z.string(), z.unknown()),
 });
 
+/** 与 core 的 isRiskReviewDate 同口径：YYYY-MM-DD 且必须是真实日历日期。 */
+function isRealReviewDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  if (year === undefined || month === undefined || day === undefined) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
 const newNodeSchema = z.object({
   name: z.string().min(1).max(200),
   goal: z.string().optional(),
@@ -297,6 +310,18 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     decision: z.enum(['ship', 'hold']),
     // 与 core 同口径：去空白后 1–2000 字。
     reason: z.string().trim().min(1).max(2000),
+  }),
+  z.object({
+    type: z.literal('record_risk_disposition'),
+    riskId: z.string().min(1),
+    decision: z.enum(['accept', 'mitigate', 'watch']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+    // 可选复核日期：必须是真实日历日期，命令层会再次校验。
+    reviewAt: z
+      .string()
+      .refine(isRealReviewDate, '复核日期必须是 YYYY-MM-DD 的真实日期')
+      .optional(),
   }),
 ]);
 

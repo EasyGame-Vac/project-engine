@@ -4,12 +4,16 @@ import {
   buildDeliveryReview,
   buildMissionBoard,
   draftMissionPlan,
+  latestRiskDisposition,
   projectDeliveryDecisions,
+  riskDispositionStatus,
   type Command,
   type DeliveryDecision,
   type DeliveryReview,
   type MissionBoard,
   type MissionSectionId,
+  type RiskDispositionDecision,
+  type RiskDispositionRecord,
   type WorkVerdictId,
 } from '@project-engine/core';
 import { EntityLink } from '../components/EntityLink';
@@ -54,6 +58,30 @@ const SEVERITY_LABEL: Record<'blocking' | 'warning', string> = {
   blocking: '阻塞',
   warning: '提醒',
 };
+
+/** 风险处置的中文标签；处置 ≠ 关闭，风险状态仍由 complete / cancel 决定。 */
+const RISK_DISPOSITION_LABEL: Record<RiskDispositionDecision, string> = {
+  accept: '接受',
+  mitigate: '缓解',
+  watch: '观察',
+};
+
+/** 原因只展示开头，完整内容在事件流与 CLI 投影里。 */
+function truncate(text: string, max = 40): string {
+  return text.length <= max ? text : `${text.slice(0, max)}…`;
+}
+
+function riskDispositionText(record: RiskDispositionRecord | null, today: string): string {
+  if (record === null || record.decision === null) return '处置：未处置';
+  const status = riskDispositionStatus(record, today);
+  const review =
+    record.reviewAt === null
+      ? '未设复核点'
+      : `复核 ${record.reviewAt}${status === 'expired' ? '（已过期）' : ''}`;
+  return `处置：${RISK_DISPOSITION_LABEL[record.decision]} · ${truncate(
+    record.reason ?? '',
+  )} · ${review}`;
+}
 
 /** 回合裁决的中文标签；与工作回合页保持同一词表。 */
 const ROUND_VERDICT_LABEL: Record<WorkVerdictId, string> = {
@@ -348,6 +376,8 @@ export function MissionPage({
   };
 
   const contract = board?.contract ?? null;
+  // 页面注入「今天」，与 core 的 riskDispositionStatus 分工：投影只判断，不读时钟。
+  const today = new Date().toISOString().slice(0, 10);
 
   return (
     <>
@@ -830,7 +860,7 @@ export function MissionPage({
               )}
             </MissionSection>
 
-            <MissionSection title="开放风险" note={`${contract.risks.length} 条`}>
+            <MissionSection title="开放风险" note={`${contract.risks.length} 条 · 处置 ≠ 关闭`}>
               {contract.risks.length === 0 ? (
                 <EmptyLine>（无）</EmptyLine>
               ) : (
@@ -850,6 +880,9 @@ export function MissionPage({
                       </Tag>
                       <span className="muted small">
                         应对：{risk.mitigation ?? '（无）'}
+                      </span>
+                      <span className="muted small">
+                        {riskDispositionText(latestRiskDisposition(state, risk.id), today)}
                       </span>
                     </li>
                   ))}

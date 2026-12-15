@@ -23,5 +23,6 @@ export * from './delivery-review.js';
 export * from './inbox.js';
 export * from './intake.js';
 export * from './memory.js';
+export * from './risk.js';
 export * from './handoff.js';
 export * from './retro-review.js';
