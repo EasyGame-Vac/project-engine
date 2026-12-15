@@ -34,6 +34,17 @@ function inbox(state: ProjectState, options: Partial<BuildInboxOptions> = {}): I
   return buildInbox(state, { generatedAt: GENERATED_AT, ...options });
 }
 
+function addCriterion(
+  svc: Service,
+  itemId: string,
+  description = '测试通过',
+  required = true,
+): string {
+  svc.dispatch({ type: 'add_criterion', nodeId: itemId, description, required });
+  const criteria = svc.state.items[itemId]!.criteria;
+  return criteria[criteria.length - 1]!.id;
+}
+
 /** 把事项挂进版本目标：避免 active_item_without_goal 干扰其它条目。 */
 function mount(svc: Service, version: string, itemIds: string[]): string {
   svc.dispatch({
@@ -416,6 +427,112 @@ describe('判断队列 inbox/v1', () => {
     expect(entry?.severity).toBe('warning');
     expect(entry?.message).toContain('未完成前置');
     expect(entry?.closeHint).toContain('dep rm');
+  });
+
+  it('失败检查进入队列：finding 为 blocking，待验收条目带上检查结论与重跑命令', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '待验收事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    const criterionId = addCriterion(svc, item, '单元测试通过');
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 1,
+    });
+    submitForReview(svc, item);
+
+    const before = JSON.stringify(svc.state);
+    const result = inbox(svc.state);
+    const failed = result.entries.filter((entry) => entry.sourceId === 'criterion_check_failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]?.type).toBe('finding');
+    expect(failed[0]?.severity).toBe('blocking');
+    expect(failed[0]?.message).toContain('单元测试通过');
+
+    const review = result.entries.find((entry) => entry.type === 'review' && entry.entityId === item);
+    expect(review).toBeDefined();
+    expect(review?.message).toContain('检查未通过');
+    expect(review?.closeHint).toContain('rdhub check 待验收事项');
+    expect(review?.closeHint).toContain('pnpm test');
+
+    // 只读：不写回状态；同一 revision 连续两次输出一致。
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(inbox(svc.state)).toEqual(result);
+    expectConsistent(result);
+  });
+
+  it('过期检查进入队列为 warning；可选条件的检查只进入待验收条目的说明', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const staleItem = addNode(svc, version, '过期事项', { status: 'in_progress' });
+    const optionalItem = addNode(svc, version, '可选检查事项', { status: 'in_progress' });
+    mount(svc, version, [staleItem, optionalItem]);
+
+    const staleCriterion = addCriterion(svc, staleItem, '过期条件');
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: staleItem,
+      criterionId: staleCriterion,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+    svc.dispatch({
+      type: 'update_criterion',
+      nodeId: staleItem,
+      criterionId: staleCriterion,
+      description: '新口径',
+    });
+    submitForReview(svc, staleItem);
+
+    const optionalCriterion = addCriterion(svc, optionalItem, '可选条件', false);
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: optionalItem,
+      criterionId: optionalCriterion,
+      command: 'pnpm lint',
+      exitCode: 1,
+    });
+    submitForReview(svc, optionalItem);
+
+    const result = inbox(svc.state);
+    const stale = result.entries.filter((entry) => entry.sourceId === 'criterion_check_stale');
+    expect(stale).toHaveLength(1);
+    expect(stale[0]?.severity).toBe('warning');
+    expect(stale[0]?.message).toContain('新口径');
+
+    // 可选条件不产生 mission finding，但待验收条目仍要说明检查失败并可重跑。
+    expect(result.entries.some((entry) => entry.sourceId === 'criterion_check_failed')).toBe(false);
+    const optionalReview = result.entries.find(
+      (entry) => entry.type === 'review' && entry.entityId === optionalItem,
+    );
+    expect(optionalReview?.severity).toBe('warning');
+    expect(optionalReview?.message).toContain('检查未通过（可选）');
+    expect(optionalReview?.closeHint).toContain('rdhub check 可选检查事项');
+    expect(optionalReview?.closeHint).toContain('pnpm lint');
+    expectConsistent(result);
+  });
+
+  it('没有检查时行为不变：不产生检查相关条目', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '无检查事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    addCriterion(svc, item);
+    submitForReview(svc, item);
+
+    const result = inbox(svc.state);
+    expect(
+      result.entries.some(
+        (entry) =>
+          entry.sourceId === 'criterion_check_failed' ||
+          entry.sourceId === 'criterion_check_stale',
+      ),
+    ).toBe(false);
+    const review = result.entries.find((entry) => entry.type === 'review' && entry.entityId === item);
+    expect(review?.closeHint).not.toContain('rdhub check');
   });
 
   it('默认只遍历未取消版本；显式 --version 仍可指定已取消版本', () => {

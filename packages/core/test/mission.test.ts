@@ -29,6 +29,17 @@ function addVersion(svc: ReturnType<typeof makeService>, name: string): string {
   return addNode(svc, svc.state.project.rootId, name, { type: 'version' });
 }
 
+function addCriterion(
+  svc: ReturnType<typeof makeService>,
+  itemId: string,
+  description = '测试通过',
+  required = true,
+): string {
+  svc.dispatch({ type: 'add_criterion', nodeId: itemId, description, required });
+  const criteria = svc.state.items[itemId]!.criteria;
+  return criteria[criteria.length - 1]!.id;
+}
+
 describe('版本任务台 mission/v1', () => {
   it('固定分节顺序稳定，revision 是信封字段而不是分节', () => {
     expect(MISSION_SCHEMA_VERSION).toBe('mission/v1');
@@ -524,6 +535,183 @@ describe('版本任务台 mission/v1', () => {
     const findings = board.findings.filter((entry) => entry.code === 'unconfirmed_qa');
     expect(findings.map((entry) => entry.entityId)).toEqual(['qa-open']);
     expect(findings[0]?.closeHint).toContain('rdhub qa confirm');
+  });
+
+  it('criterion_check_failed：必要验收条件检查失败是 blocking，closeHint 给出重跑命令', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const item = addNode(svc, version, '被检查事项', { status: 'in_progress' });
+    const criterionId = addCriterion(svc, item, '单元测试通过');
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 1,
+    });
+
+    const finding = mission(svc.state, version).findings.find(
+      (entry) => entry.code === 'criterion_check_failed',
+    );
+    expect(finding?.severity).toBe('blocking');
+    expect(finding?.message).toContain('单元测试通过');
+    expect(finding?.message).toContain('退出码 1');
+    expect(finding?.closeHint).toContain('rdhub check 被检查事项');
+    expect(finding?.closeHint).toContain('pnpm test');
+  });
+
+  it('没有检查时不出现；检查通过后失败发现关闭', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    const criterionId = addCriterion(svc, item);
+
+    const checkCodes = (code: string): boolean =>
+      mission(svc.state, version).findings.some((entry) => entry.code === code);
+    expect(checkCodes('criterion_check_failed')).toBe(false);
+    expect(checkCodes('criterion_check_stale')).toBe(false);
+
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 1,
+    });
+    expect(checkCodes('criterion_check_failed')).toBe(true);
+
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+    expect(checkCodes('criterion_check_failed')).toBe(false);
+  });
+
+  it('criterion_check_stale：条件重置后检查过期是 warning', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    const criterionId = addCriterion(svc, item);
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+    svc.dispatch({
+      type: 'update_criterion',
+      nodeId: item,
+      criterionId,
+      description: '新口径',
+    });
+
+    const finding = mission(svc.state, version).findings.find(
+      (entry) => entry.code === 'criterion_check_stale',
+    );
+    expect(finding?.severity).toBe('warning');
+    expect(finding?.message).toContain('新口径');
+    expect(finding?.closeHint).toContain('rdhub check');
+    expect(finding?.closeHint).toContain('pnpm test');
+  });
+
+  it('只报版本子树内未取消事项的必要条件：可选、已取消、子树外都不报', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+
+    const item = addNode(svc, version, '范围内事项', { status: 'in_progress' });
+    const required = addCriterion(svc, item, '必要条件');
+    const optional = addCriterion(svc, item, '可选条件', false);
+    for (const criterionId of [required, optional]) {
+      svc.dispatch({
+        type: 'record_check',
+        nodeId: item,
+        criterionId,
+        command: 'false',
+        exitCode: 1,
+      });
+    }
+
+    const cancelled = addNode(svc, version, '已取消事项', { status: 'in_progress' });
+    const cancelledCriterion = addCriterion(svc, cancelled);
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: cancelled,
+      criterionId: cancelledCriterion,
+      command: 'false',
+      exitCode: 1,
+    });
+    svc.dispatch({ type: 'cancel_node', nodeId: cancelled, reason: '不再需要' });
+
+    const outside = addNode(svc, svc.rootId, '子树外事项', { status: 'in_progress' });
+    const outsideCriterion = addCriterion(svc, outside);
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: outside,
+      criterionId: outsideCriterion,
+      command: 'false',
+      exitCode: 1,
+    });
+
+    const findings = mission(svc.state, version).findings.filter(
+      (entry) =>
+        entry.code === 'criterion_check_failed' || entry.code === 'criterion_check_stale',
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]?.code).toBe('criterion_check_failed');
+    expect(findings[0]?.message).toContain('必要条件');
+    expect(findings[0]?.message).not.toContain('可选条件');
+  });
+
+  it('同一检查事实只出现一次，连续两次输出完全一致', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    const criterionId = addCriterion(svc, item);
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 1,
+    });
+
+    const first = mission(svc.state, version).findings.filter(
+      (entry) => entry.code === 'criterion_check_failed',
+    );
+    const second = mission(svc.state, version).findings.filter(
+      (entry) => entry.code === 'criterion_check_failed',
+    );
+    expect(first).toHaveLength(1);
+    expect(second).toEqual(first);
   });
 
   it('固定排序：blocking 按规则顺序在前，warning 在后', () => {

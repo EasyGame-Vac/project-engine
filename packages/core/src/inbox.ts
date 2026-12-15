@@ -118,7 +118,7 @@ export interface InboxResolved {
  * entityId 是去重键：同一实体只保留优先级最高的一条。
  */
 export interface InboxEntry {
-  /** 去重实体 id（版本、目标、事项、风险、Q&A、回合变更集…）。 */
+  /** 去重实体 id（版本、目标、事项、风险、Q&A、验收条件、回合变更集…）。 */
   entityId: string;
   type: InboxEntryType;
   severity: InboxSeverity;
@@ -532,6 +532,29 @@ function reviewEntry(
   const review = episode.outcome.review;
   const ready = review.readyToComplete;
   const since = item.updatedAt;
+
+  const criterionById = new Map(
+    review.criteria.map((criterion) => [criterion.id, criterion] as const),
+  );
+  const checkNotes: string[] = [];
+  const reruns: string[] = [];
+  for (const check of review.checks) {
+    if (check.outcome !== 'fail' && check.outcome !== 'stale') continue;
+    const criterion = criterionById.get(check.criterionId);
+    const description = criterion?.description ?? check.criterionId;
+    // 必要条件的结论已经写进 blockingReasons，不再重复；可选条件在这里补充。
+    if (criterion?.required !== true) {
+      checkNotes.push(
+        `${check.outcome === 'fail' ? '检查未通过' : '检查已过期'}（可选）：${description}`,
+      );
+    }
+    reruns.push(
+      `rdhub check ${item.name} --criterion ${check.criterionId} -- ${check.command ?? '<命令>'}`,
+    );
+  }
+  const checkSuffix = checkNotes.length === 0 ? '' : `；${checkNotes.join('；')}`;
+  const rerunSuffix = reruns.length === 0 ? '' : `；重跑检查：${reruns.join('；')}`;
+
   return {
     entityId: itemId,
     type: 'review',
@@ -539,16 +562,19 @@ function reviewEntry(
     versionId: board.contract.target.id,
     versionName: board.contract.target.name,
     sourceId: itemId,
-    message: ready
-      ? `事项「${item.name}」处于 review，验收审查可完成，等待裁决`
-      : `事项「${item.name}」处于 review，验收审查未通过：${
-          review.blockingReasons.length === 0
-            ? '存在未知阻断'
-            : review.blockingReasons.join('；')
-        }`,
-    closeHint: ready
-      ? `rdhub work close ${item.name} --verdict accept --reason <原因>；或 rdhub work ${item.name} 复核`
-      : `rdhub work ${item.name} 查看验收审查；补齐证据或验收条件后 rdhub complete ${item.name}`,
+    message:
+      (ready
+        ? `事项「${item.name}」处于 review，验收审查可完成，等待裁决`
+        : `事项「${item.name}」处于 review，验收审查未通过：${
+            review.blockingReasons.length === 0
+              ? '存在未知阻断'
+              : review.blockingReasons.join('；')
+          }`) + checkSuffix,
+    closeHint:
+      (ready
+        ? `rdhub work close ${item.name} --verdict accept --reason <原因>；或 rdhub work ${item.name} 复核`
+        : `rdhub work ${item.name} 查看验收审查；补齐证据或验收条件后 rdhub complete ${item.name}`) +
+      rerunSuffix,
     since,
     ageDays: ageDaysOf(since, options.generatedAt),
   };

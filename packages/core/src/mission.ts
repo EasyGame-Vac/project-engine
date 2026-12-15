@@ -5,6 +5,7 @@ import {
   type BuildWorkBriefOptions,
   type VersionBrief,
 } from './brief.js';
+import { projectChecks } from './checks.js';
 import type { Command } from './commands.js';
 import { ProjectCalculator } from './derived.js';
 import { DomainError } from './errors.js';
@@ -143,7 +144,9 @@ export type MissionFindingCode =
   | 'unmitigated_high_risk'
   | 'no_ready_item'
   | 'unknown_progress'
-  | 'unconfirmed_qa';
+  | 'unconfirmed_qa'
+  | 'criterion_check_failed'
+  | 'criterion_check_stale';
 
 /**
  * 一条对齐发现。
@@ -156,7 +159,7 @@ export interface MissionFinding {
   severity: MissionFindingSeverity;
   /** 人读说明：哪条规则、缺了什么。 */
   message: string;
-  /** 需要处理或复核的实体 id（版本、目标、事项、风险、Q&A）。 */
+  /** 需要处理或复核的实体 id（版本、目标、事项、风险、Q&A、验收条件）。 */
   entityId: string;
   /** 关闭方式：可执行命令或明确操作。 */
   closeHint: string;
@@ -172,6 +175,8 @@ const FINDING_RULE_ORDER: readonly MissionFindingCode[] = [
   'no_ready_item',
   'unknown_progress',
   'unconfirmed_qa',
+  'criterion_check_failed',
+  'criterion_check_stale',
 ];
 
 const FINDING_SEVERITY_RANK: Record<MissionFindingSeverity, number> = {
@@ -408,6 +413,42 @@ function missionFindings(
       id,
       `rdhub evidence ${item.name} --uri <链接> --criterion <条件 id> 补齐证据；或 rdhub reopen ${item.name} 撤回完成`,
     );
+  }
+
+  // 验收检查：只遍历版本子树内未取消事项，复用 T1 的 projectChecks 投影。
+  // 一条检查事实只产生一条发现；可选条件不进入发现（检查仍保留在事实里）。
+  for (const id of descendantIds) {
+    const item = state.items[id];
+    if (item === undefined || item.deletedAt !== null) continue;
+    if (item.status === 'cancelled') continue;
+    const criteriaById = new Map(item.criteria.map((criterion) => [criterion.id, criterion]));
+    for (const check of projectChecks(state, id)) {
+      if (check.outcome !== 'fail' && check.outcome !== 'stale') continue;
+      const criterion = criteriaById.get(check.criterionId);
+      if (criterion === undefined || !criterion.required) continue;
+      const rerun = `rdhub check ${item.name} --criterion ${criterion.id} -- ${
+        check.command ?? '<命令>'
+      }`;
+      if (check.outcome === 'fail') {
+        push(
+          'criterion_check_failed',
+          'blocking',
+          `事项「${item.name}」的必要验收条件「${criterion.description}」检查未通过${
+            check.exitCode === null ? '' : `（退出码 ${check.exitCode}）`
+          }：结论不可作为完成依据`,
+          criterion.id,
+          `重跑：${rerun}`,
+        );
+      } else {
+        push(
+          'criterion_check_stale',
+          'warning',
+          `事项「${item.name}」的必要验收条件「${criterion.description}」检查已过期：检查早于事项重开或条件重置`,
+          criterion.id,
+          `重跑：${rerun}`,
+        );
+      }
+    }
   }
 
   for (const risk of contract.risks) {
