@@ -26,6 +26,7 @@ AI 的天然倾向是「能跑就继续跑」——沿着自己找到的方向�
 - **目标树**：项目 → 版本 → 系统 → 事项，容器进度按权重聚合；
 - **依赖与阻塞**：阻塞由前置计算，前置完成自动解除，并给出可执行清单；
 - **验收门禁**：`complete` 要求处于 `review`、必要验收条件全部 `met`、必要子目标完成，且验收前必须有证据；
+- **验收检查**：`check` 在本地执行命令并把命令、退出码与输出尾部记为事实；必要条件的检查失败或过期会阻断完成，没有检查时保持原行为；
 - **事件流**：每次写入记录 actor、原因与时间，可审计、可复盘；
 - **版本 / 目标 / 事项 / 系统**：版本管理目标，事项可关联多个系统；
 - **Web 界面**：概览、目标、版本、事项、系统、依赖、缺陷、汇报、文档等页面；
@@ -76,11 +77,14 @@ node packages/cli/bin/rdhub.mjs show <节点>
 node packages/cli/bin/rdhub.mjs status <节点> in_progress
 node packages/cli/bin/rdhub.mjs progress <叶节点> 60
 node packages/cli/bin/rdhub.mjs evidence <节点> --uri <链接> --description "说明"
+node packages/cli/bin/rdhub.mjs check <节点> --criterion <条件 id> -- pnpm test
 node packages/cli/bin/rdhub.mjs status <节点> review
 node packages/cli/bin/rdhub.mjs complete <节点> --reason "验收通过"
 ```
 
 节点可以用 **id / 唯一名称 / 路径** 引用；重名会返回 `AMBIGUOUS_NODE` 和候选路径。完整命令见 `pnpm rdhub --help` 或 `packages/cli`。
+
+`check` 在本地执行 `--` 后的命令，记录退出码与输出尾部（默认最多 2000 字符，`--no-output` 可关闭）；检查失败也会记录。它是检查事实，不是服务端的执行证明。
 
 ## 目录结构
 
