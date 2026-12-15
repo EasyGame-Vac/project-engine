@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   DomainError,
+  buildDeliveryReview,
   buildMissionBoard,
   draftMissionPlan,
   type Command,
+  type DeliveryReview,
   type MissionBoard,
   type MissionSectionId,
   type WorkVerdictId,
@@ -15,6 +17,7 @@ import { api, ApiError, type CommandBatchResult } from '../lib/api';
 import { formatDateTime } from '../lib/format';
 import { allVersionViews, canWrite, entityName, type PageProps } from './shared';
 import { formatDiffValue, groupPlanDiff, summarizeBatch } from './PlanReview';
+import { summarizeDelivery, type DeliverySummaryView } from './delivery';
 
 /**
  * 版本任务台。
@@ -62,7 +65,12 @@ function errorText(caught: unknown): string {
 
 type BoardResult =
   | { kind: 'empty' }
-  | { kind: 'ready'; board: MissionBoard }
+  | {
+      kind: 'ready';
+      board: MissionBoard;
+      delivery: DeliveryReview;
+      deliverySummary: DeliverySummaryView;
+    }
   | { kind: 'error'; message: string };
 
 interface MissionPreview {
@@ -180,9 +188,14 @@ export function MissionPage({
   const result = useMemo<BoardResult>(() => {
     if (!versionId) return { kind: 'empty' };
     try {
+      const generatedAt = state.project.updatedAt;
+      const board = buildMissionBoard(state, versionId, { generatedAt });
+      const delivery = buildDeliveryReview(state, versionId, { generatedAt });
       return {
         kind: 'ready',
-        board: buildMissionBoard(state, versionId, { generatedAt: state.project.updatedAt }),
+        board,
+        delivery,
+        deliverySummary: summarizeDelivery(delivery),
       };
     } catch (caught) {
       return { kind: 'error', message: errorText(caught) };
@@ -190,6 +203,7 @@ export function MissionPage({
   }, [state, versionId]);
 
   const board = result.kind === 'ready' ? result.board : null;
+  const deliverySummary = result.kind === 'ready' ? result.deliverySummary : null;
 
   const [plan, setPlan] = useState<Command[] | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
@@ -335,6 +349,90 @@ export function MissionPage({
                 />
               ) : null}
             </section>
+
+            <MissionSection
+              title="交付审查"
+              note={
+                deliverySummary === null
+                  ? undefined
+                  : deliverySummary.empty
+                    ? '空态'
+                    : `blocking ${deliverySummary.blocking} / warning ${deliverySummary.warning}`
+              }
+            >
+              {deliverySummary === null ? (
+                <EmptyLine>（没有可审查的交付条目）</EmptyLine>
+              ) : (
+                <>
+                  <p className="mission-expectation">
+                    <Tag tone={deliverySummary.ready ? 'ok' : 'danger'}>
+                      {deliverySummary.ready ? '可交付' : '不可交付'}
+                    </Tag>{' '}
+                    {deliverySummary.conclusion}
+                  </p>
+                  {deliverySummary.empty ? (
+                    <EmptyLine>
+                      （没有交付审查条目：版本还没有可审查的事实，或全部事实已关闭）
+                    </EmptyLine>
+                  ) : (
+                    <>
+                      {deliverySummary.firstBlocking === null ? (
+                        <EmptyLine>（没有阻塞条目）</EmptyLine>
+                      ) : (
+                        <ul className="mission-findings">
+                          <li className="mission-finding is-blocking">
+                            <div className="mission-finding-head">
+                              <Tag tone="danger">首条阻塞</Tag>
+                              <code>{deliverySummary.firstBlocking.entry.code}</code>
+                              <EntityLink
+                                state={state}
+                                id={deliverySummary.firstBlocking.entry.entityId}
+                                label={entityName(
+                                  state,
+                                  deliverySummary.firstBlocking.entry.entityId,
+                                )}
+                                onNavigate={onNavigate}
+                                onOpenSystem={onOpenSystem}
+                              />
+                            </div>
+                            <p>{deliverySummary.firstBlocking.message}</p>
+                            <p className="mission-close-hint">
+                              关闭：{deliverySummary.firstBlocking.closeHint}
+                            </p>
+                          </li>
+                        </ul>
+                      )}
+                      {deliverySummary.groups.map((group) => (
+                        <div key={group.severity}>
+                          <h3 className="mission-subhead">
+                            {group.label} {group.total} 条
+                            {group.hidden > 0
+                              ? `（只显示前 ${group.entries.length} 条，另有 ${group.hidden} 条）`
+                              : ''}
+                          </h3>
+                          {group.entries.length === 0 ? (
+                            <EmptyLine>（无）</EmptyLine>
+                          ) : (
+                            <ul className="mission-list">
+                              {group.entries.map((entry) => (
+                                <li key={`${entry.entry.code}-${entry.entry.entityId}-${entry.entry.message}`}>
+                                  <Tag tone={group.severity === 'blocking' ? 'danger' : 'warn'}>
+                                    {group.label}
+                                  </Tag>
+                                  <code>{entry.entry.code}</code>
+                                  <span>{entry.message}</span>
+                                  <span className="muted small">关闭：{entry.closeHint}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </>
+              )}
+            </MissionSection>
 
             <MissionSection
               title="对齐发现"

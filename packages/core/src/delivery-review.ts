@@ -1,0 +1,427 @@
+import type { BriefVersionTarget, BuildWorkBriefOptions } from './brief.js';
+import { descendantItemIds } from './graph.js';
+import { buildMissionBoard, type MissionFindingCode } from './mission.js';
+import { projectProposals } from './proposal.js';
+import {
+  RISK_ITEM_TYPE,
+  type ItemRecord,
+  type LifecycleStatus,
+  type ProjectState,
+  type ProposalRecord,
+} from './types.js';
+
+/**
+ * 交付审查协议版本。
+ *
+ * 只读投影：字段一旦发布就向后兼容，只能新增；破坏性变更才升级版本号。
+ * 这里不写回任何派生值，也不产生事件，同一 revision 输出稳定。
+ */
+export const DELIVERY_SCHEMA_VERSION = 'delivery/v1' as const;
+
+export type DeliverySeverity = 'blocking' | 'warning';
+
+/**
+ * 交付级固定规则。
+ *
+ * 顺序即同一严重度下的输出顺序；任务台发现永远排在交付级规则之前，
+ * 因为前者已经由 mission 固定排序，这里只消费，不重判。
+ */
+export type DeliveryRuleCode =
+  | 'unfinished_items'
+  | 'unfinished_goals'
+  | 'proposal_pending'
+  | 'proposal_approved'
+  | 'version_status';
+
+export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
+  'unfinished_items',
+  'unfinished_goals',
+  'proposal_pending',
+  'proposal_approved',
+  'version_status',
+];
+
+/** 条目编码：任务台发现沿用原 code，交付级规则使用独立命名。 */
+export type DeliveryEntryCode = MissionFindingCode | DeliveryRuleCode;
+
+/** 条目来源：mission 原样消费，delivery 由本模块的固定规则产生。 */
+export type DeliveryEntrySource = 'mission' | 'delivery';
+
+/**
+ * 一条交付审查条目。
+ *
+ * 与任务台发现一样是可解释提醒，不是领域不变量：不阻止任何命令、不改变事实状态。
+ * 每条都必须说明缺了什么，并给出关闭命令或操作。
+ */
+export interface DeliveryEntry {
+  code: DeliveryEntryCode;
+  severity: DeliverySeverity;
+  source: DeliveryEntrySource;
+  /** 人读说明：哪条规则、缺了什么。 */
+  message: string;
+  /** 需要处理或复核的实体 id（版本、目标、事项、提案、风险、Q&A、验收条件）。 */
+  entityId: string;
+  /** 关闭方式：可执行命令或明确操作。 */
+  closeHint: string;
+}
+
+/** 被审查版本的关键事实；未知进度保持 null，绝不按 0 兜底。 */
+export interface DeliveryTarget {
+  id: string;
+  name: string;
+  status: LifecycleStatus;
+  /** 当前版本预期；未定义时为 null。 */
+  expectation: string | null;
+  /** 版本交付进度；未知时为 null。 */
+  progress: number | null;
+}
+
+/** 完成度说明：ready 时 reasons 为空数组。 */
+export interface DeliveryCompletion {
+  /** 为什么还不能交付：blocking 条目的说明，按固定顺序；不重复 warning。 */
+  reasons: string[];
+}
+
+export interface DeliveryCounts {
+  blocking: number;
+  warning: number;
+  total: number;
+}
+
+/**
+ * 交付审查：版本能不能交付的统一、可解释、端到端可见的最小形态。
+ *
+ * blocking 全部为空才是 ready（warning 不阻断，但需要复核）。
+ * 不新增存储：全部来自任务台合同、事件流与调用方注入的 Q&A。
+ */
+export interface DeliveryReview {
+  schemaVersion: typeof DELIVERY_SCHEMA_VERSION;
+  /** 由调用方注入；CLI 注入 state.project.updatedAt，同一 revision 输出稳定。 */
+  generatedAt: string;
+  projectId: string;
+  revision: number;
+  target: DeliveryTarget;
+  ready: boolean;
+  /** 阻断交付的条目，固定排序。 */
+  blocking: DeliveryEntry[];
+  /** 不阻断但需复核的条目，固定排序。 */
+  warning: DeliveryEntry[];
+  counts: DeliveryCounts;
+  completion: DeliveryCompletion;
+}
+
+interface RankedEntry {
+  entry: DeliveryEntry;
+  /** 任务台发现用原下标；交付级规则用 1000 + 规则下标。 */
+  rank: number;
+}
+
+const SEVERITY_RANK: Record<DeliverySeverity, number> = {
+  blocking: 0,
+  warning: 1,
+};
+
+/** 固定排序：blocking 在前，再按来源顺序（mission 原顺序 → 交付级规则顺序），最后按实体。 */
+function compareRanked(a: RankedEntry, b: RankedEntry): number {
+  return (
+    SEVERITY_RANK[a.entry.severity] - SEVERITY_RANK[b.entry.severity] ||
+    a.rank - b.rank ||
+    a.entry.entityId.localeCompare(b.entry.entityId) ||
+    a.entry.message.localeCompare(b.entry.message)
+  );
+}
+
+/** 未完成事项汇总里最多列出的名称数；完整清单交给 mission。 */
+const UNFINISHED_ITEM_NAMES_LIMIT = 5;
+
+function percentText(value: number): string {
+  return `${Math.round(value * 100)}%`;
+}
+
+/** 版本状态规则：只在状态会影响交付判断时产生条目，进行中 / 验收中保持安静。 */
+function versionStatusEntry(
+  version: BriefVersionTarget,
+  hasBlocking: boolean,
+): DeliveryEntry | null {
+  const base = {
+    code: 'version_status' as const,
+    source: 'delivery' as const,
+    entityId: version.id,
+  };
+  switch (version.status) {
+    case 'cancelled':
+      return {
+        ...base,
+        severity: 'blocking',
+        message: `版本「${version.name}」已取消：不能作为交付版本`,
+        closeHint: '已取消版本不可重新打开；如仍需交付请新建版本',
+      };
+    case 'draft':
+    case 'not_started':
+      return {
+        ...base,
+        severity: 'blocking',
+        message: `版本「${version.name}」尚未开始（${version.status}）：交付审查没有可交付的工作事实`,
+        closeHint: `rdhub status ${version.name} in_progress 后继续推进；rdhub mission ${version.name} 查看缺口`,
+      };
+    case 'paused':
+      return {
+        ...base,
+        severity: 'warning',
+        message: `版本「${version.name}」已暂停：审查只覆盖暂停前的事实`,
+        closeHint: `恢复后重新审查：rdhub status ${version.name} in_progress`,
+      };
+    case 'completed':
+      if (!hasBlocking) return null;
+      return {
+        ...base,
+        severity: 'blocking',
+        message: `版本「${version.name}」已标记完成，但仍有阻塞条目：完成状态与实际交付不一致`,
+        closeHint: `处理阻塞后重新审查；必要时 rdhub reopen ${version.name} 撤回完成`,
+      };
+    default:
+      return null;
+  }
+}
+
+/** 提案命令中引用实体 id 的结构化字段；不扫描 metadata 与任意文本。 */
+const PROPOSAL_SCOPE_KEYS: ReadonlySet<string> = new Set([
+  'nodeId',
+  'parentId',
+  'newParentId',
+  'goalId',
+  'parentGoalId',
+  'versionId',
+  'systemId',
+  'fromSystemId',
+  'toSystemId',
+  'prerequisiteId',
+  'dependentId',
+  'itemId',
+  'itemIds',
+]);
+
+interface ProposalScopeScan {
+  ids: string[];
+  /** 命令显式写成 versionId: null（改成长期目标）：明确项目级，不再按其它引用猜版本。 */
+  explicitProject: boolean;
+}
+
+function scanProposalScope(value: unknown, out: ProposalScopeScan): void {
+  if (Array.isArray(value)) {
+    for (const entry of value) scanProposalScope(entry, out);
+    return;
+  }
+  if (value === null || typeof value !== 'object') return;
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (key === 'metadata') continue;
+    if (PROPOSAL_SCOPE_KEYS.has(key)) {
+      if (typeof entry === 'string' && entry.length > 0) {
+        out.ids.push(entry);
+      } else if (Array.isArray(entry)) {
+        for (const item of entry) {
+          if (typeof item === 'string' && item.length > 0) out.ids.push(item);
+        }
+      } else if (key === 'versionId' && entry === null) {
+        out.explicitProject = true;
+      }
+      continue;
+    }
+    if (entry !== null && typeof entry === 'object') scanProposalScope(entry, out);
+  }
+}
+
+/**
+ * 提案是否落在版本范围内：命令的结构化引用命中版本范围。
+ *
+ * 与判断队列同一保守口径：显式项目级（versionId: null）或没有任何引用时不算版本内，
+ * 绝不按理由文本或 metadata 猜测归属。
+ */
+function proposalTouchesVersion(
+  proposal: ProposalRecord,
+  scopeIds: ReadonlySet<string>,
+): boolean {
+  const scan: ProposalScopeScan = { ids: [], explicitProject: false };
+  for (const command of proposal.commands) scanProposalScope(command, scan);
+  if (scan.explicitProject) return false;
+  return scan.ids.some((id) => scopeIds.has(id));
+}
+
+/**
+ * 生成交付审查。
+ *
+ * 纯函数、只读：
+ * - 版本按 id / 唯一名称解析（复用 buildMissionBoard，错误口径完全一致）；
+ * - 对齐发现原样消费 MissionBoard.findings：不重写规则、不重判严重度；
+ * - 交付级固定规则单独命名：未完成事项汇总、未完成版本目标、版本范围内待批 /
+ *   已批准未应用提案、版本状态；未确认 Q&A / 开放高风险 / 失败或过期检查
+ *   由任务台发现带入，不在这里重复判定；
+ * - 未知进度保持 null，不按 0 兜底；
+ * - generatedAt 由调用方注入，所有列表固定排序；同一 revision 输出完全一致。
+ */
+export function buildDeliveryReview(
+  state: ProjectState,
+  target: string,
+  options: BuildWorkBriefOptions,
+): DeliveryReview {
+  const board = buildMissionBoard(state, target, options);
+  const version = board.contract.target;
+  const ranked: RankedEntry[] = [];
+  const push = (entry: DeliveryEntry, rank: number): void => {
+    ranked.push({ entry, rank });
+  };
+  const deliveryRank = (code: DeliveryRuleCode): number =>
+    1000 + DELIVERY_RULE_CODES.indexOf(code);
+
+  // 任务台发现：原样消费 code / severity / message / entity / closeHint 与既有顺序。
+  board.findings.forEach((finding, index) => {
+    push(
+      {
+        code: finding.code,
+        severity: finding.severity,
+        source: 'mission',
+        message: finding.message,
+        entityId: finding.entityId,
+        closeHint: finding.closeHint,
+      },
+      index,
+    );
+  });
+
+  // 版本范围：版本自身 + 子树事项 + 该版本目标（含已取消，便于提案定位）+ 开放风险。
+  const scopeIds = new Set<string>([version.id, ...descendantItemIds(state, version.id)]);
+  for (const goal of Object.values(state.goals ?? {})) {
+    if (goal.scope === 'version' && goal.versionId === version.id) scopeIds.add(goal.id);
+  }
+  for (const risk of board.contract.risks) scopeIds.add(risk.id);
+
+  // 交付级规则：未完成的版本事项汇总。
+  const unfinishedItems = descendantItemIds(state, version.id)
+    .map((id) => state.items[id])
+    .filter(
+      (item): item is ItemRecord =>
+        item !== undefined &&
+        item.deletedAt === null &&
+        item.type !== RISK_ITEM_TYPE &&
+        item.status !== 'completed' &&
+        item.status !== 'cancelled',
+    )
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (unfinishedItems.length > 0) {
+    const names = unfinishedItems
+      .slice(0, UNFINISHED_ITEM_NAMES_LIMIT)
+      .map((item) => `「${item.name}」`)
+      .join('、');
+    const omitted = unfinishedItems.length - UNFINISHED_ITEM_NAMES_LIMIT;
+    push(
+      {
+        code: 'unfinished_items',
+        severity: 'blocking',
+        source: 'delivery',
+        message: `版本「${version.name}」还有 ${unfinishedItems.length} 个未完成事项：${names}${
+          omitted > 0 ? ` 等（另有 ${omitted} 个）` : ''
+        }`,
+        entityId: version.id,
+        closeHint: `rdhub mission ${version.name} 查看未完成事项；完成或取消后重新审查`,
+      },
+      deliveryRank('unfinished_items'),
+    );
+  }
+
+  // 交付级规则：未完成的版本目标（没有目标同样是交付缺少承载）。
+  if (board.contract.goals.length === 0) {
+    push(
+      {
+        code: 'unfinished_goals',
+        severity: 'blocking',
+        source: 'delivery',
+        message: `版本「${version.name}」没有版本目标：交付缺少目标承载`,
+        entityId: version.id,
+        closeHint: `rdhub goal add <名称> --scope version --version ${version.name}`,
+      },
+      deliveryRank('unfinished_goals'),
+    );
+  }
+  for (const goal of board.contract.goals) {
+    if (goal.status === 'completed' && goal.progress !== null && goal.progress >= 1) continue;
+    push(
+      {
+        code: 'unfinished_goals',
+        severity: 'blocking',
+        source: 'delivery',
+        message: `版本目标「${goal.name}」未完成（状态 ${goal.status}，进度 ${
+          goal.progress === null ? '未知' : percentText(goal.progress)
+        }）`,
+        entityId: goal.id,
+        closeHint: `rdhub goal update ${goal.name} --status completed（确认达成后）；或继续推进挂载事项`,
+      },
+      deliveryRank('unfinished_goals'),
+    );
+  }
+
+  // 交付级规则：版本范围内待批 / 已批准未应用的提案。
+  for (const proposal of projectProposals(state)) {
+    if (proposal.status !== 'proposed' && proposal.status !== 'approved') continue;
+    if (!proposalTouchesVersion(proposal, scopeIds)) continue;
+    if (proposal.status === 'proposed') {
+      push(
+        {
+          code: 'proposal_pending',
+          severity: 'warning',
+          source: 'delivery',
+          message:
+            `版本范围内有待批提案「${proposal.reason}」（${proposal.proposalId}）：` +
+            `命令 ${proposal.commands.length} 条，检查 blocking ${proposal.check.blocking} / warning ${proposal.check.warning}`,
+          entityId: proposal.proposalId,
+          closeHint: `rdhub plan approve ${proposal.proposalId} 或 rdhub plan reject ${proposal.proposalId} --reason <原因>`,
+        },
+        deliveryRank('proposal_pending'),
+      );
+    } else {
+      push(
+        {
+          code: 'proposal_approved',
+          severity: 'blocking',
+          source: 'delivery',
+          message: `版本范围内的提案「${proposal.reason}」（${proposal.proposalId}）已批准但未应用：交付事实可能缺一批变更`,
+          entityId: proposal.proposalId,
+          closeHint: `rdhub plan apply ${proposal.proposalId}；或 rdhub plan proposals 查看全部提案`,
+        },
+        deliveryRank('proposal_approved'),
+      );
+    }
+  }
+
+  // 交付级规则：版本状态。放在最后，才能判断「已完成但仍阻塞」的不一致。
+  const hasBlocking = ranked.some(({ entry }) => entry.severity === 'blocking');
+  const statusEntry = versionStatusEntry(version, hasBlocking);
+  if (statusEntry !== null) push(statusEntry, deliveryRank('version_status'));
+
+  ranked.sort(compareRanked);
+  const entries = ranked.map(({ entry }) => entry);
+  const blocking = entries.filter((entry) => entry.severity === 'blocking');
+  const warning = entries.filter((entry) => entry.severity === 'warning');
+
+  return {
+    schemaVersion: DELIVERY_SCHEMA_VERSION,
+    generatedAt: board.generatedAt,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    target: {
+      id: version.id,
+      name: version.name,
+      status: version.status,
+      expectation: board.contract.expectation?.current ?? null,
+      progress: board.contract.progress.value,
+    },
+    ready: blocking.length === 0,
+    blocking,
+    warning,
+    counts: {
+      blocking: blocking.length,
+      warning: warning.length,
+      total: entries.length,
+    },
+    completion: { reasons: blocking.map((entry) => entry.message) },
+  };
+}

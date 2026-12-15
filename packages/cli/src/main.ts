@@ -10,6 +10,7 @@ import {
   ProjectCalculator,
   assertProposalApplicable,
   buildBrief,
+  buildDeliveryReview,
   buildHandoff,
   buildInbox,
   buildIntakeContext,
@@ -46,6 +47,7 @@ import {
   type BriefGap,
   type BriefMemory,
   type BriefVersionQa,
+  type DeliveryReview,
   type Handoff,
   type Inbox,
   type InboxResolvedKind,
@@ -97,6 +99,7 @@ const HELP = `研发中台 CLI（rdhub）
                                        --check 只列对齐发现，有 blocking 时退出码 1
   mission plan <版本> [--out <文件>] [--dry-run] [--json]
                                        把对齐发现转成可审查的变更集骨架（带基线 revision；TODO 需先补全）
+  delivery <版本> [--json]              交付审查：任务台发现 + 交付级规则，给出 ready / blocking / warning 与结论（只读）
   inbox [--version <版本>] [--limit N] [--json]
                                        判断队列：跨版本聚合待判断事实（只读；默认只看未取消版本）
   intake <文本> [--version <版本>] [--json]
@@ -855,6 +858,42 @@ function renderMission(board: MissionBoard): string {
   return lines.join('\n');
 }
 
+/**
+ * 交付审查的人读分节：先给结论与计数，再按固定顺序列出 blocking / warning。
+ * 不在这里重算规则：条目全部来自 core 的 delivery/v1 投影。
+ */
+function renderDelivery(review: DeliveryReview): string {
+  const lines: string[] = [];
+  lines.push(`交付审查：${review.target.name}  (${review.schemaVersion})`);
+  lines.push(
+    `  结论：${review.ready ? '可交付' : '不可交付'}  blocking ${review.blocking.length} / warning ${review.warning.length}`,
+  );
+  lines.push(
+    `  状态：${review.target.status}  预期：${review.target.expectation ?? '（未定义）'}  交付进度：${formatPercent(review.target.progress)}`,
+  );
+
+  const entries = [...review.blocking, ...review.warning];
+  if (entries.length === 0) {
+    lines.push('  （空态：没有可审查的交付条目）');
+  } else {
+    for (const entry of review.blocking) {
+      lines.push(`  [blocking] ${entry.code}  ${entry.message}  (entity=${entry.entityId})`);
+      lines.push(`      关闭：${entry.closeHint}`);
+    }
+    for (const entry of review.warning) {
+      lines.push(`  [warning] ${entry.code}  ${entry.message}  (entity=${entry.entityId})`);
+      lines.push(`      关闭：${entry.closeHint}`);
+    }
+  }
+
+  lines.push('完成说明：');
+  if (review.completion.reasons.length === 0) lines.push('  （无阻塞原因）');
+  for (const reason of review.completion.reasons) lines.push(`  - ${reason}`);
+  lines.push('');
+  lines.push(`revision：${review.revision}（生成于 ${review.generatedAt}）`);
+  return lines.join('\n');
+}
+
 /** 缺口清单：--check 的唯一输出；blocking 在前、warning 在后（核心已固定排序）。 */
 function renderGaps(gaps: readonly BriefGap[]): string {
   const blocking = gaps.filter((gap) => gap.severity === 'blocking').length;
@@ -1524,6 +1563,28 @@ const handlers: Record<string, Handler> = {
     }
     lines.push('提示：含 TODO: 的命令需先补全，再运行 rdhub plan check <文件>');
     process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 交付审查：任务台发现 + 交付级固定规则的只读投影。
+   * generatedAt 注入 project.updatedAt，同一 revision 连续执行输出完全一致。
+   */
+  async delivery(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub delivery <版本> [--json]');
+    const { project, state } = await loadModel(ctx, args);
+    const generatedAt = state.project.updatedAt;
+    const base = buildDeliveryReview(state, ref, { generatedAt });
+    const versionQa = await ctx.client.listVersionQa(project.id, base.target.id);
+    const review =
+      versionQa.length === 0
+        ? base
+        : buildDeliveryReview(state, ref, { generatedAt, versionQa });
+    if (flagBool(args.flags, 'json')) {
+      print(review);
+      return;
+    }
+    process.stdout.write(`${renderDelivery(review)}\n`);
   },
 
   /**
