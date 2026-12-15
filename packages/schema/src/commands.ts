@@ -305,6 +305,15 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     reason: z.string().trim().min(1),
   }),
   z.object({
+    type: z.literal('record_assumption_review'),
+    conclusionId: z.string().min(1),
+    status: z.enum(['confirmed', 'refuted']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+    // 可选证据 uri：提供时与 core 同口径，去空白后 1–1000 字。
+    evidence: z.string().trim().min(1).max(1000).optional(),
+  }),
+  z.object({
     type: z.literal('record_delivery'),
     versionId: z.string().min(1),
     decision: z.enum(['ship', 'hold']),

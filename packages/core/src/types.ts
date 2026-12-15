@@ -268,6 +268,7 @@ export type DomainEventType =
   | 'plan.rejected'
   | 'conclusion.recorded'
   | 'conclusion.retracted'
+  | 'assumption.reviewed'
   | 'delivery.recorded'
   | 'risk.disposition_recorded'
   | 'review.recorded';
@@ -313,6 +314,21 @@ export interface ConclusionRecordedPayload {
 export interface ConclusionRetractedPayload {
   conclusionId: string;
   reason?: string | null;
+}
+
+/**
+ * assumption.reviewed 事件 payload。
+ * 假设仍来自 conclusion.recorded（kind=assumption）；这里只追加审查事实。
+ */
+export interface AssumptionReviewedPayload {
+  conclusionId: string;
+  /** confirmed 表示确认，refuted 表示推翻。 */
+  status: 'confirmed' | 'refuted';
+  reason: string;
+  /** 可选证据地址；未提供时为 null。 */
+  evidence?: string | null;
+  /** 记录时被审查的 revision；事件自身提交后项目 revision 为 +1。 */
+  reviewedRevision: number;
 }
 
 // ---------------------------------------------------------------------------

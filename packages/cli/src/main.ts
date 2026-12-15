@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
+  ASSUMPTION_SCHEMA_VERSION,
   CHECK_OUTPUT_LIMIT,
   DomainError,
   INBOX_SEVERITIES,
@@ -46,6 +47,7 @@ import {
   nextAdvances,
   parseVersionDraft,
   planMetaOfEvent,
+  projectAssumptions,
   projectProposals,
   projectRiskDispositions,
   riskDispositionStatus,
@@ -56,6 +58,8 @@ import {
   type NodeStatus,
   type PlanCheckFinding,
   type ProjectState,
+  type AssumptionEntry,
+  type AssumptionStatus,
   type ItemReadModel,
   type ProposalRecord,
   type VersionDraft,
@@ -146,6 +150,10 @@ const HELP = `研发中台 CLI（rdhub）
              [--id <实体>] [--supersedes <id,...>] [--reason <原因>]
                                        记录一条显式结论（走命令层，留下事件）
   memory retract <结论 id> --reason <原因>  撤回一条有效结论（必须给出原因）
+  assumptions [--status open|confirmed|refuted] [--json]
+                                       假设审查视图：假设结论 + 最新审查与历史（只读）
+  assumption review <假设 id> --status confirmed|refuted --reason <原因> [--evidence <uri>]
+                                       记录假设审查：确认或推翻，只追加 assumption.reviewed
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
@@ -1539,6 +1547,51 @@ function renderMemory(memory: ProjectMemory): string {
   return lines.join('\n');
 }
 
+const ASSUMPTION_STATUS_LABEL: Record<AssumptionStatus, string> = {
+  open: '待审查',
+  confirmed: '已确认',
+  refuted: '已推翻',
+};
+
+/** 假设视图的人读输出：状态 + 来源 + 最新审查 + 历史，空态显式说明。 */
+function renderAssumptions(entries: readonly AssumptionEntry[], revision: number): string {
+  const lines: string[] = [];
+  lines.push(`假设：${ASSUMPTION_SCHEMA_VERSION} · revision ${revision} · ${entries.length} 条`);
+  if (entries.length === 0) {
+    lines.push('');
+    lines.push('（空：用 memory add "<假设>" --kind assumption 记录一条假设。）');
+    return lines.join('\n');
+  }
+  for (const entry of entries) {
+    const retracted = entry.retracted ? ' · 已撤回' : '';
+    lines.push('');
+    lines.push(`  - [${ASSUMPTION_STATUS_LABEL[entry.status]}]${retracted} ${entry.text}`);
+    lines.push(
+      `      id：${entry.conclusionId} · 范围：${entry.scope ?? '（未知）'}` +
+        (entry.scopeId === null ? '' : `/${entry.scopeId}`),
+    );
+    if (entry.latestReview === null) {
+      lines.push('      审查：（未审查）');
+    } else {
+      const review = entry.latestReview;
+      lines.push(
+        `      最新审查：${review.status} · revision ${review.projectRevision}` +
+          (review.reviewedRevision === null
+            ? ''
+            : `（审查时 revision ${review.reviewedRevision}）`) +
+          ` · ${review.reviewedAt}`,
+      );
+      if (review.reason !== null) lines.push(`      原因：${review.reason}`);
+      if (review.evidence !== null) lines.push(`      证据：${review.evidence}`);
+    }
+    if (entry.reviews.length > 1) {
+      lines.push(`      历史：${entry.reviews.map((review) => review.status).join(' → ')}`);
+    }
+    if (entry.retractedReason !== null) lines.push(`      撤回原因：${entry.retractedReason}`);
+  }
+  return lines.join('\n');
+}
+
 /**
  * 接手包的人读分节：固定顺序 焦点 → 有效记忆 → 待判断 → 下一步 → 变更摘要。
  * 不在这里重算任何规则，全部来自 core 的 handoff/v1 投影。
@@ -2328,6 +2381,33 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 假设审查视图：只读投影，不做门禁。
+   * --status 只过滤 open|confirmed|refuted；固定排序由 core 保证。
+   */
+  async assumptions(ctx, args) {
+    const status = flagString(args.flags, 'status');
+    if (args.flags['status'] !== undefined && status === undefined) {
+      fail('--status 需要 open|confirmed|refuted');
+    }
+    if (status !== undefined && status !== 'open' && status !== 'confirmed' && status !== 'refuted') {
+      fail(`--status 必须是 open|confirmed|refuted：${status}`);
+    }
+    const { state } = await loadModel(ctx, args);
+    const all = projectAssumptions(state);
+    const entries = status === undefined ? all : all.filter((entry) => entry.status === status);
+    if (flagBool(args.flags, 'json')) {
+      print({
+        schemaVersion: ASSUMPTION_SCHEMA_VERSION,
+        projectId: state.project.id,
+        revision: state.project.revision,
+        entries,
+      });
+      return;
+    }
+    process.stdout.write(`${renderAssumptions(entries, state.project.revision)}\n`);
+  },
+
+  /**
    * 项目记忆：把已有事实整理成带来源与状态的只读结论账本。
    * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
    */
@@ -2464,6 +2544,38 @@ const handlers: Record<string, Handler> = {
       reason,
     });
     print({ ok: true, conclusionId, revision: result.revision });
+  },
+
+  /**
+   * 假设审查：只追加 assumption.reviewed，不改假设文本或任何实体字段。
+   * 假设存在性 / 未撤回 / kind / status / 理由长度都由命令层校验。
+   */
+  async 'assumption review'(ctx, args) {
+    const conclusionId = args.positionals[0]?.trim();
+    if (!conclusionId) {
+      fail(
+        '用法：rdhub assumption review <假设 id> --status confirmed|refuted --reason <原因> [--evidence <uri>]',
+      );
+    }
+    const status = flagString(args.flags, 'status');
+    if (status !== 'confirmed' && status !== 'refuted') {
+      fail('--status 必须是 confirmed|refuted');
+    }
+    const reason = flagString(args.flags, 'reason');
+    if (reason === undefined) fail('必须给出 --reason <原因>');
+    const evidence = flagString(args.flags, 'evidence');
+    if (args.flags['evidence'] !== undefined && evidence === undefined) {
+      fail('--evidence 需要证据地址');
+    }
+    const { project } = await loadModel(ctx, args);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'record_assumption_review',
+      conclusionId,
+      status,
+      reason,
+      ...(evidence === undefined ? {} : { evidence }),
+    });
+    print({ ok: true, conclusionId, status, revision: result.revision });
   },
 
   /**
@@ -4919,7 +5031,7 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }

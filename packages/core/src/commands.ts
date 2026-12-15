@@ -23,6 +23,12 @@ import {
 import { assertProposalDraft, assertProposalResolution } from './proposal.js';
 import { projectMemoryEntries } from './memory.js';
 import {
+  ASSUMPTION_EVIDENCE_MAX_LENGTH,
+  ASSUMPTION_REASON_MAX_LENGTH,
+  ASSUMPTION_REVIEW_STATUSES,
+  type AssumptionReviewStatus,
+} from './assumption.js';
+import {
   RISK_DISPOSITION_DECISIONS,
   RISK_REASON_MAX_LENGTH,
   isRiskReviewDate,
@@ -252,6 +258,17 @@ export type Command =
       conclusionId: string;
       /** 必须给出原因，且只能撤回有效结论。 */
       reason: string;
+    }
+  | {
+      type: 'record_assumption_review';
+      /** 必须是存在、未被撤回的 assumption 结论。 */
+      conclusionId: string;
+      /** confirmed 表示确认，refuted 表示推翻。 */
+      status: AssumptionReviewStatus;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+      /** 可选证据地址（uri）；提供时不能为空。 */
+      evidence?: string;
     }
   | {
       type: 'record_delivery';
@@ -2059,6 +2076,81 @@ export function execute(
             'conclusion.retracted',
             null,
             { conclusionId: entry.id, reason },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_assumption_review': {
+      // 审查是快照事实：只追加 assumption.reviewed，不改假设文本或任何实体字段。
+      const conclusionId = command.conclusionId.trim();
+      if (conclusionId.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '假设 id 不能为空', {});
+      }
+      const entries = new Map(projectMemoryEntries(state).map((entry) => [entry.id, entry]));
+      const target = entries.get(conclusionId);
+      if (target === undefined) {
+        throw new DomainError(
+          'NODE_NOT_FOUND',
+          `结论不存在：${conclusionId}（只能引用当前项目的结论）`,
+          { conclusionId },
+        );
+      }
+      if (target.kind !== 'conclusion' || target.conclusionKind !== 'assumption') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `不是假设：${conclusionId}（来源 ${target.source.type}` +
+            `${target.conclusionKind === null ? '' : `/${target.conclusionKind}`}）`,
+          { conclusionId, source: target.source.type, kind: target.conclusionKind },
+        );
+      }
+      if (target.status === 'retracted') {
+        throw new DomainError('INVALID_ARGUMENT', `假设已撤回：${conclusionId}`, {
+          conclusionId,
+          status: target.status,
+        });
+      }
+      if (!ASSUMPTION_REVIEW_STATUSES.includes(command.status)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `审查 status 非法：${String(command.status)}（可选 confirmed / refuted）`,
+          { status: command.status },
+        );
+      }
+      const reason = command.reason.trim();
+      if (reason.length === 0 || reason.length > ASSUMPTION_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `审查原因去空白后必须是 1–${ASSUMPTION_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: ASSUMPTION_REASON_MAX_LENGTH },
+        );
+      }
+      const evidence = command.evidence === undefined ? null : command.evidence.trim();
+      if (
+        evidence !== null &&
+        (evidence.length === 0 || evidence.length > ASSUMPTION_EVIDENCE_MAX_LENGTH)
+      ) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `证据去空白后必须是 1–${ASSUMPTION_EVIDENCE_MAX_LENGTH} 字：${evidence.length}`,
+          { length: evidence.length, limit: ASSUMPTION_EVIDENCE_MAX_LENGTH },
+        );
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'assumption.reviewed',
+            null,
+            {
+              conclusionId: target.id,
+              status: command.status,
+              reason,
+              evidence,
+              reviewedRevision: state.project.revision,
+            },
             reason,
           ),
         ],
