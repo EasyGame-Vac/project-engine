@@ -14,7 +14,7 @@ import {
   itemParentId,
   tryGetItem,
 } from './graph.js';
-import { assertProposalDraft } from './proposal.js';
+import { assertProposalDraft, assertProposalResolution } from './proposal.js';
 import {
   buildCriteria,
   createItemRecord,
@@ -52,6 +52,7 @@ import type {
   ProjectState,
   ProposalCheckSummary,
   ProposalDiffSummary,
+  ProposalResolutionDecision,
   SystemRecord,
   VersionExpectationRecord,
   VersionRecord,
@@ -203,6 +204,13 @@ export type Command =
       commands: Command[];
       check: ProposalCheckSummary;
       diff: ProposalDiffSummary;
+    }
+  | {
+      type: 'resolve_proposal';
+      proposalId: string;
+      decision: ProposalResolutionDecision;
+      /** 驳回必填；批准可选。 */
+      reason?: string;
     };
 
 function assertPatchKeys(patch: NodePatch): void {
@@ -1628,6 +1636,23 @@ export function execute(
       // 提案只追加事实事件，不改任何实体；完整命令留在 payload，供后续批准复查。
       const payload = assertProposalDraft(command, state.events);
       return commit(state, [draftEvent('plan.proposed', null, { ...payload }, payload.reason)], ctx);
+    }
+
+    case 'resolve_proposal': {
+      // 裁决与应用分开提交：这里只写 plan.approved / plan.rejected，不执行提案命令。
+      if (ctx.plan) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          '裁决命令必须单独提交，不能携带 planId（裁决与应用分开）',
+          { planId: ctx.plan.id },
+        );
+      }
+      const resolution = assertProposalResolution(state, command);
+      return commit(
+        state,
+        [draftEvent(resolution.eventType, null, resolution.payload, resolution.reason)],
+        ctx,
+      );
     }
 
     default: {

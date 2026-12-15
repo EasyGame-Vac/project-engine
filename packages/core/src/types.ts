@@ -262,7 +262,9 @@ export type DomainEventType =
   | 'version.expectation_changed'
   | 'item.active_in_system_changed'
   | 'project.direction_changed'
-  | 'plan.proposed';
+  | 'plan.proposed'
+  | 'plan.approved'
+  | 'plan.rejected';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -324,6 +326,27 @@ export interface ProposalPayload {
 }
 
 /** 提案投影：事件事实 + 事件元信息，不进入事实表。 */
+export type ProposalResolutionDecision = 'approve' | 'reject';
+
+/** 提案状态由事件事实派生：提出 → （批准 → 已应用）或 驳回。 */
+export type ProposalStatus = 'proposed' | 'approved' | 'rejected' | 'applied';
+
+/** 裁决事件（plan.approved / plan.rejected）的事实投影。 */
+export interface ProposalResolution {
+  decision: ProposalResolutionDecision;
+  /** 驳回必填；批准可选。 */
+  reason: string | null;
+  eventId: string;
+  projectRevision: number;
+  resolvedAt: string;
+  actorId: string;
+  actorType: ActorType;
+}
+
+/**
+ * 提案投影：事件事实 + 事件元信息，不进入事实表。
+ * status / appliedRevision 都由事件流计算，不落额外存储字段。
+ */
 export interface ProposalRecord extends ProposalPayload {
   projectId: string;
   eventId: string;
@@ -331,6 +354,10 @@ export interface ProposalRecord extends ProposalPayload {
   proposedAt: string;
   actorId: string;
   actorType: ActorType;
+  status: ProposalStatus;
+  resolution: ProposalResolution | null;
+  /** 同一 planId 首次出现在非提案事件流中的 revision；未应用为 null。 */
+  appliedRevision: number | null;
 }
 
 // ---------------------------------------------------------------------------

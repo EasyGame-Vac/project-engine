@@ -1,14 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import {
   PROPOSAL_COMMAND_LIMIT,
+  assertProposalApplicable,
+  createSequentialIds,
+  createSteppingClock,
+  createSystemContext,
   projectProposals,
+  simulatePlan,
   type Command,
   type ProposalCheckFindingSummary,
   type ProposalCheckSummary,
   type ProposalDiffSummary,
   type ProposalRecord,
 } from '../src/index.js';
-import { addNode, catchDomainError, makeService } from './helpers.js';
+import { FIXED_START, addNode, catchDomainError, makeService } from './helpers.js';
 
 const EMPTY_DIFF: ProposalDiffSummary = { added: 0, updated: 0, removed: 0 };
 
@@ -186,5 +191,206 @@ describe('projectProposals', () => {
     const svc = makeService();
     addNode(svc, svc.rootId, '普通事项');
     expect(projectProposals(svc.state)).toEqual([]);
+  });
+});
+
+function resolveCommand(
+  proposalId: string,
+  decision: 'approve' | 'reject',
+  reason?: string,
+): Command {
+  return {
+    type: 'resolve_proposal',
+    proposalId,
+    decision,
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+function applyContext(proposal: ProposalRecord) {
+  return createSystemContext({
+    ids: createSequentialIds(10_000),
+    clock: createSteppingClock(FIXED_START),
+    actor: { id: 'applier', type: 'user' },
+    plan: { id: proposal.planId, reason: proposal.reason },
+  });
+}
+
+describe('resolve_proposal 裁决', () => {
+  it('批准只写 plan.approved，状态为已批准但未应用', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '待开工事项');
+    const baselineRevision = svc.revision;
+    svc.dispatch(
+      proposalCommand({
+        baselineRevision,
+        commands: [{ type: 'change_status', nodeId: itemId, to: 'in_progress' }],
+      }),
+    );
+    const beforeApprove = svc.revision;
+
+    const events = svc.dispatch(resolveCommand('proposal-1', 'approve', '同意开工'));
+
+    expect(events).toHaveLength(1);
+    expect(events[0]!.type).toBe('plan.approved');
+    expect(events[0]!.reason).toBe('同意开工');
+    expect(svc.revision).toBe(beforeApprove + 1);
+    const proposal = projectProposals(svc.state)[0]!;
+    expect(proposal.status).toBe('approved');
+    expect(proposal.appliedRevision).toBeNull();
+    expect(proposal.resolution).toMatchObject({
+      decision: 'approve',
+      reason: '同意开工',
+      projectRevision: beforeApprove + 1,
+    });
+    // 批准不等于已应用：实体状态没有被裁决命令改写。
+    expect(svc.state.items[itemId]!.status).not.toBe('in_progress');
+  });
+
+  it('同一提案不能批准两次', () => {
+    const svc = makeService();
+    svc.dispatch(proposalCommand());
+    svc.dispatch(resolveCommand('proposal-1', 'approve'));
+    const revision = svc.revision;
+
+    const error = catchDomainError(() => svc.dispatch(resolveCommand('proposal-1', 'approve')));
+
+    expect(error.code).toBe('INVALID_TRANSITION');
+    expect(error.message).toContain('已批准');
+    expect(svc.revision).toBe(revision);
+    expect(
+      svc.state.events.filter((event) => event.type === 'plan.approved'),
+    ).toHaveLength(1);
+  });
+
+  it('基线过期时拒绝批准，并提示重新提案', () => {
+    const svc = makeService();
+    const baselineRevision = svc.revision;
+    svc.dispatch(proposalCommand({ baselineRevision }));
+    addNode(svc, svc.rootId, '提案后新增');
+    const revision = svc.revision;
+
+    const error = catchDomainError(() => svc.dispatch(resolveCommand('proposal-1', 'approve')));
+
+    expect(error.code).toBe('VERSION_CONFLICT');
+    expect(error.message).toContain('已过期');
+    expect(error.message).toContain('重新提案');
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)[0]!.status).toBe('proposed');
+  });
+
+  it('驳回必须给原因，且驳回后不能批准', () => {
+    const svc = makeService();
+    svc.dispatch(proposalCommand());
+    const revision = svc.revision;
+
+    const missingReason = catchDomainError(() =>
+      svc.dispatch(resolveCommand('proposal-1', 'reject')),
+    );
+    expect(missingReason.code).toBe('INVALID_ARGUMENT');
+    expect(missingReason.message).toContain('原因');
+    expect(svc.revision).toBe(revision);
+
+    const events = svc.dispatch(resolveCommand('proposal-1', 'reject', '方案风险过高'));
+    expect(events[0]!.type).toBe('plan.rejected');
+    expect(events[0]!.reason).toBe('方案风险过高');
+    const proposal = projectProposals(svc.state)[0]!;
+    expect(proposal.status).toBe('rejected');
+    expect(proposal.resolution?.reason).toBe('方案风险过高');
+    expect(proposal.appliedRevision).toBeNull();
+
+    const approveAfterReject = catchDomainError(() =>
+      svc.dispatch(resolveCommand('proposal-1', 'approve')),
+    );
+    expect(approveAfterReject.code).toBe('INVALID_TRANSITION');
+    expect(approveAfterReject.message).toContain('已驳回');
+  });
+
+  it('未知提案明确拒绝', () => {
+    const svc = makeService();
+    const error = catchDomainError(() => svc.dispatch(resolveCommand('missing', 'approve')));
+    expect(error.code).toBe('NODE_NOT_FOUND');
+  });
+});
+
+describe('提案应用门禁', () => {
+  it('未批准的提案不能应用，批准后应用事实由 planId 事件投影', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '待开工事项');
+    const baselineRevision = svc.revision;
+    svc.dispatch(
+      proposalCommand({
+        baselineRevision,
+        commands: [{ type: 'change_status', nodeId: itemId, to: 'in_progress' }],
+      }),
+    );
+    const proposal = projectProposals(svc.state)[0]!;
+
+    const notApproved = catchDomainError(() =>
+      assertProposalApplicable(svc.state, proposal),
+    );
+    expect(notApproved.code).toBe('INVALID_TRANSITION');
+    expect(notApproved.message).toContain('尚未批准');
+
+    svc.dispatch(resolveCommand('proposal-1', 'approve'));
+    const approved = assertProposalApplicable(svc.state, 'proposal-1');
+    expect(approved.status).toBe('approved');
+
+    const simulation = simulatePlan(svc.state, approved.commands, applyContext(approved));
+    expect(simulation.ok).toBe(true);
+    const appliedProposal = projectProposals(simulation.state)[0]!;
+    expect(appliedProposal.status).toBe('applied');
+    expect(appliedProposal.appliedRevision).toBe(simulation.finalRevision);
+    expect(simulation.state.items[itemId]!.status).toBe('in_progress');
+
+    const duplicate = catchDomainError(() =>
+      assertProposalApplicable(simulation.state, 'proposal-1'),
+    );
+    expect(duplicate.code).toBe('DUPLICATE');
+    expect(duplicate.message).toContain('已应用');
+  });
+
+  it('重复应用同一 planId 在执行任何命令前拒绝', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '待开工事项');
+    const baselineRevision = svc.revision;
+    svc.dispatch(
+      proposalCommand({
+        baselineRevision,
+        commands: [{ type: 'change_status', nodeId: itemId, to: 'in_progress' }],
+      }),
+    );
+    svc.dispatch(resolveCommand('proposal-1', 'approve'));
+    const proposal = assertProposalApplicable(svc.state, 'proposal-1');
+    const applied = simulatePlan(svc.state, proposal.commands, applyContext(proposal));
+    expect(applied.ok).toBe(true);
+
+    const error = catchDomainError(() =>
+      simulatePlan(applied.state, proposal.commands, applyContext(proposal)),
+    );
+    expect(error.code).toBe('DUPLICATE');
+    expect(error.message).toContain(proposal.planId);
+  });
+
+  it('预演失败不改变原 revision，也不产生应用事实', () => {
+    const svc = makeService();
+    const baselineRevision = svc.revision;
+    svc.dispatch(
+      proposalCommand({
+        baselineRevision,
+        commands: [{ type: 'set_progress', nodeId: 'missing-item', value: 0.5 }],
+      }),
+    );
+    svc.dispatch(resolveCommand('proposal-1', 'approve'));
+    const proposal = assertProposalApplicable(svc.state, 'proposal-1');
+    const revision = svc.revision;
+
+    const simulation = simulatePlan(svc.state, proposal.commands, applyContext(proposal));
+
+    expect(simulation.ok).toBe(false);
+    expect(simulation.failure?.code).toBe('NODE_NOT_FOUND');
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)[0]!.status).toBe('approved');
+    expect(projectProposals(svc.state)[0]!.appliedRevision).toBeNull();
   });
 });

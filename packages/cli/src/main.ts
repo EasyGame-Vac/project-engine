@@ -7,6 +7,7 @@ import {
   INBOX_SEVERITIES,
   PROPOSAL_COMMAND_LIMIT,
   ProjectCalculator,
+  assertProposalApplicable,
   buildBrief,
   buildInbox,
   buildMissionBoard,
@@ -24,6 +25,7 @@ import {
   estimateGoalProgress,
   evaluateVersion,
   findExpectation,
+  findProposal,
   isItemActive,
   nextAdvances,
   planMetaOfEvent,
@@ -34,6 +36,7 @@ import {
   type PlanCheckFinding,
   type ProjectState,
   type ItemReadModel,
+  type ProposalRecord,
   type BriefChanges,
   type BriefContext,
   type BriefGap,
@@ -118,7 +121,13 @@ const HELP = `研发中台 CLI（rdhub）
                                         审查变更集：预演、基线、范围、TODO、不可逆命令、planId（只读，不落库）
   plan propose <文件> [--id <id>] [--reason <原因>] [--json]
                                         本地 checkPlan 预演后把计划记录成提案（1–49 条命令，落库一次）
-  plan proposals [--json]               列出待批提案（只读投影，最新在前）
+  plan approve <提案> [--reason <原因>] [--json]
+                                       批准提案（仅裁决，不执行；批准不等于已应用）
+  plan reject <提案> --reason <原因> [--json]
+                                       驳回提案（必须给原因，留下驳回事实）
+  plan apply <提案> [--dry-run] [--json]
+                                       应用已批准且未应用的提案（整批原子；--dry-run 只预演）
+  plan proposals [--json]               列出提案状态（只读投影，最新在前）
   plan log [--limit N]                  按变更集 id 聚合事件流（只读审计，不支持回滚）
   move <节点> <新父节点>                移动节点到新父节点（保留历史与验收条件）
   progress <节点> <0-100>               人工进度（仅叶节点）
@@ -182,6 +191,37 @@ interface Ctx {
 
 function fail(message: string): never {
   throw new HubError('USAGE', message);
+}
+
+/** 核心领域拒绝保留原错误码，CLI 不再包装成 INTERNAL。 */
+function failDomain(error: unknown): never {
+  if (error instanceof DomainError) {
+    throw new HubError(error.code, error.message, 0, error.details);
+  }
+  throw error;
+}
+
+const PROPOSAL_STATUS_LABEL: Record<ProposalRecord['status'], string> = {
+  proposed: '待批准',
+  approved: '已批准（未应用）',
+  rejected: '已驳回',
+  applied: '已应用',
+};
+
+function requireProposal(state: ProjectState, ref: string): ProposalRecord {
+  try {
+    return findProposal(state, ref);
+  } catch (error) {
+    return failDomain(error);
+  }
+}
+
+function requireApplicableProposal(state: ProjectState, ref: string): ProposalRecord {
+  try {
+    return assertProposalApplicable(state, findProposal(state, ref));
+  } catch (error) {
+    return failDomain(error);
+  }
 }
 
 /** brief / work 共用 --since 解析：必须是 0~当前 revision 的整数，与核心同一口径。 */
@@ -2047,7 +2087,148 @@ const handlers: Record<string, Handler> = {
     process.stdout.write(`${lines.join('\n')}\n`);
   },
 
-  /** 列出待批提案：排序与 Web 共用 core 投影，避免两端各写一套。 */
+  /**
+   * 批准提案：只写 plan.approved，不执行提案命令。
+   * 批准与应用分开提交，界面必须把「已批准（未应用）」和「已应用」分开显示。
+   */
+  async 'plan approve'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub plan approve <提案> [--reason <原因>] [--json]');
+    const { project, state } = await loadModel(ctx, args);
+    const proposal = requireProposal(state, ref);
+    const reason = flagString(args.flags, 'reason')?.trim();
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [
+        {
+          type: 'resolve_proposal',
+          proposalId: proposal.proposalId,
+          decision: 'approve',
+          ...(reason ? { reason } : {}),
+        },
+      ],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ...result,
+        proposal: {
+          proposalId: proposal.proposalId,
+          planId: proposal.planId,
+          decision: 'approve',
+          status: 'approved',
+          applied: false,
+        },
+      });
+      return;
+    }
+    const lines = [
+      `已批准（尚未应用）：${proposal.proposalId}`,
+      `  变更集：${proposal.planId}`,
+      `  命令：${proposal.commands.length} 条（裁决只写 plan.approved，未执行）`,
+      `  应用：rdhub plan apply ${proposal.proposalId}`,
+      `  revision：${result.startRevision} → ${result.revision}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /** 驳回提案：必须给出原因；驳回同样留痕，避免同一提案反复出现。 */
+  async 'plan reject'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub plan reject <提案> --reason <原因> [--json]');
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason) fail('驳回提案必须给出原因：--reason <原因>');
+    const { project, state } = await loadModel(ctx, args);
+    const proposal = requireProposal(state, ref);
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [
+        {
+          type: 'resolve_proposal',
+          proposalId: proposal.proposalId,
+          decision: 'reject',
+          reason,
+        },
+      ],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ...result,
+        proposal: {
+          proposalId: proposal.proposalId,
+          planId: proposal.planId,
+          decision: 'reject',
+          reason,
+          status: 'rejected',
+          applied: false,
+        },
+      });
+      return;
+    }
+    const lines = [
+      `已驳回：${proposal.proposalId}`,
+      `  变更集：${proposal.planId}`,
+      `  原因：${reason}`,
+      `  驳回不等于应用；如需继续请重新提案。`,
+      `  revision：${result.startRevision} → ${result.revision}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 应用提案：只接受已批准且未应用的提案；整批一次保存，任一命令失败全部回滚。
+   * --dry-run 只做服务端预演，输出命令数与 diff，不改变 revision。
+   */
+  async 'plan apply'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub plan apply <提案> [--dry-run] [--json]');
+    const { project, state } = await loadModel(ctx, args);
+    const proposal = requireApplicableProposal(state, ref);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    // planId 复用提案 id：应用事实通过既有 plan 元信息判断，不新增存储字段。
+    const request = {
+      commands: proposal.commands,
+      expectedRevision: state.project.revision,
+      dryRun,
+      planId: proposal.planId,
+      reason: proposal.reason,
+    };
+    const result = await ctx.client.commandBatch(project.id, request);
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ...result,
+        proposal: {
+          proposalId: proposal.proposalId,
+          planId: proposal.planId,
+          status: dryRun ? 'approved' : 'applied',
+          applied: !dryRun,
+          appliedRevision: dryRun ? null : result.revision,
+        },
+      });
+      return;
+    }
+    const lines = dryRun
+      ? [`预演：${result.commands.length} 条命令（未落库）`]
+      : [`已应用：${result.commands.length} 条命令`];
+    lines.push(
+      `  提案：${proposal.proposalId}（${dryRun ? '已批准，未应用' : '已应用'}）`,
+      `  变更集：${proposal.planId}（${proposal.reason}）`,
+    );
+    for (const step of result.commands) {
+      const events = step.events.map((event) => event.type).join('、') || '无事件';
+      lines.push(`  ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+    }
+    if (result.diff) {
+      lines.push(...renderPlanDiff(result.diff, flagBool(args.flags, 'verbose')));
+    }
+    lines.push(
+      dryRun
+        ? `  当前 revision 保持 ${result.startRevision}（预演不改事实）`
+        : `  revision：${result.startRevision} → ${result.revision}`,
+    );
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /** 列出提案：状态与是否已应用都由 core 投影计算，避免两端各写一套。 */
   async 'plan proposals'(ctx, args) {
     const { state } = await loadModel(ctx, args);
     const proposals = projectProposals(state);
@@ -2055,17 +2236,21 @@ const handlers: Record<string, Handler> = {
       print(proposals);
       return;
     }
-    const lines = [`待批提案：${proposals.length} 条`];
+    const lines = [`提案：${proposals.length} 条`];
     if (proposals.length === 0) {
       lines.push('  （无）');
     }
     for (const proposal of proposals) {
       lines.push(
-        `  ${proposal.proposalId}  baseline ${proposal.baselineRevision}  命令 ${proposal.commands.length}  ` +
+        `  ${proposal.proposalId}  ${PROPOSAL_STATUS_LABEL[proposal.status]}  ` +
+          `baseline ${proposal.baselineRevision}  命令 ${proposal.commands.length}  ` +
           `blocking ${proposal.check.blocking} / warning ${proposal.check.warning}  ` +
           `diff +${proposal.diff.added} ~${proposal.diff.updated} -${proposal.diff.removed}`,
       );
       lines.push(`      变更集：${proposal.planId}  原因：${proposal.reason}`);
+      if (proposal.appliedRevision !== null) {
+        lines.push(`      已应用于 revision ${proposal.appliedRevision}`);
+      }
     }
     process.stdout.write(`${lines.join('\n')}\n`);
   },

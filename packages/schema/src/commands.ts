@@ -314,10 +314,32 @@ const proposalCommandSchema = z.object({
   diff: proposalDiffSchema,
 });
 
-export const commandSchema = z.discriminatedUnion('type', [
-  ...baseCommandSchema.options,
-  proposalCommandSchema,
-]);
+const resolveProposalSchema = z.object({
+  type: z.literal('resolve_proposal'),
+  proposalId: z.string().min(1).max(128),
+  decision: z.enum(['approve', 'reject']),
+  reason: z.string().max(500).optional(),
+});
+
+export const commandSchema = z
+  .discriminatedUnion('type', [
+    ...baseCommandSchema.options,
+    proposalCommandSchema,
+    resolveProposalSchema,
+  ])
+  .superRefine((value, ctx) => {
+    if (
+      value.type === 'resolve_proposal' &&
+      value.decision === 'reject' &&
+      (value.reason === undefined || value.reason.trim().length === 0)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['reason'],
+        message: '驳回提案必须给出原因（reason）',
+      });
+    }
+  });
 
 /** 编译期保证协议与核心命令类型一致；新加命令会在这里报错。 */
 export type ParsedCommand = z.infer<typeof commandSchema>;
@@ -366,6 +388,17 @@ export const commandBatchRequestSchema = z
         code: 'custom',
         path: ['reason'],
         message: 'reason 需要与 planId 一起使用',
+      });
+    }
+    // 裁决与应用分开提交：提案最多 49 条，再加 1 条裁决就会超过批量上限 50。
+    if (
+      value.commands.length > 1 &&
+      value.commands.some((command) => command.type === 'resolve_proposal')
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['commands'],
+        message: 'resolve_proposal 必须单独提交，不能与其它命令同批（裁决与应用分开）',
       });
     }
   });
