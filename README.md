@@ -137,6 +137,26 @@ node packages/cli/bin/rdhub.mjs plan apply demo-proposal
 
 `check` 在本地执行 `--` 后的命令，记录退出码与输出尾部（默认最多 2000 字符，`--no-output` 可关闭）；检查失败也会记录。它是检查事实，不是服务端的执行证明。
 
+### 版本草案：先检查，再落地
+
+```bash
+# 1. 把现有版本导出成可编辑草案（只读，默认 stdout；--out 写文件）
+node packages/cli/bin/rdhub.mjs draft export <版本> --out draft.json
+
+# 2. 校验结构与引用（含命令上限）；有 blocking 时退出码 1
+node packages/cli/bin/rdhub.mjs draft check draft.json
+
+# 3. 对比草案与现状：新增 / 漂移 / 缺失（缺失只报告，不删除）
+node packages/cli/bin/rdhub.mjs draft diff draft.json
+
+# 4. 预演后落地：结构 → 接线两个阶段；已有 draftKey 时改为增量补差
+node packages/cli/bin/rdhub.mjs draft apply draft.json --dry-run
+node packages/cli/bin/rdhub.mjs draft apply draft.json
+```
+
+草案只编译现有命令，不替代验收门禁；两阶段不是原子的，失败时按「已落地 / 未落地阶段」报告，
+修好后重跑即可。协议口径见 [实现决策](docs/实现决策.md) §31。
+
 ## 目录结构
 
 ```text
