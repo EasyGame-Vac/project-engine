@@ -1,6 +1,7 @@
 import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
+  buildVersionRetro,
   evaluateVersion,
   findExpectation,
   listGoals,
@@ -21,6 +22,7 @@ import { formatDate, formatDateTime } from '../lib/format';
 import { createGoalProgressResolver } from '../lib/goal-progress';
 import { flattenItems } from '../data/workspace';
 import { allVersionViews, canWrite, entityName, isDefectEntity, matches, nodeOptions, type PageProps } from './shared';
+import { summarizeRetro } from './retro';
 
 type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
@@ -204,6 +206,16 @@ export function VersionsPage({
   );
   const expectation = selected ? findExpectation(state, 'version', selected.id) : undefined;
   const readiness = selected ? evaluateVersion(state, selected.id) : null;
+  // 版本复盘与 CLI 同源：直接调用 core 的 retro/v1 投影，页面只做摘要展示。
+  const retroSummary = useMemo(
+    () =>
+      selected
+        ? summarizeRetro(
+            buildVersionRetro(state, selected.id, { generatedAt: state.project.updatedAt }),
+          )
+        : null,
+    [state, selected?.id],
+  );
 
   // 版本维度独立数据：体验场景与 Q&A
   const projectId = state.project.id;
@@ -997,6 +1009,43 @@ export function VersionsPage({
                     </b>
                   </div>
                 </div>
+
+                {retroSummary ? (
+                  <div className="version-accept-expect">
+                    <span>版本复盘</span>
+                    <p
+                      className={retroSummary.expectation ? undefined : 'is-warn-text'}
+                      title={retroSummary.expectation ?? undefined}
+                    >
+                      {retroSummary.expectation ?? '（尚未定义预期）'} · 修订 {retroSummary.expectationRevisions} 次
+                    </p>
+                    <p className="muted small">{retroSummary.itemsText}</p>
+                    <p className="muted small">
+                      交付裁决：{retroSummary.deliveryLabel} · {retroSummary.deliveryDetail}
+                    </p>
+                    <p className="muted small">
+                      债务：阻塞 {retroSummary.groups[0]?.total ?? 0} · 提醒 {retroSummary.groups[1]?.total ?? 0}
+                    </p>
+                    {retroSummary.emptyState.empty ? (
+                      <p className="muted small">
+                        <b>{retroSummary.emptyState.title}</b>：{retroSummary.emptyState.detail}
+                      </p>
+                    ) : null}
+                    {retroSummary.firstDebt ? (
+                      <div className="version-accept-gaps">
+                        <span>首条债务 · {retroSummary.firstDebt.debt.code}</span>
+                        <p className="muted small" title={retroSummary.firstDebt.messageFull}>
+                          {retroSummary.firstDebt.message}
+                        </p>
+                        <p className="muted small" title={retroSummary.firstDebt.closeHintFull}>
+                          关闭：{retroSummary.firstDebt.closeHint}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="muted small">没有待清债务。</p>
+                    )}
+                  </div>
+                ) : null}
 
                 {relatedReady && uncoveredGoals.length > 0 ? (
                   <div className="version-accept-gaps">

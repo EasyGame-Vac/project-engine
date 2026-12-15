@@ -16,6 +16,7 @@ import {
   buildIntakeContext,
   buildMissionBoard,
   buildProjectMemory,
+  buildVersionRetro,
   buildWorkEpisode,
   buildWorkThread,
   checkPlan,
@@ -58,6 +59,7 @@ import {
   type MissionFinding,
   type ProjectMemory,
   type VersionBrief,
+  type VersionRetro,
   type WorkBrief,
   type WorkEpisode,
   type WorkThread,
@@ -102,6 +104,8 @@ const HELP = `研发中台 CLI（rdhub）
   delivery <版本> [--json]              交付审查：任务台发现 + 交付级规则，给出 ready / blocking / warning 与结论（只读）
   delivery record <版本> ship|hold --reason <原因> [--json]
                                        记录交付裁决：只追加 delivery.recorded 事件并快照当时审查
+  retro <版本> [--json]                版本复盘：承诺（预期/修订数）、事实（交付/目标/事项/风险/检查）、
+                                       未清债务（固定 code 顺序，每条带关闭提示；只读）
   inbox [--version <版本>] [--limit N] [--json]
                                        判断队列：跨版本聚合待判断事实（只读；默认只看未取消版本）
   intake <文本> [--version <版本>] [--json]
@@ -896,6 +900,83 @@ function renderDelivery(review: DeliveryReview): string {
   return lines.join('\n');
 }
 
+/** 交付裁决状态的中文标签；与 core 的 DeliveryShipState 一一对应。 */
+const RETRO_DELIVERY_STATE_LABEL: Record<VersionRetro['delivery']['state'], string> = {
+  missing: '未裁决',
+  hold: '暂缓（hold）',
+  stale: '裁决已过期',
+  current: '有效（ship）',
+};
+
+/**
+ * 版本复盘的人读分节：承诺 / 事实 / 未清债务。
+ * 不在这里重算规则：目标、事项、风险、检查与债务全部来自 core 的 retro/v1 投影。
+ */
+function renderRetro(retro: VersionRetro): string {
+  const lines: string[] = [];
+  lines.push(`版本复盘：${retro.target.name}  (${retro.schemaVersion})`);
+  lines.push(
+    `  承诺：${retro.target.expectation ?? '（未定义）'}  修订 ${retro.target.expectationRevisions} 次  交付进度：${formatPercent(retro.target.progress.value)}`,
+  );
+
+  const delivery = retro.delivery;
+  const decision = delivery.decision === null ? '' : `  裁决：${delivery.decision}`;
+  const reason = delivery.reason === null ? '' : `  原因：${delivery.reason}`;
+  lines.push(`  交付：${RETRO_DELIVERY_STATE_LABEL[delivery.state]}${decision}${reason}`);
+
+  lines.push(`目标：${retro.goals.length} 个`);
+  if (retro.goals.length === 0) lines.push('  （无）');
+  for (const goal of retro.goals) {
+    const removal =
+      goal.removalKind === null
+        ? ''
+        : `  移除：${goal.removalKind}${goal.removalReason === null ? '' : `（${goal.removalReason}）`}`;
+    lines.push(
+      `  - ${goal.name} (${goal.status})  进度 ${formatPercent(goal.progress)}  挂载 ${goal.itemIds.length}  活跃 ${goal.activeItemIds.length}${removal}`,
+    );
+  }
+
+  const byStatus = Object.entries(retro.items.byStatus)
+    .filter(([, count]) => count > 0)
+    .map(([status, count]) => `${status} ${count}`)
+    .join(' / ');
+  lines.push(
+    `事项：${retro.items.total} 个${byStatus === '' ? '' : `（${byStatus}）`}  重开 ${retro.items.reopenedCount} 个 / ${retro.items.reopenTotal} 次  未知进度 ${retro.items.unknownProgressCount} 个`,
+  );
+  if (retro.items.unknownProgress.length > 0) {
+    lines.push(`  未知进度：${retro.items.unknownProgress.join('、')}（未知不等于 0）`);
+  }
+
+  lines.push(`风险：${retro.risks.length} 条（单列，不进入事项计数）`);
+  if (retro.risks.length === 0) lines.push('  （无）');
+  for (const risk of retro.risks) {
+    lines.push(
+      `  - ${risk.name} (${risk.status})  严重度 ${risk.severity ?? '未知'}${risk.mitigation === null ? '' : `  应对：${risk.mitigation}`}`,
+    );
+  }
+
+  const outcomes = Object.entries(retro.checks.byOutcome)
+    .filter(([, count]) => count > 0)
+    .map(([outcome, count]) => `${outcome} ${count}`)
+    .join(' / ');
+  lines.push(
+    `验收检查：${retro.checks.total} 条条件${outcomes === '' ? '' : `（${outcomes}）`}`,
+  );
+
+  lines.push(`未清债务：${retro.debts.length} 条`);
+  if (retro.debts.length === 0) lines.push('  （无）');
+  for (const debt of retro.debts) {
+    lines.push(
+      `  [${debt.severity}] ${debt.code}  ${debt.message}  (entity=${debt.entityId})`,
+    );
+    lines.push(`      关闭：${debt.closeHint}`);
+  }
+
+  lines.push('');
+  lines.push(`revision：${retro.revision}（生成于 ${retro.generatedAt}）`);
+  return lines.join('\n');
+}
+
 /** 缺口清单：--check 的唯一输出；blocking 在前、warning 在后（核心已固定排序）。 */
 function renderGaps(gaps: readonly BriefGap[]): string {
   const blocking = gaps.filter((gap) => gap.severity === 'blocking').length;
@@ -1622,6 +1703,34 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderDelivery(review)}\n`);
+  },
+
+  /**
+   * 版本复盘：承诺 / 事实 / 未清债务的只读投影。
+   * 版本解析与 mission / delivery 同一口径；generatedAt 注入 project.updatedAt，
+   * 保证同一 revision 连续执行输出完全一致。
+   */
+  async retro(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub retro <版本> [--json]');
+    const { project, state } = await loadModel(ctx, args);
+    const generatedAt = state.project.updatedAt;
+    let base: VersionRetro;
+    try {
+      base = buildVersionRetro(state, ref, { generatedAt });
+    } catch (error) {
+      return failDomain(error);
+    }
+    const versionQa = await ctx.client.listVersionQa(project.id, base.target.id);
+    const retro =
+      versionQa.length === 0
+        ? base
+        : buildVersionRetro(state, ref, { generatedAt, versionQa });
+    if (flagBool(args.flags, 'json')) {
+      print(retro);
+      return;
+    }
+    process.stdout.write(`${renderRetro(retro)}\n`);
   },
 
   /**
