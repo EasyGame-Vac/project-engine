@@ -320,6 +320,8 @@ export interface ProposalPayload {
   baselineRevision: number;
   /** 为什么提出这份计划；必须非空。 */
   reason: string;
+  /** 这组命令要解决什么；可选，去空白后 1–2000 字。旧事件缺失时为 null。 */
+  intent?: string | null;
   commands: Command[];
   check: ProposalCheckSummary;
   diff: ProposalDiffSummary;

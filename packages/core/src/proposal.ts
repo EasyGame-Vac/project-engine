@@ -29,6 +29,9 @@ export const PROPOSAL_COMMAND_LIMIT = 49;
 /** proposalId / planId 的长度上限，与 schema 的 planId 保持同一量级。 */
 export const PROPOSAL_ID_LIMIT = 128;
 
+/** 提案意图的长度上限；旧事件没有该字段，读取时投影为 null。 */
+const PROPOSAL_INTENT_LIMIT = 2000;
+
 /**
  * Agent 写入门禁的固定不可逆命令清单。
  * 与 plan.ts 的 irreversible_command 审查保持同一口径；只覆盖这三类命令，
@@ -50,6 +53,8 @@ export interface ProposalDraftInput {
   planId: string;
   baselineRevision: number;
   reason: string;
+  /** 这组命令要解决什么；可选，去空白后 1–2000 字。 */
+  intent?: string | null;
   commands: readonly Command[];
   check: ProposalCheckSummary;
   diff: ProposalDiffSummary;
@@ -73,6 +78,28 @@ function requireText(
   }
   if (trimmed.length > limit) {
     throw invalid(`提案字段 ${field} 不能超过 ${limit} 字`, { field, length: trimmed.length });
+  }
+  return trimmed;
+}
+
+/**
+ * 可选意图：缺失 / null 视为未提供（旧事件兼容）；提供则必须是去空白后
+ * 1–2000 字的字符串，空串不算「未提供」，直接拒绝。
+ */
+function requireIntent(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') {
+    throw invalid('提案字段 intent 必须是字符串', { field: 'intent' });
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw invalid('提案字段 intent 不能为空', { field: 'intent' });
+  }
+  if (trimmed.length > PROPOSAL_INTENT_LIMIT) {
+    throw invalid(`提案字段 intent 不能超过 ${PROPOSAL_INTENT_LIMIT} 字`, {
+      field: 'intent',
+      length: trimmed.length,
+    });
   }
   return trimmed;
 }
@@ -192,6 +219,7 @@ export function assertProposalDraft(
   const planId = requireText(input.planId, 'planId');
   const baselineRevision = requireNonNegativeInteger(input.baselineRevision, 'baselineRevision');
   const reason = requireText(input.reason, 'reason', 500);
+  const intent = requireIntent(input.intent);
   const commands = requireCommands(input.commands);
   const check = requireCheckSummary(input.check);
   const diff = requireSummary(input.diff, 'diff');
@@ -209,7 +237,7 @@ export function assertProposalDraft(
     });
   }
 
-  return { proposalId, planId, baselineRevision, reason, commands, check, diff };
+  return { proposalId, planId, baselineRevision, reason, intent, commands, check, diff };
 }
 
 function eventInvalid(event: DomainEvent, message: string): DomainError {
@@ -230,6 +258,7 @@ function proposalFromEvent(event: DomainEvent): ProposalBase {
       planId: requireText(payload['planId'], 'planId'),
       baselineRevision: requireNonNegativeInteger(payload['baselineRevision'], 'baselineRevision'),
       reason: requireText(payload['reason'], 'reason', 500),
+      intent: requireIntent(payload['intent']),
       commands: requireCommands(payload['commands']),
       check: requireCheckSummary(payload['check']),
       diff: requireSummary(payload['diff'], 'diff'),

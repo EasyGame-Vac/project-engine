@@ -309,6 +309,8 @@ const proposalCommandSchema = z.object({
   planId: z.string().min(1).max(128),
   baselineRevision: z.number().int().min(0),
   reason: z.string().min(1).max(500),
+  /** 可选意图：去空白后 1–2000 字；与 core 的 requireIntent 同口径。 */
+  intent: z.string().trim().min(1).max(2000).optional(),
   commands: z.array(z.lazy(() => baseCommandSchema)).min(1).max(49),
   check: proposalCheckSchema,
   diff: proposalDiffSchema,

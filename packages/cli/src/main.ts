@@ -126,7 +126,7 @@ const HELP = `研发中台 CLI（rdhub）
                                         从当前状态生成可预演的变更集骨架（默认 stdout）
   plan check <文件> [--target <节点>] [--intent <文本>] [--json] [--id <id>] [--reason <原因>]
                                         审查变更集：预演、基线、范围、意图覆盖、TODO、不可逆命令、planId（只读，不落库）
-  plan propose <文件> [--id <id>] [--reason <原因>] [--json]
+  plan propose <文件> [--id <id>] [--reason <原因>] [--intent <文本>] [--json]
                                         本地 checkPlan 预演后把计划记录成提案（1–49 条命令，落库一次）
   plan approve <提案> [--reason <原因>] [--json]
                                        批准提案（仅裁决，不执行；批准不等于已应用）
@@ -242,6 +242,13 @@ const PROPOSAL_STATUS_LABEL: Record<ProposalRecord['status'], string> = {
   rejected: '已驳回',
   applied: '已应用',
 };
+
+/** 列表里的意图摘要：只截显示，完整意图仍在 --json 与事件 payload 中。 */
+function intentSummary(intent: string | null | undefined, limit = 80): string | null {
+  const text = intent?.trim() ?? '';
+  if (text.length === 0) return null;
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
 
 function requireProposal(state: ProjectState, ref: string): ProposalRecord {
   try {
@@ -2103,7 +2110,7 @@ const handlers: Record<string, Handler> = {
    */
   async 'plan propose'(ctx, args) {
     const file = args.positionals[0];
-    if (!file) fail('用法：rdhub plan propose <文件> [--id <id>] [--reason <原因>] [--json]');
+    if (!file) fail('用法：rdhub plan propose <文件> [--id <id>] [--reason <原因>] [--intent <文本>] [--json]');
     let parsed: unknown;
     try {
       parsed = JSON.parse(readFileSync(file, 'utf8'));
@@ -2147,6 +2154,9 @@ const handlers: Record<string, Handler> = {
     const fileReason = typeof plan.reason === 'string' ? plan.reason : '';
     const reason = (flagString(args.flags, 'reason') ?? fileReason).trim();
     if (!reason) fail('提案必须给出原因：--reason 或计划文件的 reason');
+    const intentFlag = flagString(args.flags, 'intent');
+    const intent = intentFlag?.trim();
+    if (intentFlag !== undefined && !intent) fail('--intent 需要非空文本');
 
     const context = createSystemContext({
       actor: { id: 'plan-propose', type: 'agent' },
@@ -2205,6 +2215,7 @@ const handlers: Record<string, Handler> = {
       planId,
       baselineRevision,
       reason,
+      ...(intent === undefined ? {} : { intent }),
       commands: plan.commands,
       check: { blocking, warning, findings },
       diff: simulation.diff.summary,
@@ -2220,6 +2231,7 @@ const handlers: Record<string, Handler> = {
       planId,
       baselineRevision,
       reason,
+      intent: intent ?? null,
       commands: plan.commands.length,
       check: { blocking, warning },
       diff: simulation.diff.summary,
@@ -2233,6 +2245,7 @@ const handlers: Record<string, Handler> = {
     const lines = [
       `提案已记录：${proposalId}`,
       `  变更集：${planId}（${reason}）`,
+      ...(intent === undefined ? [] : [`  意图：${intent}`]),
       `  基线 revision：${baselineRevision}  →  记录后 ${result.revision}`,
       `  命令：${plan.commands.length} 条  blocking ${blocking} / warning ${warning}`,
       `  diff：+${simulation.diff.summary.added} ~${simulation.diff.summary.updated} -${simulation.diff.summary.removed}`,
@@ -2402,6 +2415,8 @@ const handlers: Record<string, Handler> = {
           `diff +${proposal.diff.added} ~${proposal.diff.updated} -${proposal.diff.removed}`,
       );
       lines.push(`      变更集：${proposal.planId}  原因：${proposal.reason}`);
+      const intent = intentSummary(proposal.intent);
+      if (intent !== null) lines.push(`      意图：${intent}`);
       if (proposal.appliedRevision !== null) {
         lines.push(`      已应用于 revision ${proposal.appliedRevision}`);
       }

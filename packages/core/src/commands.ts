@@ -201,6 +201,8 @@ export type Command =
       planId: string;
       baselineRevision: number;
       reason: string;
+      /** 这组命令要解决什么；可选，去空白后 1–2000 字。 */
+      intent?: string;
       commands: Command[];
       check: ProposalCheckSummary;
       diff: ProposalDiffSummary;

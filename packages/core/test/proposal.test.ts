@@ -6,6 +6,7 @@ import {
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  findProposal,
   irreversibleCommandsOf,
   projectProposals,
   simulatePlan,
@@ -106,6 +107,48 @@ describe('record_proposal', () => {
     expect(projectProposals(svc.state)).toEqual([]);
   });
 
+  it('带 intent 时去空白写入 payload，并原样进入投影', () => {
+    const svc = makeService();
+
+    const events = svc.dispatch(proposalCommand({ intent: '  为登录功能补充状态  ' }));
+
+    expect((events[0]!.payload as Record<string, unknown>)['intent']).toBe(
+      '为登录功能补充状态',
+    );
+    expect(projectProposals(svc.state)[0]!.intent).toBe('为登录功能补充状态');
+  });
+
+  it('不带 intent 时投影为 null，不伪造默认值', () => {
+    const svc = makeService();
+
+    svc.dispatch(proposalCommand());
+
+    expect(projectProposals(svc.state)[0]!.intent).toBeNull();
+  });
+
+  it('提供空 intent 明确拒绝', () => {
+    const svc = makeService();
+    const error = catchDomainError(() => svc.dispatch(proposalCommand({ intent: '   ' })));
+
+    expect(error.code).toBe('INVALID_ARGUMENT');
+    expect(error.message).toContain('intent');
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  it('intent 超过 2000 字明确拒绝，恰好 2000 字可以记录', () => {
+    const svc = makeService();
+
+    const error = catchDomainError(() =>
+      svc.dispatch(proposalCommand({ intent: 'x'.repeat(2001) })),
+    );
+    expect(error.code).toBe('INVALID_ARGUMENT');
+    expect(error.message).toContain('2000');
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    svc.dispatch(proposalCommand({ intent: 'x'.repeat(2000) }));
+    expect(projectProposals(svc.state)[0]!.intent).toHaveLength(2000);
+  });
+
   it('超过 49 条命令明确拒绝，恰好 49 条可以记录', () => {
     const svc = makeService();
     const itemId = addNode(svc, svc.rootId, '目标事项');
@@ -193,6 +236,39 @@ describe('projectProposals', () => {
     const svc = makeService();
     addNode(svc, svc.rootId, '普通事项');
     expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  it('旧提案事件缺少 intent 时投影为 null', () => {
+    const svc = makeService();
+    svc.dispatch(proposalCommand({ intent: '新字段' }));
+    const legacyState = {
+      ...svc.state,
+      events: svc.state.events.map((event) => {
+        if (event.type !== 'plan.proposed') return event;
+        const payload = { ...event.payload };
+        delete payload['intent'];
+        return { ...event, payload };
+      }),
+    };
+
+    expect(projectProposals(legacyState)[0]!.intent).toBeNull();
+  });
+
+  it('intent 不参与唯一性：同一 planId 仍可对应多条提案', () => {
+    const svc = makeService();
+    svc.dispatch(
+      proposalCommand({ proposalId: 'proposal-a', planId: 'shared-plan', intent: '意图 A' }),
+    );
+    svc.dispatch(
+      proposalCommand({ proposalId: 'proposal-b', planId: 'shared-plan', intent: '意图 B' }),
+    );
+
+    const proposals = projectProposals(svc.state);
+    expect(proposals).toHaveLength(2);
+    expect(proposals.map((proposal) => proposal.intent)).toEqual(['意图 B', '意图 A']);
+
+    const error = catchDomainError(() => findProposal(svc.state, 'shared-plan'));
+    expect(error.code).toBe('DUPLICATE');
   });
 });
 
@@ -312,6 +388,26 @@ describe('resolve_proposal 裁决', () => {
     const svc = makeService();
     const error = catchDomainError(() => svc.dispatch(resolveCommand('missing', 'approve')));
     expect(error.code).toBe('NODE_NOT_FOUND');
+  });
+
+  it('resolve_proposal 不接受 intent，驳回仍必须给出 reason', () => {
+    const svc = makeService();
+    svc.dispatch(proposalCommand());
+    const revision = svc.revision;
+
+    const error = catchDomainError(() =>
+      svc.dispatch({
+        type: 'resolve_proposal',
+        proposalId: 'proposal-1',
+        decision: 'reject',
+        intent: '想用意图代替原因',
+      } as Command),
+    );
+
+    expect(error.code).toBe('INVALID_ARGUMENT');
+    expect(error.message).toContain('原因');
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)[0]!.resolution).toBeNull();
   });
 });
 
