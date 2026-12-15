@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   RISK_SEVERITIES,
+  buildProjectMemory,
   evaluateVersion,
   findExpectation,
   type ItemReadModel,
@@ -93,6 +94,13 @@ export function OverviewPage({
     ? service.versionReadModel(workspace.ids.version)
     : null;
   const versionProgress = version ? evaluateVersion(service.state, version.id).estimatedProgress : null;
+  // 项目记忆：只读结论账本；当前版本存在时只看该版本范围，卡片只展示前几条有效结论。
+  const memory = buildProjectMemory(state, {
+    generatedAt: state.project.updatedAt,
+    ...(version && version.deletedAt === null ? { version: version.id } : {}),
+    status: 'active',
+    limit: 4,
+  });
   const root = service.itemTree();
   const all = flatten(root);
 
@@ -686,6 +694,44 @@ export function OverviewPage({
                   去创建版本
                 </button>
               </div>
+            )}
+          </section>
+
+          <section className="panel">
+            <div className="panel-head">
+              <h2>项目记忆</h2>
+              <span className="muted small">只读结论账本 · 带来源与状态</span>
+            </div>
+            {memory.entries.length === 0 ? (
+              <p className="muted small">
+                还没有可整理的结论：写下项目方向、版本预期、推进记录或提案后会自动出现。
+              </p>
+            ) : (
+              <>
+                <ul className="action-list">
+                  {memory.entries.map((entry) => (
+                    <li key={entry.id}>
+                      <div className="action-row">
+                        <Tag tone={entry.status === 'active' ? 'ok' : 'muted'}>
+                          {entry.status === 'active' ? '有效' : '已被取代'}
+                        </Tag>
+                        <span className="action-main">
+                          <span title={entry.text}>{entry.text}</span>
+                          <span className="muted small">
+                            来源 {entry.source.type} {entry.source.id}
+                            {entry.source.time
+                              ? ` · ${formatDateTime(entry.source.time)}`
+                              : ''}
+                          </span>
+                        </span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+                {memory.truncated ? (
+                  <p className="muted small">只显示前 {memory.entries.length} 条结论。</p>
+                ) : null}
+              </>
             )}
           </section>
 

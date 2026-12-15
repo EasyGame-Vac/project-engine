@@ -13,6 +13,7 @@ import {
   buildInbox,
   buildIntakeContext,
   buildMissionBoard,
+  buildProjectMemory,
   buildWorkEpisode,
   buildWorkThread,
   checkPlan,
@@ -47,8 +48,10 @@ import {
   type InboxResolvedKind,
   type IntakeContext,
   type IntakeEntityKind,
+  type MemoryEntry,
   type MissionBoard,
   type MissionFinding,
+  type ProjectMemory,
   type VersionBrief,
   type WorkBrief,
   type WorkEpisode,
@@ -93,6 +96,8 @@ const HELP = `研发中台 CLI（rdhub）
                                        判断队列：跨版本聚合待判断事实（只读；默认只看未取消版本）
   intake <文本> [--version <版本>] [--json]
                                        意图上下文：命中事项/系统/版本/目标/风险与版本上下文（只读）
+  memory [--version <版本>] [--query <文本>] [--status active|superseded|all] [--limit N] [--json]
+                                       项目记忆：方向/预期/推进/提案/裁决/目标移除的只读结论账本
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
@@ -976,6 +981,54 @@ function renderIntake(context: IntakeContext): string {
   return lines.join('\n');
 }
 
+const MEMORY_KIND_LABEL: Record<MemoryEntry['kind'], string> = {
+  project_direction: '项目方向',
+  version_expectation: '版本预期',
+  work_verdict: '回合裁决',
+  progress_decision: '推进决策',
+  progress_cognition: '推进认知',
+  proposal_intent: '提案意图',
+  proposal_rejection: '提案驳回',
+  goal_removal: '目标移除',
+};
+
+/** 项目记忆的人读分节：结论 + 来源 + 状态，空态显式说明。 */
+function renderMemory(memory: ProjectMemory): string {
+  const lines: string[] = [];
+  lines.push(
+    `项目记忆：${memory.schemaVersion} · revision ${memory.revision} · 生成于 ${memory.generatedAt}`,
+  );
+  lines.push(
+    `过滤：版本=${memory.filter.versionId ?? '全部'} · 状态=${memory.filter.status} · ` +
+      `查询=${memory.filter.query ?? '（无）'} · 上限=${memory.filter.limit ?? '不限'}`,
+  );
+  lines.push(
+    `结论：${memory.counts.total} 条（有效 ${memory.counts.active} / 已被取代 ${memory.counts.superseded}）`,
+  );
+  if (memory.truncated) {
+    lines.push(`已截断：只显示前 ${memory.entries.length} 条（--limit 调整）`);
+  }
+  if (memory.entries.length === 0) {
+    lines.push('');
+    lines.push('（空：还没有可整理的结论。写下项目方向、版本预期、推进记录或提案后会自动出现。）');
+    return lines.join('\n');
+  }
+  for (const entry of memory.entries) {
+    lines.push('');
+    lines.push(`  - [${MEMORY_KIND_LABEL[entry.kind]}] ${entry.text}`);
+    lines.push(
+      `      来源：${entry.source.type} ${entry.source.id} · revision ${entry.source.revision}` +
+        (entry.source.time === null ? '' : ` · ${entry.source.time}`),
+    );
+    lines.push(
+      `      状态：${entry.status}` +
+        (entry.supersededBy === null ? '' : `（被 ${entry.supersededBy} 取代）`) +
+        ` · 范围：${entry.scope}`,
+    );
+  }
+  return lines.join('\n');
+}
+
 /** 目标已独立成表，不能再用节点树解析。 */
 function resolveGoal(state: ProjectState, ref: string) {
   const goal = listGoals(state).find((item) => item.id === ref || item.name === ref);
@@ -1363,6 +1416,56 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderIntake(context)}\n`);
+  },
+
+  /**
+   * 项目记忆：把已有事实整理成带来源与状态的只读结论账本。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async memory(ctx, args) {
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+    const query = flagString(args.flags, 'query');
+    if (args.flags['query'] !== undefined && query === undefined) {
+      fail('--query 需要文本');
+    }
+    const status = flagString(args.flags, 'status');
+    if (args.flags['status'] !== undefined && status === undefined) {
+      fail('--status 需要 active|superseded|all');
+    }
+    if (status !== undefined && status !== 'active' && status !== 'superseded' && status !== 'all') {
+      fail(`--status 必须是 active|superseded|all：${status}`);
+    }
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      fail(`--limit 必须是正整数：${limitRaw}`);
+    }
+
+    const { state } = await loadModel(ctx, args);
+    let memory: ProjectMemory;
+    try {
+      memory = buildProjectMemory(state, {
+        generatedAt: state.project.updatedAt,
+        ...(version === undefined ? {} : { version }),
+        ...(query === undefined ? {} : { query }),
+        ...(status === undefined ? {} : { status }),
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print(memory);
+      return;
+    }
+    process.stdout.write(`${renderMemory(memory)}\n`);
   },
 
   /**
