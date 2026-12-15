@@ -201,6 +201,34 @@ function failDomain(error: unknown): never {
   throw error;
 }
 
+/** Agent 门禁错误：服务端 message 已含提案 / 缺失命令 / 下一步，这里补齐结构化字段。 */
+function renderApprovalRequired(error: HubError): string {
+  const details = (error.details ?? {}) as Record<string, unknown>;
+  const lines = [`Agent 写入门禁：${error.message}`];
+  const proposalId = typeof details['proposalId'] === 'string' ? details['proposalId'] : null;
+  if (proposalId !== null && !error.message.includes(proposalId)) {
+    lines.push(`  提案：${proposalId}`);
+  }
+  const missing = Array.isArray(details['missingCommands']) ? details['missingCommands'] : [];
+  if (missing.length > 0 && !error.message.includes('缺失命令')) {
+    const labels = missing.map((entry) => {
+      if (entry !== null && typeof entry === 'object') {
+        const record = entry as Record<string, unknown>;
+        if (typeof record['label'] === 'string') return record['label'];
+        const index = typeof record['index'] === 'number' ? `第 ${record['index'] + 1} 条 ` : '';
+        return `${index}${typeof record['type'] === 'string' ? record['type'] : '未知命令'}`;
+      }
+      return String(entry);
+    });
+    lines.push(`  缺失命令：${labels.join('；')}`);
+  }
+  const nextCommand = typeof details['nextCommand'] === 'string' ? details['nextCommand'] : null;
+  if (nextCommand !== null && !error.message.includes(nextCommand)) {
+    lines.push(`  下一步：${nextCommand}`);
+  }
+  return lines.join('\n');
+}
+
 const PROPOSAL_STATUS_LABEL: Record<ProposalRecord['status'], string> = {
   proposed: '待批准',
   approved: '已批准（未应用）',
@@ -3251,8 +3279,11 @@ async function main(): Promise<void> {
 
 main().catch((error: unknown) => {
   if (error instanceof HubError) {
+    const wantsJson = process.argv.some((arg) => arg === '--json' || arg.startsWith('--json='));
     process.stderr.write(
-      `${JSON.stringify({ ok: false, error: { code: error.code, message: error.message, details: error.details } }, null, 2)}\n`,
+      error.code === 'APPROVAL_REQUIRED' && !wantsJson
+        ? `${renderApprovalRequired(error)}\n`
+        : `${JSON.stringify({ ok: false, error: { code: error.code, message: error.message, details: error.details } }, null, 2)}\n`,
     );
     const exit = error.code === 'USAGE' ? 2 : error.status === 401 ? 3 : 1;
     process.exitCode = exit;

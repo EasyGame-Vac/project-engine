@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger, NotFoundException, ConflictException, BadRe
 import {
   DomainError,
   ProjectCalculator,
+  assertAgentBatchApproved,
   commit,
   createProject,
   createSystemContext,
@@ -256,6 +257,15 @@ export class ProjectsService {
         code: 'VERSION_CONFLICT',
         message: `修订号冲突：期望 ${expected}，实际 ${state.project.revision}`,
         details: { expected, actual: state.project.revision },
+      });
+    }
+
+    // Agent 写入门禁：含不可逆命令的批次必须引用已批准、未应用且命令完全匹配的提案。
+    // 人类 actor 不受影响；无不可逆命令的 Agent 批次保持原行为。
+    if (actor.type === 'agent') {
+      assertAgentBatchApproved(state, {
+        planRef: input.planId ?? null,
+        commands: input.commands,
       });
     }
 

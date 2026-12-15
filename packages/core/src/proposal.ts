@@ -29,6 +29,22 @@ export const PROPOSAL_COMMAND_LIMIT = 49;
 /** proposalId / planId 的长度上限，与 schema 的 planId 保持同一量级。 */
 export const PROPOSAL_ID_LIMIT = 128;
 
+/**
+ * Agent 写入门禁的固定不可逆命令清单。
+ * 与 plan.ts 的 irreversible_command 审查保持同一口径；只覆盖这三类命令，
+ * 不是完整权限系统，不能据此宣称 Agent 一定安全。
+ */
+export const IRREVERSIBLE_COMMAND_TYPES: ReadonlySet<Command['type']> = new Set([
+  'complete_node',
+  'cancel_node',
+  'delete_node',
+]);
+
+/** 从任意命令列表中筛出不可逆命令；保持原有顺序。 */
+export function irreversibleCommandsOf(commands: readonly Command[]): Command[] {
+  return commands.filter((command) => IRREVERSIBLE_COMMAND_TYPES.has(command.type));
+}
+
 export interface ProposalDraftInput {
   proposalId: string;
   planId: string;
@@ -537,5 +553,234 @@ export function assertProposalApplicable(
       { proposalId: proposal.proposalId, status: proposal.status },
     );
   }
+  return proposal;
+}
+
+export interface AgentBatchApprovalInput {
+  /** 批次声明的变更集 / 提案引用；必须等于提案的 planId，才能把应用事实落到同一 planId。 */
+  planRef: string | null;
+  commands: readonly Command[];
+}
+
+interface IrreversibleCommandRef {
+  /** 在原命令列表中的下标（0 开始）。 */
+  index: number;
+  type: Command['type'];
+  nodeId: string | null;
+  /** 人读定位：第 N 条 complete_node（nodeId=...）。 */
+  label: string;
+  command: Command;
+}
+
+/** 命令对象按 key 排序后再比较，避免客户端字段顺序不同导致误判。 */
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((entry) => canonicalize(entry));
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      if (record[key] !== undefined) out[key] = canonicalize(record[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function commandKey(command: Command): string {
+  return JSON.stringify(canonicalize(command));
+}
+
+function irreversibleRef(command: Command, index: number): IrreversibleCommandRef {
+  const nodeId =
+    typeof (command as { nodeId?: unknown }).nodeId === 'string'
+      ? (command as { nodeId: string }).nodeId
+      : null;
+  return {
+    index,
+    type: command.type,
+    nodeId,
+    label: `第 ${index + 1} 条 ${command.type}${nodeId === null ? '' : `（nodeId=${nodeId}）`}`,
+    command,
+  };
+}
+
+function collectIrreversibleRefs(commands: readonly Command[]): IrreversibleCommandRef[] {
+  const refs: IrreversibleCommandRef[] = [];
+  for (let index = 0; index < commands.length; index += 1) {
+    const command = commands[index]!;
+    if (IRREVERSIBLE_COMMAND_TYPES.has(command.type)) {
+      refs.push(irreversibleRef(command, index));
+    }
+  }
+  return refs;
+}
+
+function approvalRequired(message: string, details: Record<string, unknown>): DomainError {
+  return new DomainError('APPROVAL_REQUIRED', message, details);
+}
+
+const PROPOSAL_STATUS_TEXT: Record<ProposalStatus, string> = {
+  proposed: '尚未批准',
+  approved: '已批准',
+  rejected: '已驳回',
+  applied: '已应用',
+};
+
+/**
+ * Agent 批次写入门禁：只要批次含不可逆命令，就必须由「已批准、未应用、命令完全匹配」
+ * 的提案覆盖；提案通过批次 planId 引用，且 planId 必须与提案一致，保证一次性使用
+ * 由现有应用事实投影（payload.plan.id）自然成立。
+ *
+ * 无不可逆命令时返回 null，不改变既有 Agent 自动化行为。
+ */
+export function assertAgentBatchApproved(
+  state: ProjectState,
+  input: AgentBatchApprovalInput,
+): ProposalRecord | null {
+  const batchRefs = collectIrreversibleRefs(input.commands);
+  if (batchRefs.length === 0) return null;
+  const batchText = batchRefs.map((ref) => ref.label).join('、');
+  const planRef = input.planRef?.trim() ?? '';
+
+  if (planRef.length === 0) {
+    const nextCommand = 'rdhub plan propose <计划文件> --reason <原因>';
+    throw approvalRequired(
+      `Agent 批次包含不可逆命令（${batchText}），但未引用已批准提案；` +
+        `提案：无；缺失命令：${batchText}；下一步：${nextCommand}，批准后 rdhub plan apply <提案>`,
+      {
+        proposalId: null,
+        planId: null,
+        status: null,
+        missingCommands: batchRefs,
+        unsubmittedCommands: [],
+        nextCommand,
+      },
+    );
+  }
+
+  let proposal: ProposalRecord;
+  try {
+    proposal = findProposal(state, planRef);
+  } catch (error) {
+    if (!(error instanceof DomainError)) throw error;
+    const nextCommand = 'rdhub plan propose <计划文件> --reason <原因>';
+    throw approvalRequired(
+      `Agent 批次引用的提案不可用：${planRef}（${error.message}）；` +
+        `提案：${planRef}；缺失命令：${batchText}；下一步：${nextCommand}`,
+      {
+        proposalId: planRef,
+        planId: planRef,
+        status: null,
+        missingCommands: batchRefs,
+        unsubmittedCommands: [],
+        nextCommand,
+      },
+    );
+  }
+
+  if (proposal.status === 'applied' || proposal.appliedRevision !== null) {
+    const nextCommand = 'rdhub plan propose <计划文件> --reason <原因>';
+    throw approvalRequired(
+      `提案已应用，不能重复支撑 Agent 不可逆命令：${proposal.proposalId}（planId=${proposal.planId}）；` +
+        `提案：${proposal.proposalId}；缺失命令：${batchText}；下一步：${nextCommand}`,
+      {
+        proposalId: proposal.proposalId,
+        planId: proposal.planId,
+        status: proposal.status,
+        missingCommands: batchRefs,
+        unsubmittedCommands: [],
+        nextCommand,
+      },
+    );
+  }
+
+  if (proposal.status !== 'approved') {
+    const nextCommand =
+      proposal.status === 'proposed'
+        ? `rdhub plan approve ${proposal.proposalId}`
+        : 'rdhub plan propose <计划文件> --reason <原因>';
+    throw approvalRequired(
+      `提案${PROPOSAL_STATUS_TEXT[proposal.status]}，不能作为不可逆命令凭据：` +
+        `${proposal.proposalId}（planId=${proposal.planId}）；` +
+        `提案：${proposal.proposalId}；缺失命令：${batchText}；下一步：${nextCommand}`,
+      {
+        proposalId: proposal.proposalId,
+        planId: proposal.planId,
+        status: proposal.status,
+        missingCommands: batchRefs,
+        unsubmittedCommands: [],
+        nextCommand,
+      },
+    );
+  }
+
+  if (planRef !== proposal.planId) {
+    const nextCommand = `rdhub plan apply ${proposal.proposalId}`;
+    throw approvalRequired(
+      `批次 planId 与提案不一致：${planRef} ≠ ${proposal.planId}；` +
+        `提案：${proposal.proposalId}；缺失命令：${batchText}；下一步：${nextCommand}`,
+      {
+        proposalId: proposal.proposalId,
+        planId: proposal.planId,
+        requiredPlanId: proposal.planId,
+        status: proposal.status,
+        missingCommands: batchRefs,
+        unsubmittedCommands: [],
+        nextCommand,
+      },
+    );
+  }
+
+  const proposalRefs = collectIrreversibleRefs(proposal.commands);
+  const batchKeys = batchRefs.map((ref) => commandKey(ref.command));
+  const proposalKeys = proposalRefs.map((ref) => commandKey(ref.command));
+  const sameCommands =
+    batchKeys.length === proposalKeys.length &&
+    batchKeys.every((key, index) => key === proposalKeys[index]);
+
+  if (!sameCommands) {
+    // 用多重集求差：既能定位批次里没有批准的命令，也能指出提案里没有提交的命令。
+    const remainingProposalKeys = [...proposalKeys];
+    const missingCommands: IrreversibleCommandRef[] = [];
+    for (const ref of batchRefs) {
+      const index = remainingProposalKeys.indexOf(commandKey(ref.command));
+      if (index === -1) missingCommands.push(ref);
+      else remainingProposalKeys.splice(index, 1);
+    }
+    const remainingBatchKeys = [...batchKeys];
+    const unsubmittedCommands: IrreversibleCommandRef[] = [];
+    for (const ref of proposalRefs) {
+      const index = remainingBatchKeys.indexOf(commandKey(ref.command));
+      if (index === -1) unsubmittedCommands.push(ref);
+      else remainingBatchKeys.splice(index, 1);
+    }
+    const orderOnly = missingCommands.length === 0 && unsubmittedCommands.length === 0;
+    const missingText =
+      missingCommands.length === 0
+        ? orderOnly
+          ? '无（内容一致但顺序不同）'
+          : '无'
+        : missingCommands.map((ref) => ref.label).join('、');
+    const unsubmittedText =
+      unsubmittedCommands.length === 0
+        ? '无'
+        : unsubmittedCommands.map((ref) => ref.label).join('、');
+    const nextCommand = `rdhub plan apply ${proposal.proposalId}`;
+    throw approvalRequired(
+      `Agent 批次不可逆命令与提案不一致：${proposal.proposalId}（planId=${proposal.planId}）；` +
+        `提案：${proposal.proposalId}；缺失命令：${missingText}；` +
+        `提案中未提交：${unsubmittedText}；下一步：${nextCommand}`,
+      {
+        proposalId: proposal.proposalId,
+        planId: proposal.planId,
+        status: proposal.status,
+        missingCommands,
+        unsubmittedCommands,
+        orderMismatch: orderOnly,
+        nextCommand,
+      },
+    );
+  }
+
   return proposal;
 }

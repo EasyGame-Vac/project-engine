@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   PROPOSAL_COMMAND_LIMIT,
+  assertAgentBatchApproved,
   assertProposalApplicable,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  irreversibleCommandsOf,
   projectProposals,
   simulatePlan,
   type Command,
@@ -13,7 +15,7 @@ import {
   type ProposalDiffSummary,
   type ProposalRecord,
 } from '../src/index.js';
-import { FIXED_START, addNode, catchDomainError, makeService } from './helpers.js';
+import { FIXED_START, addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
 
 const EMPTY_DIFF: ProposalDiffSummary = { added: 0, updated: 0, removed: 0 };
 
@@ -392,5 +394,174 @@ describe('提案应用门禁', () => {
     expect(svc.revision).toBe(revision);
     expect(projectProposals(svc.state)[0]!.status).toBe('approved');
     expect(projectProposals(svc.state)[0]!.appliedRevision).toBeNull();
+  });
+});
+
+describe('Agent 不可逆命令门禁', () => {
+  it('固定清单只覆盖 complete_node / cancel_node / delete_node', () => {
+    const commands = [
+      { type: 'complete_node', nodeId: 'item-a' },
+      { type: 'cancel_node', nodeId: 'item-b', reason: '不再需要' },
+      { type: 'delete_node', nodeId: 'item-c' },
+      { type: 'set_progress', nodeId: 'item-d', value: 0.5 },
+    ] as Command[];
+
+    expect(irreversibleCommandsOf(commands).map((command) => command.type)).toEqual([
+      'complete_node',
+      'cancel_node',
+      'delete_node',
+    ]);
+  });
+
+  it('未引用提案时拒绝，并给出缺失命令与下一步', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '待完成事项');
+    submitForReview(svc, itemId);
+
+    const error = catchDomainError(() =>
+      assertAgentBatchApproved(svc.state, {
+        planRef: null,
+        commands: [{ type: 'complete_node', nodeId: itemId }],
+      }),
+    );
+
+    expect(error.code).toBe('APPROVAL_REQUIRED');
+    expect(error.message).toContain('提案：无');
+    expect(error.message).toContain('缺失命令');
+    expect(error.message).toContain('complete_node');
+    expect(error.message).toContain(itemId);
+    expect(error.message).toContain('rdhub plan propose');
+    const details = error.details as {
+      missingCommands?: Array<{ index: number; type: string; nodeId: string | null; label: string }>;
+      nextCommand?: string;
+    };
+    expect(details.missingCommands?.[0]).toMatchObject({
+      index: 0,
+      type: 'complete_node',
+      nodeId: itemId,
+    });
+    expect(details.missingCommands?.[0]?.label).toContain('第 1 条');
+    expect(details.nextCommand).toContain('plan propose');
+  });
+
+  it('提案尚未批准时拒绝，下一步是批准', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '待完成事项');
+    submitForReview(svc, itemId);
+    const commands: Command[] = [{ type: 'complete_node', nodeId: itemId }];
+    svc.dispatch(
+      proposalCommand({
+        proposalId: 'proposal-agent',
+        planId: 'plan-agent',
+        baselineRevision: svc.revision,
+        commands,
+      }),
+    );
+
+    const error = catchDomainError(() =>
+      assertAgentBatchApproved(svc.state, { planRef: 'plan-agent', commands }),
+    );
+
+    expect(error.code).toBe('APPROVAL_REQUIRED');
+    expect(error.message).toContain('尚未批准');
+    expect(error.message).toContain('proposal-agent');
+    const details = error.details as { nextCommand?: string };
+    expect(details.nextCommand).toBe('rdhub plan approve proposal-agent');
+  });
+
+  it('已批准且不可逆命令完全匹配时放行，应用后同提案不能再次使用', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '待完成事项');
+    submitForReview(svc, itemId);
+    const commands: Command[] = [{ type: 'complete_node', nodeId: itemId }];
+    svc.dispatch(
+      proposalCommand({
+        proposalId: 'proposal-agent',
+        planId: 'plan-agent',
+        baselineRevision: svc.revision,
+        commands,
+      }),
+    );
+    svc.dispatch(resolveCommand('proposal-agent', 'approve'));
+
+    const approved = assertAgentBatchApproved(svc.state, {
+      planRef: 'plan-agent',
+      commands,
+    });
+    expect(approved?.proposalId).toBe('proposal-agent');
+
+    const simulation = simulatePlan(svc.state, approved!.commands, applyContext(approved!));
+    expect(simulation.ok).toBe(true);
+    expect(projectProposals(simulation.state)[0]!.status).toBe('applied');
+
+    const reused = catchDomainError(() =>
+      assertAgentBatchApproved(simulation.state, { planRef: 'plan-agent', commands }),
+    );
+    expect(reused.code).toBe('APPROVAL_REQUIRED');
+    expect(reused.message).toContain('已应用');
+    expect(reused.message).toContain('proposal-agent');
+    const details = reused.details as { nextCommand?: string };
+    expect(details.nextCommand).toContain('plan propose');
+  });
+
+  it('命令不匹配时拒绝，并同时定位批次缺失与提案未提交的命令', () => {
+    const svc = makeService();
+    const approvedItem = addNode(svc, svc.rootId, '已批准事项');
+    const otherItem = addNode(svc, svc.rootId, '未批准事项');
+    svc.dispatch(
+      proposalCommand({
+        proposalId: 'proposal-agent',
+        planId: 'plan-agent',
+        baselineRevision: svc.revision,
+        commands: [{ type: 'complete_node', nodeId: approvedItem }],
+      }),
+    );
+    svc.dispatch(resolveCommand('proposal-agent', 'approve'));
+
+    const error = catchDomainError(() =>
+      assertAgentBatchApproved(svc.state, {
+        planRef: 'plan-agent',
+        commands: [{ type: 'complete_node', nodeId: otherItem }],
+      }),
+    );
+
+    expect(error.code).toBe('APPROVAL_REQUIRED');
+    expect(error.message).toContain('不一致');
+    expect(error.message).toContain(otherItem);
+    expect(error.message).toContain(approvedItem);
+    expect(error.message).toContain('缺失命令');
+    expect(error.message).toContain('下一步');
+    const details = error.details as {
+      missingCommands?: Array<{ nodeId: string | null }>;
+      unsubmittedCommands?: Array<{ nodeId: string | null }>;
+    };
+    expect(details.missingCommands?.[0]?.nodeId).toBe(otherItem);
+    expect(details.unsubmittedCommands?.[0]?.nodeId).toBe(approvedItem);
+  });
+
+  it('批次必须使用提案 planId，不能只用 proposalId 绕过一次性使用', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '待完成事项');
+    submitForReview(svc, itemId);
+    const commands: Command[] = [{ type: 'complete_node', nodeId: itemId }];
+    svc.dispatch(
+      proposalCommand({
+        proposalId: 'proposal-agent',
+        planId: 'plan-agent',
+        baselineRevision: svc.revision,
+        commands,
+      }),
+    );
+    svc.dispatch(resolveCommand('proposal-agent', 'approve'));
+
+    const error = catchDomainError(() =>
+      assertAgentBatchApproved(svc.state, { planRef: 'proposal-agent', commands }),
+    );
+
+    expect(error.code).toBe('APPROVAL_REQUIRED');
+    expect(error.message).toContain('planId');
+    const details = error.details as { requiredPlanId?: string; nextCommand?: string };
+    expect(details.requiredPlanId).toBe('plan-agent');
+    expect(details.nextCommand).toBe('rdhub plan apply proposal-agent');
   });
 });

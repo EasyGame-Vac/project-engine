@@ -401,6 +401,264 @@ describe('项目读写', () => {
   });
 });
 
+describe('Agent 写入门禁', () => {
+  let gateProjectId: string;
+  let gateRootId: string;
+  let completeNodeId: string;
+  let otherNodeId: string;
+  const proposalId = 'proposal-gate-1';
+  const planId = 'plan-gate-1';
+
+  async function createNode(name: string): Promise<string> {
+    const created = await inject({
+      method: 'POST',
+      url: `/v1/projects/${gateProjectId}/commands`,
+      headers: auth,
+      payload: {
+        command: { type: 'create_node', parentId: gateRootId, input: { name } },
+      },
+    });
+    expect(created.statusCode).toBe(200);
+    const state = await inject({
+      method: 'GET',
+      url: `/v1/projects/${gateProjectId}/state`,
+      headers: auth,
+    });
+    const items = (JSON.parse(state.body) as { items: Record<string, { id: string; name: string }> })
+      .items;
+    const node = Object.values(items).find((item) => item.name === name);
+    if (!node) throw new Error(`节点未创建：${name}`);
+    return node.id;
+  }
+
+  async function changeStatus(nodeId: string, to: string): Promise<void> {
+    const response = await inject({
+      method: 'POST',
+      url: `/v1/projects/${gateProjectId}/commands`,
+      headers: auth,
+      payload: { command: { type: 'change_status', nodeId, to } },
+    });
+    expect(response.statusCode).toBe(200);
+  }
+
+  async function currentRevision(): Promise<number> {
+    const state = await inject({
+      method: 'GET',
+      url: `/v1/projects/${gateProjectId}/state`,
+      headers: auth,
+    });
+    return (JSON.parse(state.body) as { project: { revision: number } }).project.revision;
+  }
+
+  beforeAll(async () => {
+    const created = await inject({
+      method: 'POST',
+      url: '/v1/projects',
+      headers: auth,
+      payload: { name: '门禁项目' },
+    });
+    expect(created.statusCode).toBe(201);
+    gateProjectId = (JSON.parse(created.body) as { id: string }).id;
+
+    const state = await inject({
+      method: 'GET',
+      url: `/v1/projects/${gateProjectId}/state`,
+      headers: auth,
+    });
+    gateRootId = (JSON.parse(state.body) as { project: { rootId: string } }).project.rootId;
+    completeNodeId = await createNode('门禁完成事项');
+    otherNodeId = await createNode('人类完成事项');
+  });
+
+  it('Agent 批次含 complete_node 但未引用提案时返回 APPROVAL_REQUIRED', async () => {
+    const response = await inject({
+      method: 'POST',
+      url: `/v1/projects/${gateProjectId}/commands/batch`,
+      headers: auth,
+      payload: { commands: [{ type: 'complete_node', nodeId: completeNodeId }] },
+    });
+
+    expect(response.statusCode).toBe(403);
+    const body = JSON.parse(response.body) as {
+      error: {
+        code: string;
+        message: string;
+        details?: {
+          missingCommands?: Array<{ index: number; type: string; nodeId: string | null }>;
+          nextCommand?: string;
+        };
+      };
+    };
+    expect(body.error.code).toBe('APPROVAL_REQUIRED');
+    expect(body.error.message).toContain('complete_node');
+    expect(body.error.message).toContain(completeNodeId);
+    expect(body.error.message).toContain('缺失命令');
+    expect(body.error.message).toContain('下一步');
+    expect(body.error.details?.missingCommands?.[0]).toMatchObject({
+      index: 0,
+      type: 'complete_node',
+      nodeId: completeNodeId,
+    });
+    expect(body.error.details?.nextCommand).toContain('plan propose');
+  });
+
+  it('人类 actor 的批次不受门禁影响', async () => {
+    await changeStatus(otherNodeId, 'review');
+    const cookie = sessionCookieOf(await loginAs('admin', 'test-password-123'));
+    const response = await inject({
+      method: 'POST',
+      url: `/v1/projects/${gateProjectId}/commands/batch`,
+      headers: { cookie },
+      payload: { commands: [{ type: 'complete_node', nodeId: otherNodeId }] },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const state = await inject({
+      method: 'GET',
+      url: `/v1/projects/${gateProjectId}/state`,
+      headers: auth,
+    });
+    const item = (JSON.parse(state.body) as { items: Record<string, { status: string }> }).items[
+      otherNodeId
+    ];
+    expect(item?.status).toBe('completed');
+  });
+
+  it('提案未批准时拒绝，批准后仍需通过 complete_node 原有校验', async () => {
+    const baselineRevision = await currentRevision();
+    const recorded = await inject({
+      method: 'POST',
+      url: `/v1/projects/${gateProjectId}/commands/batch`,
+      headers: auth,
+      payload: {
+        commands: [
+          {
+            type: 'record_proposal',
+            proposalId,
+            planId,
+            baselineRevision,
+            reason: '完成门禁事项',
+            commands: [{ type: 'complete_node', nodeId: completeNodeId }],
+            check: { blocking: 0, warning: 0, findings: [] },
+            diff: { added: 0, updated: 0, removed: 0 },
+          },
+        ],
+      },
+    });
+    expect(recorded.statusCode).toBe(200);
+
+    const beforeApprove = await inject({
+      method: 'POST',
+      url: `/v1/projects/${gateProjectId}/commands/batch`,
+      headers: auth,
+      payload: {
+        commands: [{ type: 'complete_node', nodeId: completeNodeId }],
+        planId,
+        reason: '完成门禁事项',
+      },
+    });
+    expect(beforeApprove.statusCode).toBe(403);
+    expect(JSON.parse(beforeApprove.body).error.code).toBe('APPROVAL_REQUIRED');
+    expect(JSON.parse(beforeApprove.body).error.message).toContain('尚未批准');
+
+    const cookie = sessionCookieOf(await loginAs('admin', 'test-password-123'));
+    const approved = await inject({
+      method: 'POST',
+      url: `/v1/projects/${gateProjectId}/commands/batch`,
+      headers: { cookie },
+      payload: {
+        commands: [{ type: 'resolve_proposal', proposalId, decision: 'approve' }],
+      },
+    });
+    expect(approved.statusCode).toBe(200);
+
+    // 提案已批准，但事项还没进入 review：门禁放行后仍由 complete_node 原校验拒绝。
+    const notInReview = await inject({
+      method: 'POST',
+      url: `/v1/projects/${gateProjectId}/commands/batch`,
+      headers: auth,
+      payload: {
+        commands: [{ type: 'complete_node', nodeId: completeNodeId }],
+        planId,
+        reason: '完成门禁事项',
+      },
+    });
+    expect(notInReview.statusCode).toBe(400);
+    expect(JSON.parse(notInReview.body).error.code).toBe('INVALID_TRANSITION');
+  });
+
+  it('已批准提案命令不匹配时拒绝，并定位两条命令', async () => {
+    const response = await inject({
+      method: 'POST',
+      url: `/v1/projects/${gateProjectId}/commands/batch`,
+      headers: auth,
+      payload: {
+        commands: [{ type: 'complete_node', nodeId: gateRootId }],
+        planId,
+        reason: '完成门禁事项',
+      },
+    });
+
+    expect(response.statusCode).toBe(403);
+    const body = JSON.parse(response.body) as {
+      error: {
+        code: string;
+        message: string;
+        details?: {
+          missingCommands?: Array<{ nodeId: string | null }>;
+          unsubmittedCommands?: Array<{ nodeId: string | null }>;
+        };
+      };
+    };
+    expect(body.error.code).toBe('APPROVAL_REQUIRED');
+    expect(body.error.message).toContain('不一致');
+    expect(body.error.message).toContain(gateRootId);
+    expect(body.error.message).toContain(completeNodeId);
+    expect(body.error.details?.missingCommands?.[0]?.nodeId).toBe(gateRootId);
+    expect(body.error.details?.unsubmittedCommands?.[0]?.nodeId).toBe(completeNodeId);
+  });
+
+  it('已批准且命令匹配时应用成功，同一提案不能再次使用', async () => {
+    await changeStatus(completeNodeId, 'review');
+    const applied = await inject({
+      method: 'POST',
+      url: `/v1/projects/${gateProjectId}/commands/batch`,
+      headers: auth,
+      payload: {
+        commands: [{ type: 'complete_node', nodeId: completeNodeId }],
+        planId,
+        reason: '完成门禁事项',
+      },
+    });
+    expect(applied.statusCode).toBe(200);
+    const appliedBody = JSON.parse(applied.body) as {
+      commands: Array<{ type: string; events: Array<{ type: string; nodeId: string | null }> }>;
+    };
+    expect(appliedBody.commands[0]?.type).toBe('complete_node');
+    expect(appliedBody.commands[0]?.events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'item.completed', nodeId: completeNodeId }),
+      ]),
+    );
+
+    const reused = await inject({
+      method: 'POST',
+      url: `/v1/projects/${gateProjectId}/commands/batch`,
+      headers: auth,
+      payload: {
+        commands: [{ type: 'complete_node', nodeId: completeNodeId }],
+        planId,
+        reason: '完成门禁事项',
+      },
+    });
+    expect(reused.statusCode).toBe(403);
+    const body = JSON.parse(reused.body) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe('APPROVAL_REQUIRED');
+    expect(body.error.message).toContain('已应用');
+    expect(body.error.message).toContain(proposalId);
+  });
+});
+
 describe('多项目', () => {
   it('可以创建第二个项目并同时列出', async () => {
     const created = await inject({

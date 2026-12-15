@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   HttpCode,
   Param,
@@ -11,6 +12,7 @@ import {
   Req,
   Res,
 } from '@nestjs/common';
+import { DomainError } from '@project-engine/core';
 import type { ServerResponse } from 'node:http';
 
 /** FastifyReply 的最小形状：避免为类型直接依赖 fastify 包。 */
@@ -133,7 +135,19 @@ export class ProjectsController {
     @CurrentActor() actor: AuthenticatedActor,
     @Req() request: ApiRequest,
   ) {
-    return this.projects.commandBatch(id, body, actor, request.id);
+    try {
+      return await this.projects.commandBatch(id, body, actor, request.id);
+    } catch (error) {
+      // 领域门禁映射为 403：客户端据 code 定位提案与缺失命令，不再落到通用 400。
+      if (error instanceof DomainError && error.code === 'APPROVAL_REQUIRED') {
+        throw new ForbiddenException({
+          code: error.code,
+          message: error.message,
+          details: error.details,
+        });
+      }
+      throw error;
+    }
   }
 
   @Post(':id/commands')
