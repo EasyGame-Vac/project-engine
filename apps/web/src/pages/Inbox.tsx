@@ -446,6 +446,16 @@ function InboxEntryRow({
             打开工作回合
           </button>
         )}
+        {entry.type === 'delivery' && entry.versionId !== null ? (
+          <button
+            type="button"
+            className="link-button"
+            title="打开该版本的交付审查与裁决面板"
+            onClick={() => onNavigate('mission', entry.versionId!)}
+          >
+            进入版本任务台
+          </button>
+        ) : null}
       </div>
 
       <p className="inbox-entry-hint">关闭：{entry.closeHint}</p>

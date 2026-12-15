@@ -4,7 +4,9 @@ import {
   buildDeliveryReview,
   buildMissionBoard,
   draftMissionPlan,
+  projectDeliveryDecisions,
   type Command,
+  type DeliveryDecision,
   type DeliveryReview,
   type MissionBoard,
   type MissionSectionId,
@@ -17,7 +19,16 @@ import { api, ApiError, type CommandBatchResult } from '../lib/api';
 import { formatDateTime } from '../lib/format';
 import { allVersionViews, canWrite, entityName, type PageProps } from './shared';
 import { formatDiffValue, groupPlanDiff, summarizeBatch } from './PlanReview';
-import { summarizeDelivery, type DeliverySummaryView } from './delivery';
+import {
+  deliveryDecisionCommand,
+  deliveryDecisionFormError,
+  deliveryDecisionStatus,
+  deliveryDecisionWarning,
+  deliveryHistoryView,
+  summarizeDelivery,
+  type DeliveryDecisionForm,
+  type DeliverySummaryView,
+} from './delivery';
 
 /**
  * 版本任务台。
@@ -172,6 +183,7 @@ export function MissionPage({
   onQuery,
   onNavigate,
   onOpenSystem,
+  onRunCommands,
   selectedNodeId,
   onReload,
 }: PageProps) {
@@ -204,20 +216,50 @@ export function MissionPage({
 
   const board = result.kind === 'ready' ? result.board : null;
   const deliverySummary = result.kind === 'ready' ? result.deliverySummary : null;
+  const deliveryReview = result.kind === 'ready' ? result.delivery : null;
+  const deliveryStatus =
+    deliveryReview === null ? null : deliveryDecisionStatus(deliveryReview);
+  // 历史只取当前版本的裁决；排序与空态由纯函数统一处理。
+  const deliveryHistory = useMemo(
+    () =>
+      deliveryHistoryView(
+        projectDeliveryDecisions(state).filter(
+          (record) => versionId !== null && record.versionId === versionId,
+        ),
+        state.project.revision,
+      ),
+    [state, versionId],
+  );
 
   const [plan, setPlan] = useState<Command[] | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
   const [preview, setPreview] = useState<MissionPreview | null>(null);
   const [applyResult, setApplyResult] = useState<CommandBatchResult | null>(null);
-  const [busy, setBusy] = useState<'preview' | 'apply' | null>(null);
+  const [busy, setBusy] = useState<'preview' | 'apply' | 'delivery' | null>(null);
+  const [deliveryDecision, setDeliveryDecision] = useState<DeliveryDecision>('ship');
+  const [deliveryReason, setDeliveryReason] = useState('');
+  const [deliveryAcknowledge, setDeliveryAcknowledge] = useState(false);
+  const [deliveryError, setDeliveryError] = useState<string | null>(null);
 
-  // 切版本后旧的命令与预览都不可信，必须清空。
+  // 切版本后旧的命令、预览与裁决表单都不可信，必须清空。
   useEffect(() => {
     setPlan(null);
     setPlanError(null);
     setPreview(null);
     setApplyResult(null);
+    setDeliveryDecision('ship');
+    setDeliveryReason('');
+    setDeliveryAcknowledge(false);
+    setDeliveryError(null);
   }, [versionId]);
+
+  const deliveryForm: DeliveryDecisionForm = {
+    decision: deliveryDecision,
+    reason: deliveryReason,
+    acknowledgeBlocking: deliveryAcknowledge,
+  };
+  const deliveryWarning =
+    deliveryReview === null ? null : deliveryDecisionWarning(deliveryForm, deliveryReview);
 
   const draft = () => {
     if (!versionId) return;
@@ -273,6 +315,32 @@ export function MissionPage({
       } catch (caught) {
         setPreview(null);
         setPlanError(errorText(caught));
+      } finally {
+        setBusy(null);
+      }
+    })();
+  };
+
+  /**
+   * 记录交付裁决：只生成 record_delivery 命令，经现有命令通道写入。
+   * 成功后由 onRunCommands 刷新工作区，审查与历史随之重算；失败展示服务端 code 与原因。
+   */
+  const submitDelivery = () => {
+    if (!versionId || deliveryReview === null || busy !== null || !writable) return;
+    const invalid = deliveryDecisionFormError(deliveryForm, deliveryReview);
+    if (invalid !== null) {
+      setDeliveryError(invalid);
+      return;
+    }
+    setBusy('delivery');
+    setDeliveryError(null);
+    void (async () => {
+      try {
+        await onRunCommands([deliveryDecisionCommand(versionId, deliveryForm)]);
+        setDeliveryReason('');
+        setDeliveryAcknowledge(false);
+      } catch (caught) {
+        setDeliveryError(errorText(caught));
       } finally {
         setBusy(null);
       }
@@ -430,6 +498,143 @@ export function MissionPage({
                       ))}
                     </>
                   )}
+                </>
+              )}
+            </MissionSection>
+
+            <MissionSection
+              title="交付裁决"
+              note={deliveryStatus === null ? undefined : deliveryStatus.label}
+            >
+              {deliveryStatus === null ? (
+                <EmptyLine>（没有可裁决的版本）</EmptyLine>
+              ) : (
+                <>
+                  <p className="mission-expectation">
+                    <Tag tone={deliveryStatus.tone}>{deliveryStatus.label}</Tag>{' '}
+                    {deliveryStatus.detail}
+                  </p>
+
+                  <details className="mission-history" open>
+                    <summary>裁决历史 {deliveryHistory.total} 条（revision 倒序）</summary>
+                    {deliveryHistory.empty ? (
+                      <EmptyLine>
+                        （还没有交付裁决：记录 ship / hold 后会出现在这里）
+                      </EmptyLine>
+                    ) : (
+                      <ul className="mission-list">
+                        {deliveryHistory.entries.map((item) => (
+                          <li key={item.record.eventId}>
+                            <Tag tone={item.current ? 'ok' : 'neutral'}>
+                              {item.decisionLabel}
+                            </Tag>
+                            <span className="muted small">
+                              revision {item.record.projectRevision}
+                            </span>
+                            {item.current ? (
+                              <Tag tone="ok">当前</Tag>
+                            ) : (
+                              <Tag tone="muted">历史</Tag>
+                            )}
+                            <span>{item.reason}</span>
+                            <span className="muted small">
+                              blocking {item.blocking ?? '未知'} / warning{' '}
+                              {item.warning ?? '未知'} ·{' '}
+                              {formatDateTime(item.record.recordedAt)}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </details>
+
+                  <form
+                    className="form-grid"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      submitDelivery();
+                    }}
+                  >
+                    <div className="field field-wide">
+                      <span>裁决</span>
+                      <div className="inbox-verdict-options">
+                        {(['ship', 'hold'] as const).map((value) => (
+                          <label key={value} className="inbox-verdict-option">
+                            <input
+                              type="radio"
+                              name="delivery-decision"
+                              value={value}
+                              checked={deliveryDecision === value}
+                              disabled={busy !== null}
+                              onChange={() => {
+                                setDeliveryDecision(value);
+                                setDeliveryError(null);
+                              }}
+                            />
+                            <span>{value === 'ship' ? '交付（ship）' : '暂缓（hold）'}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <label className="field field-wide">
+                      <span>
+                        原因<em className="required">必填</em>
+                      </span>
+                      <textarea
+                        rows={3}
+                        value={deliveryReason}
+                        disabled={busy !== null}
+                        placeholder={
+                          deliveryDecision === 'hold'
+                            ? '为什么暂缓交付…'
+                            : '为什么可以交付（或已知阻塞仍然交付）…'
+                        }
+                        onChange={(event) => {
+                          setDeliveryReason(event.target.value);
+                          setDeliveryError(null);
+                        }}
+                      />
+                      <span className="field-hint">
+                        与 CLI 同口径：去空白后 1–2000 字，记录进 delivery.recorded 事件。
+                      </span>
+                    </label>
+
+                    {deliveryWarning === null ? null : (
+                      <div className="field field-wide">
+                        <p className="notice notice-warn">{deliveryWarning}</p>
+                        <label className="inbox-verdict-option">
+                          <input
+                            type="checkbox"
+                            checked={deliveryAcknowledge}
+                            disabled={busy !== null}
+                            onChange={(event) => {
+                              setDeliveryAcknowledge(event.target.checked);
+                              setDeliveryError(null);
+                            }}
+                          />
+                          <span>我已知仍有阻塞，仍要记录 ship</span>
+                        </label>
+                      </div>
+                    )}
+
+                    {deliveryError ? (
+                      <p className="notice notice-warn">{deliveryError}</p>
+                    ) : null}
+
+                    <div className="mission-plan-actions">
+                      <button
+                        type="submit"
+                        className="primary"
+                        disabled={busy !== null || !writable}
+                      >
+                        {busy === 'delivery'
+                          ? '提交中…'
+                          : `记录${deliveryDecision === 'ship' ? ' ship' : ' hold'}`}
+                      </button>
+                      {!writable ? <Tag tone="neutral">只读</Tag> : null}
+                    </div>
+                  </form>
                 </>
               )}
             </MissionSection>

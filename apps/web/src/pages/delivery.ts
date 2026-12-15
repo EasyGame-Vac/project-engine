@@ -1,7 +1,11 @@
-import type {
-  DeliveryEntry,
-  DeliveryReview,
-  DeliverySeverity,
+import {
+  DELIVERY_REASON_MAX_LENGTH,
+  type Command,
+  type DeliveryDecision,
+  type DeliveryDecisionRecord,
+  type DeliveryEntry,
+  type DeliveryReview,
+  type DeliverySeverity,
 } from '@project-engine/core';
 
 /**
@@ -131,5 +135,194 @@ export function summarizeDelivery(
     firstBlocking:
       review.blocking.length === 0 ? null : deliveryEntryView(review.blocking[0]!),
     groups,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 交付裁决：状态文案、表单校验与历史
+//
+// 页面只展示与提交命令，不在这里判定门禁：
+// 状态直接来自 delivery/v1 的 decision 视图（与 core deliveryShipStatus 同口径），
+// 校验只提前给出可读错误，最终仍由命令层把关。
+// ---------------------------------------------------------------------------
+
+export const DELIVERY_DECISION_LABEL: Record<DeliveryDecision, string> = {
+  ship: '交付（ship）',
+  hold: '暂缓（hold）',
+};
+
+/** 裁决标签；旧事件缺失 decision 时显式「未知」，不猜 ship。 */
+export function deliveryDecisionLabel(decision: DeliveryDecision | null): string {
+  return decision === null ? '未知' : DELIVERY_DECISION_LABEL[decision];
+}
+
+/** 最新裁决的四种状态，与 core 的 DeliveryShipState 对齐（missing 在这里叫 none）。 */
+export type DeliveryDecisionState = 'none' | 'hold' | 'stale' | 'current';
+
+export interface DeliveryDecisionStatusView {
+  state: DeliveryDecisionState;
+  label: string;
+  detail: string;
+  tone: 'neutral' | 'warn' | 'danger' | 'ok';
+  reason: string | null;
+}
+
+/**
+ * 最新裁决的状态文案。
+ *
+ * 只读取 review.decision 已有字段：current / stale 由 core 计算，
+ * 页面不重新比较 revision，也不把 hold 当成可交付。
+ */
+export function deliveryDecisionStatus(review: DeliveryReview): DeliveryDecisionStatusView {
+  const latest = review.decision;
+  const reason = latest?.reason ?? null;
+  if (latest === null || latest.decision === null) {
+    return {
+      state: 'none',
+      label: '未裁决',
+      detail: '尚未记录交付裁决：ship 裁决对应当前 revision 后，版本才满足完成门禁。',
+      tone: 'neutral',
+      reason,
+    };
+  }
+  if (latest.decision === 'hold') {
+    return {
+      state: 'hold',
+      label: '暂缓（hold）',
+      detail: `交付被 hold 暂缓${reason === null ? '' : `：${reason}`}；确认交付需要重新裁决 ship。`,
+      tone: 'warn',
+      reason,
+    };
+  }
+  if (latest.current) {
+    return {
+      state: 'current',
+      label: '有效（ship）',
+      detail: `当前 revision ${review.revision} 已有 ship 裁决${
+        reason === null ? '' : `：${reason}`
+      }。`,
+      tone: 'ok',
+      reason,
+    };
+  }
+  return {
+    state: 'stale',
+    label: '已过期（ship）',
+    detail: `上次 ship 裁决记录于 revision ${latest.projectRevision}，已不对应当前 revision ${review.revision}；请重新裁决。`,
+    tone: 'danger',
+    reason,
+  };
+}
+
+/** 交付裁决表单；字段与 record_delivery 命令同口径。 */
+export interface DeliveryDecisionForm {
+  decision: DeliveryDecision;
+  reason: string;
+  /** ship 且仍有 blocking 时必须显式确认。 */
+  acknowledgeBlocking: boolean;
+}
+
+/**
+ * 表单校验：与命令层同口径地提前报错。
+ *
+ * - ship / hold 的原因都必填（命令层要求去空白后 1–2000 字）；
+ * - ship 且仍有 blocking 时必须显式确认，避免「没看清阻塞就交付」。
+ */
+export function deliveryDecisionFormError(
+  form: DeliveryDecisionForm,
+  review: DeliveryReview,
+): string | null {
+  const reason = form.reason.trim();
+  if (reason.length === 0) {
+    return form.decision === 'hold'
+      ? 'INVALID_ARGUMENT：hold 必须填写原因'
+      : 'INVALID_ARGUMENT：ship 必须填写原因';
+  }
+  if (reason.length > DELIVERY_REASON_MAX_LENGTH) {
+    return `INVALID_ARGUMENT：原因不能超过 ${DELIVERY_REASON_MAX_LENGTH} 字（当前 ${reason.length} 字）`;
+  }
+  if (form.decision === 'ship' && review.blocking.length > 0 && !form.acknowledgeBlocking) {
+    return `ACKNOWLEDGEMENT_REQUIRED：仍有 ${review.blocking.length} 条阻塞，ship 前必须确认已知风险`;
+  }
+  return null;
+}
+
+/** ship 且仍有 blocking 时的显式提示；其它情况为 null。 */
+export function deliveryDecisionWarning(
+  form: DeliveryDecisionForm,
+  review: DeliveryReview,
+): string | null {
+  if (form.decision !== 'ship' || review.blocking.length === 0) return null;
+  return `仍有 ${review.blocking.length} 条阻塞：ship 会记录「已知阻塞仍然交付」，请在原因里说明依据。`;
+}
+
+/** 只生成命令；合法性由表单校验与服务端共同把关，页面不改 state。 */
+export function deliveryDecisionCommand(
+  versionId: string,
+  form: DeliveryDecisionForm,
+): Command {
+  return {
+    type: 'record_delivery',
+    versionId,
+    decision: form.decision,
+    reason: form.reason.trim(),
+  };
+}
+
+export interface DeliveryHistoryEntryView {
+  record: DeliveryDecisionRecord;
+  decisionLabel: string;
+  reason: string;
+  blocking: number | null;
+  warning: number | null;
+  /** 是否仍对应当前 revision；只有一条能为 true。 */
+  current: boolean;
+}
+
+export interface DeliveryHistoryView {
+  /** 没有任何裁决：页面显式空态，不渲染伪造记录。 */
+  empty: boolean;
+  total: number;
+  entries: DeliveryHistoryEntryView[];
+}
+
+/**
+ * 历史排序：revision 倒序，同一 revision 按 eventId 倒序收尾。
+ * 不修改输入、不依赖 locale。
+ */
+export function sortDeliveryHistory(
+  records: readonly DeliveryDecisionRecord[],
+): DeliveryDecisionRecord[] {
+  return [...records].sort(
+    (a, b) => b.projectRevision - a.projectRevision || b.eventId.localeCompare(a.eventId),
+  );
+}
+
+/**
+ * 裁决历史视图。
+ *
+ * currentRevision 只用于标记仍对应当前 revision 的那条：
+ * 与审查 decision.current 同口径（事件自身 revision + reviewedRevision 非空 + decision 非空）。
+ * 没有记录时 empty=true、entries 为空数组，绝不伪造一条 ship / hold。
+ */
+export function deliveryHistoryView(
+  records: readonly DeliveryDecisionRecord[],
+  currentRevision: number,
+): DeliveryHistoryView {
+  const sorted = sortDeliveryHistory(records);
+  return {
+    empty: sorted.length === 0,
+    total: sorted.length,
+    entries: sorted.map((record) => ({
+      record,
+      decisionLabel: deliveryDecisionLabel(record.decision),
+      reason: record.reason ?? '（未记录原因）',
+      blocking: record.blocking,
+      warning: record.warning,
+      current:
+        record.decision !== null &&
+        record.reviewedRevision !== null &&
+        record.projectRevision === currentRevision,
+    })),
   };
 }
