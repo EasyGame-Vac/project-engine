@@ -6,6 +6,7 @@ import {
   findExpectation,
   listGoals,
   listProgressRecords,
+  type VersionDraftPhase,
 } from '@project-engine/core';
 import { EntityLink, openEntity } from '../components/EntityLink';
 import { NodeDialog, type DialogField } from '../components/NodeDialog';
@@ -23,8 +24,20 @@ import { createGoalProgressResolver } from '../lib/goal-progress';
 import { flattenItems } from '../data/workspace';
 import { allVersionViews, canWrite, entityName, isDefectEntity, matches, nodeOptions, type PageProps } from './shared';
 import { summarizeRetro } from './retro';
+import {
+  DRAFT_PHASE_LABEL,
+  compileDraftPhase,
+  draftApplyBlockedReason,
+  draftBatchRequest,
+  draftFailureView,
+  draftPhaseApplied,
+  parseDraftText,
+  previewDraftPhases,
+  summarizeDraft,
+  type DraftFailureView,
+} from './draft';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -45,6 +58,17 @@ interface QaForm {
   relatedRef: string;
   confirmed: boolean;
 }
+
+interface DraftOutcome {
+  draftId: string;
+  phases: Array<{
+    phase: VersionDraftPhase;
+    commands: number;
+    startRevision: number;
+    revision: number;
+  }>;
+  landed: VersionDraftPhase[];
+}
 const pct = (value: number | null) => (value === null ? null : Math.round(value * 100));
 /** 目标名里的 v0.1 等版本前缀只是命名习惯，展示时去掉，不改数据。 */
 const goalLabel = (name: string) => name.replace(/^v\d+(?:\.\d+)*\s*/i, '');
@@ -52,7 +76,7 @@ const goalLabel = (name: string) => name.replace(/^v\d+(?:\.\d+)*\s*/i, '');
 /** 版本管理：单个版本为目标 / 推进记录 / 实现事项 / 预期的聚合视图。 */
 export function VersionsPage({
   workspace, me, query, onQuery, onCreateNode, onUpdateNode, onCommand, onNavigate, onOpenSystem,
-  followedGoalIds, onToggleGoalFollow, selectedNodeId,
+  followedGoalIds, onToggleGoalFollow, selectedNodeId, onReload,
 }: PageProps) {
   const state = workspace.service.state;
   const versions = useMemo(() => allVersionViews(workspace), [workspace]);
@@ -90,6 +114,12 @@ export function VersionsPage({
   const [relatedBusy, setRelatedBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [draftText, setDraftText] = useState('');
+  const [draftFileName, setDraftFileName] = useState<string | null>(null);
+  const [draftFileError, setDraftFileError] = useState<string | null>(null);
+  const [draftBusy, setDraftBusy] = useState(false);
+  const [draftFailure, setDraftFailure] = useState<DraftFailureView | null>(null);
+  const [draftOutcome, setDraftOutcome] = useState<DraftOutcome | null>(null);
   const writable = canWrite(me.role);
 
   const selected = versions.find((v) => v.id === versionId) ?? versions[0] ?? null;
@@ -224,6 +254,133 @@ export function VersionsPage({
   const [relatedError, setRelatedError] = useState<string | null>(null);
   /** loading / error 必须和「确实没有数据」区分开，否则 0 条会被读成事实。 */
   const [relatedState, setRelatedState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+
+  // 草案面板：解析、缺口与两阶段命令数都是纯函数结果；应用时只提交命令，不改 state。
+  const draftParsed = useMemo(
+    () => (draftText.trim().length === 0 ? null : parseDraftText(draftText)),
+    [draftText],
+  );
+  const draft = draftParsed !== null && draftParsed.ok ? draftParsed.draft : null;
+  const draftPreview = useMemo(
+    () =>
+      draft === null
+        ? null
+        : { gaps: summarizeDraft(state, draft), phases: previewDraftPhases(state, draft) },
+    [draft, state],
+  );
+  const draftGate =
+    draftPreview === null
+      ? null
+      : {
+          writable,
+          busy: draftBusy,
+          blocking: draftPreview.gaps.blocking,
+          structureCommands: draftPreview.phases.structure.commands,
+          wiringCommands: draftPreview.phases.wiring.commands,
+          structureApplied: draftPreview.phases.structure.applied,
+          wiringApplied: draftPreview.phases.wiring.applied,
+        };
+  const draftBlockedReason = draftGate === null ? null : draftApplyBlockedReason(draftGate);
+  // state 更新是异步的：ref 保证同一帧内的重复点击也只提交一次。
+  const draftBusyRef = useRef(false);
+
+  const onDraftFile = (file: File | undefined) => {
+    if (!file) return;
+    setDraftFileName(file.name);
+    setDraftFileError(null);
+    setDraftFailure(null);
+    setDraftOutcome(null);
+    void file
+      .text()
+      .then((content) => setDraftText(content))
+      .catch((caught: unknown) =>
+        setDraftFileError(
+          `读取文件失败：${caught instanceof Error ? caught.message : String(caught)}`,
+        ),
+      );
+  };
+
+  /**
+   * 两阶段依次提交：结构成功后重新拉取服务端状态，再按最新 revision 接线。
+   * 失败时保留已落地阶段并展示服务端 code / 原因，绝不显示成功。
+   */
+  const applyDraft = () => {
+    if (
+      draft === null ||
+      draftPreview === null ||
+      draftBlockedReason !== null ||
+      draftBusyRef.current
+    ) {
+      return;
+    }
+    draftBusyRef.current = true;
+    setDraftBusy(true);
+    setDraftFailure(null);
+    setDraftOutcome(null);
+    void (async () => {
+      const landed: VersionDraftPhase[] = [];
+      const phases: DraftOutcome['phases'] = [];
+      let current = state;
+      let phase: VersionDraftPhase = 'structure';
+      try {
+        const applied = draftPhaseApplied(current, draft);
+        if (applied.structure) {
+          landed.push('structure');
+        } else {
+          const commands = compileDraftPhase(current, draft, 'structure');
+          if (commands.length > 0) {
+            const result = await api.commandBatch(
+              projectId,
+              draftBatchRequest(draft, 'structure', commands, current.project.revision),
+            );
+            phases.push({
+              phase: 'structure',
+              commands: commands.length,
+              startRevision: result.startRevision,
+              revision: result.revision,
+            });
+            landed.push('structure');
+            phase = 'wiring';
+            current = await api.loadState(projectId);
+          }
+        }
+        phase = 'wiring';
+        if (draftPhaseApplied(current, draft).wiring) {
+          landed.push('wiring');
+        } else {
+          const commands = compileDraftPhase(current, draft, 'wiring');
+          if (commands.length > 0) {
+            const result = await api.commandBatch(
+              projectId,
+              draftBatchRequest(draft, 'wiring', commands, current.project.revision),
+            );
+            phases.push({
+              phase: 'wiring',
+              commands: commands.length,
+              startRevision: result.startRevision,
+              revision: result.revision,
+            });
+            landed.push('wiring');
+          }
+        }
+        setDraftOutcome({ draftId: draft.draftId, phases, landed });
+        await onReload();
+      } catch (caught) {
+        setDraftFailure(draftFailureView(caught, phase, landed));
+        if (landed.length > 0) {
+          try {
+            await onReload();
+          } catch {
+            // 重载失败不应覆盖服务端返回的主要失败原因。
+          }
+        }
+      } finally {
+        draftBusyRef.current = false;
+        setDraftBusy(false);
+      }
+    })();
+  };
+
   const loadRelated = useCallback(async () => {
     if (!selected) {
       setScenarios([]);
@@ -768,7 +925,7 @@ export function VersionsPage({
 
   /** 搜索时给出「匹配 / 总数」，避免页签计数和筛选结果看起来互相矛盾。 */
   const filterSummary = ((): { label: string; matched: number; total: number } | null => {
-    if (!query.trim() || tab === 'overview') return null;
+    if (!query.trim() || tab === 'overview' || tab === 'draft') return null;
     if (tab === 'scenarios') return { label: '个体验场景', matched: visibleScenarios.length, total: scenarios.length };
     if (tab === 'goals') return { label: '个目标', matched: goals.length, total: versionGoals.length };
     if (tab === 'items') return { label: '个实现事项', matched: visibleItems.length, total: versionItems.length };
@@ -782,7 +939,7 @@ export function VersionsPage({
         page="versions"
         query={query}
         onQuery={onQuery}
-        searchable={tab !== 'overview'}
+        searchable={tab !== 'overview' && tab !== 'draft'}
         searchPlaceholder={
           tab === 'goals'
             ? '搜索版本目标'
@@ -879,6 +1036,9 @@ export function VersionsPage({
                 {relatedReady && (qaOpen ?? 0) > 0 ? (
                   <span className="tab-count is-warn">{qaOpen} 待确认</span>
                 ) : null}
+              </button>
+              <button type="button" className={tab === 'draft' ? 'tab active' : 'tab'} onClick={() => setTab('draft')}>
+                草案
               </button>
             </div>
 
@@ -1552,6 +1712,170 @@ export function VersionsPage({
                         {relatedBusy ? '保存中…' : '保存'}
                       </button>
                     </div>
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
+
+            {tab === 'draft' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>版本草案</h2>
+                    <p className="muted small">
+                      粘贴或上传 version-draft JSON；这里只解析、预览并提交命令，不直接改本地 state。
+                      完整命令审阅仍在「变更审阅」里做。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    {!writable ? <Tag tone="neutral">只读</Tag> : null}
+                  </div>
+                </div>
+
+                <div className="form-grid">
+                  <label className="field field-wide">
+                    <span>草案 JSON</span>
+                    <textarea
+                      rows={12}
+                      value={draftText}
+                      onChange={(event) => {
+                        setDraftText(event.target.value);
+                        setDraftFailure(null);
+                        setDraftOutcome(null);
+                      }}
+                      placeholder={'{\n  "draftId": "demo-1",\n  "version": "版本 id 或名称",\n  "goals": [],\n  "systems": [],\n  "items": []\n}'}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>上传草案文件</span>
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      onChange={(event) => onDraftFile(event.target.files?.[0])}
+                    />
+                  </label>
+                </div>
+                {draftFileName ? <p className="muted small">已读取文件：{draftFileName}</p> : null}
+                {draftFileError ? <div className="notice notice-warn">{draftFileError}</div> : null}
+
+                {draftParsed !== null && !draftParsed.ok ? (
+                  <div className="notice notice-warn">
+                    <b>
+                      {draftParsed.error.kind === 'empty'
+                        ? '草案为空'
+                        : draftParsed.error.kind === 'json'
+                          ? '草案不是合法 JSON'
+                          : '草案结构不合法'}
+                    </b>
+                    {draftParsed.error.code ? <code> [{draftParsed.error.code}]</code> : null}
+                    <p className="muted small">{draftParsed.error.message}</p>
+                  </div>
+                ) : null}
+
+                {draft !== null && draftPreview !== null ? (
+                  <>
+                    <div className="version-goal-summary-grid">
+                      <div className="version-goal-summary-item">
+                        <div className="version-goal-summary-top">
+                          <b>草案</b>
+                          <code>{draft.draftId}</code>
+                        </div>
+                        <div className="version-goal-summary-meta">
+                          <span>版本 {draft.version}</span>
+                          <span>目标 {draft.goals.length}</span>
+                          <span>系统 {draft.systems.length}</span>
+                          <span>事项 {draft.items.length}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="version-accept-gaps">
+                      <span>
+                        缺口 {draftPreview.gaps.total} 条 · blocking {draftPreview.gaps.blocking} / warning {draftPreview.gaps.warning}
+                      </span>
+                      {draftPreview.gaps.groups.map((group) =>
+                        group.gaps.length === 0 ? null : (
+                          <div key={group.severity}>
+                            <b>{group.label}</b>
+                            <ul>
+                              {group.gaps.map((gap) => (
+                                <li key={`${gap.code}:${gap.entityKey ?? ''}:${gap.message}`}>
+                                  <code>{gap.code}</code>
+                                  {gap.entityKey ? <span className="muted small">（{gap.entityKey}）</span> : null}
+                                  {' '}{gap.message}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ),
+                      )}
+                    </div>
+
+                    <div className="version-accept-list">
+                      {[draftPreview.phases.structure, draftPreview.phases.wiring].map((view) => (
+                        <div key={view.phase}>
+                          <span>
+                            {DRAFT_PHASE_LABEL[view.phase]} · <code>{view.planId}</code>
+                          </span>
+                          <b className={view.error ? 'is-warn-text' : undefined}>
+                            {view.error ?? `${view.commands} 条命令`}
+                          </b>
+                          {view.applied ? <Tag tone="ok">已落地</Tag> : null}
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={draftBlockedReason !== null}
+                        onClick={applyDraft}
+                      >
+                        {draftBusy ? '应用中…' : '应用草案（结构 → 接线）'}
+                      </button>
+                      {draftPreview.phases.total !== null ? (
+                        <span className="muted small">两阶段共 {draftPreview.phases.total} 条命令</span>
+                      ) : null}
+                      {draftBlockedReason ? <span className="muted small">{draftBlockedReason}</span> : null}
+                    </div>
+                  </>
+                ) : null}
+
+                {draftFailure ? (
+                  <div className="notice notice-warn">
+                    <b>{draftFailure.title}</b>
+                    <p>
+                      <code>{draftFailure.code}</code> {draftFailure.reason}
+                    </p>
+                    {draftFailure.commandIndex !== null ? (
+                      <p className="muted small">
+                        第 {draftFailure.commandIndex + 1} 条命令
+                        {draftFailure.commandType ? `（${draftFailure.commandType}）` : ''}执行失败
+                      </p>
+                    ) : null}
+                    <p className="muted small">{draftFailure.landedNote}</p>
+                  </div>
+                ) : null}
+
+                {draftOutcome ? (
+                  <div className="notice">
+                    <b>草案已应用：{draftOutcome.draftId}</b>
+                    {draftOutcome.phases.length === 0 ? (
+                      <p className="muted small">没有待落地命令。</p>
+                    ) : (
+                      draftOutcome.phases.map((entry) => (
+                        <p key={entry.phase} className="muted small">
+                          {DRAFT_PHASE_LABEL[entry.phase]}：{entry.commands} 条命令，revision {entry.startRevision} → {entry.revision}
+                        </p>
+                      ))
+                    )}
+                    <p className="muted small">
+                      已落地阶段：
+                      {draftOutcome.landed.length === 0
+                        ? '（无）'
+                        : draftOutcome.landed.map((entry) => DRAFT_PHASE_LABEL[entry]).join('、')}
+                    </p>
                   </div>
                 ) : null}
               </section>
