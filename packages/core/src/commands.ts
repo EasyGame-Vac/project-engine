@@ -14,6 +14,7 @@ import {
   itemParentId,
   tryGetItem,
 } from './graph.js';
+import { assertProposalDraft } from './proposal.js';
 import {
   buildCriteria,
   createItemRecord,
@@ -49,6 +50,8 @@ import type {
   ProgressKind,
   ProgressRecord,
   ProjectState,
+  ProposalCheckSummary,
+  ProposalDiffSummary,
   SystemRecord,
   VersionExpectationRecord,
   VersionRecord,
@@ -190,7 +193,17 @@ export type Command =
       decisions?: string;
       goalDeltas?: GoalDelta[];
     }
-  | { type: 'set_version_expectation'; versionId: string; expectation: string; reason?: string };
+  | { type: 'set_version_expectation'; versionId: string; expectation: string; reason?: string }
+  | {
+      type: 'record_proposal';
+      proposalId: string;
+      planId: string;
+      baselineRevision: number;
+      reason: string;
+      commands: Command[];
+      check: ProposalCheckSummary;
+      diff: ProposalDiffSummary;
+    };
 
 function assertPatchKeys(patch: NodePatch): void {
   for (const key of Object.keys(patch)) {
@@ -1609,6 +1622,12 @@ export function execute(
         ],
         ctx,
       );
+    }
+
+    case 'record_proposal': {
+      // 提案只追加事实事件，不改任何实体；完整命令留在 payload，供后续批准复查。
+      const payload = assertProposalDraft(command, state.events);
+      return commit(state, [draftEvent('plan.proposed', null, { ...payload }, payload.reason)], ctx);
     }
 
     default: {

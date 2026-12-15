@@ -1,9 +1,11 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   CHECK_OUTPUT_LIMIT,
   DomainError,
   INBOX_SEVERITIES,
+  PROPOSAL_COMMAND_LIMIT,
   ProjectCalculator,
   buildBrief,
   buildInbox,
@@ -25,6 +27,7 @@ import {
   isItemActive,
   nextAdvances,
   planMetaOfEvent,
+  projectProposals,
   simulatePlan,
   type Command,
   type NodeStatus,
@@ -113,6 +116,9 @@ const HELP = `研发中台 CLI（rdhub）
                                         从当前状态生成可预演的变更集骨架（默认 stdout）
   plan check <文件> [--target <节点>] [--json] [--id <id>] [--reason <原因>]
                                         审查变更集：预演、基线、范围、TODO、不可逆命令、planId（只读，不落库）
+  plan propose <文件> [--id <id>] [--reason <原因>] [--json]
+                                        本地 checkPlan 预演后把计划记录成提案（1–49 条命令，落库一次）
+  plan proposals [--json]               列出待批提案（只读投影，最新在前）
   plan log [--limit N]                  按变更集 id 聚合事件流（只读审计，不支持回滚）
   move <节点> <新父节点>                移动节点到新父节点（保留历史与验收条件）
   progress <节点> <0-100>               人工进度（仅叶节点）
@@ -1895,6 +1901,173 @@ const handlers: Record<string, Handler> = {
       process.stdout.write(`${lines.join('\n')}\n`);
     }
     if (blocking > 0) process.exitCode = 1;
+  },
+
+  /**
+   * 记录提案：先本地 checkPlan 预演（blocking 时拒绝），再把完整计划写进 plan.proposed 事件。
+   * proposalId 默认随机生成，重复显式 --id 会被命令层拒绝。
+   */
+  async 'plan propose'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub plan propose <文件> [--id <id>] [--reason <原因>] [--json]');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取计划文件：${error instanceof Error ? error.message : String(error)}`);
+    }
+    // 与 apply / plan check 一致：{ commands: [...] } 或裸命令数组。
+    const candidate = Array.isArray(parsed) ? { commands: parsed } : parsed;
+    if (
+      candidate === null ||
+      typeof candidate !== 'object' ||
+      !Array.isArray((candidate as { commands?: unknown }).commands)
+    ) {
+      fail('计划文件必须是 { "commands": [...] }，可选 expectedRevision / planId / reason');
+    }
+    const plan = candidate as {
+      commands: Command[];
+      expectedRevision?: number;
+      planId?: string;
+      reason?: string;
+    };
+    if (
+      plan.expectedRevision !== undefined &&
+      (!Number.isInteger(plan.expectedRevision) || plan.expectedRevision < 0)
+    ) {
+      fail('expectedRevision 必须是非负整数');
+    }
+    if (plan.commands.length === 0) fail('提案必须包含至少 1 条命令');
+    if (plan.commands.length > PROPOSAL_COMMAND_LIMIT) {
+      fail(
+        `提案最多 ${PROPOSAL_COMMAND_LIMIT} 条命令：当前 ${plan.commands.length} 条（批量命令上限是 50）`,
+      );
+    }
+
+    const { project, state } = await loadModel(ctx, args);
+    const idFlag = flagString(args.flags, 'id');
+    const proposalId = idFlag?.trim() || `proposal:${randomUUID()}`;
+    const baselineRevision = plan.expectedRevision ?? state.project.revision;
+    const filePlanId = typeof plan.planId === 'string' ? plan.planId.trim() : '';
+    const planId = filePlanId || proposalId;
+    const fileReason = typeof plan.reason === 'string' ? plan.reason : '';
+    const reason = (flagString(args.flags, 'reason') ?? fileReason).trim();
+    if (!reason) fail('提案必须给出原因：--reason 或计划文件的 reason');
+
+    const context = createSystemContext({
+      actor: { id: 'plan-propose', type: 'agent' },
+      plan: { id: planId, reason },
+    });
+    const findings: PlanCheckFinding[] = checkPlan(state, plan.commands, context, {
+      expectedRevision: baselineRevision,
+    });
+    const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
+    const warning = findings.length - blocking;
+    if (blocking > 0) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          proposalId,
+          planId,
+          baselineRevision,
+          commands: plan.commands.length,
+          blocking,
+          warning,
+          findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${plan.commands.length} 条命令，blocking ${blocking} / warning ${warning}`,
+        ];
+        for (const finding of findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 plan propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    // checkPlan 只返回 findings；diff 摘要单独用同一份预演取得，避免只存计数不一致。
+    const simulation = simulatePlan(
+      state,
+      plan.commands,
+      createSystemContext({
+        actor: { id: 'plan-propose', type: 'agent' },
+        plan: { id: planId, reason },
+      }),
+    );
+    if (!simulation.ok) {
+      fail(
+        `提案预演失败：第 ${simulation.failure!.index + 1} 条 ${simulation.failure!.type} ` +
+          simulation.failure!.message,
+      );
+    }
+    const command: Command = {
+      type: 'record_proposal',
+      proposalId,
+      planId,
+      baselineRevision,
+      reason,
+      commands: plan.commands,
+      check: { blocking, warning, findings },
+      diff: simulation.diff.summary,
+    };
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [command],
+      expectedRevision: state.project.revision,
+    });
+
+    const summary = {
+      ok: true,
+      proposalId,
+      planId,
+      baselineRevision,
+      reason,
+      commands: plan.commands.length,
+      check: { blocking, warning },
+      diff: simulation.diff.summary,
+      startRevision: result.startRevision,
+      revision: result.revision,
+    };
+    if (flagBool(args.flags, 'json')) {
+      print(summary);
+      return;
+    }
+    const lines = [
+      `提案已记录：${proposalId}`,
+      `  变更集：${planId}（${reason}）`,
+      `  基线 revision：${baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${plan.commands.length} 条  blocking ${blocking} / warning ${warning}`,
+      `  diff：+${simulation.diff.summary.added} ~${simulation.diff.summary.updated} -${simulation.diff.summary.removed}`,
+      '  查看：rdhub plan proposals',
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /** 列出待批提案：排序与 Web 共用 core 投影，避免两端各写一套。 */
+  async 'plan proposals'(ctx, args) {
+    const { state } = await loadModel(ctx, args);
+    const proposals = projectProposals(state);
+    if (flagBool(args.flags, 'json')) {
+      print(proposals);
+      return;
+    }
+    const lines = [`待批提案：${proposals.length} 条`];
+    if (proposals.length === 0) {
+      lines.push('  （无）');
+    }
+    for (const proposal of proposals) {
+      lines.push(
+        `  ${proposal.proposalId}  baseline ${proposal.baselineRevision}  命令 ${proposal.commands.length}  ` +
+          `blocking ${proposal.check.blocking} / warning ${proposal.check.warning}  ` +
+          `diff +${proposal.diff.added} ~${proposal.diff.updated} -${proposal.diff.removed}`,
+      );
+      lines.push(`      变更集：${proposal.planId}  原因：${proposal.reason}`);
+    }
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
   /**

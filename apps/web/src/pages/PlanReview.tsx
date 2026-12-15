@@ -1,10 +1,20 @@
 import { useMemo, useState } from 'react';
-import type {
-  Command,
-  PlanDiff,
-  PlanDiffCollection,
-  PlanDiffEntry,
-  PlanDiffGroup,
+import {
+  PROPOSAL_COMMAND_LIMIT,
+  checkPlan,
+  createSystemContext,
+  projectProposals,
+  simulatePlan,
+  type Command,
+  type PlanCheckFinding,
+  type PlanDiff,
+  type PlanDiffCollection,
+  type PlanDiffEntry,
+  type PlanDiffGroup,
+  type ProjectState,
+  type ProposalCheckSummary,
+  type ProposalDiffSummary,
+  type ProposalRecord,
 } from '@project-engine/core';
 import { commandBatchRequestSchema } from '@project-engine/schema';
 import { PageHeader } from '../components/PageHeader';
@@ -23,6 +33,19 @@ export interface ParsedPlan {
   commands: Command[];
   expectedRevision?: number;
   dryRun?: boolean;
+  planId?: string;
+  reason?: string;
+}
+
+/** 提案记录命令的本地草稿；检查 / diff 摘要都在前端预演后随事件保存。 */
+export interface ProposalDraft {
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  reason: string;
+  commands: Command[];
+  check: ProposalCheckSummary;
+  diff: ProposalDiffSummary;
 }
 
 export interface PlanParseError {
@@ -204,6 +227,64 @@ export function describePlanFailure(error: unknown): PlanFailureView {
   };
 }
 
+export type ProposalDraftResult =
+  | { ok: true; draft: ProposalDraft }
+  | { ok: false; message: string; findings: PlanCheckFinding[] };
+
+/**
+ * 存为提案前的本地预演：与 CLI 一样先 checkPlan，再用同一份命令取 diff 摘要。
+ * blocking 时拒绝，不把半成品写进事件流；排序与读取仍由 projectProposals 统一负责。
+ */
+export function buildProposalDraft(input: {
+  state: ProjectState;
+  commands: Command[];
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  reason: string;
+  actorId: string;
+}): ProposalDraftResult {
+  const { state, commands, proposalId, planId, baselineRevision, reason, actorId } = input;
+  const context = () =>
+    createSystemContext({
+      actor: { id: actorId, type: 'user' },
+      plan: { id: planId, reason },
+    });
+
+  const findings = checkPlan(state, commands, context(), { expectedRevision: baselineRevision });
+  const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
+  const warning = findings.length - blocking;
+  if (blocking > 0) {
+    return {
+      ok: false,
+      message: `提案检查未通过：blocking ${blocking} / warning ${warning}，请先修正计划`,
+      findings,
+    };
+  }
+
+  const simulation = simulatePlan(state, commands, context());
+  if (!simulation.ok) {
+    return {
+      ok: false,
+      message: `提案预演失败：第 ${simulation.failure!.index + 1} 条 ${simulation.failure!.type} ${simulation.failure!.message}`,
+      findings,
+    };
+  }
+
+  return {
+    ok: true,
+    draft: {
+      proposalId,
+      planId,
+      baselineRevision,
+      reason,
+      commands,
+      check: { blocking, warning, findings },
+      diff: simulation.diff.summary,
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // 页面
 // ---------------------------------------------------------------------------
@@ -308,13 +389,17 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
     commands: Command[];
   } | null>(null);
   const [applyResult, setApplyResult] = useState<CommandBatchResult | null>(null);
-  const [busy, setBusy] = useState<'preview' | 'apply' | 'refresh' | null>(null);
+  const [busy, setBusy] = useState<'preview' | 'apply' | 'refresh' | 'propose' | null>(null);
+  const [proposalReason, setProposalReason] = useState('');
+  const [proposalNotice, setProposalNotice] = useState<string | null>(null);
+  const proposals: ProposalRecord[] = useMemo(() => projectProposals(state), [state]);
 
   const resetOutcome = () => {
     setParseError(null);
     setServerFailure(null);
     setPreview(null);
     setApplyResult(null);
+    setProposalNotice(null);
   };
 
   const onTextChange = (value: string) => {
@@ -400,6 +485,73 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
     })();
   };
 
+  const handlePropose = () => {
+    if (busy || !writable) return;
+    const parsed = parsePlanText(text);
+    if (!parsed.ok) {
+      setParseError(parsed.error);
+      return;
+    }
+    if (parsed.plan.commands.length > PROPOSAL_COMMAND_LIMIT) {
+      setParseError({
+        kind: 'command',
+        message: `提案最多 ${PROPOSAL_COMMAND_LIMIT} 条命令：当前 ${parsed.plan.commands.length} 条`,
+      });
+      return;
+    }
+    const reason = proposalReason.trim() || parsed.plan.reason?.trim() || '';
+    if (!reason) {
+      setParseError({ kind: 'shape', message: '存为提案必须填写原因' });
+      return;
+    }
+
+    setParseError(null);
+    setServerFailure(null);
+    setProposalNotice(null);
+    setBusy('propose');
+    void (async () => {
+      try {
+        const proposalId = `proposal:${crypto.randomUUID()}`;
+        const draft = buildProposalDraft({
+          state,
+          commands: parsed.plan.commands,
+          proposalId,
+          planId: parsed.plan.planId?.trim() || proposalId,
+          baselineRevision: parsed.plan.expectedRevision ?? currentRevision,
+          reason,
+          actorId: me.id,
+        });
+        if (!draft.ok) {
+          const first = draft.findings.find((finding) => finding.severity === 'blocking');
+          setServerFailure({
+            title: '提案检查未通过',
+            message: first ? `${draft.message}；首个问题：${first.message}` : draft.message,
+            commandIndex: first?.commandIndex ?? null,
+            commandType: null,
+            conflict: false,
+          });
+          return;
+        }
+        const command: Command = { type: 'record_proposal', ...draft.draft };
+        const result = await api.commandBatch(projectId, {
+          commands: [command],
+          expectedRevision: currentRevision,
+        });
+        setProposalNotice(
+          `已存为提案 ${draft.draft.proposalId}：revision ${result.startRevision} → ${result.revision}`,
+        );
+        setProposalReason('');
+        setPreview(null);
+        setApplyResult(null);
+        await onReload();
+      } catch (caught) {
+        setServerFailure(describePlanFailure(caught));
+      } finally {
+        setBusy(null);
+      }
+    })();
+  };
+
   const handleRefresh = () => {
     if (busy) return;
     setBusy('refresh');
@@ -455,6 +607,18 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
               spellCheck={false}
             />
           </label>
+          <label className="field">
+            <span>提案原因（存为提案时必填）</span>
+            <input
+              type="text"
+              value={proposalReason}
+              onChange={(event) => {
+                setProposalReason(event.target.value);
+                setProposalNotice(null);
+              }}
+              placeholder="为什么提出这份计划；计划文件里的 reason 也可作为默认值"
+            />
+          </label>
           <div className="plan-input-row">
             <label className="plan-file">
               上传文件
@@ -483,6 +647,14 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
             </button>
             <button
               type="button"
+              className="ghost"
+              onClick={handlePropose}
+              disabled={busy !== null || !writable}
+            >
+              {busy === 'propose' ? '记录中…' : '存为提案'}
+            </button>
+            <button
+              type="button"
               className="primary"
               onClick={handleApply}
               disabled={busy !== null || !preview || !writable}
@@ -496,6 +668,7 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
         </section>
 
         {parseError ? <p className="notice notice-warn">{parseError.message}</p> : null}
+        {proposalNotice ? <p className="notice notice-ok">{proposalNotice}</p> : null}
 
         {serverFailure ? (
           <div className="notice notice-warn plan-failure">
@@ -510,6 +683,35 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
             ) : null}
           </div>
         ) : null}
+
+        <section className="panel plan-proposals">
+          <div className="panel-head">
+            <h2>待批提案</h2>
+            <span className="muted small">{proposals.length} 条 · 最新在前</span>
+          </div>
+          {proposals.length === 0 ? (
+            <p className="muted small">还没有提案。粘贴或上传计划后点击「存为提案」。</p>
+          ) : (
+            <ul className="plan-proposal-list">
+              {proposals.map((proposal) => (
+                <li key={proposal.proposalId}>
+                  <div className="plan-diff-entry-title">
+                    <strong>{proposal.reason}</strong>
+                    <code>{proposal.proposalId}</code>
+                  </div>
+                  <p className="muted small">
+                    变更集 {proposal.planId} · 基线 revision {proposal.baselineRevision} · 命令{' '}
+                    {proposal.commands.length} 条 · 提出于 {proposal.proposedAt}
+                  </p>
+                  <p className="muted small">
+                    检查 blocking {proposal.check.blocking} / warning {proposal.check.warning} · diff +
+                    {proposal.diff.added} ~{proposal.diff.updated} -{proposal.diff.removed}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
 
         {applyResult ? (
           <section className="panel plan-result">

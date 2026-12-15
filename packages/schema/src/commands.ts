@@ -46,7 +46,7 @@ const nodePatchSchema = z
   })
   .strict();
 
-export const commandSchema = z.discriminatedUnion('type', [
+const baseCommandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('create_node'), parentId: z.string().min(1), input: newNodeSchema }),
   z.object({
     type: z.literal('update_node'),
@@ -277,6 +277,46 @@ export const commandSchema = z.discriminatedUnion('type', [
     expectation: z.string().min(1).max(4000),
     reason: z.string().max(500).optional(),
   }),
+]);
+
+const proposalCheckFindingSchema = z.object({
+  code: z.string().min(1).max(64),
+  severity: z.enum(['blocking', 'warning']),
+  message: z.string().min(1).max(2000),
+  commandIndex: z.number().int().min(0).nullable(),
+  entityId: z.string().min(1).nullable(),
+});
+
+const proposalCheckSchema = z.object({
+  blocking: z.number().int().min(0),
+  warning: z.number().int().min(0),
+  findings: z.array(proposalCheckFindingSchema),
+});
+
+const proposalDiffSchema = z.object({
+  added: z.number().int().min(0),
+  updated: z.number().int().min(0),
+  removed: z.number().int().min(0),
+});
+
+/**
+ * 提案内嵌的是同一套命令协议：用 z.lazy 延迟引用 baseCommandSchema，
+ * 不再手写第二套命令结构。上限 49 与 core 的 PROPOSAL_COMMAND_LIMIT 一致。
+ */
+const proposalCommandSchema = z.object({
+  type: z.literal('record_proposal'),
+  proposalId: z.string().min(1).max(128),
+  planId: z.string().min(1).max(128),
+  baselineRevision: z.number().int().min(0),
+  reason: z.string().min(1).max(500),
+  commands: z.array(z.lazy(() => baseCommandSchema)).min(1).max(49),
+  check: proposalCheckSchema,
+  diff: proposalDiffSchema,
+});
+
+export const commandSchema = z.discriminatedUnion('type', [
+  ...baseCommandSchema.options,
+  proposalCommandSchema,
 ]);
 
 /** 编译期保证协议与核心命令类型一致；新加命令会在这里报错。 */
