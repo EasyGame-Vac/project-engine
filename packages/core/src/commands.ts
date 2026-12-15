@@ -40,6 +40,7 @@ import {
   isRiskReviewDate,
 } from './risk.js';
 import {
+  REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
   REVIEW_REASON_MAX_LENGTH,
   type ReviewFinding,
@@ -1997,9 +1998,14 @@ export function execute(
       }
       const findings: ReviewFinding[] = [];
       const seenCriteria = new Set<string>();
+      const changes =
+        (command.findings ?? []).some((finding) => finding.changeId !== undefined)
+          ? projectChanges(state)
+          : [];
       for (const raw of command.findings ?? []) {
         const criterionId = raw.criterionId?.trim() ?? '';
-        if (!item.criteria.some((criterion) => criterion.id === criterionId)) {
+        const criterion = item.criteria.find((entry) => entry.id === criterionId);
+        if (criterion === undefined) {
           throw new DomainError('NODE_NOT_FOUND', `验收条件不存在：${raw.criterionId}`, {
             itemId: item.id,
             criterionId: raw.criterionId,
@@ -2019,7 +2025,64 @@ export function execute(
             { criterionId, status: raw.status },
           );
         }
-        findings.push({ criterionId, status: raw.status, note: raw.note?.trim() ?? '' });
+        const kind = raw.kind ?? 'other';
+        if (!REVIEW_FINDING_KINDS.includes(kind)) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `审查发现类型非法：${String(raw.kind)}（可选 evidence / check / counterexample / drift / other）`,
+            { criterionId, kind: raw.kind },
+          );
+        }
+        const evidenceId = raw.evidenceId === undefined ? undefined : raw.evidenceId.trim();
+        if (evidenceId !== undefined) {
+          if (evidenceId.length === 0) {
+            throw new DomainError('INVALID_ARGUMENT', '证据 id 不能为空', { criterionId });
+          }
+          const evidence = item.evidence.find((entry) => entry.id === evidenceId);
+          if (evidence === undefined) {
+            throw new DomainError('NODE_NOT_FOUND', `证据不存在：${evidenceId}`, {
+              itemId: item.id,
+              criterionId,
+              evidenceId,
+            });
+          }
+          if (!criterion.evidenceIds.includes(evidenceId)) {
+            throw new DomainError(
+              'INVALID_ARGUMENT',
+              `证据不属于该条件：${evidenceId}（条件 ${criterionId}）`,
+              { itemId: item.id, criterionId, evidenceId },
+            );
+          }
+        }
+        const changeId = raw.changeId === undefined ? undefined : raw.changeId.trim();
+        if (changeId !== undefined) {
+          if (changeId.length === 0) {
+            throw new DomainError('INVALID_ARGUMENT', '改动 id 不能为空', { criterionId });
+          }
+          const change = changes.find((entry) => entry.changeId === changeId);
+          if (change === undefined) {
+            throw new DomainError('NODE_NOT_FOUND', `改动不存在：${changeId}`, {
+              itemId: item.id,
+              criterionId,
+              changeId,
+            });
+          }
+          if (change.itemId !== item.id) {
+            throw new DomainError(
+              'INVALID_ARGUMENT',
+              `改动不属于该事项：${changeId}（属于 ${change.itemId}）`,
+              { itemId: item.id, criterionId, changeId, changeItemId: change.itemId },
+            );
+          }
+        }
+        findings.push({
+          criterionId,
+          status: raw.status,
+          kind,
+          ...(evidenceId === undefined ? {} : { evidenceId }),
+          ...(changeId === undefined ? {} : { changeId }),
+          note: raw.note?.trim() ?? '',
+        });
       }
       if (command.verdict === 'approve') {
         const blocking = findings.filter(

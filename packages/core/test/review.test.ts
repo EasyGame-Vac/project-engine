@@ -356,7 +356,7 @@ describe('record_review 命令不变量', () => {
       projectRevision: revision + 1,
     });
     expect(record.findings).toEqual([
-      { criterionId: requiredId, status: 'pass', note: '已核对' },
+      { criterionId: requiredId, status: 'pass', kind: 'other', note: '已核对' },
     ]);
     expect(record.criteria).toEqual(
       before.criteria.map((criterion) => ({
@@ -364,6 +364,163 @@ describe('record_review 命令不变量', () => {
         status: criterion.status,
       })),
     );
+  });
+
+  it('发现能指名 kind 与目标：证据属于条件、改动属于事项，revision 只 +1 且事项字段不变', () => {
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'docs/report.md',
+      criterionIds: [requiredId],
+    });
+    const evidenceId = svc.state.items[item]!.evidence[0]!.id;
+    const changeId = svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'a'.repeat(40),
+      summary: '改动',
+      files: [{ path: 'src/a.ts', additions: 1, deletions: 0 }],
+    })[0]!.eventId;
+    const before = svc.state.items[item]!;
+    const revision = svc.state.project.revision;
+
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '证据不足',
+      findings: [
+        {
+          criterionId: requiredId,
+          status: 'fail',
+          kind: 'evidence',
+          evidenceId,
+          changeId,
+          note: '报告没有覆盖边界',
+        },
+      ],
+    });
+
+    expect(svc.state.project.revision).toBe(revision + 1);
+    expect(svc.state.items[item]).toEqual(before);
+    expect(latestReviewFor(svc.state, item)!.findings).toEqual([
+      {
+        criterionId: requiredId,
+        status: 'fail',
+        kind: 'evidence',
+        evidenceId,
+        changeId,
+        note: '报告没有覆盖边界',
+      },
+    ]);
+  });
+
+  it('非法 kind / 跨条件证据 / 跨事项改动 / 不存在的目标都拒绝且不落库', () => {
+    const svc = makeService();
+    const { item, requiredId, optionalId } = addItemWithCriteria(svc);
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'docs/optional.md',
+      criterionIds: [optionalId],
+    });
+    const optionalEvidenceId = svc.state.items[item]!.evidence[0]!.id;
+    const other = addNode(svc, svc.state.project.rootId, '另一个事项');
+    const otherChangeId = svc.dispatch({
+      type: 'record_change',
+      itemId: other,
+      commit: 'b'.repeat(40),
+      summary: '别处改动',
+      files: [{ path: 'src/b.ts' }],
+    })[0]!.eventId;
+    const revision = svc.state.project.revision;
+    const eventCount = svc.state.events.length;
+
+    const invalid: Array<() => unknown> = [
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'reject',
+          reason: '非法 kind',
+          findings: [
+            { criterionId: requiredId, status: 'fail', kind: 'bogus' as never, note: '' },
+          ],
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'reject',
+          reason: '跨条件证据',
+          findings: [
+            {
+              criterionId: requiredId,
+              status: 'fail',
+              kind: 'evidence',
+              evidenceId: optionalEvidenceId,
+              note: '',
+            },
+          ],
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'reject',
+          reason: '证据不存在',
+          findings: [
+            {
+              criterionId: requiredId,
+              status: 'fail',
+              kind: 'evidence',
+              evidenceId: 'missing-evidence',
+              note: '',
+            },
+          ],
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'reject',
+          reason: '跨事项改动',
+          findings: [
+            {
+              criterionId: requiredId,
+              status: 'fail',
+              kind: 'drift',
+              changeId: otherChangeId,
+              note: '',
+            },
+          ],
+        }),
+      () =>
+        svc.dispatch({
+          type: 'record_review',
+          itemId: item,
+          verdict: 'reject',
+          reason: '改动不存在',
+          findings: [
+            {
+              criterionId: requiredId,
+              status: 'fail',
+              kind: 'drift',
+              changeId: 'missing-change',
+              note: '',
+            },
+          ],
+        }),
+    ];
+
+    for (const run of invalid) {
+      expect(catchDomainError(run)).toBeInstanceOf(Error);
+      expect(svc.state.project.revision).toBe(revision);
+      expect(svc.state.events).toHaveLength(eventCount);
+    }
+    expect(projectReviews(svc.state)).toEqual([]);
   });
 
   it('未知条件 / 重复条件 / approve 带失败或阻塞发现 / 空原因 / 非法 verdict 都拒绝且不落库', () => {
@@ -575,7 +732,9 @@ describe('旧 / 坏 payload 容错', () => {
       actorId: 'legacy-actor',
       projectRevision: svc.state.project.revision + 1,
     });
-    expect(record.findings).toEqual([{ criterionId: requiredId, status: 'pass', note: 'ok' }]);
+    expect(record.findings).toEqual([
+      { criterionId: requiredId, status: 'pass', kind: 'other', note: 'ok' },
+    ]);
     expect(record.criteria).toEqual([{ criterionId: requiredId, status: 'met' }]);
     expect(latestReviewFor(state, item)?.eventId).toBe('event-legacy');
 
@@ -585,5 +744,48 @@ describe('旧 / 坏 payload 容错', () => {
     expect(review.history).toHaveLength(1);
 
     expect(reviewOfEvent(svc.state.events[0]!)).toBeNull();
+  });
+
+  it('旧发现缺 kind 读回 other 且不丢说明；非法 kind 也降级 other，悬空目标保留 id', () => {
+    const svc = makeService();
+    const { item, requiredId, optionalId } = addItemWithCriteria(svc);
+    const legacy: DomainEvent = {
+      eventId: 'event-legacy-findings',
+      projectId: svc.state.project.id,
+      nodeId: item,
+      actorId: 'legacy-actor',
+      actorType: 'user',
+      type: 'review.recorded',
+      projectRevision: svc.state.project.revision + 1,
+      occurredAt: '2026-12-01T00:00:00.000Z',
+      payload: {
+        findings: [
+          { criterionId: requiredId, status: 'concern', note: '旧说明' },
+          {
+            criterionId: optionalId,
+            status: 'fail',
+            kind: 'bogus',
+            evidenceId: 'missing-evidence',
+            changeId: 'missing-change',
+            note: '',
+          },
+        ],
+      },
+      correlationId: null,
+      reason: null,
+    };
+
+    const record = reviewOfEvent(legacy)!;
+    expect(record.findings).toEqual([
+      { criterionId: requiredId, status: 'concern', kind: 'other', note: '旧说明' },
+      {
+        criterionId: optionalId,
+        status: 'fail',
+        kind: 'other',
+        evidenceId: 'missing-evidence',
+        changeId: 'missing-change',
+        note: '',
+      },
+    ]);
   });
 });

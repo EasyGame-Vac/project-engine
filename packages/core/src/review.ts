@@ -59,9 +59,34 @@ export const REVIEW_FINDING_STATUSES: readonly ReviewFindingStatus[] = [
   'concern',
 ];
 
+/**
+ * 发现类型：指出是哪类事实不足以支持条件。
+ *
+ * - evidence：证据不足或与条件不符；
+ * - check：检查不足、失败或过期；
+ * - counterexample：存在反例；
+ * - drift：实现或证据已漂移；
+ * - other：其它（旧事件缺省）。
+ */
+export type ReviewFindingKind = 'evidence' | 'check' | 'counterexample' | 'drift' | 'other';
+
+export const REVIEW_FINDING_KINDS: readonly ReviewFindingKind[] = [
+  'evidence',
+  'check',
+  'counterexample',
+  'drift',
+  'other',
+];
+
 export interface ReviewFinding {
   criterionId: string;
   status: ReviewFindingStatus;
+  /** 发现类型；旧事件缺省为 other。 */
+  kind?: ReviewFindingKind;
+  /** 指向该条件关联的证据 id；读时悬空引用显示未知。 */
+  evidenceId?: string;
+  /** 指向该事项的改动事件 id；读时悬空引用显示未知。 */
+  changeId?: string;
   note: string;
 }
 
@@ -113,6 +138,19 @@ function criterionStatusOf(value: unknown): CriterionStatus | null {
   return value === 'unknown' || value === 'unmet' || value === 'met' ? value : null;
 }
 
+/** 旧事件缺 kind 或 kind 非法时读回 other；不丢说明。 */
+function findingKindOf(value: unknown): ReviewFindingKind {
+  return typeof value === 'string' && (REVIEW_FINDING_KINDS as readonly string[]).includes(value)
+    ? (value as ReviewFindingKind)
+    : 'other';
+}
+
+/** 可选 id：去空白后为空按缺失处理，不伪造引用。 */
+function optionalIdOf(value: unknown): string | undefined {
+  const text = textOf(value)?.trim();
+  return text === undefined || text.length === 0 ? undefined : text;
+}
+
 /** 容错解析 findings：非法条目被忽略，重复条件只保留第一条。 */
 function findingsOf(value: unknown): ReviewFinding[] {
   if (!Array.isArray(value)) return [];
@@ -126,7 +164,16 @@ function findingsOf(value: unknown): ReviewFinding[] {
     if (criterionId === null || criterionId.length === 0 || status === null) continue;
     if (seen.has(criterionId)) continue;
     seen.add(criterionId);
-    out.push({ criterionId, status, note: textOf(raw['note']) ?? '' });
+    const evidenceId = optionalIdOf(raw['evidenceId']);
+    const changeId = optionalIdOf(raw['changeId']);
+    out.push({
+      criterionId,
+      status,
+      kind: findingKindOf(raw['kind']),
+      ...(evidenceId === undefined ? {} : { evidenceId }),
+      ...(changeId === undefined ? {} : { changeId }),
+      note: textOf(raw['note']) ?? '',
+    });
   }
   return out;
 }

@@ -338,12 +338,17 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     verdict: z.enum(['approve', 'reject']),
     // 与 core 同口径：去空白后 1–2000 字。
     reason: z.string().trim().min(1).max(2000),
-    // 条件存在性 / 重复 / approve 不得带 fail|blocked 由命令层校验。
+    // 条件存在性 / 重复 / approve 不得带 fail|blocked / kind 与目标 id 由命令层校验。
     findings: z
       .array(
         z.object({
           criterionId: z.string().min(1),
           status: z.enum(['pass', 'fail', 'blocked', 'concern']),
+          // 与 core 同口径：kind 固定五种，缺省 other。
+          kind: z.enum(['evidence', 'check', 'counterexample', 'drift', 'other']).optional(),
+          // 目标只允许现有 id：证据必须属于该条件，改动必须属于该事项（命令层校验）。
+          evidenceId: z.string().trim().min(1).optional(),
+          changeId: z.string().trim().min(1).optional(),
           note: z.string().max(2000).optional().default(''),
         }),
       )

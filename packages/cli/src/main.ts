@@ -10,6 +10,7 @@ import {
   INBOX_SEVERITIES,
   INTAKE_ENTITY_KINDS,
   PROPOSAL_COMMAND_LIMIT,
+  REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
   ProjectCalculator,
   assertProposalApplicable,
@@ -86,6 +87,7 @@ import {
   type MissionFinding,
   type ProjectMemory,
   type ReviewFinding,
+  type ReviewFindingKind,
   type ReviewFindingStatus,
   type ReviewPacket,
   type ReviewRecord,
@@ -142,8 +144,9 @@ const HELP = `研发中台 CLI（rdhub）
                                        风险处置投影（最新在前，只读；处置 ≠ 关闭，风险状态不变）
   review <事项> [--json]               审查包：契约 / 条件与证据 / 检查 / 可证伪性 / 未决问题 / 最新结论与历史（只读）
   review record <事项> --verdict approve|reject --reason <原因>
-         [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:说明]]...
-                                       记录审查结论：只追加 review.recorded 并快照当时条件状态
+         [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]]...
+                                       记录审查结论：只追加 review.recorded 并快照当时条件状态；
+                                       kind 可选 evidence|check|counterexample|drift|other，缺省 other
   changes [--item <节点>] [--json]
                                        改动记录：按 revision 倒序读回 change.recorded（只读；--item 只看指定事项）
   change record <事项> --commit <sha> --summary <说明> --file <路径>... [--json]
@@ -1026,10 +1029,41 @@ function reviewCriterionLabel(
     : `${description}（${criterionId}）`;
 }
 
+/** 发现目标的读时解析表：找不到的 id 显示未知，不伪造。 */
+interface ReviewFindingTargets {
+  evidenceOf: ReadonlyMap<string, string>;
+  changeOf: ReadonlyMap<string, string>;
+}
+
+function reviewFindingTargetLines(
+  finding: ReviewFinding,
+  targets: ReviewFindingTargets | undefined,
+): string[] {
+  const parts: string[] = [];
+  if (finding.evidenceId !== undefined) {
+    const uri = targets?.evidenceOf.get(finding.evidenceId);
+    parts.push(
+      uri === undefined
+        ? `未知证据（${finding.evidenceId}）`
+        : `证据 ${uri}（${finding.evidenceId}）`,
+    );
+  }
+  if (finding.changeId !== undefined) {
+    const commit = targets?.changeOf.get(finding.changeId);
+    parts.push(
+      commit === undefined
+        ? `未知改动（${finding.changeId}）`
+        : `改动 ${commit.slice(0, 12)}（${finding.changeId}）`,
+    );
+  }
+  return parts;
+}
+
 function renderReviewRecord(
   record: ReviewRecord,
   label: string,
   descriptionOf: ReadonlyMap<string, string>,
+  targets?: ReviewFindingTargets,
 ): string[] {
   const lines: string[] = [];
   lines.push(
@@ -1039,11 +1073,14 @@ function renderReviewRecord(
   );
   lines.push(`    原因：${record.reason ?? '（无原因）'}`);
   for (const finding of record.findings) {
-    lines.push(
-      `    - ${finding.status} · ${reviewCriterionLabel(finding.criterionId, descriptionOf)}${
-        finding.note.length === 0 ? '' : ` · ${finding.note}`
-      }`,
-    );
+    const details = [
+      finding.status,
+      ...(finding.kind === undefined || finding.kind === 'other' ? [] : [finding.kind]),
+      reviewCriterionLabel(finding.criterionId, descriptionOf),
+      ...reviewFindingTargetLines(finding, targets),
+      ...(finding.note.length === 0 ? [] : [finding.note]),
+    ];
+    lines.push(`    - ${details.join(' · ')}`);
   }
   if (record.criteria.length > 0) {
     lines.push(
@@ -1059,11 +1096,18 @@ function renderReviewRecord(
  * 审查包的人读分节：契约 → 条件与证据 → 检查 → 可证伪性 → 未决问题 → 最新结论与历史。
  * 不在这里重算规则：全部来自 core 的 review/v1 投影。
  */
-function renderReview(packet: ReviewPacket): string {
+function renderReview(packet: ReviewPacket, state: ProjectState): string {
   const lines: string[] = [];
   const descriptionOf = new Map(
     packet.criteria.map((criterion) => [criterion.id, criterion.description]),
   );
+  // 目标读时解析：证据来自完整审查包，改动来自该事项全部改动（不受分节截断影响）。
+  const targets: ReviewFindingTargets = {
+    evidenceOf: new Map(packet.evidence.map((evidence) => [evidence.id, evidence.uri])),
+    changeOf: new Map(
+      changesForItem(state, packet.item.id).map((change) => [change.changeId, change.commit]),
+    ),
+  };
 
   lines.push(`审查包：${packet.item.name}（${packet.item.id}）  ${packet.schemaVersion}`);
   lines.push(
@@ -1134,14 +1178,16 @@ function renderReview(packet: ReviewPacket): string {
   if (packet.latest === null) {
     lines.push('最新结论：（未审查）');
   } else {
-    lines.push(...renderReviewRecord(packet.latest, '最新结论', descriptionOf));
+    lines.push(...renderReviewRecord(packet.latest, '最新结论', descriptionOf, targets));
   }
 
   const older = packet.history.filter((record) => record.eventId !== packet.latest?.eventId);
   lines.push(
     `历史：${older.length} 条${packet.sinceRevision === undefined ? '' : `（since ${packet.sinceRevision}）`}`,
   );
-  for (const record of older) lines.push(...renderReviewRecord(record, '历史', descriptionOf));
+  for (const record of older) {
+    lines.push(...renderReviewRecord(record, '历史', descriptionOf, targets));
+  }
 
   lines.push('');
   lines.push(`revision：${packet.revision}（生成于 ${packet.generatedAt}）`);
@@ -1149,12 +1195,17 @@ function renderReview(packet: ReviewPacket): string {
 }
 
 /**
- * 解析 --finding <条件 id|描述>:<pass|fail|blocked|concern>[:说明]。
- * 描述或说明本身可以含冒号：以第一个合法状态段为界切分。
+ * 解析 --finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]。
+ *
+ * - 旧格式 <条件>:<status>[:说明] 继续可用，kind 记为 other；
+ * - 新格式在 status 之后先给 kind（固定五种），再给说明；
+ * - 描述或说明本身可以含冒号：以第一个合法状态段为界切分；status 之后只有一段时
+ *   永远是说明（即使恰好是 kind 词），保证旧格式不被误读。
  */
 function parseReviewFinding(value: string): {
   ref: string;
   status: ReviewFindingStatus;
+  kind: ReviewFindingKind;
   note: string;
 } {
   const parts = value.split(':');
@@ -1164,14 +1215,19 @@ function parseReviewFinding(value: string): {
   );
   if (statusIndex < 0) {
     fail(
-      `--finding 格式：<条件 id|描述>:<pass|fail|blocked|concern>[:说明]：${value}`,
+      `--finding 格式：<条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]：${value}`,
     );
   }
   const ref = parts.slice(0, statusIndex).join(':').trim();
   if (ref.length === 0) fail(`--finding 缺少验收条件：${value}`);
   const status = parts[statusIndex] as ReviewFindingStatus;
-  const note = parts.slice(statusIndex + 1).join(':').trim();
-  return { ref, status, note };
+  const rest = parts.slice(statusIndex + 1);
+  const kind =
+    rest.length >= 2 && (REVIEW_FINDING_KINDS as readonly string[]).includes(rest[0]!)
+      ? (rest[0] as ReviewFindingKind)
+      : 'other';
+  const note = (kind === 'other' ? rest : rest.slice(1)).join(':').trim();
+  return { ref, status, kind, note };
 }
 
 /** 条件引用按 id 优先，其次唯一描述；重名时不猜。 */
@@ -2242,7 +2298,7 @@ const handlers: Record<string, Handler> = {
       const ref = args.positionals[1];
       if (!ref) {
         fail(
-          '用法：rdhub review record <事项> --verdict approve|reject --reason <原因> [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:说明]]...',
+          '用法：rdhub review record <事项> --verdict approve|reject --reason <原因> [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]]...',
         );
       }
       const verdict = flagString(args.flags, 'verdict');
@@ -2264,7 +2320,12 @@ const handlers: Record<string, Handler> = {
         if (findings.some((finding) => finding.criterionId === criterionId)) {
           fail(`同一验收条件重复发现：${parsed.ref}`);
         }
-        findings.push({ criterionId, status: parsed.status, note: parsed.note });
+        findings.push({
+          criterionId,
+          status: parsed.status,
+          kind: parsed.kind,
+          note: parsed.note,
+        });
       }
       const result = await sendCommand(ctx, project.id, {
         type: 'record_review',
@@ -2302,7 +2363,7 @@ const handlers: Record<string, Handler> = {
         print(packet);
         return;
       }
-      process.stdout.write(`${renderReview(packet)}\n`);
+      process.stdout.write(`${renderReview(packet, state)}\n`);
     } catch (error) {
       failDomain(error);
     }
