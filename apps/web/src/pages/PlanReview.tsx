@@ -11,7 +11,9 @@ import {
   type IntakeContext,
   type IntakeEntityKind,
   type IntakeEntityMatch,
+  type PlanCheckCode,
   type PlanCheckFinding,
+  type PlanCheckSeverity,
   type PlanDiff,
   type PlanDiffCollection,
   type PlanDiffEntry,
@@ -201,6 +203,39 @@ export function groupIntakeEntities(
   })).filter((group) => group.entries.length > 0);
 }
 
+/** 意图审查规则；顺序即 core 的固定规则顺序。 */
+const INTENT_FINDING_CODES: readonly PlanCheckCode[] = [
+  'intent_no_target',
+  'intent_no_acceptance',
+  'intent_uncovered_goal',
+  'intent_scope_drift',
+];
+
+export interface IntentFindingGroupView {
+  severity: PlanCheckSeverity;
+  label: string;
+  entries: PlanCheckFinding[];
+}
+
+/**
+ * 只保留意图规则的 finding，按 blocking → warning 固定分组。
+ * 组内保持 checkPlan 的原始顺序；没有意图 finding 时返回空数组（页面不显示）。
+ */
+export function groupIntentFindings(
+  findings: readonly PlanCheckFinding[],
+): IntentFindingGroupView[] {
+  const intentFindings = findings.filter((finding) =>
+    INTENT_FINDING_CODES.includes(finding.code),
+  );
+  return (['blocking', 'warning'] as const)
+    .map((severity) => ({
+      severity,
+      label: severity === 'blocking' ? '需处理' : '提醒',
+      entries: intentFindings.filter((finding) => finding.severity === severity),
+    }))
+    .filter((group) => group.entries.length > 0);
+}
+
 export function formatDiffValue(value: unknown): string {
   if (value === undefined) return '（无）';
   const text = JSON.stringify(value);
@@ -279,15 +314,21 @@ export function buildProposalDraft(input: {
   baselineRevision: number;
   reason: string;
   actorId: string;
+  /** 意图上下文；只有用户在页面上填写了意图文本时才传入。 */
+  intent?: IntakeContext;
 }): ProposalDraftResult {
-  const { state, commands, proposalId, planId, baselineRevision, reason, actorId } = input;
+  const { state, commands, proposalId, planId, baselineRevision, reason, actorId, intent } =
+    input;
   const context = () =>
     createSystemContext({
       actor: { id: actorId, type: 'user' },
       plan: { id: planId, reason },
     });
 
-  const findings = checkPlan(state, commands, context(), { expectedRevision: baselineRevision });
+  const findings = checkPlan(state, commands, context(), {
+    expectedRevision: baselineRevision,
+    ...(intent === undefined ? {} : { intent }),
+  });
   const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
   const warning = findings.length - blocking;
   if (blocking > 0) {
@@ -391,6 +432,43 @@ function DiffPanel({ diff }: { diff: PlanDiff | undefined }) {
   );
 }
 
+/** 意图审查 findings：固定 blocking → warning 分组；页面只在填写意图时渲染。 */
+function IntentFindings({ findings }: { findings: readonly PlanCheckFinding[] }) {
+  const groups = useMemo(() => groupIntentFindings(findings), [findings]);
+  if (groups.length === 0) {
+    return <p className="muted small">意图审查：没有需要提示的 finding。</p>;
+  }
+  return (
+    <div className="plan-intent-findings">
+      <h3>意图审查</h3>
+      {groups.map((group) => (
+        <section key={group.severity} className="plan-diff-group">
+          <header className="plan-diff-group-head">
+            <h4>{group.label}</h4>
+            <span className="muted small">{group.entries.length} 条</span>
+          </header>
+          <ul className="plan-diff-list">
+            {group.entries.map((entry) => (
+              <li
+                key={`${entry.code}-${entry.commandIndex ?? 'plan'}-${entry.entityId ?? ''}`}
+                className="plan-diff-entry"
+              >
+                <div className="plan-diff-entry-body">
+                  <div className="plan-diff-entry-title">
+                    <strong>{entry.code}</strong>
+                    <code>{entry.severity}</code>
+                  </div>
+                  <p className="muted small">{entry.message}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </div>
+  );
+}
+
 function StepList({ result }: { result: CommandBatchResult }) {
   return (
     <ol className="plan-steps">
@@ -429,6 +507,7 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
   const [proposalReason, setProposalReason] = useState('');
   const [proposalNotice, setProposalNotice] = useState<string | null>(null);
   const [intent, setIntent] = useState('');
+  const [intentFindings, setIntentFindings] = useState<PlanCheckFinding[]>([]);
   const [versionQa, setVersionQa] = useState<VersionQa[]>([]);
   const proposals: ProposalRecord[] = useMemo(() => projectProposals(state), [state]);
 
@@ -464,6 +543,7 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
     setPreview(null);
     setApplyResult(null);
     setProposalNotice(null);
+    setIntentFindings([]);
   };
 
   const onTextChange = (value: string) => {
@@ -510,6 +590,24 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
           dryRun: true,
         });
         setPreview({ result, expectedRevision, commands: parsed.plan.commands });
+        // 意图审查是本地只读提示：与服务端预览使用同一批命令，不改变命令合法性。
+        // 它失败不应掩盖已经成功的服务端预览，因此这里只清空提示。
+        if (intent.trim().length > 0) {
+          try {
+            setIntentFindings(
+              checkPlan(
+                state,
+                parsed.plan.commands,
+                createSystemContext({ actor: { id: me.id, type: 'user' } }),
+                { expectedRevision, intent: intake },
+              ),
+            );
+          } catch {
+            setIntentFindings([]);
+          }
+        } else {
+          setIntentFindings([]);
+        }
       } catch (caught) {
         setPreview(null);
         setServerFailure(describePlanFailure(caught));
@@ -584,6 +682,7 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
           baselineRevision: parsed.plan.expectedRevision ?? currentRevision,
           reason,
           actorId: me.id,
+          ...(intent.trim().length > 0 ? { intent: intake } : {}),
         });
         if (!draft.ok) {
           const first = draft.findings.find((finding) => finding.severity === 'blocking');
@@ -657,7 +756,11 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
             <input
               type="text"
               value={intent}
-              onChange={(event) => setIntent(event.target.value)}
+              onChange={(event) => {
+                setIntent(event.target.value);
+                // 意图变了，上一次预览的意图审查就不再可信。
+                setIntentFindings([]);
+              }}
               placeholder="例如：下一版补齐登录与权限"
             />
           </label>
@@ -909,6 +1012,7 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
               应用时将带 expectedRevision = {preview.expectedRevision}；预览后若项目被其它端修改，
               服务端会返回 409，而不会静默重试。
             </p>
+            {intent.trim().length > 0 ? <IntentFindings findings={intentFindings} /> : null}
             <StepList result={preview.result} />
             <DiffPanel diff={preview.result.diff} />
           </section>

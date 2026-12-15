@@ -8,6 +8,12 @@ import {
   itemParentId,
   systemIdsOf,
 } from './graph.js';
+import {
+  addTargetScope,
+  buildIntakeScope,
+  type IntakeContext,
+  type IntakeEntityKind,
+} from './intake.js';
 import type { CommandContext } from './runtime.js';
 import { RISK_ITEM_TYPE } from './types.js';
 import type { DependencyEdge, ProjectState, SystemLink } from './types.js';
@@ -468,7 +474,11 @@ export type PlanCheckCode =
   | 'plan_reason_missing'
   | 'todo_placeholder'
   | 'irreversible_command'
-  | 'out_of_scope';
+  | 'out_of_scope'
+  | 'intent_no_target'
+  | 'intent_no_acceptance'
+  | 'intent_uncovered_goal'
+  | 'intent_scope_drift';
 
 const PLAN_CHECK_RULE_ORDER: readonly PlanCheckCode[] = [
   'empty_plan',
@@ -481,6 +491,10 @@ const PLAN_CHECK_RULE_ORDER: readonly PlanCheckCode[] = [
   'todo_placeholder',
   'irreversible_command',
   'out_of_scope',
+  'intent_no_target',
+  'intent_no_acceptance',
+  'intent_uncovered_goal',
+  'intent_scope_drift',
 ];
 
 export interface PlanCheckFinding {
@@ -500,6 +514,11 @@ export interface PlanCheckOptions {
   target?: string;
   /** 计划声明的基线 revision；未声明与过期都会报告。 */
   expectedRevision?: number;
+  /**
+   * 意图上下文（buildIntakeContext 的结果）；传入时才做意图覆盖审查。
+   * 只产生 finding，不改变命令是否合法，也不进入命令层。
+   */
+  intent?: IntakeContext;
 }
 
 const IRREVERSIBLE_COMMANDS: ReadonlySet<Command['type']> = new Set([
@@ -608,124 +627,6 @@ function entityFromDetails(details: Record<string, unknown>): string | null {
   return null;
 }
 
-/** 事项所属的版本（沿父链向上找第一个版本容器）；不在版本下时为 null。 */
-function versionOfItem(state: ProjectState, itemId: string): string | null {
-  const seen = new Set<string>([itemId]);
-  let cursor = itemParentId(state, itemId);
-  while (cursor !== null && !seen.has(cursor)) {
-    seen.add(cursor);
-    if (state.versions[cursor] !== undefined) return cursor;
-    cursor = state.items[cursor] === undefined ? null : itemParentId(state, cursor);
-  }
-  return null;
-}
-
-function collectVersionItemIds(state: ProjectState, versionId: string): string[] {
-  const out: string[] = [];
-  const stack = [...childItemIds(state, versionId)];
-  while (stack.length > 0) {
-    const id = stack.pop();
-    if (id === undefined) break;
-    out.push(id);
-    stack.push(...childItemIds(state, id));
-  }
-  return out;
-}
-
-function metadataStringIds(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((entry): entry is string => typeof entry === 'string')
-    : [];
-}
-
-/** 与开工包风险范围同口径：风险自身、metadata.relatedItemIds 或挂载目标命中范围。 */
-function riskIdsForScope(
-  state: ProjectState,
-  itemIds: ReadonlySet<string>,
-  goalIds: ReadonlySet<string>,
-): Set<string> {
-  const ids = new Set<string>();
-  for (const item of Object.values(state.items)) {
-    if (item.deletedAt !== null || item.type !== RISK_ITEM_TYPE) continue;
-    if (itemIds.has(item.id)) {
-      ids.add(item.id);
-      continue;
-    }
-    if (metadataStringIds(item.metadata['relatedItemIds']).some((id) => itemIds.has(id))) {
-      ids.add(item.id);
-      continue;
-    }
-    const mounted = Object.values(state.goals).some(
-      (goal) =>
-        goal.status !== 'cancelled' &&
-        goal.itemIds.includes(item.id) &&
-        goalIds.has(goal.id),
-    );
-    if (mounted) ids.add(item.id);
-  }
-  return ids;
-}
-
-function goalIdsForItems(state: ProjectState, itemIds: ReadonlySet<string>): Set<string> {
-  const ids = new Set<string>();
-  for (const goal of Object.values(state.goals)) {
-    if (goal.itemIds.some((id) => itemIds.has(id))) ids.add(goal.id);
-  }
-  return ids;
-}
-
-function systemIdsForItems(state: ProjectState, itemIds: ReadonlySet<string>): Set<string> {
-  const ids = new Set<string>();
-  for (const link of state.systemLinks) {
-    if (itemIds.has(link.itemId) && state.systems[link.systemId]?.deletedAt === null) {
-      ids.add(link.systemId);
-    }
-  }
-  return ids;
-}
-
-function addItemScope(state: ProjectState, itemId: string, ids: Set<string>): void {
-  const itemIds = new Set([itemId, ...descendantItemIds(state, itemId)]);
-  for (const id of itemIds) ids.add(id);
-  const versionId = versionOfItem(state, itemId);
-  if (versionId !== null) ids.add(versionId);
-  const goalIds = goalIdsForItems(state, itemIds);
-  for (const id of goalIds) ids.add(id);
-  for (const id of systemIdsForItems(state, itemIds)) ids.add(id);
-  for (const id of riskIdsForScope(state, itemIds, goalIds)) ids.add(id);
-}
-
-function addVersionScope(state: ProjectState, versionId: string, ids: Set<string>): void {
-  ids.add(versionId);
-  const itemIds = new Set(collectVersionItemIds(state, versionId));
-  for (const id of itemIds) ids.add(id);
-  const goalIds = goalIdsForItems(state, itemIds);
-  for (const goal of Object.values(state.goals)) {
-    if (goal.versionId === versionId) goalIds.add(goal.id);
-  }
-  for (const id of goalIds) ids.add(id);
-  for (const id of systemIdsForItems(state, itemIds)) ids.add(id);
-  for (const id of riskIdsForScope(state, itemIds, goalIds)) ids.add(id);
-}
-
-function addSystemScope(state: ProjectState, systemId: string, ids: Set<string>): void {
-  ids.add(systemId);
-  const itemIds = new Set(
-    state.systemLinks.filter((link) => link.systemId === systemId).map((link) => link.itemId),
-  );
-  for (const id of itemIds) {
-    ids.add(id);
-    const versionId = versionOfItem(state, id);
-    if (versionId !== null) ids.add(versionId);
-  }
-  const goalIds = goalIdsForItems(state, itemIds);
-  for (const goal of Object.values(state.goals)) {
-    if (goal.systemId === systemId) goalIds.add(goal.id);
-  }
-  for (const id of goalIds) ids.add(id);
-  for (const id of riskIdsForScope(state, itemIds, goalIds)) ids.add(id);
-}
-
 interface PlanScope {
   target: PlanTarget;
   ids: Set<string>;
@@ -738,11 +639,7 @@ interface PlanScope {
 function buildScope(states: readonly ProjectState[], targetRef: string): PlanScope {
   const target = resolvePlanTarget(states[0]!, targetRef);
   const ids = new Set<string>();
-  for (const state of states) {
-    if (target.kind === 'item') addItemScope(state, target.id, ids);
-    else if (target.kind === 'version') addVersionScope(state, target.id, ids);
-    else addSystemScope(state, target.id, ids);
-  }
+  for (const state of states) addTargetScope(state, target, ids);
   return { target, ids };
 }
 
@@ -824,6 +721,132 @@ function outOfScopeMessage(
           ? '版本'
           : '目标';
   return `${kind}越出目标「${target.name}」范围：${entry.id}${where}`;
+}
+
+const INTAKE_KIND_TEXT: Record<IntakeEntityKind, string> = {
+  item: '事项',
+  system: '系统',
+  version: '版本',
+  goal: '目标',
+  risk: '风险',
+};
+
+/** 命中依据：类型 + 名称 + id；超过 3 个只显示数量，避免 message 被列表淹没。 */
+function intentBasis(intent: IntakeContext): string {
+  if (intent.entities.length === 0) return '意图未命中任何实体';
+  const shown = intent.entities
+    .slice(0, 3)
+    .map((entry) => `${INTAKE_KIND_TEXT[entry.kind]}「${entry.name}」(${entry.id})`);
+  const rest = intent.entities.length > shown.length ? ` 等 ${intent.entities.length} 个` : '';
+  return `意图命中 ${shown.join('、')}${rest}`;
+}
+
+function diffEntries(diff: PlanDiff): PlanDiffEntry[] {
+  return diff.groups.flatMap((group) => [...group.added, ...group.updated, ...group.removed]);
+}
+
+/**
+ * 意图覆盖审查：只读预演事实与意图范围，固定四条规则。
+ *
+ * - intent_no_target：diff 与意图范围完全无交集（blocking）；
+ * - intent_no_acceptance：新增 / 修改事项没有必要的验收条件（blocking）；
+ * - intent_uncovered_goal：命中的版本目标未被计划触及（warning）；
+ * - intent_scope_drift：计划触及意图范围外实体（warning）。
+ *
+ * 只提示，不改变命令语义；没有命中实体时只报告 no_target，不重复刷 drift。
+ */
+function intentFindings(
+  state: ProjectState,
+  commands: readonly Command[],
+  simulation: PlanSimulation,
+  intent: IntakeContext,
+): PlanCheckFinding[] {
+  const findings: PlanCheckFinding[] = [];
+  const scope = buildIntakeScope([state, simulation.state], intent);
+  const basis = intentBasis(intent);
+  const entries = diffEntries(simulation.diff);
+  const touchedIds = new Set(entries.flatMap((entry) => diffEntryIds(entry)));
+  const touched = [...touchedIds].sort(compareText);
+
+  if (!touched.some((id) => scope.ids.has(id))) {
+    findings.push(
+      makeFinding(
+        'intent_no_target',
+        'blocking',
+        `计划与意图范围没有交集：${basis}；范围 ${scope.ids.size} 个实体，预演 diff ${
+          touched.length === 0 ? '为空' : `只触及 ${touched.join('、')}`
+        }`,
+        null,
+        intent.entities[0]?.id ?? null,
+      ),
+    );
+  }
+
+  for (const entry of entries) {
+    if (entry.collection !== 'items' || entry.kind === 'removed') continue;
+    const item = simulation.state.items[entry.id];
+    if (item === undefined) continue;
+    // 风险不是交付事项；已取消事项不再要求验收条件。
+    if (item.type === RISK_ITEM_TYPE || item.status === 'cancelled') continue;
+    if (item.criteria.some((criterion) => criterion.required)) continue;
+    const commandIndex = commandIndexOf(commands, simulation.steps, entry);
+    const where = commandIndex === null ? '' : `（第 ${commandIndex + 1} 条命令）`;
+    findings.push(
+      makeFinding(
+        'intent_no_acceptance',
+        'blocking',
+        `${
+          entry.kind === 'added' ? '新增' : '修改'
+        }事项「${entry.label}」(${entry.id}) 没有必要的验收条件${where}：请用 criterion add 补一条必要验收条件`,
+        commandIndex,
+        entry.id,
+      ),
+    );
+  }
+
+  for (const goalId of scope.versionGoalIds) {
+    const goal = state.goals[goalId] ?? simulation.state.goals[goalId];
+    if (goal === undefined || goal.status === 'cancelled') continue;
+    // 预演前后的子树都算触及：计划可能刚在挂载事项下新建子项。
+    const mounted = new Set(
+      goal.itemIds.flatMap((id) => [
+        id,
+        ...descendantItemIds(state, id),
+        ...descendantItemIds(simulation.state, id),
+      ]),
+    );
+    if (touchedIds.has(goal.id) || [...touchedIds].some((id) => mounted.has(id))) continue;
+    findings.push(
+      makeFinding(
+        'intent_uncovered_goal',
+        'warning',
+        `版本目标「${goal.name}」(${goal.id}) 未被计划触及：${basis}，但预演 diff 没有该目标或其挂载事项`,
+        null,
+        goal.id,
+      ),
+    );
+  }
+
+  // 没有命中实体时 no_target 已说明范围为空，不再逐条报 drift。
+  if (scope.ids.size > 0) {
+    for (const entry of entries) {
+      const outsideIds = diffEntryIds(entry).filter((id) => !scope.ids.has(id));
+      if (outsideIds.length === 0) continue;
+      const commandIndex = commandIndexOf(commands, simulation.steps, entry);
+      const where = commandIndex === null ? '' : `，第 ${commandIndex + 1} 条命令`;
+      findings.push(
+        makeFinding(
+          'intent_scope_drift',
+          'warning',
+          `计划触及意图范围外实体：${outsideIds.join('、')}（${entry.collection}${where}）；${basis}`,
+          commandIndex,
+          entry.id,
+        ),
+      );
+    }
+  }
+
+  return findings;
 }
 
 /**
@@ -980,6 +1003,11 @@ export function checkPlan(
         );
       }
     }
+  }
+
+  // 意图审查同样只在预演成功时进行：失败前缀的 diff 不能代表计划结果。
+  if (options.intent !== undefined && simulation !== null && simulation.ok) {
+    findings.push(...intentFindings(state, commands, simulation, options.intent));
   }
 
   return findings.sort(compareFindings);

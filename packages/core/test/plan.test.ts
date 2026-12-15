@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildIntakeContext,
   checkPlan,
   createSequentialIds,
   createSteppingClock,
@@ -7,6 +8,7 @@ import {
   draftPlanFor,
   simulatePlan,
   type Command,
+  type IntakeContext,
   type PlanCheckFinding,
   type PlanDiff,
   type PlanDiffCollection,
@@ -620,6 +622,191 @@ describe('checkPlan 变更集审查', () => {
       'irreversible_command',
       'plan_reason_missing',
     ]);
+  });
+
+  function intentOf(svc: ReturnType<typeof makeService>, text: string): IntakeContext {
+    return buildIntakeContext(svc.state, text, { generatedAt: FIXED_START });
+  }
+
+  function addVersion(svc: ReturnType<typeof makeService>, name: string): string {
+    return addNode(svc, svc.rootId, name, { type: 'version' });
+  }
+
+  it('意图与预演 diff 无交集报告 intent_no_target', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1 登录');
+    const v2 = addVersion(svc, 'V2 支付');
+    const login = addNode(svc, v1, '登录功能');
+    const payment = addNode(svc, v2, '支付功能');
+    const intent = intentOf(svc, '登录功能');
+
+    const outside = checkPlan(
+      svc.state,
+      [{ type: 'update_node', nodeId: payment, patch: { name: '支付功能改名' } }],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision, intent },
+    );
+    expect(codes(outside)).toContain('intent_no_target');
+    expect(outside.find((finding) => finding.code === 'intent_no_target')!.entityId).toBe(
+      intent.entities[0]!.id,
+    );
+
+    const inside = checkPlan(
+      svc.state,
+      [{ type: 'update_node', nodeId: login, patch: { name: '登录功能改名' } }],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision, intent },
+    );
+    expect(codes(inside)).not.toContain('intent_no_target');
+  });
+
+  it('新增 / 修改事项没有必要的验收条件报告 intent_no_acceptance', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1 登录');
+    const login = addNode(svc, v1, '登录功能');
+    const intent = intentOf(svc, '登录功能');
+
+    const missing = checkPlan(
+      svc.state,
+      [{ type: 'update_node', nodeId: login, patch: { name: '登录功能改名' } }],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision, intent },
+    );
+    const finding = missing.find((entry) => entry.code === 'intent_no_acceptance')!;
+    expect(finding.severity).toBe('blocking');
+    expect(finding.commandIndex).toBe(0);
+    expect(finding.entityId).toBe(login);
+    expect(finding.message).toContain('验收条件');
+
+    const covered = checkPlan(
+      svc.state,
+      [
+        { type: 'add_criterion', nodeId: login, description: '登录可用' },
+        { type: 'update_node', nodeId: login, patch: { name: '登录功能改名' } },
+      ],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision, intent },
+    );
+    expect(codes(covered)).not.toContain('intent_no_acceptance');
+  });
+
+  it('命中的版本目标未被计划触及报告 intent_uncovered_goal', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1 登录');
+    const login = addNode(svc, v1, '登录功能');
+    const other = addNode(svc, v1, '支付功能');
+    svc.dispatch({
+      type: 'create_goal',
+      name: '登录目标',
+      content: '完成登录',
+      scope: 'version',
+      versionId: v1,
+      itemIds: [login],
+    });
+    const goalId = Object.values(svc.state.goals).find((goal) => goal.name === '登录目标')!.id;
+    const intent = intentOf(svc, '登录目标');
+
+    const untouched = checkPlan(
+      svc.state,
+      [{ type: 'update_node', nodeId: other, patch: { name: '支付功能改名' } }],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision, intent },
+    );
+    expect(codes(untouched)).toContain('intent_uncovered_goal');
+    expect(
+      untouched.find((finding) => finding.code === 'intent_uncovered_goal')!.entityId,
+    ).toBe(goalId);
+    expect(
+      untouched.find((finding) => finding.code === 'intent_uncovered_goal')!.severity,
+    ).toBe('warning');
+
+    const touched = checkPlan(
+      svc.state,
+      [{ type: 'update_node', nodeId: login, patch: { name: '登录功能改名' } }],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision, intent },
+    );
+    expect(codes(touched)).not.toContain('intent_uncovered_goal');
+  });
+
+  it('计划触及意图范围外实体报告 intent_scope_drift', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1 登录');
+    const login = addNode(svc, v1, '登录功能');
+    const other = addNode(svc, v1, '支付功能');
+    svc.dispatch({ type: 'add_criterion', nodeId: other, description: '可度量' });
+    const intent = intentOf(svc, '登录功能');
+
+    const drift = checkPlan(
+      svc.state,
+      [{ type: 'update_node', nodeId: other, patch: { name: '支付功能改名' } }],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision, intent },
+    );
+    const finding = drift.find((entry) => entry.code === 'intent_scope_drift')!;
+    expect(finding.severity).toBe('warning');
+    expect(finding.entityId).toBe(other);
+    expect(finding.commandIndex).toBe(0);
+    expect(finding.message).toContain(other);
+
+    const inside = checkPlan(
+      svc.state,
+      [{ type: 'update_node', nodeId: login, patch: { name: '登录功能改名' } }],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision, intent },
+    );
+    expect(codes(inside)).not.toContain('intent_scope_drift');
+  });
+
+  it('四条意图规则顺序固定：no_target → no_acceptance → uncovered_goal → scope_drift', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1 登录');
+    const v2 = addVersion(svc, 'V2 支付');
+    addNode(svc, v1, '登录功能');
+    const payment = addNode(svc, v2, '支付功能');
+    svc.dispatch({
+      type: 'create_goal',
+      name: '登录目标',
+      content: '完成登录',
+      scope: 'version',
+      versionId: v1,
+    });
+    const intent = intentOf(svc, 'V1 登录');
+
+    const findings = checkPlan(
+      svc.state,
+      [{ type: 'update_node', nodeId: payment, patch: { name: '支付功能改名' } }],
+      checkContext(),
+      { expectedRevision: svc.state.project.revision, intent },
+    );
+    expect(codes(findings).filter((code) => code.startsWith('intent_'))).toEqual([
+      'intent_no_target',
+      'intent_no_acceptance',
+      'intent_uncovered_goal',
+      'intent_scope_drift',
+    ]);
+  });
+
+  it('不传 intent 时 findings 与现状完全一致，不出现意图规则', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1 登录');
+    const v2 = addVersion(svc, 'V2 支付');
+    addNode(svc, v1, '登录功能');
+    const payment = addNode(svc, v2, '支付功能');
+    const commands: Command[] = [
+      { type: 'update_node', nodeId: payment, patch: { name: '支付功能改名' } },
+    ];
+
+    const without = checkPlan(svc.state, commands, checkContext(), {
+      expectedRevision: svc.state.project.revision,
+    });
+    expect(without).toEqual([]);
+
+    const withIntent = checkPlan(svc.state, commands, checkContext(), {
+      expectedRevision: svc.state.project.revision,
+      intent: intentOf(svc, 'V1 登录'),
+    });
+    expect(withIntent.some((finding) => finding.code.startsWith('intent_'))).toBe(true);
   });
 });
 

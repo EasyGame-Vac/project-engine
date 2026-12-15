@@ -2,7 +2,12 @@ import type { BriefVersionQa } from './brief.js';
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import { findExpectation } from './evolution.js';
-import { descendantItemIds } from './graph.js';
+import {
+  ancestorItemIds,
+  childItemIds,
+  descendantItemIds,
+  itemParentId,
+} from './graph.js';
 import type {
   LifecycleStatus,
   ProjectState,
@@ -431,4 +436,237 @@ function inferVersion(
   const id = [...ids][0]!;
   const version = state.versions[id];
   return version === undefined || version.deletedAt !== null ? undefined : version;
+}
+
+// ---------------------------------------------------------------------------
+// 意图范围：把命中实体展开成审查范围（与开工包 / 计划目标范围同口径）
+// ---------------------------------------------------------------------------
+
+/**
+ * 意图范围：命中实体展开后的 id 并集。
+ *
+ * 展开口径与开工包 / 计划目标范围一致：
+ * - 事项：子树 + 所属版本 + 挂载目标 + 关联系统 + 相关风险；
+ * - 版本：版本子树 + 版本目标 + 关联系统 + 相关风险；
+ * - 系统：系统 + 关联事项及其版本 + 挂载目标 + 相关风险；
+ * - 目标：目标自身 + 挂载事项及其祖先（含所属版本）+ 版本 / 系统；
+ * - 风险：风险自身 + 关联事项及其祖先 + 挂载目标。
+ *
+ * 传入多个状态时取并集：计划新建的实体只存在于预演后的状态，不能因此漏判。
+ * 只用于审查提示，不写回 state，也不改变任何命令的合法性。
+ */
+export interface IntakeScope {
+  /** 范围实体 id 并集（事项 / 版本 / 系统 / 目标 / 风险）。 */
+  ids: ReadonlySet<string>;
+  /** 需要检查是否被计划触及的版本目标；固定排序。 */
+  versionGoalIds: readonly string[];
+}
+
+/** 事项所属的版本（沿父链向上找第一个版本容器）；不在版本下时为 null。 */
+function versionOfItem(state: ProjectState, itemId: string): string | null {
+  const seen = new Set<string>([itemId]);
+  let cursor = itemParentId(state, itemId);
+  while (cursor !== null && !seen.has(cursor)) {
+    seen.add(cursor);
+    if (state.versions[cursor] !== undefined) return cursor;
+    cursor = state.items[cursor] === undefined ? null : itemParentId(state, cursor);
+  }
+  return null;
+}
+
+function collectVersionItemIds(state: ProjectState, versionId: string): string[] {
+  const out: string[] = [];
+  const stack = [...childItemIds(state, versionId)];
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (id === undefined) break;
+    out.push(id);
+    stack.push(...childItemIds(state, id));
+  }
+  return out;
+}
+
+function metadataStringIds(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+}
+
+/** 与开工包风险范围同口径：风险自身、metadata.relatedItemIds 或挂载目标命中范围。 */
+function riskIdsForScope(
+  state: ProjectState,
+  itemIds: ReadonlySet<string>,
+  goalIds: ReadonlySet<string>,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const item of Object.values(state.items)) {
+    if (item.deletedAt !== null || item.type !== RISK_ITEM_TYPE) continue;
+    if (itemIds.has(item.id)) {
+      ids.add(item.id);
+      continue;
+    }
+    if (metadataStringIds(item.metadata['relatedItemIds']).some((id) => itemIds.has(id))) {
+      ids.add(item.id);
+      continue;
+    }
+    const mounted = Object.values(state.goals).some(
+      (goal) =>
+        goal.status !== 'cancelled' &&
+        goal.itemIds.includes(item.id) &&
+        goalIds.has(goal.id),
+    );
+    if (mounted) ids.add(item.id);
+  }
+  return ids;
+}
+
+function goalIdsForItems(state: ProjectState, itemIds: ReadonlySet<string>): Set<string> {
+  const ids = new Set<string>();
+  for (const goal of Object.values(state.goals)) {
+    if (goal.itemIds.some((id) => itemIds.has(id))) ids.add(goal.id);
+  }
+  return ids;
+}
+
+function systemIdsForItems(state: ProjectState, itemIds: ReadonlySet<string>): Set<string> {
+  const ids = new Set<string>();
+  for (const link of state.systemLinks) {
+    if (itemIds.has(link.itemId) && state.systems[link.systemId]?.deletedAt === null) {
+      ids.add(link.systemId);
+    }
+  }
+  return ids;
+}
+
+/** 事项范围：子树 + 所属版本 + 挂载目标 + 关联系统 + 相关风险。 */
+function addItemScope(state: ProjectState, itemId: string, ids: Set<string>): void {
+  const itemIds = new Set([itemId, ...descendantItemIds(state, itemId)]);
+  for (const id of itemIds) ids.add(id);
+  const versionId = versionOfItem(state, itemId);
+  if (versionId !== null) ids.add(versionId);
+  const goalIds = goalIdsForItems(state, itemIds);
+  for (const id of goalIds) ids.add(id);
+  for (const id of systemIdsForItems(state, itemIds)) ids.add(id);
+  for (const id of riskIdsForScope(state, itemIds, goalIds)) ids.add(id);
+}
+
+/** 版本范围：版本子树 + 版本目标 + 关联系统 + 相关风险。 */
+function addVersionScope(state: ProjectState, versionId: string, ids: Set<string>): void {
+  ids.add(versionId);
+  const itemIds = new Set(collectVersionItemIds(state, versionId));
+  for (const id of itemIds) ids.add(id);
+  const goalIds = goalIdsForItems(state, itemIds);
+  for (const goal of Object.values(state.goals)) {
+    if (goal.versionId === versionId) goalIds.add(goal.id);
+  }
+  for (const id of goalIds) ids.add(id);
+  for (const id of systemIdsForItems(state, itemIds)) ids.add(id);
+  for (const id of riskIdsForScope(state, itemIds, goalIds)) ids.add(id);
+}
+
+/** 系统范围：系统 + 关联事项及其版本 + 挂载目标 + 相关风险。 */
+function addSystemScope(state: ProjectState, systemId: string, ids: Set<string>): void {
+  ids.add(systemId);
+  const itemIds = new Set(
+    state.systemLinks.filter((link) => link.systemId === systemId).map((link) => link.itemId),
+  );
+  for (const id of itemIds) {
+    ids.add(id);
+    const versionId = versionOfItem(state, id);
+    if (versionId !== null) ids.add(versionId);
+  }
+  const goalIds = goalIdsForItems(state, itemIds);
+  for (const goal of Object.values(state.goals)) {
+    if (goal.systemId === systemId) goalIds.add(goal.id);
+  }
+  for (const id of goalIds) ids.add(id);
+  for (const id of riskIdsForScope(state, itemIds, goalIds)) ids.add(id);
+}
+
+/** 目标范围：目标自身、挂载事项及其祖先；祖先链会补齐所属版本。 */
+function addGoalScope(state: ProjectState, goalId: string, ids: Set<string>): void {
+  ids.add(goalId);
+  const goal = state.goals[goalId];
+  if (goal === undefined) return;
+  if (goal.versionId !== null) ids.add(goal.versionId);
+  if (goal.systemId !== null) ids.add(goal.systemId);
+  for (const itemId of goal.itemIds) {
+    addItemScope(state, itemId, ids);
+    for (const ancestorId of ancestorItemIds(state, itemId)) ids.add(ancestorId);
+  }
+}
+
+/** 风险范围：风险自身、关联事项及其祖先、挂载目标。 */
+function addRiskScope(state: ProjectState, riskId: string, ids: Set<string>): void {
+  addItemScope(state, riskId, ids);
+  const risk = state.items[riskId];
+  if (risk === undefined) return;
+  for (const itemId of metadataStringIds(risk.metadata['relatedItemIds'])) {
+    addItemScope(state, itemId, ids);
+    for (const ancestorId of ancestorItemIds(state, itemId)) ids.add(ancestorId);
+  }
+  for (const goal of Object.values(state.goals)) {
+    if (goal.itemIds.includes(riskId)) addGoalScope(state, goal.id, ids);
+  }
+}
+
+/**
+ * 与计划目标范围同口径：事项 / 系统 / 版本三种目标共用一套展开。
+ * 只向 ids 追加，不读也不写其它状态。
+ */
+export function addTargetScope(
+  state: ProjectState,
+  target: { id: string; kind: 'item' | 'system' | 'version' },
+  ids: Set<string>,
+): void {
+  if (target.kind === 'item') addItemScope(state, target.id, ids);
+  else if (target.kind === 'version') addVersionScope(state, target.id, ids);
+  else addSystemScope(state, target.id, ids);
+}
+
+/** 版本目标：意图直接命中的版本目标 + 唯一命中版本的上下文目标。 */
+function versionGoalIdsOf(states: readonly ProjectState[], context: IntakeContext): string[] {
+  const ids = new Set<string>();
+  const first = states[0]!;
+  for (const entity of context.entities) {
+    if (entity.kind !== 'goal') continue;
+    const goal = first.goals[entity.id];
+    if (goal !== undefined && goal.status !== 'cancelled' && goal.scope === 'version') {
+      ids.add(goal.id);
+    }
+  }
+  for (const goal of context.version?.goals ?? []) ids.add(goal.id);
+  return [...ids].sort(compareText);
+}
+
+/**
+ * 解析意图范围：对每个命中实体按类型展开，再对所有状态取并集。
+ * 没有命中时返回空范围，由调用方决定如何提示，不在这里猜测。
+ */
+export function buildIntakeScope(
+  states: readonly ProjectState[],
+  context: IntakeContext,
+): IntakeScope {
+  if (states.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '意图范围至少需要一个项目状态', {});
+  }
+  const ids = new Set<string>();
+  for (const state of states) {
+    for (const entity of context.entities) {
+      switch (entity.kind) {
+        case 'item':
+        case 'system':
+        case 'version':
+          addTargetScope(state, { id: entity.id, kind: entity.kind }, ids);
+          break;
+        case 'goal':
+          addGoalScope(state, entity.id, ids);
+          break;
+        case 'risk':
+          addRiskScope(state, entity.id, ids);
+          break;
+      }
+    }
+  }
+  return { ids, versionGoalIds: versionGoalIdsOf(states, context) };
 }

@@ -124,8 +124,8 @@ const HELP = `研发中台 CLI（rdhub）
                                         批量命令：预演或原子应用（文件内 commands 1–50 条）
   plan init <节点|版本> [--out <文件>] [--dry-run]
                                         从当前状态生成可预演的变更集骨架（默认 stdout）
-  plan check <文件> [--target <节点>] [--json] [--id <id>] [--reason <原因>]
-                                        审查变更集：预演、基线、范围、TODO、不可逆命令、planId（只读，不落库）
+  plan check <文件> [--target <节点>] [--intent <文本>] [--json] [--id <id>] [--reason <原因>]
+                                        审查变更集：预演、基线、范围、意图覆盖、TODO、不可逆命令、planId（只读，不落库）
   plan propose <文件> [--id <id>] [--reason <原因>] [--json]
                                         本地 checkPlan 预演后把计划记录成提案（1–49 条命令，落库一次）
   plan approve <提案> [--reason <原因>] [--json]
@@ -2008,7 +2008,9 @@ const handlers: Record<string, Handler> = {
    */
   async 'plan check'(ctx, args) {
     const file = args.positionals[0];
-    if (!file) fail('用法：rdhub plan check <文件> [--target <节点>] [--json]');
+    if (!file) {
+      fail('用法：rdhub plan check <文件> [--target <节点>] [--intent <文本>] [--json]');
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(readFileSync(file, 'utf8'));
@@ -2037,6 +2039,16 @@ const handlers: Record<string, Handler> = {
     const { state, model } = await loadModel(ctx, args);
     const targetRef = flagString(args.flags, 'target');
     const target = targetRef ? resolveNode(model, targetRef) : null;
+    const intentText = flagString(args.flags, 'intent');
+    if (args.flags['intent'] !== undefined && (intentText ?? '').trim().length === 0) {
+      fail('--intent 需要非空文本');
+    }
+    const intent =
+      intentText === undefined
+        ? undefined
+        : buildIntakeContext(state, intentText, {
+            generatedAt: state.project.updatedAt,
+          });
     const planId = flagString(args.flags, 'id') ?? plan.planId;
     const reason = flagString(args.flags, 'reason') ?? plan.reason;
     if (reason !== undefined && planId === undefined) fail('--reason 需要与 --id 一起使用');
@@ -2050,6 +2062,7 @@ const handlers: Record<string, Handler> = {
     try {
       findings = checkPlan(state, plan.commands, context, {
         ...(target ? { target: target.id } : {}),
+        ...(intent === undefined ? {} : { intent }),
         ...(plan.expectedRevision === undefined
           ? {}
           : { expectedRevision: plan.expectedRevision }),

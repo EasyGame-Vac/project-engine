@@ -3,12 +3,14 @@ import type {
   IntakeContext,
   IntakeEntityKind,
   IntakeEntityMatch,
+  PlanCheckFinding,
   PlanDiff,
 } from '@project-engine/core';
 import { ApiError } from '../src/lib/api';
 import {
   describePlanFailure,
   formatDiffValue,
+  groupIntentFindings,
   groupIntakeEntities,
   groupPlanDiff,
   parsePlanText,
@@ -173,6 +175,39 @@ describe('groupIntakeEntities', () => {
 
   it('空上下文返回空数组，不伪造分组', () => {
     expect(groupIntakeEntities(context([]))).toEqual([]);
+  });
+});
+
+describe('groupIntentFindings', () => {
+  function finding(
+    code: PlanCheckFinding['code'],
+    severity: PlanCheckFinding['severity'],
+    entityId: string | null = null,
+    commandIndex: number | null = null,
+  ): PlanCheckFinding {
+    return { code, severity, message: code, entityId, commandIndex };
+  }
+
+  it('只保留意图规则，按 blocking → warning 固定分组并保持组内顺序', () => {
+    const groups = groupIntentFindings([
+      finding('intent_no_acceptance', 'blocking', 'item-1', 0),
+      finding('out_of_scope', 'blocking', 'item-9', 0),
+      finding('intent_uncovered_goal', 'warning', 'goal-1'),
+      finding('intent_scope_drift', 'warning', 'item-2', 1),
+    ]);
+
+    expect(groups.map((group) => group.severity)).toEqual(['blocking', 'warning']);
+    expect(groups.map((group) => group.label)).toEqual(['需处理', '提醒']);
+    expect(groups[0]?.entries.map((entry) => entry.code)).toEqual(['intent_no_acceptance']);
+    expect(groups[1]?.entries.map((entry) => entry.code)).toEqual([
+      'intent_uncovered_goal',
+      'intent_scope_drift',
+    ]);
+  });
+
+  it('没有意图 finding 时返回空数组（无意图不显示）', () => {
+    expect(groupIntentFindings([])).toEqual([]);
+    expect(groupIntentFindings([finding('out_of_scope', 'warning')])).toEqual([]);
   });
 });
 
