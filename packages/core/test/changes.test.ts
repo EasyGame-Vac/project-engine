@@ -6,6 +6,7 @@ import {
   changeOfEvent,
   changesForItem,
   normalizeChangePath,
+  normalizeRecordedChange,
   projectChanges,
   type DomainEvent,
   type ProjectState,
@@ -252,6 +253,77 @@ describe('改动记录 change/v1', () => {
     });
   });
 
+  it('超过上限：按路径稳定排序截断，总数与全量统计保留，filesTruncated 为 true', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '截断事项');
+    const count = CHANGE_FILE_LIMIT + 5;
+    const files = Array.from({ length: count }, (_, index) => ({
+      path: `f${String(count - index - 1).padStart(3, '0')}.ts`,
+      additions: 1,
+      deletions: 2,
+    }));
+
+    // 同一批文件换顺序，结果完全一致：截断稳定，统计不变。
+    const normalized = normalizeRecordedChange({
+      commit: COMMIT_A,
+      summary: '大改动',
+      files,
+    });
+    const reordered = normalizeRecordedChange({
+      commit: COMMIT_A,
+      summary: '大改动',
+      files: [...files].reverse(),
+    });
+    expect(reordered).toEqual(normalized);
+    expect(normalized.files).toHaveLength(CHANGE_FILE_LIMIT);
+    expect(normalized.filesTruncated).toBe(true);
+    expect(normalized.stats).toEqual({
+      files: count,
+      additions: count,
+      deletions: count * 2,
+    });
+    expect(normalized.files[0]?.path).toBe('f000.ts');
+    expect(normalized.files.at(-1)?.path).toBe(
+      `f${String(CHANGE_FILE_LIMIT - 1).padStart(3, '0')}.ts`,
+    );
+
+    record(svc, item, { files });
+    const latest = projectChanges(svc.state)[0]!;
+    expect(latest.files).toHaveLength(CHANGE_FILE_LIMIT);
+    expect(latest.filesTruncated).toBe(true);
+    expect(latest.stats).toEqual({ files: count, additions: count, deletions: count * 2 });
+  });
+
+  it('二进制 / 无行数文件：增删为 null，总计也为 null', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '二进制事项');
+    record(svc, item, {
+      files: [
+        { path: 'assets/logo.png', additions: null, deletions: null },
+        { path: 'src/a.ts', additions: 3, deletions: 1 },
+      ],
+    });
+    const latest = projectChanges(svc.state)[0]!;
+    expect(latest.files).toEqual([
+      { path: 'assets/logo.png', status: 'modified', additions: null, deletions: null },
+      { path: 'src/a.ts', status: 'modified', additions: 3, deletions: 1 },
+    ]);
+    expect(latest.stats).toEqual({ files: 2, additions: null, deletions: null });
+  });
+
+  it('重命名：保留 renamed 状态，路径规范化，只记一条', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '重命名事项');
+    record(svc, item, {
+      files: [{ path: './src/新 名称.ts', status: 'renamed', additions: 0, deletions: 0 }],
+    });
+    const [latest] = projectChanges(svc.state);
+    expect(latest?.files).toEqual([
+      { path: 'src/新 名称.ts', status: 'renamed', additions: 0, deletions: 0 },
+    ]);
+    expect(latest?.stats).toEqual({ files: 1, additions: 0, deletions: 0 });
+  });
+
   it('路径规范化：统一分隔符、去掉 . 与空段；绝对路径与 .. 拒绝', () => {
     expect(normalizeChangePath('./src//a.ts')).toBe('src/a.ts');
     expect(normalizeChangePath('src\\nested\\b.ts ')).toBe('src/nested/b.ts');
@@ -299,6 +371,7 @@ describe('改动记录 change/v1', () => {
             files: Array.from({ length: CHANGE_FILE_LIMIT + 1 }, (_, index) => ({
               path: `f${index}.ts`,
             })),
+            totals: { files: CHANGE_FILE_LIMIT },
           }),
       },
       {

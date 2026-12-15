@@ -234,9 +234,15 @@ function sumOf(values: readonly (number | null)[]): number | null {
   return total;
 }
 
+/** 路径排序：按 UTF-16 码元比较，不依赖 locale，保证同一输入重复采集结果一致。 */
+function compareChangePaths(left: ChangeFile, right: ChangeFile): number {
+  return left.path < right.path ? -1 : left.path > right.path ? 1 : 0;
+}
+
 /**
  * 校验并规范化 record_change 的输入；任何非法都 fail fast（抛 DomainError）。
- * 总计未给出时由文件清单求和（有未知项则为 null）；totals.files 可以更大，表示清单被截断。
+ * 文件按路径稳定排序后截断到 CHANGE_FILE_LIMIT；总计始终覆盖全量文件
+ * （有未知项则为 null，不伪装 0）；totals.files 可以更大，表示清单被截断。
  */
 export function normalizeRecordedChange(input: RecordedChangeInput): RecordedChange {
   const commit = normalizeChangeCommit(input.commit);
@@ -258,15 +264,14 @@ export function normalizeRecordedChange(input: RecordedChangeInput): RecordedCha
   }
 
   const rawFiles = input.files;
-  if (rawFiles.length === 0 || rawFiles.length > CHANGE_FILE_LIMIT) {
-    throw new DomainError(
-      'INVALID_ARGUMENT',
-      `文件清单必须是 1–${CHANGE_FILE_LIMIT} 条：${rawFiles.length}`,
-      { count: rawFiles.length, limit: CHANGE_FILE_LIMIT },
-    );
+  if (rawFiles.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '文件清单至少 1 条', {
+      count: rawFiles.length,
+      limit: CHANGE_FILE_LIMIT,
+    });
   }
 
-  const files: ChangeFile[] = [];
+  const validated: ChangeFile[] = [];
   const seen = new Set<string>();
   for (const raw of rawFiles) {
     if (raw === null || typeof raw !== 'object') {
@@ -292,7 +297,7 @@ export function normalizeRecordedChange(input: RecordedChangeInput): RecordedCha
         { path, status },
       );
     }
-    files.push({
+    validated.push({
       path,
       status,
       additions: countOf(raw.additions, `文件 ${path} 的 additions`, path),
@@ -304,23 +309,27 @@ export function normalizeRecordedChange(input: RecordedChangeInput): RecordedCha
   const totalsFiles = countOf(totals.files, 'totals.files', null);
   const totalsAdditions = countOf(totals.additions, 'totals.additions', null);
   const totalsDeletions = countOf(totals.deletions, 'totals.deletions', null);
-  if (totalsFiles !== null && totalsFiles < files.length) {
+  if (totalsFiles !== null && totalsFiles < validated.length) {
     throw new DomainError(
       'INVALID_ARGUMENT',
-      `totals.files 不能小于文件条数：${totalsFiles} < ${files.length}`,
-      { totalsFiles, count: files.length },
+      `totals.files 不能小于文件条数：${totalsFiles} < ${validated.length}`,
+      { totalsFiles, count: validated.length },
     );
   }
 
+  // 先在全量文件上聚合，再截断清单；总数可解释，不因截断丢失。
+  const files = [...validated].sort(compareChangePaths).slice(0, CHANGE_FILE_LIMIT);
   return {
     commit,
     summary,
     files,
     stats: {
-      files: totalsFiles ?? files.length,
-      additions: totalsAdditions ?? sumOf(files.map((file) => file.additions)),
-      deletions: totalsDeletions ?? sumOf(files.map((file) => file.deletions)),
+      files: totalsFiles ?? validated.length,
+      additions: totalsAdditions ?? sumOf(validated.map((file) => file.additions)),
+      deletions: totalsDeletions ?? sumOf(validated.map((file) => file.deletions)),
     },
-    filesTruncated: totalsFiles !== null && totalsFiles > files.length,
+    filesTruncated:
+      validated.length > CHANGE_FILE_LIMIT ||
+      (totalsFiles !== null && totalsFiles > files.length),
   };
 }

@@ -49,6 +49,7 @@ import {
   isRiskReviewDate,
   nextAdvances,
   normalizeChangeCommit,
+  normalizeRecordedChange,
   parseVersionDraft,
   planMetaOfEvent,
   projectAssumptions,
@@ -99,7 +100,7 @@ import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/sc
 import { flagBool, flagList, flagNumber, flagString, parseArgv, type ParsedArgs } from './args.js';
 import { HubClient, HubError, type ProjectListItem } from './client.js';
 import { configPath, loadConfig, readConfigFile, saveConfig, type CliConfig } from './config.js';
-import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
+import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, readGitChange, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
 import { renderPlanDiff, renderTree } from './render.js';
 import { registerAuxNodes, resolveNode, resolveProject } from './resolve.js';
 
@@ -146,8 +147,11 @@ const HELP = `研发中台 CLI（rdhub）
   changes [--item <节点>] [--json]
                                        改动记录：按 revision 倒序读回 change.recorded（只读；--item 只看指定事项）
   change record <事项> --commit <sha> --summary <说明> --file <路径>... [--json]
-                                       记录一次改动：commit 去空白后 7–64 位十六进制，summary 1–2000 字，
-                                       文件 1–200 条且路径唯一；只追加 change.recorded，不改事项字段
+  change record <事项> --from-git [rev] --summary <说明> [--json]
+                                       记录一次改动：commit 去空白后 7–64 位十六进制，summary 1–2000 字；
+                                       文件路径唯一，超过 200 个时按路径截断、总数保留；
+                                       --from-git 从本机仓库采集（默认 HEAD），与 --commit / --file 互斥；
+                                       只追加 change.recorded，不改事项字段
   retro <版本> [--json]                版本复盘：承诺（预期/修订数）、事实（交付/目标/事项/风险/检查）、
                                        未清债务（固定 code 顺序，每条带关闭提示；只读）
   inbox [--version <版本>] [--limit N] [--json]
@@ -2329,30 +2333,99 @@ const handlers: Record<string, Handler> = {
     const ref = args.positionals[0];
     if (!ref) {
       fail(
-        '用法：rdhub change record <事项> --commit <sha> --summary <说明> --file <路径>... [--json]',
+        '用法：rdhub change record <事项> (--commit <sha> --file <路径>... | --from-git [rev]) --summary <说明> [--json]',
       );
-    }
-    const commit = flagString(args.flags, 'commit')?.trim();
-    if (!commit || normalizeChangeCommit(commit) === null) {
-      fail('--commit 必须是 7–64 位十六进制 sha');
     }
     const summary = flagString(args.flags, 'summary')?.trim();
     if (!summary || summary.length > CHANGE_SUMMARY_LIMIT) {
       fail(`--summary 必须是去空白后 1–${CHANGE_SUMMARY_LIMIT} 字`);
     }
-    const paths = flagList(args.lists, 'file');
-    if (paths.length === 0) fail('至少提供一个 --file <路径>');
-    if (paths.length > CHANGE_FILE_LIMIT) fail(`--file 最多 ${CHANGE_FILE_LIMIT} 个`);
+
+    const fromGitRaw = args.flags['from-git'];
+    const fromGit = fromGitRaw !== undefined;
+    const fileFlags = args.lists['file'] ?? [];
+    if (fromGit) {
+      if (args.flags['commit'] !== undefined || args.flags['file'] !== undefined) {
+        fail('--from-git 不能与 --commit / --file 同时使用');
+      }
+      if (args.positionals.length > 1) {
+        fail(`多余参数：${args.positionals.slice(1).join(' ')}（revision 写在 --from-git 后）`);
+      }
+      if (typeof fromGitRaw === 'string' && fromGitRaw.trim().length === 0) {
+        fail('--from-git 的 revision 不能为空');
+      }
+    } else {
+      const commit = flagString(args.flags, 'commit')?.trim();
+      if (!commit || normalizeChangeCommit(commit) === null) {
+        fail('--commit 必须是 7–64 位十六进制 sha（或改用 --from-git）');
+      }
+      if (fileFlags.length === 0) fail('至少提供一个 --file <路径>（或改用 --from-git）');
+      if (fileFlags.length > CHANGE_FILE_LIMIT) fail(`--file 最多 ${CHANGE_FILE_LIMIT} 个`);
+    }
 
     const { project, state, model } = await loadModel(ctx, args);
     const node = resolveNode(model, ref);
     if (state.items[node.id] === undefined) fail(`不是事项：${ref}`);
+
+    let commit: string;
+    let files: Array<{
+      path: string;
+      status?: 'added' | 'modified' | 'deleted' | 'renamed';
+      additions?: number | null;
+      deletions?: number | null;
+    }>;
+    let totals: { files?: number; additions?: number; deletions?: number } | undefined;
+
+    if (fromGit) {
+      // 本地仓库根：优先项目的 localPath，否则当前目录；git 只在 CLI 本地执行。
+      const root = getLocalProject(project.id).localPath ?? process.cwd();
+      const collected = readGitChange(
+        root,
+        typeof fromGitRaw === 'string' ? fromGitRaw : undefined,
+      );
+      commit = collected.commit;
+      // 复用 core 的规范化：按路径排序截断，统计覆盖全量文件。
+      const normalized = normalizeRecordedChange({
+        commit,
+        summary,
+        files: collected.files,
+        totals: {
+          files: collected.stats.files,
+          ...(collected.stats.additions === null
+            ? {}
+            : { additions: collected.stats.additions }),
+          ...(collected.stats.deletions === null
+            ? {}
+            : { deletions: collected.stats.deletions }),
+        },
+      });
+      files = normalized.files.map((file) => ({
+        path: file.path,
+        status: file.status ?? 'modified',
+        additions: file.additions,
+        deletions: file.deletions,
+      }));
+      totals = {
+        files: normalized.stats.files ?? normalized.files.length,
+        ...(normalized.stats.additions === null
+          ? {}
+          : { additions: normalized.stats.additions }),
+        ...(normalized.stats.deletions === null
+          ? {}
+          : { deletions: normalized.stats.deletions }),
+      };
+    } else {
+      commit = flagString(args.flags, 'commit')!.trim();
+      files = fileFlags.map((path) => ({ path }));
+    }
+
     const result = await sendCommand(ctx, project.id, {
       type: 'record_change',
       itemId: node.id,
       commit,
       summary,
-      files: paths.map((path) => ({ path })),
+      files,
+      ...(totals === undefined ? {} : { totals }),
     });
     const event = (
       result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
@@ -2362,10 +2435,12 @@ const handlers: Record<string, Handler> = {
       print({ ok: true, revision: result.revision, change });
       return;
     }
+    const totalFiles = totals?.files;
+    const truncated = totalFiles !== undefined && totalFiles > files.length;
     process.stdout.write(
       `已记录改动：${node.name} · ${commit.slice(0, 12)}\n` +
         `说明：${summary}\n` +
-        `文件：${paths.length} 个\n` +
+        `文件：${files.length} 个${truncated ? `（共 ${totalFiles} 个，列表已截断）` : ''}\n` +
         `revision：${result.revision}\n`,
     );
   },

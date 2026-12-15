@@ -311,7 +311,7 @@ export type Command =
       commit: string;
       /** 去空白后 1–2000 字。 */
       summary: string;
-      /** 1–200 条；路径规范化后必须唯一，拒绝绝对路径与 ..。 */
+      /** 至少 1 条；超过上限时由命令层按路径截断并保留总数。路径规范化后必须唯一，拒绝绝对路径与 ..。 */
       files: ChangeFileInput[];
       /** 可选总计；files 不得小于 files.length，缺省时由文件清单求和。 */
       totals?: ChangeTotals;
