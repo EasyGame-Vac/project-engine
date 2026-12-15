@@ -394,6 +394,137 @@ describe('工作线程 thread/v1', () => {
     expect(applied.pendingHandoffs).toEqual([`handoff:${item}:${firstRevision}`]);
   });
 
+  it('审查事实：最新结论、过期、逐条条件发现与稳定历史顺序', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '审查事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '必要条件',
+      required: true,
+    });
+    const criterionId = svc.state.items[item]!.criteria[0]!.id;
+
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '第一次驳回',
+      findings: [{ criterionId, status: 'fail', note: '缺证据' }],
+    });
+    const firstRevision = svc.state.project.revision;
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '第二次通过',
+    });
+
+    const result = thread(svc.state, item);
+    expect(result.review.latest).toMatchObject({
+      verdict: 'approve',
+      reason: '第二次通过',
+      expired: false,
+      expiredBy: null,
+    });
+    expect(result.review.expired).toBe(false);
+    expect(result.review.findings).toEqual([]);
+    expect(result.review.history.map((entry) => entry.verdict)).toEqual(['approve', 'reject']);
+    expect(result.review.history.map((entry) => entry.projectRevision)).toEqual([
+      svc.state.project.revision,
+      firstRevision,
+    ]);
+    expect(result.review.history[1]!.findings).toEqual([
+      { criterionId, description: '必要条件', status: 'fail', note: '缺证据' },
+    ]);
+    // 同一 revision 连续两次输出完全一致。
+    expect(thread(svc.state, item)).toEqual(result);
+  });
+
+  it('审查后契约变更标记过期；推进记录不算，条件更新算', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '过期事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '必要条件',
+      required: true,
+    });
+    const criterionId = svc.state.items[item]!.criteria[0]!.id;
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '证据不足',
+      findings: [{ criterionId, status: 'blocked', note: '' }],
+    });
+
+    expect(thread(svc.state, item).review.expired).toBe(false);
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item,
+      kind: 'implementation',
+      content: '继续推进',
+    });
+    expect(thread(svc.state, item).review.expired).toBe(false);
+
+    svc.dispatch({
+      type: 'update_criterion',
+      nodeId: item,
+      criterionId,
+      description: '新口径',
+    });
+    const expired = thread(svc.state, item).review;
+    expect(expired.expired).toBe(true);
+    expect(expired.latest?.expiredBy).toMatchObject({ type: 'criterion.updated' });
+  });
+
+  it('父级移动属于契约变更：祖先 item.moved 让子事项的审查过期', () => {
+    const svc = makeService();
+    const grand = addNode(svc, svc.rootId, '祖父', { status: 'in_progress' });
+    const parent = addNode(svc, svc.rootId, '父级', { status: 'in_progress' });
+    const item = addNode(svc, parent, '子事项', { status: 'in_progress' });
+    svc.dispatch({ type: 'record_review', itemId: item, verdict: 'reject', reason: '待返工' });
+    expect(thread(svc.state, item).review.expired).toBe(false);
+
+    svc.dispatch({ type: 'move_node', nodeId: parent, newParentId: grand });
+    const review = thread(svc.state, item).review;
+    expect(review.expired).toBe(true);
+    expect(review.latest?.expiredBy?.type).toBe('item.moved');
+  });
+
+  it('结论归属回合区间：按结论前最近的回合 revision，不随 limit 改变', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '回合审查事项', { status: 'in_progress' });
+    const roundRevision = svc.state.project.revision;
+    let state = applyOk(
+      svc.state,
+      [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: '第一回合' }],
+      `work:${item}:${roundRevision}`,
+    );
+    state = applyOk(
+      state,
+      [{ type: 'record_review', itemId: item, verdict: 'reject', reason: '回合后驳回' }],
+      'review:1',
+      1200,
+    );
+    const reviewRevision = state.project.revision;
+
+    const full = thread(state, item);
+    expect(full.review.latest?.roundRevision).toBe(roundRevision);
+
+    // 新回合不改变旧结论的归属；rounds 被 limit 截断也不影响。
+    state = applyOk(
+      state,
+      [{ type: 'add_progress_record', nodeId: item, kind: 'implementation', content: '第二回合' }],
+      `work:${item}:${state.project.revision}`,
+      1300,
+    );
+    const limited = thread(state, item, { limit: 1 });
+    expect(limited.review.latest?.roundRevision).toBe(roundRevision);
+    expect(limited.review.latest?.projectRevision).toBe(reviewRevision);
+  });
+
   it('mission 的最近回合直接复用 thread 的裁决与回流状态', () => {
     const svc = makeService();
     const version = addNode(svc, svc.rootId, 'V0.1', { type: 'version' });

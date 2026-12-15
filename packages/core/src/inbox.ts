@@ -21,7 +21,14 @@ import {
   riskToday,
   type RiskDispositionStatus,
 } from './risk.js';
-import { parseHandoffPlanId, parseWorkPlanId, roundVerdict } from './thread.js';
+import { projectReviews, type ReviewRecord } from './review.js';
+import {
+  parseHandoffPlanId,
+  parseWorkPlanId,
+  reviewExpiredBy,
+  reviewFindingsOf,
+  roundVerdict,
+} from './thread.js';
 import {
   RISK_ITEM_TYPE,
   type DomainEvent,
@@ -62,6 +69,7 @@ export const INBOX_PROJECT_SCOPE_NAME = '项目级' as const;
  * - round：没有最终裁决或回流待处理的回合；
  * - risk：版本范围内的开放风险；
  * - review：处于 review 的事项的验收审查；
+ *   以及最新审查结论为 reject 的事项（sourceId=review_verdict，有效 blocking / 过期 warning）；
  * - delivery：处于 review 的版本缺少针对当前状态的 ship 裁决；
  * - blocked：进行中但被依赖阻塞的事项；
  * - proposal：待批提案（基线过期时为 blocking）。
@@ -849,6 +857,62 @@ function reviewEntry(
 }
 
 /**
+ * 审查结论条目：最新结论是 reject 时进入判断台。
+ *
+ * - 有效驳回是 blocking；审查之后发生契约变更（固定闭集见 REVIEW_CONTRACT_EVENT_TYPES）
+ *   则降为 warning，并提示重新审查；
+ * - approve 不产生条目；
+ * - 复用 review 类型，sourceId 固定为 review_verdict：entityId 与 review 状态条目同为事项 id，
+ *   compareEntries 让审查结论优先，同一事项只保留一条；
+ * - 失败条件读时从当前事项解析，悬空 id 显示为未知，不抛错。
+ */
+function reviewVerdictEntry(
+  state: ProjectState,
+  board: MissionBoard,
+  itemId: string,
+  record: ReviewRecord,
+): InboxEntry {
+  const item = state.items[itemId]!;
+  const expiredBy = reviewExpiredBy(state, itemId, record);
+  const findings = reviewFindingsOf(state, itemId, record).filter(
+    (finding) => finding.status === 'fail' || finding.status === 'blocked',
+  );
+  const findingText =
+    findings.length === 0
+      ? '没有逐条失败条件'
+      : findings
+          .map((finding) => {
+            const label =
+              finding.description ?? `未知条件（${finding.criterionId}）`;
+            return `${finding.status === 'fail' ? '不满足' : '无法判断'}：${label}${
+              finding.note.length === 0 ? '' : ` · ${finding.note}`
+            }`;
+          })
+          .join('；');
+  const expiredText =
+    expiredBy === null
+      ? ''
+      : `；审查记录于 revision ${record.projectRevision}，之后契约已变更（${expiredBy.type} · revision ${expiredBy.revision}），结论已过期，请重新审查`;
+  return {
+    entityId: itemId,
+    type: 'review',
+    severity: expiredBy === null ? 'blocking' : 'warning',
+    versionId: board.contract.target.id,
+    versionName: board.contract.target.name,
+    sourceId: 'review_verdict',
+    message: `事项「${item.name}」的最新审查结论是驳回（reject · revision ${
+      record.projectRevision
+    }）：${record.reason ?? '（无原因）'}；失败条件：${findingText}${expiredText}`,
+    closeHint:
+      expiredBy === null
+        ? `rdhub review ${item.name} 复核；修订后 rdhub review record ${item.name} --verdict approve --reason <原因>`
+        : `契约已变更：rdhub review ${item.name} 重新审查，再 rdhub review record ${item.name} --verdict approve|reject --reason <原因>`,
+    since: record.recordedAt,
+    ageDays: ageDaysOf(record.recordedAt, board.generatedAt),
+  };
+}
+
+/**
  * 版本交付条目：处于 review 且没有「针对当前 revision」的 ship 裁决。
  *
  * 三种原因用不同文案区分：未裁决 / ship 已过期 / 被 hold。
@@ -914,12 +978,27 @@ function blockedEntry(
   };
 }
 
+/**
+ * 每个事项的最新审查结论。
+ *
+ * projectReviews 已按 revision 倒序，第一次出现即最新；旧 / 坏事件缺少 itemId 时不归到任何事项。
+ */
+function latestReviewsByItem(state: ProjectState): Map<string, ReviewRecord> {
+  const byItem = new Map<string, ReviewRecord>();
+  for (const record of projectReviews(state)) {
+    if (record.itemId === null || byItem.has(record.itemId)) continue;
+    byItem.set(record.itemId, record);
+  }
+  return byItem;
+}
+
 /** 一个版本任务台的待判断事实；全部复用既有投影，不重算 mission / work 规则。 */
 function entriesOfBoard(
   state: ProjectState,
   calculator: ProjectCalculator,
   board: MissionBoard,
   options: BuildInboxOptions,
+  latestReviews: ReadonlyMap<string, ReviewRecord>,
 ): InboxEntry[] {
   const entries: InboxEntry[] = [];
 
@@ -955,6 +1034,15 @@ function entriesOfBoard(
     if (item === undefined || item.deletedAt !== null || item.type === RISK_ITEM_TYPE) {
       continue;
     }
+    const latestReview = latestReviews.get(itemId);
+    if (
+      latestReview !== undefined &&
+      latestReview.verdict === 'reject' &&
+      item.status !== 'completed' &&
+      item.status !== 'cancelled'
+    ) {
+      entries.push(reviewVerdictEntry(state, board, itemId, latestReview));
+    }
     if (item.status === 'review') {
       entries.push(reviewEntry(state, board, itemId, options));
     }
@@ -966,12 +1054,25 @@ function entriesOfBoard(
   return entries;
 }
 
-/** 固定排序：严重度 → 类型 → 实体 → 来源 → 说明。 */
+/**
+ * 同一实体、同一类型下的来源优先级。
+ *
+ * 审查结论（review_verdict）优先于验收审查状态：事项同时处于 review 且有有效驳回时，
+ * 去重只保留审查结论，不再重复刷屏。
+ */
+const INBOX_SOURCE_RANK: Readonly<Record<string, number>> = { review_verdict: 0 };
+
+function sourceRank(sourceId: string): number {
+  return INBOX_SOURCE_RANK[sourceId] ?? 1;
+}
+
+/** 固定排序：严重度 → 类型 → 实体 → 来源优先级 → 来源 → 说明。 */
 function compareEntries(a: InboxEntry, b: InboxEntry): number {
   return (
     SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] ||
     INBOX_ENTRY_TYPES.indexOf(a.type) - INBOX_ENTRY_TYPES.indexOf(b.type) ||
     a.entityId.localeCompare(b.entityId) ||
+    sourceRank(a.sourceId) - sourceRank(b.sourceId) ||
     a.sourceId.localeCompare(b.sourceId) ||
     a.message.localeCompare(b.message)
   );
@@ -1051,9 +1152,10 @@ export function buildInbox(state: ProjectState, options: BuildInboxOptions): Inb
   }
 
   const calculator = new ProjectCalculator(state, options.derived);
+  const latestReviews = latestReviewsByItem(state);
   const entries: InboxEntry[] = [];
   for (const board of boards) {
-    entries.push(...entriesOfBoard(state, calculator, board, options));
+    entries.push(...entriesOfBoard(state, calculator, board, options, latestReviews));
   }
 
   // 提案独立于版本任务台收集一次：同一提案只出现一条，不会按版本重复。

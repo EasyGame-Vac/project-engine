@@ -2,8 +2,14 @@ import { buildWorkBrief, type WorkBrief } from './brief.js';
 import type { Command } from './commands.js';
 import { ProjectCalculator } from './derived.js';
 import { DomainError } from './errors.js';
-import { descendantItemIds } from './graph.js';
+import { ancestorItemIds, descendantItemIds } from './graph.js';
 import { planMetaOfEvent } from './plan.js';
+import {
+  projectReviews,
+  type ReviewFindingStatus,
+  type ReviewRecord,
+  type ReviewVerdict,
+} from './review.js';
 import {
   RISK_ITEM_TYPE,
   type DomainEvent,
@@ -95,7 +101,80 @@ export interface ThreadPendingEntry {
 }
 
 /**
- * 一个事项的工作线程：历史回合 + 当前未决。
+ * 会让审查结论过期的契约变更事件：固定闭集。
+ *
+ * 只认重开、状态变化（含完成 / 取消）、验收条件更新、证据提交、目标变化与父级移动；
+ * 推进记录、检查、依赖、交付裁决等其它事件不改变验收契约，不算过期。
+ * 规则同时写在 inbox / thread 测试里：新增事件类型必须先决定是否属于契约变更。
+ */
+export const REVIEW_CONTRACT_EVENT_TYPES: readonly DomainEventType[] = [
+  'item.reopened',
+  'item.status_changed',
+  'item.completed',
+  'item.cancelled',
+  'criterion.updated',
+  'evidence.submitted',
+  'goal.changed',
+  'item.moved',
+];
+
+/** 触发审查过期的契约变更：只记录事件事实，不复制 payload。 */
+export interface ThreadReviewChange {
+  eventId: string;
+  type: DomainEventType;
+  revision: number;
+  occurredAt: string;
+}
+
+/** 逐条条件发现：条件描述读时从当前事项解析，悬空 id 不伪造。 */
+export interface ThreadReviewFinding {
+  criterionId: string;
+  /** 当前验收条件描述；条件已不存在时为 null。 */
+  description: string | null;
+  status: ReviewFindingStatus;
+  note: string;
+}
+
+/** 一条审查结论在线程里的投影。 */
+export interface ThreadReviewEntry {
+  reviewId: string | null;
+  eventId: string;
+  verdict: ReviewVerdict | null;
+  reason: string | null;
+  reviewedRevision: number | null;
+  /** 审查事件提交后的项目 revision。 */
+  projectRevision: number;
+  recordedAt: string;
+  /**
+   * 结论归属的回合区间：结论之前最近的回合起始 revision。
+   *
+   * 早于所有回合时为 null；使用全部回合计算，不受 rounds 的 limit 影响。
+   */
+  roundRevision: number | null;
+  /** 结论之后是否发生过契约变更。 */
+  expired: boolean;
+  /** 最早一条导致过期的契约变更；未过期时为 null。 */
+  expiredBy: ThreadReviewChange | null;
+  findings: ThreadReviewFinding[];
+}
+
+/**
+ * 工作线程里的审查事实。
+ *
+ * latest / expired / findings 是最新结论的便捷视图；history 保留全部结论（最新在前），
+ * 顺序与 review/v1 的 projectReviews 完全一致。
+ */
+export interface WorkThreadReview {
+  latest: ThreadReviewEntry | null;
+  /** 最新结论是否过期；没有结论时为 false。 */
+  expired: boolean;
+  /** 最新结论的逐条条件发现；没有结论时为空数组。 */
+  findings: ThreadReviewFinding[];
+  history: ThreadReviewEntry[];
+}
+
+/**
+ * 一个事项的工作线程：历史回合 + 当前未决 + 审查事实。
  *
  * 与 work / mission 共用同一套事件聚合与裁决口径：
  * work 负责当前回合的契约与动作，mission 负责版本任务台，thread 只做「历史与未决」主干。
@@ -118,6 +197,8 @@ export interface WorkThread {
   rounds: ThreadRound[];
   /** 当前未决，固定排序；不受 rounds 的 limit 影响。 */
   pending: ThreadPendingEntry[];
+  /** 审查事实：最新结论、过期状态、逐条条件发现与稳定历史。 */
+  review: WorkThreadReview;
 }
 
 export interface BuildWorkThreadOptions {
@@ -545,6 +626,134 @@ export function pendingEntries(
   );
 }
 
+/** 契约变更是否作用于该事项：自身事件，或目标 / 父级移动落在祖先链上。 */
+function isContractChangeFor(
+  state: ProjectState,
+  event: DomainEvent,
+  itemId: string,
+): boolean {
+  if (!REVIEW_CONTRACT_EVENT_TYPES.includes(event.type)) return false;
+  if (event.nodeId === null) return false;
+  if (event.nodeId === itemId) return true;
+  if (event.type !== 'goal.changed' && event.type !== 'item.moved') return false;
+  return ancestorItemIds(state, itemId).includes(event.nodeId);
+}
+
+/**
+ * 审查之后最早的一条契约变更。
+ *
+ * 只比较 projectRevision（再按 eventId 稳定收尾），不依赖事件数组顺序；
+ * 其它事件类型不算过期。
+ */
+function contractChangeAfter(
+  state: ProjectState,
+  itemId: string,
+  projectRevision: number,
+): ThreadReviewChange | null {
+  let earliest: DomainEvent | null = null;
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id) continue;
+    if (event.projectRevision <= projectRevision) continue;
+    if (!isContractChangeFor(state, event, itemId)) continue;
+    if (
+      earliest === null ||
+      event.projectRevision < earliest.projectRevision ||
+      (event.projectRevision === earliest.projectRevision && event.eventId < earliest.eventId)
+    ) {
+      earliest = event;
+    }
+  }
+  if (earliest === null) return null;
+  return {
+    eventId: earliest.eventId,
+    type: earliest.type,
+    revision: earliest.projectRevision,
+    occurredAt: earliest.occurredAt,
+  };
+}
+
+/** 审查结论是否因之后的契约变更而过期；返回最早一条变更，未过期时为 null。 */
+export function reviewExpiredBy(
+  state: ProjectState,
+  itemId: string,
+  record: ReviewRecord,
+): ThreadReviewChange | null {
+  return contractChangeAfter(state, itemId, record.projectRevision);
+}
+
+/** 逐条条件发现：描述读时从当前事项解析，悬空条件保留 id、描述为 null。 */
+export function reviewFindingsOf(
+  state: ProjectState,
+  itemId: string,
+  record: ReviewRecord,
+): ThreadReviewFinding[] {
+  const descriptionOf = new Map(
+    (state.items[itemId]?.criteria ?? []).map(
+      (criterion) => [criterion.id, criterion.description] as const,
+    ),
+  );
+  return record.findings.map((finding) => ({
+    criterionId: finding.criterionId,
+    description: descriptionOf.get(finding.criterionId) ?? null,
+    status: finding.status,
+    note: finding.note,
+  }));
+}
+
+/** 结论归属的回合区间：结论之前最近的回合起始 revision；早于所有回合为 null。 */
+function roundRevisionOf(
+  rounds: readonly ThreadRound[],
+  projectRevision: number,
+): number | null {
+  let nearest: number | null = null;
+  for (const round of rounds) {
+    if (round.revision >= projectRevision) continue;
+    if (nearest === null || round.revision > nearest) nearest = round.revision;
+  }
+  return nearest;
+}
+
+/**
+ * 构建事项的审查事实。
+ *
+ * 纯函数、只读：
+ * - history 直接复用 review/v1 的 projectReviews（最新在前），不重排；
+ * - 每条结论独立判断过期：只认 REVIEW_CONTRACT_EVENT_TYPES 且晚于该结论的事件；
+ * - roundRevision 用全部回合计算，不受调用方 limit 影响；
+ * - 条件描述读时解析，悬空 id 不伪造。
+ */
+export function buildThreadReview(
+  state: ProjectState,
+  itemId: string,
+  rounds: readonly ThreadRound[] = [],
+): WorkThreadReview {
+  const history = projectReviews(state)
+    .filter((record) => record.itemId === itemId)
+    .map((record): ThreadReviewEntry => {
+      const expiredBy = reviewExpiredBy(state, itemId, record);
+      return {
+        reviewId: record.reviewId,
+        eventId: record.eventId,
+        verdict: record.verdict,
+        reason: record.reason,
+        reviewedRevision: record.reviewedRevision,
+        projectRevision: record.projectRevision,
+        recordedAt: record.recordedAt,
+        roundRevision: roundRevisionOf(rounds, record.projectRevision),
+        expired: expiredBy !== null,
+        expiredBy,
+        findings: reviewFindingsOf(state, itemId, record),
+      };
+    });
+  const latest = history[0] ?? null;
+  return {
+    latest,
+    expired: latest?.expired ?? false,
+    findings: latest?.findings ?? [],
+    history,
+  };
+}
+
 /**
  * 生成事项的工作线程。
  *
@@ -552,6 +761,7 @@ export function pendingEntries(
  * - 事项按 id → 唯一名称解析，口径与 buildWorkBrief 完全一致；失败即抛错；
  * - 回合按事件 payload 的 plan.id 聚合，畸形 planId 排除；
  * - 未决来自当前事实，不受回合 limit 影响；
+ * - 审查事实复用 review/v1 投影：最新结论、过期状态、逐条条件发现与稳定历史；
  * - 未知进度保持 null，generatedAt 由调用方注入，所有列表固定排序。
  *
  * 不产生事件、不改 revision。
@@ -586,6 +796,7 @@ export function buildWorkThread(
     progress: contract.target.progress.value,
     rounds,
     pending: pendingEntries(state, contract, allRounds),
+    review: buildThreadReview(state, contract.target.id, allRounds),
   };
 }
 

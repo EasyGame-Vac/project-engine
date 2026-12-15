@@ -720,6 +720,58 @@ function formatThreadValue(value: unknown): string {
 }
 
 /**
+ * 工作线程的审查分节：最新结论、过期状态、逐条条件发现与历史。
+ * 不在这里重判过期或重排历史，全部来自核心 thread/v1。
+ */
+function renderThreadReview(review: WorkThread['review']): string[] {
+  const lines: string[] = [];
+  const latest = review.latest;
+  if (latest === null) {
+    lines.push('审查：尚无结论');
+    return lines;
+  }
+  lines.push(
+    `审查：最新 ${latest.verdict ?? '未知'} · revision ${latest.projectRevision}（审查于 ${
+      latest.reviewedRevision ?? '未知'
+    }） · ${latest.recordedAt}`,
+  );
+  lines.push(`  原因：${latest.reason ?? '（无原因）'}`);
+  lines.push(
+    `  状态：${review.expired ? '已过期（审查后契约变更，请重新审查）' : '有效'}${
+      latest.expiredBy === null
+        ? ''
+        : ` · 过期于 ${latest.expiredBy.type} revision ${latest.expiredBy.revision}`
+    }`,
+  );
+  if (latest.roundRevision !== null) {
+    lines.push(`  归属回合：revision ${latest.roundRevision}`);
+  }
+  if (review.findings.length === 0) {
+    lines.push('  条件发现：（无）');
+  } else {
+    lines.push('  条件发现：');
+    for (const finding of review.findings) {
+      const label =
+        finding.description === null
+          ? `未知条件（${finding.criterionId}）`
+          : `${finding.description}（${finding.criterionId}）`;
+      lines.push(
+        `    - ${finding.status} · ${label}${finding.note.length === 0 ? '' : ` · ${finding.note}`}`,
+      );
+    }
+  }
+  lines.push(`  历史：${review.history.length} 条（最新在前）`);
+  for (const entry of review.history) {
+    lines.push(
+      `    - ${entry.verdict ?? '未知'} · revision ${entry.projectRevision} · ${
+        entry.expired ? '已过期' : '有效'
+      }${entry.roundRevision === null ? '' : ` · 回合 ${entry.roundRevision}`}`,
+    );
+  }
+  return lines;
+}
+
+/**
  * 工作线程的人读分节：历史回合 + 当前未决。
  * 不在这里重算裁决或回流状态，全部来自核心 thread/v1。
  */
@@ -729,6 +781,8 @@ function renderThread(thread: WorkThread): string {
   lines.push(
     `  类型：${thread.target.type}  状态：${thread.target.status}  进度：${formatPercent(thread.progress)}`,
   );
+  lines.push('');
+  lines.push(...renderThreadReview(thread.review));
   lines.push('');
 
   lines.push(`回合：${thread.rounds.length} 个（revision 倒序）`);
