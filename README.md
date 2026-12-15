@@ -75,6 +75,10 @@ node packages/cli/bin/rdhub.mjs projects
 node packages/cli/bin/rdhub.mjs tree
 node packages/cli/bin/rdhub.mjs next --json --limit 10
 node packages/cli/bin/rdhub.mjs intake "V0.2 提案审批 登录功能" --json
+node packages/cli/bin/rdhub.mjs memory --status active
+node packages/cli/bin/rdhub.mjs memory add "先完成 V0.2 记忆闭环" --kind decision --scope project
+node packages/cli/bin/rdhub.mjs memory retract <结论 id> --reason "结论已过时"
+node packages/cli/bin/rdhub.mjs handoff --version <版本> --limit 5
 node packages/cli/bin/rdhub.mjs show <节点>
 node packages/cli/bin/rdhub.mjs status <节点> in_progress
 node packages/cli/bin/rdhub.mjs progress <叶节点> 60
