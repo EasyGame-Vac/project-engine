@@ -256,6 +256,51 @@ export interface ReviewPacketChanges {
   stats: ChangeStats;
 }
 
+/**
+ * 可证伪性提示码：启发式信号，帮助审查者判断必要条件「是否可能失败」。
+ * 不是审查结论，不改变任何字段含义，结论仍由 review.recorded 承担。
+ */
+export type ReviewFalsificationHintCode =
+  | 'no_check'
+  | 'check_failed'
+  | 'check_stale'
+  | 'change_after_review'
+  | 'no_review_with_change'
+  | 'evidence_before_change';
+
+/** 提示码的固定顺序；输出始终按此排序。 */
+export const REVIEW_FALSIFICATION_HINT_CODES: readonly ReviewFalsificationHintCode[] = [
+  'no_check',
+  'check_failed',
+  'check_stale',
+  'change_after_review',
+  'no_review_with_change',
+  'evidence_before_change',
+];
+
+/**
+ * 一条必要条件的可证伪性摘要。
+ *
+ * 全部字段来自当前只读投影；缺失的数据保持 null / 空数组，不猜测：
+ * 时间不可解析时不给 evidence_before_change，旧审查缺少 reviewedRevision 时不给
+ * change_after_review。
+ */
+export interface ReviewPacketFalsification {
+  criterionId: string;
+  /** 主张：验收条件描述（读时解析）。 */
+  claim: string;
+  /** 关联证据数与摘要：count 为条件关联的证据数，summary 为可解析证据的 uri，没有为 null。 */
+  evidence: { count: number; summary: string | null };
+  /** 最新检查结论，与 packet.checks 同一口径。 */
+  check: CheckOutcome;
+  /** 该事项最近一次改动的 revision；没有改动为 null。 */
+  latestChangeRevision: number | null;
+  /** 最近一次审查所审的 revision；没有审查或旧事件缺失为 null。 */
+  latestReviewRevision: number | null;
+  /** 启发式提示，按 REVIEW_FALSIFICATION_HINT_CODES 固定顺序；无提示为空数组。 */
+  hints: ReviewFalsificationHintCode[];
+}
+
 /** 未决问题：由当前事实派生，不是领域不变量，不阻止任何命令。 */
 export type ReviewOpenQuestionCode =
   | 'no_required_criterion'
@@ -309,6 +354,8 @@ export interface ReviewPacket {
   checks: ReviewPacketCheck[];
   /** 改动事实分节：该事项的改动、聚合统计与是否截断；只读，不是审查结论。 */
   changes: ReviewPacketChanges;
+  /** 必要条件的可证伪性摘要；提示是启发式的，不是审查结论。 */
+  falsification: ReviewPacketFalsification[];
   openQuestions: ReviewOpenQuestion[];
   /** 该事项最新结论；从未审查为 null。 */
   latest: ReviewRecord | null;
@@ -391,6 +438,89 @@ function sortOpenQuestions(questions: ReviewOpenQuestion[]): ReviewOpenQuestion[
   );
 }
 
+/** 解析时间；不可解析返回 null，绝不猜测先后。 */
+function timeOf(value: string | null): number | null {
+  if (value === null) return null;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+/**
+ * 必要条件的可证伪性摘要：每条必要条件一项，顺序与 packet.criteria 一致。
+ *
+ * 提示是启发式的：
+ * - no_check / check_failed / check_stale 直接来自最新检查结论；
+ * - change_after_review 只在存在审查且 reviewedRevision 可读、最近改动晚于它时给出；
+ * - no_review_with_change 在从未审查但已有改动时给出；
+ * - evidence_before_change 只在最新证据与最近改动的时间都可解析且证据更早时给出。
+ */
+function buildFalsification(
+  item: ItemRecord,
+  criteria: readonly ReviewPacketCriterion[],
+  changes: readonly ChangeRecord[],
+  latestReview: ReviewRecord | null,
+): ReviewPacketFalsification[] {
+  const evidenceById = new Map(item.evidence.map((evidence) => [evidence.id, evidence]));
+  const latestChange = changes[0] ?? null;
+  const latestChangeAt = timeOf(latestChange?.recordedAt ?? null);
+
+  return criteria
+    .filter((criterion) => criterion.required)
+    .map((criterion) => {
+      const associated = criterion.evidenceIds
+        .map((evidenceId) => evidenceById.get(evidenceId))
+        .filter((evidence): evidence is Evidence => evidence !== undefined)
+        .sort((a, b) => a.id.localeCompare(b.id));
+
+      const hints: ReviewFalsificationHintCode[] = [];
+      if (criterion.check === 'none') hints.push('no_check');
+      if (criterion.check === 'fail') hints.push('check_failed');
+      if (criterion.check === 'stale') hints.push('check_stale');
+      if (
+        latestChange !== null &&
+        latestReview !== null &&
+        latestReview.reviewedRevision !== null &&
+        latestChange.recordedRevision > latestReview.reviewedRevision
+      ) {
+        hints.push('change_after_review');
+      }
+      if (latestChange !== null && latestReview === null) hints.push('no_review_with_change');
+
+      // 最新证据的时间：取可解析的最大值；任一时间不可解析就不比较。
+      let newestEvidenceAt: number | null = null;
+      for (const evidence of associated) {
+        const at = timeOf(evidence.createdAt);
+        if (at === null) continue;
+        newestEvidenceAt = newestEvidenceAt === null ? at : Math.max(newestEvidenceAt, at);
+      }
+      if (
+        newestEvidenceAt !== null &&
+        latestChangeAt !== null &&
+        newestEvidenceAt < latestChangeAt
+      ) {
+        hints.push('evidence_before_change');
+      }
+
+      hints.sort(
+        (a, b) =>
+          REVIEW_FALSIFICATION_HINT_CODES.indexOf(a) - REVIEW_FALSIFICATION_HINT_CODES.indexOf(b),
+      );
+
+      return {
+        criterionId: criterion.id,
+        claim: criterion.description,
+        evidence: {
+          count: criterion.evidenceIds.length,
+          summary: associated.length === 0 ? null : associated.map((entry) => entry.uri).join('、'),
+        },
+        check: criterion.check,
+        latestChangeRevision: latestChange?.recordedRevision ?? null,
+        latestReviewRevision: latestReview?.reviewedRevision ?? null,
+        hints,
+      };
+    });
+}
+
 function buildOpenQuestions(
   state: ProjectState,
   item: ItemRecord,
@@ -471,6 +601,7 @@ function buildOpenQuestions(
  * - 条件与证据来自当前事项；审查事件只提供结论与当时的条件状态快照，
  *   名称 / 描述一律读时解析，悬空 id 显示为未知，不抛错；
  * - 改动分节只投影该事项的 change.recorded 事实与合计，不改写任何结论；
+ * - 可证伪性分节只给必要条件的启发式提示，不是审查结论；
  * - generatedAt 由调用方注入，所有列表固定排序，同一 revision 输出完全一致。
  */
 export function buildReviewPacket(
@@ -571,6 +702,7 @@ export function buildReviewPacket(
     evidence,
     checks,
     changes,
+    falsification: buildFalsification(item, criteria, itemChanges, latest),
     openQuestions: buildOpenQuestions(state, item, criteria, checks, acceptance),
     latest,
     history,

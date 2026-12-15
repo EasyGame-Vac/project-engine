@@ -140,7 +140,7 @@ const HELP = `研发中台 CLI（rdhub）
                                        记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
   risk dispositions [--risk <风险>] [--json]
                                        风险处置投影（最新在前，只读；处置 ≠ 关闭，风险状态不变）
-  review <事项> [--json]               审查包：契约 / 条件与证据 / 检查 / 未决问题 / 最新结论与历史（只读）
+  review <事项> [--json]               审查包：契约 / 条件与证据 / 检查 / 可证伪性 / 未决问题 / 最新结论与历史（只读）
   review record <事项> --verdict approve|reject --reason <原因>
          [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:说明]]...
                                        记录审查结论：只追加 review.recorded 并快照当时条件状态
@@ -1056,7 +1056,7 @@ function renderReviewRecord(
 }
 
 /**
- * 审查包的人读分节：契约 → 条件与证据 → 检查 → 未决问题 → 最新结论与历史。
+ * 审查包的人读分节：契约 → 条件与证据 → 检查 → 可证伪性 → 未决问题 → 最新结论与历史。
  * 不在这里重算规则：全部来自 core 的 review/v1 投影。
  */
 function renderReview(packet: ReviewPacket): string {
@@ -1103,6 +1103,24 @@ function renderReview(packet: ReviewPacket): string {
       `    - ${reviewCriterionLabel(check.criterionId, descriptionOf)}：${check.outcome}${
         check.exitCode === null ? '' : `（exit ${check.exitCode}）`
       }${check.command === null ? '' : ` · ${check.command}`}`,
+    );
+  }
+
+  lines.push('  可证伪性（启发式提示，不是审查结论）：');
+  if (packet.falsification.length === 0) lines.push('    （无必要条件）');
+  for (const entry of packet.falsification) {
+    const evidence =
+      entry.evidence.count === 0
+        ? '证据 0'
+        : `证据 ${entry.evidence.count}${
+            entry.evidence.summary === null ? '' : ` · ${entry.evidence.summary}`
+          }`;
+    const change = entry.latestChangeRevision === null ? '（无）' : `r${entry.latestChangeRevision}`;
+    const review =
+      entry.latestReviewRevision === null ? '（无）' : `r${entry.latestReviewRevision}`;
+    const hints = entry.hints.length === 0 ? '（无）' : `[${entry.hints.join(', ')}]`;
+    lines.push(
+      `    - ${entry.claim}（${entry.criterionId}） · ${evidence} · 检查 ${entry.check} · 改动 ${change} · 审查 ${review} · 提示 ${hints}`,
     );
   }
 

@@ -176,6 +176,156 @@ describe('审查包 review/v1', () => {
   });
 });
 
+describe('可证伪性分节', () => {
+  it('每条必要条件一项，提示按固定顺序，同一 revision 连续输出一致', () => {
+    const svc = makeService();
+    const { item, requiredId, optionalId } = addItemWithCriteria(svc);
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'docs/report.md',
+      criterionIds: [requiredId],
+    });
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'a'.repeat(40),
+      summary: '改动一',
+      files: [{ path: 'src/a.ts', additions: 1, deletions: 0 }],
+    });
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId: requiredId,
+      command: 'pnpm test',
+      exitCode: 1,
+    });
+    svc.dispatch({ type: 'record_review', itemId: item, verdict: 'reject', reason: '需要再看' });
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'b'.repeat(40),
+      summary: '改动二',
+      files: [{ path: 'src/b.ts', additions: 1, deletions: 0 }],
+    });
+
+    const first = packet(svc, item);
+    const second = packet(svc, item);
+    expect(first).toEqual(second);
+    expect(JSON.stringify(first)).toBe(JSON.stringify(second));
+
+    // 只有必要条件进入分节。
+    expect(first.falsification.map((entry) => entry.criterionId)).toEqual([requiredId]);
+    expect(first.falsification.some((entry) => entry.criterionId === optionalId)).toBe(false);
+
+    const entry = first.falsification[0]!;
+    expect(entry.claim).toBe('测试通过');
+    expect(entry.evidence).toEqual({ count: 1, summary: 'docs/report.md' });
+    expect(entry.check).toBe('fail');
+    expect(entry.latestChangeRevision).toBe(svc.state.project.revision);
+    expect(entry.latestReviewRevision).not.toBeNull();
+    expect(entry.latestReviewRevision!).toBeLessThan(entry.latestChangeRevision!);
+    // 固定顺序：check_failed → change_after_review → evidence_before_change。
+    expect(entry.hints).toEqual([
+      'check_failed',
+      'change_after_review',
+      'evidence_before_change',
+    ]);
+  });
+
+  it('无提示时是空数组而不是省略；缺检查、有改动无审查各自给出提示', () => {
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId: requiredId,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+
+    const clean = packet(svc, item);
+    expect(clean.falsification).toHaveLength(1);
+    expect(clean.falsification[0]!.hints).toEqual([]);
+    expect(clean.falsification[0]).toHaveProperty('hints');
+    expect(clean.falsification[0]!.latestChangeRevision).toBeNull();
+    expect(clean.falsification[0]!.latestReviewRevision).toBeNull();
+
+    // 没有检查：no_check；没有证据时摘要为 null。
+    const noCheck = addItemWithCriteria(svc, '没有检查的事项');
+    const unchecked = packet(svc, noCheck.item);
+    expect(unchecked.falsification[0]!.hints).toEqual(['no_check']);
+    expect(unchecked.falsification[0]!.evidence).toEqual({ count: 0, summary: null });
+
+    // 有改动但没有审查：no_review_with_change。
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'c'.repeat(40),
+      summary: '改动',
+      files: [{ path: 'src/c.ts', additions: 1, deletions: 1 }],
+    });
+    expect(packet(svc, item).falsification[0]!.hints).toEqual(['no_review_with_change']);
+  });
+
+  it('缺数据不猜：旧审查缺 reviewedRevision、时间不可解析时不给出对应提示，也不抛错', () => {
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'docs/report.md',
+      criterionIds: [requiredId],
+    });
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'd'.repeat(40),
+      summary: '改动',
+      files: [{ path: 'src/d.ts', additions: 1, deletions: 1 }],
+    });
+
+    const base: DomainEvent = {
+      eventId: 'event-legacy-review',
+      projectId: svc.state.project.id,
+      nodeId: item,
+      actorId: 'legacy-actor',
+      actorType: 'user',
+      type: 'review.recorded',
+      projectRevision: svc.state.project.revision + 1,
+      occurredAt: 'not-a-time',
+      payload: { itemId: item },
+      correlationId: null,
+      reason: null,
+    };
+    const badChange: DomainEvent = {
+      ...base,
+      eventId: 'event-bad-change',
+      type: 'change.recorded',
+      projectRevision: svc.state.project.revision + 2,
+      payload: {
+        itemId: item,
+        commit: 'e'.repeat(40),
+        summary: '时间不可解析',
+        files: [{ path: 'src/e.ts' }],
+      },
+    };
+    const state: ProjectState = {
+      ...svc.state,
+      events: [...svc.state.events, base, badChange],
+    };
+
+    const review = buildReviewPacket(state, item, { generatedAt: GENERATED_AT });
+    const entry = review.falsification[0]!;
+    expect(entry.latestReviewRevision).toBeNull();
+    expect(entry.latestChangeRevision).toBe(svc.state.project.revision + 2);
+    expect(entry.hints).not.toContain('change_after_review');
+    expect(entry.hints).not.toContain('evidence_before_change');
+    // 旧审查仍然存在，所以不报 no_review_with_change。
+    expect(entry.hints).not.toContain('no_review_with_change');
+  });
+});
+
 describe('record_review 命令不变量', () => {
   it('只追加一条 review.recorded：revision +1，事项状态与字段不变', () => {
     const svc = makeService();
