@@ -59,6 +59,18 @@ interface NavEntry {
 }
 
 /** URL hash 保存当前页签、子系统与打开的节点，刷新后不再总回到概览。 */
+/** 点击左侧页签时清除页面内部视图状态，回到该页签初始界面。 */
+function clearPageViewState(): void {
+  try {
+    for (let index = sessionStorage.length - 1; index >= 0; index -= 1) {
+      const key = sessionStorage.key(index);
+      if (key?.startsWith('hub:page-state:')) sessionStorage.removeItem(key);
+    }
+  } catch {
+    /* sessionStorage 不可用时忽略 */
+  }
+}
+
 function readLocation(): { page: PageKey; systemId: string | null; nodeId: string | null } {
   const raw = window.location.hash.replace(/^#\/?/, '');
   const [path, search = ''] = raw.split('?');
@@ -813,6 +825,7 @@ export default function App() {
       <Sidebar
         active={page}
         onSelect={(key) => {
+          clearPageViewState();
           setPage(key);
           setQuery('');
           setSelectedId(null);
