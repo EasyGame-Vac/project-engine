@@ -257,15 +257,6 @@ function ListTableWorkflowView({
               {isNext ? <span className="sheet-next-dot" title="下一项">▶</span> : null}
               <span>{title}</span>
             </div>
-            {row.item.detail ? (
-              <button type="button" className="sheet-detail-link" onClick={() => openDetail(row.item.itemId)}>
-                详细描述 · {row.item.detail.length} 字
-              </button>
-            ) : (
-              <button type="button" className="sheet-detail-link muted" onClick={() => openDetail(row.item.itemId)}>
-                填写详细描述
-              </button>
-            )}
           </>
         );
       },
