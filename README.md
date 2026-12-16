@@ -166,12 +166,32 @@ node packages/cli/bin/rdhub.mjs review <事项>
 # 2. 记录结论：只追加 review.recorded，不改事项状态或字段
 node packages/cli/bin/rdhub.mjs review record <事项> --verdict approve --reason "验收通过"
 node packages/cli/bin/rdhub.mjs review record <事项> --verdict reject --reason "证据不足" \
-  --finding <条件 id|描述>:fail:"缺少证明"
+  --finding "必须能登录:fail:evidence:缺少登录验证证据" \
+  --finding "接口回归:fail:drift:实现与证据不一致" \
+  --finding "性能检查:concern:check:只跑过单元测试"
 ```
+
+`--finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]` 的 `kind` 可选
+`evidence | check | counterexample | drift | other`（缺省 `other`）：`evidence` 表示证据不足 / 不符，
+`check` 表示检查不足 / 失败 / 过期，`counterexample` 表示存在反例，`drift` 表示实现或证据漂移。
+旧格式 `<条件>:<status>[:说明]` 继续可用，`kind` 记为 `other`。Web 审查表单还支持为发现选择目标
+`evidenceId`（必须属于该条件）与 `changeId`（必须属于该事项）；悬空引用展示为未知。
+
+#### 可证伪性提示（启发式）
+
+`rdhub review <事项>` 的审查包包含只读的「可证伪性」分节（Web 审查面板同源），对每条必要验收条件给出
+证据摘要、最新检查、最近改动 / 最近审查 revision 与提示码：`no_check`、`check_failed`、`check_stale`、
+`change_after_review`、`no_review_with_change`、`evidence_before_change`。记录审查时还会写入独立性快照
+`independence`（`self | independent | unknown`，依据该事项最近一条完成性事件的操作者）与
+`basisEventId / basisActorId`。
+
+**提示是启发式的，不是审查结论；结论仍由审查承担。** 可证伪性提示、finding 类型 / 目标和独立性快照
+不替代验收门禁，不改变 `work close` 的既有规则（当前有效的 `reject` 才阻断 `accept`），
+也不改变版本 `ship` 裁决；自审与审查后改动只作为 warning 提醒。
 
 无审查不阻断；当前有效的 reject 会让 `work close --verdict accept` 返回 `REVIEW_REJECTED`，
 但审查本身不替代验收门禁：`approve` 也不会让未满足的验收条件通过。协议口径见
-[实现决策](docs/实现决策.md) §32。
+[实现决策](docs/实现决策.md) §32、§34。
 
 ### 改动记录：提交事实，不是验收
 
