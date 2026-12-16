@@ -272,6 +272,7 @@ export type DomainEventType =
   | 'delivery.recorded'
   | 'risk.disposition_recorded'
   | 'review.recorded'
+  | 'finding.resolved'
   | 'change.recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
@@ -374,6 +375,31 @@ export interface ReviewRecordedPayload {
   findings: ReviewFinding[];
   /** 当时的验收条件状态快照，不复制条件描述。 */
   criteria: ReviewCriterionSnapshot[];
+}
+
+// ---------------------------------------------------------------------------
+// 发现处置：finding.resolved 事件的 payload
+// ---------------------------------------------------------------------------
+
+/** 发现处置结论：已修复 / 已接受 / 延后 / 无效。 */
+export type FindingResolution = 'fixed' | 'accepted' | 'deferred' | 'invalid';
+
+/**
+ * finding.resolved 事件 payload。
+ * 只追加处置决定事实，不修改事项、验收条件、证据或进度。
+ * 旧事件缺失字段由投影兼容为 null，不伪造默认值。
+ */
+export interface FindingResolvedPayload {
+  resolutionId: string;
+  findingId: string;
+  itemId: string | null;
+  criterionId: string;
+  reviewEventId: string;
+  resolution: FindingResolution;
+  reason: string;
+  evidenceId: string | null;
+  changeId: string | null;
+  reviewAt: string | null;
 }
 
 // ---------------------------------------------------------------------------

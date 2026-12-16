@@ -6,6 +6,8 @@ import {
   CHANGE_FILE_LIMIT,
   CHANGE_SUMMARY_LIMIT,
   CHECK_OUTPUT_LIMIT,
+  FINDING_RESOLUTIONS,
+  FINDING_SCHEMA_VERSION,
   DomainError,
   INBOX_SEVERITIES,
   INTAKE_ENTITY_KINDS,
@@ -45,6 +47,7 @@ import {
   evaluateVersion,
   findExpectation,
   findProposal,
+  isFindingReviewDate,
   hasVersionDraftEntities,
   isItemActive,
   isRiskReviewDate,
@@ -55,6 +58,7 @@ import {
   planMetaOfEvent,
   projectAssumptions,
   projectChanges,
+  projectFindings,
   projectProposals,
   projectRiskDispositions,
   riskDispositionStatus,
@@ -91,6 +95,8 @@ import {
   type ReviewFindingStatus,
   type ReviewPacket,
   type ReviewRecord,
+  type FindingRecord,
+  type FindingResolution,
   type RiskDispositionDecision,
   type VersionBrief,
   type VersionRetro,
@@ -147,6 +153,11 @@ const HELP = `研发中台 CLI（rdhub）
          [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]]...
                                        记录审查结论：只追加 review.recorded 并快照当时条件状态；
                                        kind 可选 evidence|check|counterexample|drift|other，缺省 other
+  findings [--item <事项>] [--status open|resolved] [--json]
+                                       审查发现投影：列出 finding/v1 发现与最新处置（只读；处置 ≠ 关闭事项）
+  finding resolve <findingId> --resolution fixed|accepted|deferred|invalid --reason <原因>
+         [--evidence <证据 id>] [--change <改动 id>] [--review-at YYYY-MM-DD] [--json]
+                                       记录发现处置：只追加 finding.resolved，不改事项状态/条件/证据/进度
   changes [--item <节点>] [--json]
                                        改动记录：按 revision 倒序读回 change.recorded（只读；--item 只看指定事项）
   change record <事项> --commit <sha> --summary <说明> --file <路径>... [--json]
@@ -1441,6 +1452,55 @@ function renderFindings(findings: readonly MissionFinding[]): string {
   return lines.join('\n');
 }
 
+const FINDING_RESOLUTION_LABEL: Record<FindingResolution, string> = {
+  fixed: '已修复',
+  accepted: '已接受',
+  deferred: '延后',
+  invalid: '无效',
+};
+
+/** 审查发现投影的人读输出：状态计数 + 稳定 findingId + 最新处置；只读，不改事项。 */
+function renderFindingList(records: readonly FindingRecord[], state: ProjectState): string {
+  const open = records.filter((record) => record.status === 'open').length;
+  const resolved = records.length - open;
+  const lines = [
+    `审查发现（finding/v1）：${records.length} 条（open ${open} / resolved ${resolved}）`,
+  ];
+  if (records.length === 0) {
+    lines.push('  （无）');
+    return lines.join('\n');
+  }
+  for (const record of records) {
+    const itemName =
+      record.itemId === null
+        ? '未知事项'
+        : (state.items[record.itemId]?.name ?? record.itemId);
+    const criterionDescription =
+      record.itemId === null
+        ? undefined
+        : state.items[record.itemId]?.criteria.find(
+            (criterion) => criterion.id === record.criterionId,
+          )?.description;
+    const criterionLabel =
+      criterionDescription === undefined
+        ? `未知条件（${record.criterionId}）`
+        : `${criterionDescription}（${record.criterionId}）`;
+    const kind = record.kind === 'other' ? '' : ` · ${record.kind}`;
+    lines.push(
+      `  - [${record.status}] ${record.findingId} · ${itemName} · ${record.findingStatus}${kind} · ${criterionLabel}`,
+    );
+    if (record.note.length > 0) lines.push(`      说明：${record.note}`);
+    const latest = record.latestResolution;
+    if (latest !== null && latest.resolution !== null) {
+      const reviewAt = latest.reviewAt === null ? '' : ` · 复核 ${latest.reviewAt}`;
+      lines.push(
+        `      最新处置：${FINDING_RESOLUTION_LABEL[latest.resolution]}（${latest.resolution}） · ${latest.reason ?? '（无原因）'}${reviewAt} · revision ${latest.projectRevision}`,
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
 const INBOX_SEVERITY_LABEL: Record<(typeof INBOX_SEVERITIES)[number], string> = {
   blocking: '阻塞（blocking）',
   warning: '警告（warning）',
@@ -2406,6 +2466,120 @@ const handlers: Record<string, Handler> = {
       );
     }
     process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 发现投影：只读列出 finding/v1 发现，支持按事项与 open/resolved 过滤。
+   * 处置是决定事实，不等于关闭事项。
+   */
+  async findings(ctx, args) {
+    const { state, model } = await loadModel(ctx, args);
+    const itemRef = flagString(args.flags, 'item');
+    if (args.flags['item'] !== undefined && itemRef === undefined) {
+      fail('--item 需要事项 id、名称或路径');
+    }
+    const status = flagString(args.flags, 'status');
+    if (args.flags['status'] !== undefined && status === undefined) {
+      fail('--status 需要 open|resolved');
+    }
+    if (status !== undefined && status !== 'open' && status !== 'resolved') {
+      fail(`--status 必须是 open|resolved：${status}`);
+    }
+    let records = projectFindings(state);
+    if (itemRef !== undefined) {
+      const item = resolveNode(model, itemRef);
+      if (state.items[item.id] === undefined) fail(`不是事项：${itemRef}`);
+      records = records.filter((record) => record.itemId === item.id);
+    }
+    if (status !== undefined) {
+      records = records.filter((record) => record.status === status);
+    }
+    if (flagBool(args.flags, 'json')) {
+      const open = records.filter((record) => record.status === 'open').length;
+      print({
+        schemaVersion: FINDING_SCHEMA_VERSION,
+        projectId: state.project.id,
+        revision: state.project.revision,
+        counts: { total: records.length, open, resolved: records.length - open },
+        findings: records,
+      });
+      return;
+    }
+    process.stdout.write(`${renderFindingList(records, state)}\n`);
+  },
+
+  /**
+   * 发现处置：写入一条 finding.resolved 事实，不改事项状态、条件、证据或进度。
+   */
+  async 'finding resolve'(ctx, args) {
+    const findingId = args.positionals[0]?.trim();
+    const resolution = flagString(args.flags, 'resolution');
+    if (!findingId || resolution === undefined) {
+      fail(
+        '用法：rdhub finding resolve <findingId> --resolution fixed|accepted|deferred|invalid --reason <原因> [--evidence <证据 id>] [--change <改动 id>] [--review-at YYYY-MM-DD] [--json]',
+      );
+    }
+    if (!(FINDING_RESOLUTIONS as readonly string[]).includes(resolution)) {
+      fail('--resolution 必须是 fixed|accepted|deferred|invalid');
+    }
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason || reason.length > 2000) {
+      fail('--reason 必须是去空白后 1–2000 字');
+    }
+    const evidenceRaw = flagString(args.flags, 'evidence-id') ?? flagString(args.flags, 'evidence');
+    if (
+      (args.flags['evidence-id'] !== undefined && flagString(args.flags, 'evidence-id') === undefined) ||
+      (args.flags['evidence'] !== undefined && flagString(args.flags, 'evidence') === undefined)
+    ) {
+      fail('--evidence 需要证据 id');
+    }
+    const changeRaw = flagString(args.flags, 'change-id') ?? flagString(args.flags, 'change');
+    if (
+      (args.flags['change-id'] !== undefined && flagString(args.flags, 'change-id') === undefined) ||
+      (args.flags['change'] !== undefined && flagString(args.flags, 'change') === undefined)
+    ) {
+      fail('--change 需要改动 id');
+    }
+    const reviewAtRaw = flagString(args.flags, 'review-at');
+    if (args.flags['review-at'] !== undefined && reviewAtRaw === undefined) {
+      fail('--review-at 需要 YYYY-MM-DD');
+    }
+    const reviewAt = reviewAtRaw?.trim();
+    if (reviewAt !== undefined && !isFindingReviewDate(reviewAt)) {
+      fail('--review-at 必须是 YYYY-MM-DD 的真实日期');
+    }
+    if (reviewAt !== undefined && resolution !== 'deferred') {
+      fail('只有 deferred 处置可以设置 --review-at');
+    }
+    const evidenceId = evidenceRaw?.trim();
+    const changeId = changeRaw?.trim();
+    if (evidenceRaw !== undefined && !evidenceId) fail('--evidence 不能为空');
+    if (changeRaw !== undefined && !changeId) fail('--change 不能为空');
+    const { project } = await loadModel(ctx, args);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'resolve_finding',
+      findingId,
+      resolution: resolution as FindingResolution,
+      reason,
+      ...(evidenceId === undefined ? {} : { evidenceId }),
+      ...(changeId === undefined ? {} : { changeId }),
+      ...(reviewAt === undefined ? {} : { reviewAt }),
+    });
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'finding.resolved');
+    const findingResolution = event?.payload ?? {};
+    if (flagBool(args.flags, 'json')) {
+      print({ ok: true, revision: result.revision, resolution: findingResolution });
+      return;
+    }
+    process.stdout.write(
+      `已记录发现处置：${findingId} · ${FINDING_RESOLUTION_LABEL[resolution as FindingResolution]}（${resolution}）\n` +
+        `原因：${reason}\n` +
+        `复核：${reviewAt ?? '未设置'}\n` +
+        `revision：${result.revision}\n` +
+        '处置 ≠ 关闭事项：事项状态、验收条件、证据与进度保持不变\n',
+    );
   },
 
   async 'change record'(ctx, args) {
@@ -5287,6 +5461,8 @@ async function main(): Promise<void> {
   if (first === 'work' && second === 'close') key = 'work close';
   // memory 默认是单段只读命令；memory add / memory retract 才是写入子命令。
   if (first === 'memory' && (second === 'add' || second === 'retract')) key = `memory ${second}`;
+  // finding 默认是单段只读命令；只有 finding resolve 才是处置子命令。
+  if (first === 'finding' && second === 'resolve') key = 'finding resolve';
   // mission 默认是单段命令（mission <版本>）；只有 mission plan 才是变更集子命令。
   if (first === 'mission' && second === 'plan') key = 'mission plan';
   // active <事项> on|off 的第二个参数是事项名，只有 active system 才是双段命令。

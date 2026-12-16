@@ -40,6 +40,12 @@ import {
   isRiskReviewDate,
 } from './risk.js';
 import {
+  FINDING_REASON_MAX_LENGTH,
+  FINDING_RESOLUTIONS,
+  findFinding,
+  isFindingReviewDate,
+} from './findings.js';
+import {
   REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
   REVIEW_REASON_MAX_LENGTH,
@@ -74,6 +80,7 @@ import type {
   CriterionStatus,
   DeliveryDecision,
   EvaluationConfig,
+  FindingResolution,
   GoalDelta,
   GoalKind,
   GoalRecord,
@@ -304,6 +311,20 @@ export type Command =
       reason: string;
       /** 每条发现必须引用存在的验收条件，且同一条件只能出现一次。 */
       findings?: ReviewFinding[];
+    }
+  | {
+      type: 'resolve_finding';
+      /** 发现稳定 id：`${reviewId ?? eventId}:${criterionId}`。 */
+      findingId: string;
+      resolution: FindingResolution;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+      /** 可选证据 id，必须属于该发现对应的验收条件。 */
+      evidenceId?: string;
+      /** 可选改动 id，必须属于该发现对应的事项。 */
+      changeId?: string;
+      /** 仅 deferred 可用：真实 YYYY-MM-DD 复核日期。 */
+      reviewAt?: string;
     }
   | {
       type: 'record_change';
@@ -1958,6 +1979,139 @@ export function execute(
               riskId: risk.id,
               decision: command.decision,
               reason,
+              reviewAt,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'resolve_finding': {
+      // 处置是决定事实：只追加一条 finding.resolved，不改事项 / 条件 / 证据 / 进度。
+      const findingId = command.findingId?.trim() ?? '';
+      if (findingId.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '发现 id 不能为空', {});
+      }
+      const finding = findFinding(state, findingId);
+      if (finding === null) {
+        throw new DomainError(
+          'NODE_NOT_FOUND',
+          `发现不存在或不属于当前项目：${findingId}`,
+          { findingId },
+        );
+      }
+      if (!FINDING_RESOLUTIONS.includes(command.resolution)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `处置 resolution 非法：${String(command.resolution)}（可选 fixed / accepted / deferred / invalid）`,
+          { resolution: command.resolution },
+        );
+      }
+      const reason = command.reason.trim();
+      if (reason.length === 0 || reason.length > FINDING_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `处置原因去空白后必须是 1–${FINDING_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: FINDING_REASON_MAX_LENGTH },
+        );
+      }
+      const item = finding.itemId === null ? undefined : state.items[finding.itemId];
+      const evidenceId =
+        command.evidenceId === undefined ? null : command.evidenceId.trim();
+      if (evidenceId !== null) {
+        if (evidenceId.length === 0) {
+          throw new DomainError('INVALID_ARGUMENT', '证据 id 不能为空', { findingId });
+        }
+        if (item === undefined) {
+          throw new DomainError('NODE_NOT_FOUND', `发现对应事项不存在：${finding.itemId ?? '未知'}`, {
+            findingId,
+            itemId: finding.itemId,
+          });
+        }
+        const criterion = item.criteria.find((entry) => entry.id === finding.criterionId);
+        if (criterion === undefined) {
+          throw new DomainError(
+            'NODE_NOT_FOUND',
+            `验收条件不存在：${finding.criterionId}`,
+            { findingId, itemId: item.id, criterionId: finding.criterionId },
+          );
+        }
+        const evidence = item.evidence.find((entry) => entry.id === evidenceId);
+        if (evidence === undefined) {
+          throw new DomainError('NODE_NOT_FOUND', `证据不存在：${evidenceId}`, {
+            findingId,
+            itemId: item.id,
+            evidenceId,
+          });
+        }
+        if (!criterion.evidenceIds.includes(evidenceId)) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `证据不属于该条件：${evidenceId}（条件 ${finding.criterionId}）`,
+            { findingId, itemId: item.id, criterionId: finding.criterionId, evidenceId },
+          );
+        }
+      }
+      const changeId = command.changeId === undefined ? null : command.changeId.trim();
+      if (changeId !== null) {
+        if (changeId.length === 0) {
+          throw new DomainError('INVALID_ARGUMENT', '改动 id 不能为空', { findingId });
+        }
+        if (item === undefined) {
+          throw new DomainError('NODE_NOT_FOUND', `发现对应事项不存在：${finding.itemId ?? '未知'}`, {
+            findingId,
+            itemId: finding.itemId,
+          });
+        }
+        const change = projectChanges(state).find((entry) => entry.changeId === changeId);
+        if (change === undefined) {
+          throw new DomainError('NODE_NOT_FOUND', `改动不存在：${changeId}`, {
+            findingId,
+            itemId: item.id,
+            changeId,
+          });
+        }
+        if (change.itemId !== item.id) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `改动不属于该事项：${changeId}（属于 ${change.itemId}）`,
+            { findingId, itemId: item.id, changeId, changeItemId: change.itemId },
+          );
+        }
+      }
+      const reviewAt = command.reviewAt === undefined ? null : command.reviewAt.trim();
+      if (reviewAt !== null && command.resolution !== 'deferred') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `只有 deferred 处置可以设置复核日期：${command.resolution}`,
+          { resolution: command.resolution, reviewAt: command.reviewAt },
+        );
+      }
+      if (reviewAt !== null && !isFindingReviewDate(reviewAt)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `复核日期必须是 YYYY-MM-DD 的真实日期：${command.reviewAt}`,
+          { reviewAt: command.reviewAt },
+        );
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'finding.resolved',
+            finding.itemId,
+            {
+              resolutionId: ctx.ids.next('findingresolution'),
+              findingId: finding.findingId,
+              itemId: finding.itemId,
+              criterionId: finding.criterionId,
+              reviewEventId: finding.reviewEventId,
+              resolution: command.resolution,
+              reason,
+              evidenceId,
+              changeId,
               reviewAt,
             },
             reason,

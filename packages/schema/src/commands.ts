@@ -355,6 +355,21 @@ const baseCommandSchema = z.discriminatedUnion('type', [
       .optional(),
   }),
   z.object({
+    type: z.literal('resolve_finding'),
+    findingId: z.string().trim().min(1),
+    resolution: z.enum(['fixed', 'accepted', 'deferred', 'invalid']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+    // 可选目标引用：必须属于条件 / 事项，由命令层校验。
+    evidenceId: z.string().trim().min(1).optional(),
+    changeId: z.string().trim().min(1).optional(),
+    // 可选复核日期：仅 deferred 可用，必须是真实日历日期。
+    reviewAt: z
+      .string()
+      .refine(isRealReviewDate, '复核日期必须是 YYYY-MM-DD 的真实日期')
+      .optional(),
+  }),
+  z.object({
     type: z.literal('record_change'),
     itemId: z.string().min(1),
     // 与 core 同口径：去空白后 7–64 位十六进制，命令层统一转小写。
@@ -444,6 +459,17 @@ export const commandSchema = z
         code: 'custom',
         path: ['reason'],
         message: '驳回提案必须给出原因（reason）',
+      });
+    }
+    if (
+      value.type === 'resolve_finding' &&
+      value.reviewAt !== undefined &&
+      value.resolution !== 'deferred'
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['reviewAt'],
+        message: '只有 deferred 处置可以设置复核日期（reviewAt）',
       });
     }
     if (value.type === 'record_conclusion') {

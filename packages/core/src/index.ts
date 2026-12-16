@@ -7,6 +7,7 @@ export * from './dependencies.js';
 export * from './derived.js';
 export * from './checks.js';
 export * from './review.js';
+export * from './findings.js';
 export * from './changes.js';
 export * from './transaction.js';
 export * from './project.js';
