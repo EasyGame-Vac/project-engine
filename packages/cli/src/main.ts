@@ -1885,8 +1885,17 @@ async function sendCommand(
 }
 
 function requireVersionRecord(state: ProjectState, model: ItemReadModel, ref: string) {
-  const node = resolveNode(model, ref);
-  const version = state.versions[node.id];
+  let version = state.versions[ref];
+  if (!version) {
+    const byName = Object.values(state.versions).filter(
+      (entry) => entry.deletedAt === null && entry.name === ref,
+    );
+    if (byName.length === 1) version = byName[0];
+  }
+  if (!version) {
+    const node = resolveNode(model, ref);
+    version = state.versions[node.id];
+  }
   if (!version || version.deletedAt !== null) fail(`不是有效版本：${ref}`);
   return version;
 }

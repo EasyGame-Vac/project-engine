@@ -116,6 +116,19 @@ function requirementBadgeLabel(node: RequirementView): string {
   return workflow ? `${workflow.name} · ${workflow.viewLabel}` : node.workflowType;
 }
 
+function plainGoalSummary(goal: string): string {
+  const text = goal
+    .replace(/^#+\s*/gm, '')
+    .replace(/\*\*/g, '')
+    .replace(/`/g, '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 2)
+    .join(' · ');
+  return text.length > 150 ? `${text.slice(0, 150)}…` : text;
+}
+
 function findTreeNode(nodes: readonly RequirementView[], id: string): RequirementView | null {
   for (const node of nodes) {
     if (node.id === id) return node;
@@ -884,7 +897,9 @@ export function RequirementsPage({
                       )}
                     </div>
                     {selectedRequirement.goal ? (
-                      <p className="requirement-goal">{selectedRequirement.goal}</p>
+                      <div className="requirement-goal">
+                        <MarkdownView text={selectedRequirement.goal} />
+                      </div>
                     ) : (
                       <p className="muted small">暂无目标说明</p>
                     )}
@@ -1048,7 +1063,7 @@ export function RequirementsPage({
                                   <span className="workflow-pill workflow-pill-warning">未绑定工作流</span>
                                 )}
                               </div>
-                              {child.goal ? <p className="muted small">{child.goal}</p> : null}
+                              {child.goal ? <p className="muted small">{plainGoalSummary(child.goal)}</p> : null}
                               {childBoard?.workflow ? (
                                 <div className="muted small">
                                   进度 {childBoard.summary.passed}/{childBoard.summary.total}（{childBoard.summary.percent}%）
