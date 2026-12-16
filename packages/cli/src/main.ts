@@ -46,6 +46,7 @@ import {
   containingVersionId,
   createSystemContext,
   diffVersionDraft,
+  draftAlignmentRepair,
   draftMissionHandoff,
   draftMissionPlan,
   draftPlanFor,
@@ -167,6 +168,9 @@ const HELP = `研发中台 CLI（rdhub）
   align <版本> [--json]                对账上下文包 + alignment/v1 当前对账（只读）
   align record <文件> [--dry-run] [--json]
                                        记录对账映射：只追加 alignment.recorded；--dry-run 只预演不落库
+  align repair <版本> [--out <文件>] [--dry-run] [--json]
+                                       对账修复骨架：uncovered 子句 / unmapped 目标 → 可审查命令（先预演）；
+                                       骨架不是业务决策，TODO 必须由人补全后再 apply
   risk dispose <风险> accept|mitigate|watch --reason <原因> [--review-at YYYY-MM-DD] [--json]
                                        记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
   risk dispositions [--risk <风险>] [--json]
@@ -2634,6 +2638,82 @@ const handlers: Record<string, Handler> = {
         `子句：${map.clauses.length} 条 · 支撑目标：${map.supportGoals?.length ?? 0} 条\n` +
         '提示：covered 只表示有目标引用，不证明映射服务于承诺；请人工复核。\n',
     );
+  },
+
+  /**
+   * 对账修复骨架：把 uncovered 子句 / unmapped 目标转成可审查命令。
+   * 只生成可逆命令并先预演；默认 stdout，--out 写文件，--dry-run 只输出不落盘。
+   */
+  async 'align repair'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub align repair <版本> [--out <文件>] [--dry-run] [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    if (state.versions[version.id] === undefined) {
+      fail(`align repair 只支持版本：${version.name}`);
+    }
+    const alignment = buildAlignment(state, version.id, {
+      generatedAt: state.project.updatedAt,
+    });
+
+    let commands: Command[];
+    try {
+      commands = draftAlignmentRepair(state, version.id);
+    } catch (error) {
+      if (error instanceof DomainError) failDomain(error);
+      throw error;
+    }
+
+    const plan = { expectedRevision: state.project.revision, commands };
+    const out = flagString(args.flags, 'out');
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const json = flagBool(args.flags, 'json');
+
+    if (out && !dryRun) {
+      writeFileSync(out, `${JSON.stringify(plan, null, 2)}\n`, 'utf8');
+      if (json) {
+        print({
+          ok: true,
+          out,
+          target: { id: version.id, name: version.name },
+          expectedRevision: plan.expectedRevision,
+          commands: commands.length,
+        });
+      } else {
+        process.stdout.write(
+          `已写入对账修复骨架：${out}\n版本：${version.name}（${version.id}）\n基线 revision：${plan.expectedRevision}\n命令：${commands.length} 条\n`,
+        );
+      }
+      return;
+    }
+
+    if (json) {
+      print(plan);
+      return;
+    }
+
+    const lines = [
+      `对账修复骨架：${version.name}（${version.id}）${dryRun ? '（预演，不落盘）' : ''}`,
+      `对账状态：${alignment.status}`,
+      `基线 revision：${plan.expectedRevision}`,
+      `命令：${commands.length} 条`,
+    ];
+    if (alignment.status === 'stale') {
+      lines.push(
+        `对账已过期（${alignment.staleReasons.join(' / ')}）：请先重新对账（rdhub align record <文件>），本次不生成命令。`,
+      );
+    } else if (commands.length === 0) {
+      lines.push('（没有需要修复的缺口）');
+    }
+    for (let index = 0; index < commands.length; index += 1) {
+      lines.push(`  ${index + 1}. ${commands[index]!.type}`);
+    }
+    if (commands.length > 0) {
+      lines.push(
+        '提示：骨架不是业务决策；含 TODO: 的命令需由人补全，再运行 rdhub apply --dry-run <文件> 预演。',
+      );
+    }
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
   /**
@@ -6036,8 +6116,15 @@ async function main(): Promise<void> {
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }
-  // align 默认是单段命令（align <版本>）；只有 align record 才是两段写入子命令。
-  if (first === 'align' && second !== undefined && second !== 'record') key = 'align';
+  // align 默认是单段命令（align <版本>）；只有 align record / align repair 才是两段子命令。
+  if (
+    first === 'align' &&
+    second !== undefined &&
+    second !== 'record' &&
+    second !== 'repair'
+  ) {
+    key = 'align';
+  }
   // work 默认是单段命令（work <事项>）；只有 work close 才是裁决子命令。
   if (first === 'work' && second === 'close') key = 'work close';
   // memory 默认是单段只读命令；memory add / memory retract 才是写入子命令。

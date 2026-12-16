@@ -10,11 +10,14 @@
  * 覆盖数只说明「有目标引用」，不说明目标真的服务于承诺；
  * 对账是提醒，不是证明，语义质量仍需人复核。
  */
+import type { Command } from './commands.js';
 import { findExpectation } from './evolution.js';
 import { descendantItemIds, systemIdsOf } from './graph.js';
 import { buildInquiries, type InquiryEntry, type InquiryOption } from './inquiry.js';
 import { buildProjectMemory, type MemoryKind, type MemoryStatus } from './memory.js';
 import { DomainError } from './errors.js';
+import { simulatePlan } from './plan.js';
+import { createSequentialIds, createSystemContext } from './runtime.js';
 import type {
   ActorType,
   AlignmentClauseRecord,
@@ -718,4 +721,91 @@ export function buildAlignment(
     counts,
     latest,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 对账修复骨架：缺口 → 可审查命令
+// ---------------------------------------------------------------------------
+
+/** 修复骨架里目标名称的最大长度；与命令层 validateName 的上限一致。 */
+export const ALIGNMENT_REPAIR_NAME_MAX_LENGTH = 200;
+
+const ALIGNMENT_REPAIR_TODO_PREFIX = 'TODO: ';
+
+function repairGoalName(text: string, key: string): string {
+  const trimmed = text.trim();
+  const base = trimmed.length === 0 ? `子句 ${key}` : trimmed;
+  return base.slice(0, ALIGNMENT_REPAIR_NAME_MAX_LENGTH);
+}
+
+/**
+ * 从对账缺口生成修复骨架（Command[]）。
+ *
+ * 只读、规则固定且保守：
+ * - status=stale 时返回空数组：过期映射上只提示重新对账，不生成任何命令；
+ * - 每个 uncovered 子句生成一个 create_goal：名称取子句文本（截断到 200），
+ *   内容以 TODO 开头并说明承诺子句，scope=version、versionId 必填、kind=implementation；
+ * - 每个 unmapped 目标生成一条 update_goal：只在 content 末尾追加 TODO，
+ *   不删除原内容、不改状态；目标使用真实 id；
+ * - 没有缺口时返回空数组，不编造命令；
+ * - 绝不生成 complete_node / cancel_node / delete_node / delete_goal；
+ * - 生成后立即 simulatePlan 预演，失败时抛错，不返回半成品。
+ *
+ * 纯函数：不写回 state、不产生事件；同一输入输出完全一致。
+ */
+export function draftAlignmentRepair(state: ProjectState, versionId: string): Command[] {
+  const alignment = buildAlignment(state, versionId, {
+    generatedAt: state.project.updatedAt,
+  });
+  const version = resolveVersion(state, versionId);
+  if (alignment.status === 'stale') return [];
+
+  const commands: Command[] = [];
+  for (const clause of alignment.clauses) {
+    if (clause.covered) continue;
+    commands.push({
+      type: 'create_goal',
+      scope: 'version',
+      versionId: version.id,
+      name: repairGoalName(clause.text, clause.key),
+      content:
+        `${ALIGNMENT_REPAIR_TODO_PREFIX}补齐承诺子句「${clause.text}」的服务目标；` +
+        '确认目标内容与验收方式后再应用',
+      kind: 'implementation',
+    });
+  }
+
+  const clauseKeys = alignment.clauses.map((clause) => clause.key).join(', ');
+  for (const goal of alignment.unmappedGoals) {
+    const record = state.goals?.[goal.id];
+    if (record === undefined) continue;
+    const todo = `${ALIGNMENT_REPAIR_TODO_PREFIX}确认是否服务承诺：${clauseKeys}`;
+    const content = record.content.trimEnd();
+    commands.push({
+      type: 'update_goal',
+      goalId: record.id,
+      patch: {
+        content: content.length === 0 ? todo : `${content} ${todo}`,
+      },
+    });
+  }
+
+  const simulation = simulatePlan(
+    state,
+    commands,
+    createSystemContext({
+      ids: createSequentialIds(),
+      clock: () => state.project.updatedAt,
+      actor: { id: 'alignment-repair', type: 'agent' },
+    }),
+  );
+  if (!simulation.ok) {
+    const failure = simulation.failure!;
+    throw new DomainError(
+      'INVARIANT_VIOLATION',
+      `对账修复骨架预演失败：第 ${failure.index + 1} 条 ${failure.type}（${failure.code}）${failure.message}`,
+      { versionId: version.id, failure },
+    );
+  }
+  return commands;
 }

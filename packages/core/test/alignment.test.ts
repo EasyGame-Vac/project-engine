@@ -3,9 +3,14 @@ import {
   ALIGNMENT_MAP_SCHEMA_VERSION,
   ALIGNMENT_PACKET_SCHEMA_VERSION,
   ALIGNMENT_SCHEMA_VERSION,
+  ALIGNMENT_REPAIR_NAME_MAX_LENGTH,
   ALIGNMENT_STALE_REASONS,
   buildAlignment,
   buildAlignmentPacket,
+  createSequentialIds,
+  createSystemContext,
+  draftAlignmentRepair,
+  simulatePlan,
   type Command,
   type DomainEvent,
   type ProjectService,
@@ -565,5 +570,127 @@ describe('对账 alignment/v1', () => {
         note: null,
       },
     ]);
+  });
+});
+
+describe('draftAlignmentRepair 对账修复骨架', () => {
+  const forbidden = new Set([
+    'complete_node',
+    'cancel_node',
+    'delete_node',
+    'delete_goal',
+  ]);
+
+  function repairContext(svc: ProjectService) {
+    return createSystemContext({
+      ids: createSequentialIds(),
+      clock: () => svc.state.project.updatedAt,
+      actor: { id: 'tester', type: 'user' },
+    });
+  }
+
+  it('uncovered 子句生成 create_goal：TODO 内容、version 范围、真实 versionId，且只读确定', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1', '交付 A');
+    const goalA = addGoal(svc, version, '目标 A');
+    recordAlignment(svc, version, {
+      clauses: [
+        { key: 'covered', text: '已覆盖子句', goalIds: [goalA] },
+        { key: 'open', text: '未覆盖子句', goalIds: [] },
+      ],
+    });
+    const alignment = buildAlignment(svc.state, version, { generatedAt: GENERATED_AT });
+    expect(alignment.status).toBe('current');
+
+    const before = JSON.stringify(svc.state);
+    const commands = draftAlignmentRepair(svc.state, version);
+    expect(commands).toEqual([
+      {
+        type: 'create_goal',
+        scope: 'version',
+        versionId: version,
+        name: '未覆盖子句',
+        content: expect.stringMatching(/^TODO: /),
+        kind: 'implementation',
+      },
+    ]);
+    expect(commands.every((command) => !forbidden.has(command.type))).toBe(true);
+    expect(draftAlignmentRepair(svc.state, version)).toEqual(commands);
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(simulatePlan(svc.state, commands, repairContext(svc)).ok).toBe(true);
+  });
+
+  it('create_goal 名称按子句文本截断到 200，内容说明承诺子句', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1', '交付 A');
+    const longText = '长'.repeat(260);
+    recordAlignment(svc, version, {
+      clauses: [{ key: 'long', text: longText, goalIds: [] }],
+    });
+
+    const commands = draftAlignmentRepair(svc.state, version);
+    expect(commands).toHaveLength(1);
+    const command = commands[0]!;
+    if (command.type !== 'create_goal') throw new Error('应为 create_goal');
+    expect(command.name).toBe(longText.slice(0, ALIGNMENT_REPAIR_NAME_MAX_LENGTH));
+    expect(command.name).toHaveLength(200);
+    expect(command.content.startsWith('TODO: ')).toBe(true);
+    expect(command.content).toContain(longText);
+  });
+
+  it('unmapped 目标生成 update_goal：只在 content 末尾追加 TODO，不删除、不改状态', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1', '交付 A');
+    const goalA = addGoal(svc, version, '目标 A');
+    const original = svc.state.goals[goalA]!.content;
+
+    const commands = draftAlignmentRepair(svc.state, version);
+    expect(commands).toHaveLength(1);
+    const command = commands[0]!;
+    if (command.type !== 'update_goal') throw new Error('应为 update_goal');
+    expect(command.goalId).toBe(goalA);
+    expect(Object.keys(command.patch)).toEqual(['content']);
+    expect(command.patch.content).toBe(`${original} TODO: 确认是否服务承诺：`);
+    expect(simulatePlan(svc.state, commands, repairContext(svc)).ok).toBe(true);
+  });
+
+  it('status=stale 时只提示重新对账，不生成任何命令', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1', '交付 A');
+    const goalA = addGoal(svc, version, '目标 A');
+    recordAlignment(svc, version, {
+      clauses: [{ key: 'c1', text: '子句', goalIds: [goalA] }],
+    });
+    addGoal(svc, version, '新增目标');
+    expect(buildAlignment(svc.state, version, { generatedAt: GENERATED_AT }).status).toBe(
+      'stale',
+    );
+    expect(draftAlignmentRepair(svc.state, version)).toEqual([]);
+
+    svc.dispatch({ type: 'update_node', nodeId: version, patch: { goal: '交付 B' } });
+    expect(buildAlignment(svc.state, version, { generatedAt: GENERATED_AT }).status).toBe(
+      'stale',
+    );
+    expect(draftAlignmentRepair(svc.state, version)).toEqual([]);
+  });
+
+  it('没有缺口时返回空数组，不编造命令', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1', '交付 A');
+    const goalA = addGoal(svc, version, '目标 A');
+    recordAlignment(svc, version, {
+      clauses: [{ key: 'c1', text: '已被覆盖', goalIds: [goalA] }],
+    });
+    const alignment = buildAlignment(svc.state, version, { generatedAt: GENERATED_AT });
+    expect(alignment.status).toBe('current');
+    expect(alignment.counts.uncovered).toBe(0);
+    expect(alignment.counts.unmappedGoals).toBe(0);
+    expect(draftAlignmentRepair(svc.state, version)).toEqual([]);
+  });
+
+  it('版本不存在时 fail fast', () => {
+    const svc = makeService();
+    const error = catchDomainError(() => draftAlignmentRepair(svc.state, 'missing-version'));
+    expect(error.code).toBe('NODE_NOT_FOUND');
   });
 });
