@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   DomainError,
+  buildAlignment,
+  buildAlignmentPacket,
   buildDeliveryReview,
   buildMissionBoard,
   draftMissionPlan,
@@ -8,6 +10,7 @@ import {
   projectDeliveryDecisions,
   projectRiskDispositions,
   RISK_DISPOSITION_DECISIONS,
+  type Alignment,
   type Command,
   type DeliveryDecision,
   type DeliveryReview,
@@ -22,7 +25,7 @@ import { PageHeader } from '../components/PageHeader';
 import { StatusPill, Tag } from '../components/Pills';
 import { api, ApiError, type CommandBatchResult } from '../lib/api';
 import { formatDateTime } from '../lib/format';
-import { allVersionViews, canWrite, entityName, type PageProps } from './shared';
+import { allVersionViews, canWrite, copyText, entityName, type PageProps } from './shared';
 import { formatDiffValue, groupPlanDiff, summarizeBatch } from './PlanReview';
 import {
   deliveryDecisionCommand,
@@ -42,6 +45,17 @@ import {
   riskHistoryView,
   type RiskDispositionForm,
 } from './risk';
+import {
+  ALIGNMENT_BLOCKED_NEXT_STEP,
+  ALIGNMENT_BLOCKED_TITLE,
+  ALIGNMENT_STATUS_LABEL,
+  alignmentBlockedReason,
+  alignmentRecordCommand,
+  alignmentStaleSummary,
+  alignmentStatusTone,
+  parseAlignmentMapInput,
+  type AlignmentMapParseResult,
+} from './alignment';
 
 /**
  * 版本任务台。
@@ -107,6 +121,7 @@ type BoardResult =
       board: MissionBoard;
       delivery: DeliveryReview;
       deliverySummary: DeliverySummaryView;
+      alignment: Alignment;
     }
   | { kind: 'error'; message: string };
 
@@ -229,11 +244,14 @@ export function MissionPage({
       const generatedAt = state.project.updatedAt;
       const board = buildMissionBoard(state, versionId, { generatedAt });
       const delivery = buildDeliveryReview(state, versionId, { generatedAt });
+      // 对账面板的所有状态、覆盖、计数与过期原因都来自这一个投影，页面不重算。
+      const alignment = buildAlignment(state, versionId, { generatedAt });
       return {
         kind: 'ready',
         board,
         delivery,
         deliverySummary: summarizeDelivery(delivery),
+        alignment,
       };
     } catch (caught) {
       return { kind: 'error', message: errorText(caught) };
@@ -243,6 +261,8 @@ export function MissionPage({
   const board = result.kind === 'ready' ? result.board : null;
   const deliverySummary = result.kind === 'ready' ? result.deliverySummary : null;
   const deliveryReview = result.kind === 'ready' ? result.delivery : null;
+  const alignment = result.kind === 'ready' ? result.alignment : null;
+  const alignmentBlocked = alignment === null ? null : alignmentBlockedReason(alignment);
   const deliveryStatus =
     deliveryReview === null ? null : deliveryDecisionStatus(deliveryReview);
   // 历史只取当前版本的裁决；排序与空态由纯函数统一处理。
@@ -261,7 +281,9 @@ export function MissionPage({
   const [planError, setPlanError] = useState<string | null>(null);
   const [preview, setPreview] = useState<MissionPreview | null>(null);
   const [applyResult, setApplyResult] = useState<CommandBatchResult | null>(null);
-  const [busy, setBusy] = useState<'preview' | 'apply' | 'delivery' | 'risk' | null>(null);
+  const [busy, setBusy] = useState<
+    'preview' | 'apply' | 'delivery' | 'risk' | 'alignment' | null
+  >(null);
   const [deliveryDecision, setDeliveryDecision] = useState<DeliveryDecision>('ship');
   const [deliveryReason, setDeliveryReason] = useState('');
   const [deliveryAcknowledge, setDeliveryAcknowledge] = useState(false);
@@ -271,6 +293,10 @@ export function MissionPage({
   const [riskReason, setRiskReason] = useState('');
   const [riskReviewAt, setRiskReviewAt] = useState('');
   const [riskError, setRiskError] = useState<string | null>(null);
+  const [alignmentText, setAlignmentText] = useState('');
+  const [alignmentParse, setAlignmentParse] = useState<AlignmentMapParseResult | null>(null);
+  const [alignmentError, setAlignmentError] = useState<string | null>(null);
+  const [alignmentCopied, setAlignmentCopied] = useState(false);
 
   // 切版本后旧的命令、预览与裁决/处置表单都不可信，必须清空。
   useEffect(() => {
@@ -287,6 +313,10 @@ export function MissionPage({
     setRiskReason('');
     setRiskReviewAt('');
     setRiskError(null);
+    setAlignmentText('');
+    setAlignmentParse(null);
+    setAlignmentError(null);
+    setAlignmentCopied(false);
   }, [versionId]);
 
   const deliveryForm: DeliveryDecisionForm = {
@@ -422,6 +452,66 @@ export function MissionPage({
         setRiskReviewAt('');
       } catch (caught) {
         setRiskError(errorText(caught));
+      } finally {
+        setBusy(null);
+      }
+    })();
+  };
+
+  /**
+   * 复制上下文包：点击时才构建 alignment-packet/v1，内容与 CLI align 同源。
+   * 剪贴板 API 不存在或构建失败时不静默。
+   */
+  const copyAlignmentPacket = () => {
+    if (versionId === null) return;
+    try {
+      const packet = buildAlignmentPacket(state, versionId, {
+        generatedAt: state.project.updatedAt,
+      });
+      copyText(JSON.stringify(packet, null, 2));
+      setAlignmentCopied(true);
+      setAlignmentError(null);
+    } catch (caught) {
+      setAlignmentCopied(false);
+      setAlignmentError(errorText(caught));
+    }
+  };
+
+  /** 解析文本框：只提示 JSON 与顶层形状，不替代命令层校验。 */
+  const parseAlignment = (): AlignmentMapParseResult | null => {
+    if (versionId === null || alignmentText.trim().length === 0) {
+      setAlignmentParse(null);
+      return null;
+    }
+    const parsed = parseAlignmentMapInput(alignmentText, versionId);
+    setAlignmentParse(parsed);
+    return parsed;
+  };
+
+  /**
+   * 记录对账：前端只解析映射形状，命令经现有批量接口写入并带 expectedRevision。
+   * 成功后才清空输入并刷新；失败保留输入，展示服务端错误码与信息，不做乐观更新。
+   */
+  const submitAlignment = () => {
+    if (versionId === null || busy !== null || !writable || alignment === null) return;
+    const parsed = alignmentParse ?? parseAlignment();
+    if (parsed === null || parsed.map === null) return;
+    const map = parsed.map;
+    setBusy('alignment');
+    setAlignmentError(null);
+    void (async () => {
+      try {
+        await api.commandBatch(projectId, {
+          commands: [alignmentRecordCommand(map, versionId)],
+          expectedRevision: state.project.revision,
+          dryRun: false,
+        });
+        setAlignmentText('');
+        setAlignmentParse(null);
+        setAlignmentCopied(false);
+        await onReload();
+      } catch (caught) {
+        setAlignmentError(errorText(caught));
       } finally {
         setBusy(null);
       }
@@ -772,6 +862,249 @@ export function MissionPage({
                 </ul>
               )}
             </MissionSection>
+
+            {alignment ? (
+              <MissionSection
+                title="承诺对账"
+                note={`${alignment.schemaVersion} · revision ${alignment.revision}`}
+              >
+                <p className="mission-expectation">
+                  <Tag tone={alignmentStatusTone(alignment.status)}>
+                    {ALIGNMENT_STATUS_LABEL[alignment.status]}
+                  </Tag>{' '}
+                  {alignment.status === 'missing'
+                    ? '还没有记录过对账：复制上下文包，交给 AI 生成 alignment-map/v1，再粘贴提交。'
+                    : alignment.status === 'current'
+                      ? '最新对账仍对应当前承诺与目标。'
+                      : `对账已过期：${alignmentStaleSummary(alignment) ?? '原因未知'}。`}
+                </p>
+
+                {alignment.status === 'stale' ? (
+                  <p className="notice notice-warn">
+                    承诺或目标已变化，请重新对账：复制上下文包 → 交给 AI → 粘贴结果并提交。
+                  </p>
+                ) : null}
+
+                {alignment.latest === null ? null : (
+                  <p className="muted small">
+                    最近记录：{alignment.latest.alignmentId} · revision{' '}
+                    {alignment.latest.projectRevision} ·{' '}
+                    {formatDateTime(alignment.latest.recordedAt)} · {alignment.latest.actorId}
+                    {alignment.latest.reason === null
+                      ? ''
+                      : ` · 原因：${alignment.latest.reason}`}
+                  </p>
+                )}
+
+                <p className="mission-alignment-counts muted small">
+                  <span>
+                    子句 {alignment.counts.clauses}（覆盖 {alignment.counts.covered} / 未覆盖{' '}
+                    {alignment.counts.uncovered}）
+                  </span>
+                  <span>
+                    目标映射 {alignment.counts.mappedGoals} / 未映射{' '}
+                    {alignment.counts.unmappedGoals}
+                  </span>
+                  <span>支撑目标 {alignment.counts.supportGoals}</span>
+                </p>
+
+                {alignmentBlocked === null ? null : (
+                  <div className="mission-alignment-empty">
+                    <strong>{ALIGNMENT_BLOCKED_TITLE[alignmentBlocked]}</strong>
+                    <p>{ALIGNMENT_BLOCKED_NEXT_STEP[alignmentBlocked]}</p>
+                  </div>
+                )}
+
+                <h3 className="mission-subhead">子句覆盖与引用目标</h3>
+                {alignment.clauses.length === 0 ? (
+                  <EmptyLine>
+                    （还没有记录子句：提交 alignment-map/v1 后会出现在这里）
+                  </EmptyLine>
+                ) : (
+                  <ul className="mission-list">
+                    {alignment.clauses.map((clause) => (
+                      <li key={clause.key} className="mission-alignment-clause">
+                        <code>{clause.key}</code>
+                        <Tag tone={clause.covered ? 'ok' : 'warn'}>
+                          {clause.covered ? '已覆盖' : '未覆盖'}
+                        </Tag>
+                        <span>{clause.text}</span>
+                        <span className="mission-alignment-refs">
+                          <span className="muted small">引用目标：</span>
+                          {clause.goals.length === 0 ? (
+                            <span className="muted small">（无）</span>
+                          ) : (
+                            clause.goals.map((goal) => (
+                              <span key={goal.id} className="mission-alignment-ref">
+                                {goal.exists ? (
+                                  <EntityLink
+                                    state={state}
+                                    id={goal.id}
+                                    label={goal.name ?? goal.id}
+                                    onNavigate={onNavigate}
+                                    onOpenSystem={onOpenSystem}
+                                  />
+                                ) : (
+                                  <span className="muted">{goal.id}（目标不存在）</span>
+                                )}
+                                <code>{goal.id}</code>
+                                {goal.status === null ? null : (
+                                  <span className="muted small">{goal.status}</span>
+                                )}
+                                {goal.cancelled ? <Tag tone="warn">已取消</Tag> : null}
+                              </span>
+                            ))
+                          )}
+                        </span>
+                        {clause.note === null ? null : (
+                          <span className="muted small">备注：{clause.note}</span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <h3 className="mission-subhead">
+                  未映射目标 {alignment.unmappedGoals.length}
+                </h3>
+                {alignment.unmappedGoals.length === 0 ? (
+                  <EmptyLine>（无：当前版本目标都已被子句或支撑目标引用）</EmptyLine>
+                ) : (
+                  <ul className="mission-list">
+                    {alignment.unmappedGoals.map((goal) => (
+                      <li key={goal.id}>
+                        <EntityLink
+                          state={state}
+                          id={goal.id}
+                          label={goal.name}
+                          onNavigate={onNavigate}
+                          onOpenSystem={onOpenSystem}
+                        />
+                        <StatusPill status={goal.status} />
+                        <code>{goal.id}</code>
+                        <Tag tone="warn">未映射</Tag>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <h3 className="mission-subhead">支持目标 {alignment.counts.supportGoals}</h3>
+                {alignment.supportGoals.length === 0 ? (
+                  <EmptyLine>（无）</EmptyLine>
+                ) : (
+                  <ul className="mission-list">
+                    {alignment.supportGoals.map((support, index) => (
+                      <li key={`${support.goalId}-${index}`}>
+                        {support.exists ? (
+                          <EntityLink
+                            state={state}
+                            id={support.goalId}
+                            onNavigate={onNavigate}
+                            onOpenSystem={onOpenSystem}
+                          />
+                        ) : (
+                          <span className="muted">{support.goalId}（目标不存在）</span>
+                        )}
+                        <code>{support.goalId}</code>
+                        {support.status === null ? null : (
+                          <span className="muted small">{support.status}</span>
+                        )}
+                        <span>{support.reason}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {alignmentBlocked === null ? (
+                  <>
+                    <h3 className="mission-subhead">记录对账</h3>
+                    <div className="mission-plan-actions">
+                      <button
+                        type="button"
+                        className="ghost"
+                        onClick={copyAlignmentPacket}
+                        disabled={busy !== null}
+                      >
+                        复制上下文包
+                      </button>
+                      {alignmentCopied ? <Tag tone="ok">已复制</Tag> : null}
+                      <span className="muted small">
+                        包内含版本交付、预期、目标、事项、记忆与问询（alignment-packet/v1）。
+                      </span>
+                    </div>
+
+                    <label className="field field-wide">
+                      <span>alignment-map/v1（粘贴 AI 返回的 JSON）</span>
+                      <textarea
+                        rows={8}
+                        value={alignmentText}
+                        disabled={busy !== null}
+                        placeholder={
+                          '{\n  "versionId": "...",\n  "promise": "...",\n  "clauses": [{ "key": "...", "text": "...", "goalIds": ["..."] }],\n  "reason": "..."\n}'
+                        }
+                        onChange={(event) => {
+                          setAlignmentText(event.target.value);
+                          setAlignmentParse(null);
+                          setAlignmentError(null);
+                        }}
+                      />
+                      <span className="field-hint">
+                        文本框内容不落库，刷新即失；前端只提示 JSON 与顶层字段形状，承诺、长度、唯一性与目标归属由命令层校验。
+                      </span>
+                    </label>
+
+                    {alignmentParse === null ? null : alignmentParse.issues.length > 0 ? (
+                      <ul className="mission-alignment-issues">
+                        {alignmentParse.issues.map((issue, index) => (
+                          <li key={index}>{issue}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="muted small">
+                        已解析：versionId {alignmentParse.map?.versionId ?? ''} · 子句{' '}
+                        {alignmentParse.map?.clauses.length ?? 0} 条 · 支撑目标{' '}
+                        {alignmentParse.map?.supportGoals?.length ?? 0} 条
+                      </p>
+                    )}
+                    {alignmentParse?.hints.map((hint, index) => (
+                      <p key={index} className="notice notice-warn">
+                        {hint}
+                      </p>
+                    ))}
+
+                    {alignmentError ? (
+                      <p className="notice notice-warn">{alignmentError}</p>
+                    ) : null}
+
+                    <div className="mission-plan-actions">
+                      <button
+                        type="button"
+                        className="ghost"
+                        onClick={() => parseAlignment()}
+                        disabled={busy !== null || alignmentText.trim().length === 0}
+                      >
+                        解析
+                      </button>
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={submitAlignment}
+                        disabled={
+                          busy !== null || !writable || alignmentText.trim().length === 0
+                        }
+                      >
+                        {busy === 'alignment' ? '提交中…' : '记录对账'}
+                      </button>
+                      {!writable ? <Tag tone="neutral">只读</Tag> : null}
+                    </div>
+                    <p className="muted small">
+                      提交带 expectedRevision = {alignment.revision}：项目被其它端修改时服务端会返回
+                      409，而不会静默重试。
+                    </p>
+                  </>
+                ) : null}
+              </MissionSection>
+            ) : null}
 
             <MissionSection
               title="最近回合"

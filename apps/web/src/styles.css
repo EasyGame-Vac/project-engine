@@ -9024,6 +9024,65 @@ input[type='range'] {
   margin-top: 12px;
 }
 
+/* 承诺对账：状态计数、空态、子句引用与映射录入。 */
+.mission-alignment-counts {
+  display: flex;
+  gap: 4px 14px;
+  flex-wrap: wrap;
+  margin: 0 0 8px;
+}
+
+.mission-alignment-empty {
+  margin: 8px 0 12px;
+  padding: 12px 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+
+.mission-alignment-empty p {
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.mission-list li.mission-alignment-clause {
+  align-items: flex-start;
+}
+
+.mission-alignment-refs {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-basis: 100%;
+}
+
+.mission-alignment-ref {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-alt);
+}
+
+.mission-alignment-ref code {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.mission-alignment-issues {
+  margin: 0 0 10px;
+  padding: 8px 12px 8px 28px;
+  border: 1px solid var(--warn-border);
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12.5px;
+}
+
 .mission-empty {
   display: flex;
   flex-direction: column;
