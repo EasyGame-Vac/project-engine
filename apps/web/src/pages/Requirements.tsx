@@ -1078,7 +1078,7 @@ export function RequirementsPage({
           {
             key: 'version',
             title: '所属版本',
-            width: 110,
+            width: 100,
             render: () => <span>{selectedVersion?.name ?? '—'}</span>,
           },
         ]
@@ -1088,14 +1088,14 @@ export function RequirementsPage({
           {
             key: 'createdAt',
             title: '创建时间',
-            width: 145,
+            width: 140,
             cellClassName: 'sheet-cell-time',
             render: (row: RequirementListRow) => formatDateTime(row.createdAt),
           },
           {
             key: 'completedAt',
             title: '完成时间',
-            width: 145,
+            width: 140,
             cellClassName: 'sheet-cell-time',
             render: (row: RequirementListRow) => formatDateTime(row.completedAt),
           },
@@ -1132,7 +1132,7 @@ export function RequirementsPage({
     {
       key: 'progress',
       title: '进度',
-      width: includeTimestamps ? 135 : 145,
+      width: includeTimestamps ? 130 : 145,
       render: (row) =>
         row.total > 0 ? (
           <div className="requirement-list-progress">
@@ -1174,10 +1174,11 @@ export function RequirementsPage({
     {
       key: 'actions',
       title: '操作',
-      width: 70,
+      width: 84,
       cellClassName: 'sheet-cell-actions',
+      stopRowClick: true,
       render: (row) => (
-        <button type="button" className="sheet-link-btn" onClick={() => onEdit(row.node.id)}>
+        <button type="button" className="sheet-edit-btn" onClick={() => onEdit(row.node.id)}>
           编辑
         </button>
       ),

@@ -7,6 +7,8 @@ export interface SheetColumn<T> {
   align?: 'left' | 'center' | 'right';
   /** 应用到该列每个单元格的额外 class。 */
   cellClassName?: string;
+  /** 该列单元格内的点击不触发行点击（适合操作列）。 */
+  stopRowClick?: boolean;
   render: (row: T, index: number) => ReactNode;
 }
 
@@ -144,7 +146,7 @@ function FragmentRow<T>({
         onClick={
           clickable
             ? (event) => {
-                if ((event.target as HTMLElement).closest('button,select,a,input,textarea')) return;
+                if ((event.target as HTMLElement).closest('button,select,a,input,textarea,[data-row-click-ignore]')) return;
                 onRowClick?.(row);
               }
             : undefined
@@ -155,6 +157,7 @@ function FragmentRow<T>({
             key={column.key}
             className={`sheet-cell${column.cellClassName ? ` ${column.cellClassName}` : ''}`}
             style={column.align ? { textAlign: column.align } : undefined}
+            data-row-click-ignore={column.stopRowClick ? 'true' : undefined}
           >
             {column.render(row, rowIndex)}
           </td>

@@ -9829,6 +9829,8 @@ input[type='range'] {
 .sheet-link-btn { color: #2563eb; font-size: 12.5px; }
 .sheet-link-btn:hover:not(:disabled) { color: #1d4ed8; }
 .sheet-link-btn:disabled { color: #c0c6d0; }
+.sheet-edit-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 52px; padding: 4px 10px; border: 1px solid #dbe3ef; border-radius: 6px; background: #ffffff; color: #2563eb; font-size: 12px; font-weight: 500; line-height: 1.4; cursor: pointer; white-space: nowrap; }
+.sheet-edit-btn:hover { background: #eff6ff; border-color: #bfdbfe; }
 .sheet-empty-cell { padding: 34px 14px; color: #98a1b0; }
 .sheet-notice { margin: 12px 16px 0; }
 .sheet-modal,
