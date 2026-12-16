@@ -275,6 +275,17 @@ describe('工作流类型与需求/子需求', () => {
     expect(tooLong.code).toBe('INVALID_ARGUMENT');
   });
 
+  it('删除最后一个子任务后，子需求恢复为 manual 评估，不会遗留非法 weighted', () => {
+    const { svc, subRequirement } = setupRequirement();
+    const row = addNode(svc, subRequirement, '唯一任务');
+    // 长出子事项后父事项会切到 weighted
+    expect(svc.state.items[subRequirement]!.evaluation.type).toBe('weighted');
+    svc.dispatch({ type: 'delete_node', nodeId: row, reason: '测试删除最后一行' });
+    expect(svc.state.items[row]!.deletedAt).not.toBeNull();
+    expect(svc.state.items[subRequirement]!.evaluation.type).toBe('manual');
+    expect(buildRequirementBoard(svc.state, subRequirement).summary.total).toBe(0);
+  });
+
   it('decompose_node 拆子需求时同样强制绑定工作流类型', () => {
     const { svc, requirement } = setupRequirement();
     const missing = catchDomainError(() =>

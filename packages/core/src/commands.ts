@@ -1004,12 +1004,25 @@ export function execute(
           { nodeId: entity.id, systemLinks: systemRefs },
         );
       }
-      const next = patchEntity(state, entity.id, { deletedAt: now }, now);
-      return commit(
-        next,
-        [draftEvent(entityEvent(kind, 'deleted'), entity.id, { name: entity.name }, command.reason ?? null)],
-        ctx,
-      );
+      let next = patchEntity(state, entity.id, { deletedAt: now }, now);
+      const drafts: DraftEvent[] = [
+        draftEvent(entityEvent(kind, 'deleted'), entity.id, { name: entity.name }, command.reason ?? null),
+      ];
+      // 删除最后一个子事项后，父事项恢复为叶事项可用的 manual 策略。
+      if (kind === 'item') {
+        const parentId = itemParentId(state, entity.id);
+        const parent = parentId ? state.items[parentId] : undefined;
+        if (parent && parent.deletedAt === null && childItemIds(next, parentId!).length === 0) {
+          next = patchItem(
+            next,
+            parentId!,
+            { measuredProgress: null, evaluation: { type: 'manual', config: {} } },
+            now,
+          );
+          drafts.push(draftEvent('item.updated', parentId!, { becameLeaf: true }));
+        }
+      }
+      return commit(next, drafts, ctx);
     }
 
     case 'set_progress': {
