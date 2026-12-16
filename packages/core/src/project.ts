@@ -19,6 +19,10 @@ import type {
   VersionRecord,
 } from './types.js';
 
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 export interface NewCriterionInput {
   description: string;
   required?: boolean;
@@ -40,6 +44,8 @@ export interface NewItemInput {
   measuredProgress?: number | null;
   /** 新建事项时一并关联的系统 id；系统与事项不是父子关系。 */
   systemIds?: string[];
+  /** 需求事项绑定的工作流类型；子需求必须填写。 */
+  workflowType?: string;
 }
 
 /** @deprecated 兼容旧调用方；新代码请用 NewItemInput。 */
@@ -100,6 +106,11 @@ export function createItemRecord(
   if (input.measuredProgress !== null && input.measuredProgress !== undefined) {
     validateProgressValue(input.measuredProgress, input.name);
   }
+  const metadata: Record<string, unknown> = { ...(input.metadata ?? {}) };
+  if (input.workflowType) {
+    const existing = isObject(metadata.requirement) ? metadata.requirement : {};
+    metadata.requirement = { ...existing, workflowType: input.workflowType };
+  }
   return {
     id: ctx.ids.next('item'),
     projectId: params.projectId,
@@ -113,7 +124,7 @@ export function createItemRecord(
     evidence: [],
     constraints: [...(input.constraints ?? [])],
     evaluation: input.evaluation ?? { type: 'manual', config: {} },
-    metadata: { ...(input.metadata ?? {}) },
+    metadata,
     measuredProgress: input.measuredProgress ?? null,
     owner: input.owner ?? null,
     plannedStart: input.plannedStart ?? null,

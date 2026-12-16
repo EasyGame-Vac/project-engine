@@ -1,25 +1,25 @@
-import type { VersionRecord, ItemRecord, ProjectState } from './types.js';
-import { versionItemIds } from './graph.js';
+import type { ItemRecord, ProjectState } from './types.js';
+import { childItemIds, itemParentId, versionItemIds } from './graph.js';
 
 /**
- * 工作流：定义一类任务的展示方式、推进方式和验收标准。
- * 当前 MVP 使用版本 metadata.workflow + 事项 metadata.workflow 持久化，
- * 所有写入仍然走命令层并产生事件；不新增独立数据库表。
+ * 工作流类型：决定子需求点开后的界面样式和完成方式。
+ * 工作流类型绑定在「子需求」事项上（item.metadata.requirement.workflowType）；
+ * 列表型工作流的行是子需求直接拥有的子事项（item.metadata.workflow 保存阶段/验收状态）。
  */
 
-export type WorkflowViewKind = 'checklist-table' | 'stage-board';
+export type WorkflowViewKind = 'list-table';
 export type WorkflowStageTone = 'neutral' | 'active' | 'warning' | 'success' | 'danger';
 
 export interface WorkflowStageDef {
   id: string;
   label: string;
   tone: WorkflowStageTone;
-  /** 该阶段只能通过验收命令进入（例如测试通过/测试不通过）。 */
+  /** 只能通过验收命令进入（测试通过/测试不通过）。 */
   acceptanceControlled?: boolean;
 }
 
 export interface WorkflowAdvancement {
-  mode: 'item-by-item' | 'stage-gate';
+  mode: 'item-by-item';
   description: string;
 }
 
@@ -30,25 +30,17 @@ export interface WorkflowAcceptanceRule {
   failedStage: string;
 }
 
-export interface WorkflowTemplate {
+export interface WorkflowTypeDef {
   id: string;
   name: string;
   description: string;
+  /** 界面样式标识，前端据此渲染对应界面。 */
   view: WorkflowViewKind;
+  /** 展示方式名称（例如“在线表格”）。 */
+  viewLabel: string;
   stages: WorkflowStageDef[];
   advancement: WorkflowAdvancement;
   acceptance: WorkflowAcceptanceRule;
-}
-
-export interface WorkflowInstance {
-  templateId: string;
-  name: string;
-  view: WorkflowViewKind;
-  stages: WorkflowStageDef[];
-  advancement: WorkflowAdvancement;
-  acceptance: WorkflowAcceptanceRule;
-  createdAt: string;
-  updatedAt: string;
 }
 
 export interface WorkflowAcceptanceRecord {
@@ -62,6 +54,8 @@ export interface WorkflowAcceptanceRecord {
 export interface WorkflowItemState {
   stage: string;
   note: string;
+  /** 行事项的详细描述（Markdown），保存效果、口径、计划、待确认等完整说明。 */
+  detail: string;
   blockedReason: string | null;
   acceptance: WorkflowAcceptanceRecord | null;
   updatedAt: string | null;
@@ -71,6 +65,7 @@ export interface WorkflowItemView {
   itemId: string;
   name: string;
   goal: string;
+  detail: string;
   type: string;
   stage: string;
   stageLabel: string;
@@ -100,19 +95,30 @@ export interface WorkflowBoardSummary {
 }
 
 export interface WorkflowBoard {
-  versionId: string;
-  versionName: string;
-  workflow: WorkflowInstance | null;
+  requirementId: string;
+  requirementName: string;
+  workflow: WorkflowTypeDef | null;
   items: WorkflowItemView[];
   summary: WorkflowBoardSummary;
 }
 
-export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
+export interface RequirementView {
+  id: string;
+  name: string;
+  goal: string;
+  parentId: string | null;
+  workflowType: string | null;
+  children: RequirementView[];
+}
+
+/** 当前可用的工作流类型注册表；新工作流类型在这里扩展并配套前端视图。 */
+export const WORKFLOW_TYPES: readonly WorkflowTypeDef[] = [
   {
-    id: 'skill-checklist',
-    name: '逐项清单工作流',
-    description: '把目标拆成可逐项推进的事项清单，逐项实现并记录状态，所有事项通过人工验收后完成。',
-    view: 'checklist-table',
+    id: 'list-table',
+    name: '列表型',
+    description: '把子需求拆成可逐项推进的清单，每一项单独记录实现状态和验收结果。',
+    view: 'list-table',
+    viewLabel: '在线表格',
     stages: [
       { id: 'not_started', label: '未开始', tone: 'neutral' },
       { id: 'in_progress', label: '实现中', tone: 'active' },
@@ -124,78 +130,58 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
     ],
     advancement: {
       mode: 'item-by-item',
-      description: '按清单逐项推进：开始实现 → 完成自测 → 提交测试；阻塞时记录原因。',
+      description: '按在线表格逐项推进：开始实现 → 完成自测 → 提交测试；阻塞时记录原因。',
     },
     acceptance: {
       itemRule: '每项由测试同学手动测试通过并记录验收人、说明和证据（可选）。',
-      finalRule: '清单中所有未取消事项均处于「测试通过」状态，目标可交付。',
+      finalRule: '表格中所有未取消事项均处于「测试通过」状态，子需求完成。',
       passedStage: 'qa_passed',
       failedStage: 'qa_failed',
     },
   },
-  {
-    id: 'stage-gate',
-    name: '阶段门禁工作流',
-    description: '按阶段推进并逐阶段验收：需求 → 设计 → 实现 → 验证 → 交付。',
-    view: 'stage-board',
-    stages: [
-      { id: 'requirement', label: '需求', tone: 'neutral' },
-      { id: 'design', label: '设计', tone: 'active' },
-      { id: 'implementation', label: '实现', tone: 'active' },
-      { id: 'verification', label: '验证', tone: 'warning' },
-      { id: 'delivered', label: '已交付', tone: 'success', acceptanceControlled: true },
-      { id: 'rework', label: '验收不通过', tone: 'danger', acceptanceControlled: true },
-    ],
-    advancement: {
-      mode: 'stage-gate',
-      description: '阶段依次推进，验证通过后才能进入交付阶段。',
-    },
-    acceptance: {
-      itemRule: '由验收人确认验证通过并记录说明/证据。',
-      finalRule: '所有未取消事项均进入「已交付」阶段。',
-      passedStage: 'delivered',
-      failedStage: 'rework',
-    },
-  },
 ];
 
-export function listWorkflowTemplates(): readonly WorkflowTemplate[] {
-  return WORKFLOW_TEMPLATES;
+export function listWorkflowTypes(): readonly WorkflowTypeDef[] {
+  return WORKFLOW_TYPES;
 }
 
-export function findWorkflowTemplate(templateId: string): WorkflowTemplate | undefined {
-  return WORKFLOW_TEMPLATES.find((template) => template.id === templateId);
+export function findWorkflowType(workflowType: string): WorkflowTypeDef | undefined {
+  return WORKFLOW_TYPES.find((entry) => entry.id === workflowType);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** 读取版本上配置的工作流实例；无配置或结构损坏时返回 null（读模型不崩溃）。 */
-export function getVersionWorkflow(version: VersionRecord): WorkflowInstance | null {
-  const raw = version.metadata?.workflow;
-  if (!isRecord(raw)) return null;
-  if (typeof raw.templateId !== 'string' || typeof raw.name !== 'string' || !Array.isArray(raw.stages)) {
-    return null;
-  }
-  if (raw.stages.length === 0) return null;
-  if (typeof raw.view !== 'string' || typeof raw.createdAt !== 'string' || typeof raw.updatedAt !== 'string') {
-    return null;
-  }
-  return raw as unknown as WorkflowInstance;
+export function isRequirementItem(item: ItemRecord | undefined | null): boolean {
+  return Boolean(item && item.deletedAt === null && item.type === 'requirement');
 }
 
-export function defaultItemWorkflowState(workflow: WorkflowInstance): WorkflowItemState {
+/** 读取子需求绑定的工作流类型 id；未绑定或类型非法返回 null。 */
+export function getRequirementWorkflowTypeId(item: ItemRecord): string | null {
+  const requirement = isRecord(item.metadata?.requirement) ? item.metadata.requirement : null;
+  const id = requirement && typeof requirement.workflowType === 'string' ? requirement.workflowType : null;
+  if (!id) return null;
+  return findWorkflowType(id) ? id : null;
+}
+
+export function getRequirementWorkflowType(item: ItemRecord): WorkflowTypeDef | null {
+  const id = getRequirementWorkflowTypeId(item);
+  return id ? (findWorkflowType(id) ?? null) : null;
+}
+
+export function defaultItemWorkflowState(workflow: WorkflowTypeDef): WorkflowItemState {
   return {
     stage: workflow.stages[0]?.id ?? 'not_started',
     note: '',
+    detail: '',
     blockedReason: null,
     acceptance: null,
     updatedAt: null,
   };
 }
 
-export function getItemWorkflowState(item: ItemRecord, workflow: WorkflowInstance): WorkflowItemState {
+export function getItemWorkflowState(item: ItemRecord, workflow: WorkflowTypeDef): WorkflowItemState {
   const raw = item.metadata?.workflow;
   if (!isRecord(raw)) return defaultItemWorkflowState(workflow);
   const stage = typeof raw.stage === 'string' && workflow.stages.some((s) => s.id === raw.stage)
@@ -217,69 +203,43 @@ export function getItemWorkflowState(item: ItemRecord, workflow: WorkflowInstanc
   return {
     stage,
     note: typeof raw.note === 'string' ? raw.note : '',
+    detail: typeof raw.detail === 'string' ? raw.detail : '',
     blockedReason: typeof raw.blockedReason === 'string' ? raw.blockedReason : null,
     acceptance,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
   };
 }
 
-export function workflowStage(workflow: WorkflowInstance, stageId: string): WorkflowStageDef | undefined {
+export function workflowStage(workflow: WorkflowTypeDef, stageId: string): WorkflowStageDef | undefined {
   return workflow.stages.find((stage) => stage.id === stageId);
 }
 
-export function workflowInstanceFromTemplate(
-  template: WorkflowTemplate,
-  existing: WorkflowInstance | null,
-  now: string,
-  nameOverride?: string,
-): WorkflowInstance {
-  return {
-    templateId: template.id,
-    name: nameOverride?.trim() || template.name,
-    view: template.view,
-    stages: template.stages.map((stage) => ({ ...stage })),
-    advancement: { ...template.advancement },
-    acceptance: { ...template.acceptance },
-    createdAt: existing?.createdAt ?? now,
-    updatedAt: now,
-  };
-}
-
-export function buildWorkflowBoard(state: ProjectState, versionId: string): WorkflowBoard {
-  const version = state.versions[versionId];
-  if (!version || version.deletedAt !== null) {
-    throw new Error(`版本不存在或已删除：${versionId}`);
+/**
+ * 行事项所属的列表型子需求：行事项的直接父节点必须是绑定了列表型工作流的子需求。
+ * 不满足时抛出 DomainError 由命令层暴露。
+ */
+export function buildRequirementBoard(state: ProjectState, requirementId: string): RequirementBoard {
+  const requirement = state.items[requirementId];
+  if (!isRequirementItem(requirement)) {
+    throw new Error(`需求不存在或已删除：${requirementId}`);
   }
-  const workflow = getVersionWorkflow(version);
+  const workflow = getRequirementWorkflowType(requirement!);
   const items: WorkflowItemView[] = [];
   if (!workflow) {
-    return {
-      versionId: version.id,
-      versionName: version.name,
-      workflow: null,
-      items,
-      summary: {
-        total: 0,
-        passed: 0,
-        failed: 0,
-        blocked: 0,
-        inProgress: 0,
-        notStarted: 0,
-        percent: 0,
-        finalReady: false,
-        nextItemId: null,
-        nextAction: null,
-      },
-    };
+    return emptyBoard(requirementId, requirement!.name);
   }
   const firstStage = workflow.stages[0]?.id ?? 'not_started';
-  const itemIds = versionItemIds(state, versionId).filter((id) => {
+  const rowIds = childItemIds(state, requirementId).filter((id) => {
     const item = state.items[id];
-    return item && item.deletedAt === null && item.type !== 'defect' && item.type !== 'defect_group';
+    return (
+      item &&
+      item.deletedAt === null &&
+      item.type !== 'requirement' &&
+      item.type !== 'defect' &&
+      item.type !== 'defect_group'
+    );
   });
-  const itemIdSet = new Set(itemIds);
-
-  // 辅助：某事项是否已完成（工作流通过 或 原生命周期 completed）
+  const rowIdSet = new Set(rowIds);
   const isItemDone = (id: string): boolean => {
     const item = state.items[id];
     if (!item || item.deletedAt !== null) return false;
@@ -288,25 +248,25 @@ export function buildWorkflowBoard(state: ProjectState, versionId: string): Work
     return ws.stage === workflow.acceptance.passedStage;
   };
 
-  for (const id of itemIds) {
+  for (const id of rowIds) {
     const item = state.items[id]!;
     const ws = getItemWorkflowState(item, workflow);
     const stageDef = workflowStage(workflow, ws.stage) ?? workflow.stages[0]!;
     const prerequisiteIds = state.dependencies
       .filter((edge) => edge.dependentId === id)
       .map((edge) => edge.prerequisiteId)
-      .filter((pid) => itemIdSet.has(pid) || state.items[pid] !== undefined);
+      .filter((pid) => rowIdSet.has(pid) || state.items[pid] !== undefined);
     const blockedBy = prerequisiteIds
       .filter((pid) => !isItemDone(pid))
       .map((pid) => ({ id: pid, name: state.items[pid]?.name ?? pid }));
     const passed = ws.stage === workflow.acceptance.passedStage;
     const failed = ws.stage === workflow.acceptance.failedStage;
     const blocked = blockedBy.length > 0 || ws.stage === 'blocked';
-    const ready = !passed && blockedBy.length === 0 && ws.stage !== 'blocked';
     items.push({
       itemId: id,
       name: item.name,
       goal: item.goal,
+      detail: ws.detail,
       type: item.type,
       stage: stageDef.id,
       stageLabel: stageDef.label,
@@ -316,17 +276,51 @@ export function buildWorkflowBoard(state: ProjectState, versionId: string): Work
       blockedReason: ws.blockedReason,
       acceptance: ws.acceptance,
       blockedBy,
-      ready,
+      ready: !passed && !blocked,
       passed,
       failed,
       updatedAt: item.updatedAt,
     });
   }
+  return summarizeBoard(workflow, requirementId, requirement!.name, items, firstStage);
+}
 
+export type RequirementBoard = WorkflowBoard;
+
+function emptyBoard(requirementId: string, requirementName: string): RequirementBoard {
+  return {
+    requirementId,
+    requirementName,
+    workflow: null,
+    items: [],
+    summary: {
+      total: 0,
+      passed: 0,
+      failed: 0,
+      blocked: 0,
+      inProgress: 0,
+      notStarted: 0,
+      percent: 0,
+      finalReady: false,
+      nextItemId: null,
+      nextAction: null,
+    },
+  };
+}
+
+function summarizeBoard(
+  workflow: WorkflowTypeDef,
+  requirementId: string,
+  requirementName: string,
+  items: WorkflowItemView[],
+  firstStage: string,
+): RequirementBoard {
   const passed = items.filter((item) => item.passed).length;
   const failed = items.filter((item) => item.failed).length;
   const blocked = items.filter((item) => item.stage === 'blocked' || item.blockedBy.length > 0).length;
-  const notStarted = items.filter((item) => item.stage === firstStage).length;
+  const notStarted = items.filter(
+    (item) => item.stage === firstStage && item.stage !== 'blocked' && item.blockedBy.length === 0,
+  ).length;
   const inProgress = items.length - passed - failed - blocked - notStarted;
   const total = items.length;
   const percent = total === 0 ? 0 : Math.round((passed / total) * 100);
@@ -336,13 +330,11 @@ export function buildWorkflowBoard(state: ProjectState, versionId: string): Work
   if (next) {
     if (next.failed) nextAction = `返工「${next.name}」并重新提交验收`;
     else if (next.stage === firstStage) nextAction = `开始推进「${next.name}」`;
-    else if (next.stage === workflow.acceptance.passedStage) nextAction = null;
     else nextAction = `继续推进「${next.name}」（当前：${next.stageLabel}）`;
   }
-
   return {
-    versionId: version.id,
-    versionName: version.name,
+    requirementId,
+    requirementName,
     workflow,
     items,
     summary: {
@@ -359,3 +351,35 @@ export function buildWorkflowBoard(state: ProjectState, versionId: string): Work
     },
   };
 }
+
+/** 取版本下的需求树（根需求及递归子需求）。 */
+export function buildRequirementTree(state: ProjectState, versionId: string): RequirementView[] {
+  const requirementChildren = (parentId: string): RequirementView[] =>
+    childItemIds(state, parentId)
+      .map((id) => state.items[id])
+      .filter((item): item is ItemRecord => isRequirementItem(item))
+      .map((item) => ({
+        id: item.id,
+        name: item.name,
+        goal: item.goal,
+        parentId: itemParentId(state, item.id),
+        workflowType: getRequirementWorkflowTypeId(item),
+        children: requirementChildren(item.id),
+      }));
+  return requirementChildren(versionId);
+}
+
+export function requirementRootVersionId(state: ProjectState, requirementId: string): string | null {
+  let current: string | null = requirementId;
+  const seen = new Set<string>();
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    if (state.versions[current]) return current;
+    const item = state.items[current];
+    if (!item) return null;
+    current = itemParentId(state, item.id);
+  }
+  return null;
+}
+
+void versionItemIds;

@@ -9469,3 +9469,67 @@ input[type='range'] {
 .workflow-qa-fields .field-wide { grid-column: 1 / -1; }
 .workflow-qa-actions { display: flex; gap: 8px; }
 .workflow-empty { padding: 26px 18px; text-align: center; color: var(--muted); }
+
+/* ---------------- 需求界面 ---------------- */
+.requirement-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; align-items: start; }
+.requirement-tree-panel { padding: 16px; display: flex; flex-direction: column; gap: 12px; position: sticky; top: 12px; }
+.requirement-tree-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.requirement-tree-head h3 { margin: 0 0 4px; font-size: 15px; }
+.requirement-tree-head p { margin: 0; line-height: 1.45; }
+.requirement-tree-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.requirement-tree-node { width: 100%; border: 1px solid transparent; background: transparent; color: var(--text); text-align: left; padding: 8px 9px; border-radius: 8px; cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+.requirement-tree-node:hover { background: var(--line-faint); }
+.requirement-tree-node.active { border-color: color-mix(in srgb, #0ea5e9 45%, transparent); background: color-mix(in srgb, #0ea5e9 10%, transparent); }
+.requirement-tree-name { font-size: 13px; font-weight: 600; line-height: 1.35; }
+.requirement-tree-badge { font-size: 11px; color: #0369a1; line-height: 1.35; }
+.requirement-tree-badge.container { color: var(--muted); }
+.requirement-tree-empty { padding: 12px 4px; line-height: 1.55; font-size: 13px; }
+.requirement-add-form { display: flex; flex-direction: column; gap: 8px; border: 1px dashed var(--line-strong); border-radius: 10px; padding: 10px; }
+.requirement-add-form.horizontal { flex-direction: row; flex-wrap: wrap; align-items: flex-end; }
+.requirement-add-form.horizontal .field { min-width: 210px; }
+.requirement-add-form.horizontal .field-wide { flex: 1; min-width: 260px; }
+.requirement-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.requirement-header { padding: 16px 18px; display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.requirement-header-main { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.requirement-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.requirement-title-row h2 { margin: 0; font-size: 18px; }
+.requirement-goal { margin: 0; line-height: 1.55; white-space: pre-wrap; }
+.requirement-workflow-picker { display: flex; align-items: center; gap: 8px; }
+.requirement-workflow-picker select { border: 1px solid var(--line-strong); border-radius: 8px; padding: 5px 8px; background: var(--panel); color: var(--text); font-size: 12px; }
+.requirement-add-sub { padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+.requirement-add-sub p { margin: 0; }
+.requirement-container { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+.requirement-sub-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.requirement-sub-card { text-align: left; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 14px; cursor: pointer; display: flex; flex-direction: column; gap: 8px; }
+.requirement-sub-card:hover { border-color: color-mix(in srgb, #0ea5e9 45%, transparent); }
+.requirement-sub-card p { margin: 0; line-height: 1.45; }
+.requirement-sub-card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.workflow-split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; }
+.workflow-split.has-detail { grid-template-columns: minmax(0, 1fr) 360px; }
+.workflow-item-link { border: none; background: transparent; padding: 0; color: var(--text); font: inherit; font-weight: 600; text-align: left; cursor: pointer; }
+.workflow-item-link:hover, .workflow-item-link.active { color: #0369a1; text-decoration: underline; }
+.workflow-detail-hint { margin-top: 4px; font-size: 12px; color: var(--muted); }
+.workflow-row-actions { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.workflow-detail-panel { border: 1px solid var(--line); border-radius: 10px; padding: 14px; background: var(--panel); display: flex; flex-direction: column; gap: 10px; position: sticky; top: 12px; max-height: calc(100vh - 80px); overflow: auto; }
+.workflow-detail-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.workflow-detail-head h3 { margin: 3px 0 0; font-size: 15px; line-height: 1.4; }
+.workflow-detail-goal { margin: 0; font-size: 13px; line-height: 1.5; color: var(--muted); }
+.workflow-detail-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line-faint); padding-top: 10px; }
+.workflow-detail-actions { display: flex; gap: 8px; }
+.workflow-detail-textarea { width: 100%; min-height: 300px; resize: vertical; border: 1px solid var(--line-strong); border-radius: 8px; padding: 10px; background: var(--panel); color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.55; box-sizing: border-box; }
+.requirement-markdown { font-size: 13px; line-height: 1.65; display: flex; flex-direction: column; gap: 8px; }
+.requirement-markdown h3 { margin: 6px 0 0; font-size: 15px; }
+.requirement-markdown h4 { margin: 6px 0 0; font-size: 14px; }
+.requirement-markdown h5 { margin: 4px 0 0; font-size: 13px; }
+.requirement-markdown p { margin: 0; }
+.requirement-markdown ul, .requirement-markdown ol { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
+.requirement-markdown code { background: var(--line-faint); border-radius: 4px; padding: 1px 4px; font-size: 12px; }
+@media (max-width: 1200px) {
+  .requirement-layout { grid-template-columns: 220px minmax(0, 1fr); }
+  .workflow-split.has-detail { grid-template-columns: minmax(0, 1fr); }
+  .workflow-detail-panel { position: static; max-height: none; }
+}
+@media (max-width: 860px) {
+  .requirement-layout { grid-template-columns: 1fr; }
+  .requirement-tree-panel { position: static; }
+}

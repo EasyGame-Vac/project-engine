@@ -29,11 +29,12 @@ import {
 import { assertProposalDraft, assertProposalResolution } from './proposal.js';
 import { projectMemoryEntries } from './memory.js';
 import {
-  findWorkflowTemplate,
+  findWorkflowType,
   getItemWorkflowState,
-  getVersionWorkflow,
-  listWorkflowTemplates,
-  workflowInstanceFromTemplate,
+  getRequirementWorkflowType,
+  getRequirementWorkflowTypeId,
+  isRequirementItem,
+  listWorkflowTypes,
   workflowStage,
   type WorkflowAcceptanceRecord,
   type WorkflowItemState,
@@ -330,22 +331,28 @@ export type Command =
       totals?: ChangeTotals;
     }
   | {
-      type: 'configure_workflow';
-      /** 要配置工作流的版本（必须是存在且未删除的版本）。 */
-      versionId: string;
-      /** 工作流模板 id，见 WORKFLOW_TEMPLATES。 */
-      templateId: string;
-      /** 可选自定义显示名；默认使用模板名。 */
-      name?: string;
+      type: 'set_requirement_workflow';
+      /** 需求事项 id（顶层需求或子需求）。 */
+      nodeId: string;
+      /** 工作流类型 id，见 WORKFLOW_TYPES。 */
+      workflowType: string;
       reason?: string;
     }
   | {
       type: 'set_workflow_item_stage';
-      /** 属于已配置工作流版本的事项。 */
+      /** 属于绑定了工作流类型的子需求下的行事项。 */
       nodeId: string;
       /** 目标阶段 id；验收控制阶段只能通过 record_workflow_acceptance 进入。 */
       stage: string;
       note?: string;
+      reason?: string;
+    }
+  | {
+      type: 'set_workflow_item_detail';
+      /** 列表型工作流的行事项。 */
+      nodeId: string;
+      /** 详细描述（Markdown）；空字符串表示清空。 */
+      detail: string;
       reason?: string;
     }
   | {
@@ -390,27 +397,57 @@ function requireActiveItem(state: ProjectState, id: string): ItemRecord {
   return item;
 }
 
-/** 找事项所属版本（直接挂在版本下）以及该版本配置的工作流。 */
+/** 校验需求事项的工作流绑定：子需求必须且只能绑定一个有效工作流类型。 */
+function assertRequirementWorkflowInput(
+  state: ProjectState,
+  parentKind: string,
+  parentId: string,
+  input: { type?: string; workflowType?: string },
+): void {
+  const declaredType = input.type;
+  if (declaredType !== 'requirement' && input.workflowType !== undefined) {
+    throw new DomainError('INVALID_ARGUMENT', '只有需求事项可以绑定工作流类型', {
+      type: declaredType,
+    });
+  }
+  if (declaredType !== 'requirement' && input.workflowType === undefined) return;
+  const workflowType = input.workflowType?.trim();
+  const parent = parentKind === 'item' ? state.items[parentId] : undefined;
+  const parentIsRequirement = Boolean(parent && isRequirementItem(parent));
+  if (parentIsRequirement && !workflowType) {
+    throw new DomainError('INVALID_ARGUMENT', '拆分子需求时必须绑定一个工作流类型', {
+      parentId,
+    });
+  }
+  if (workflowType && !findWorkflowType(workflowType)) {
+    throw new DomainError('INVALID_ARGUMENT', `未知工作流类型：${workflowType}`, {
+      workflowType,
+      available: listWorkflowTypes().map((entry) => entry.id),
+    });
+  }
+}
+
+/** 行事项的直接父节点必须是绑定了工作流类型的子需求。 */
 function workflowContextForItem(
   state: ProjectState,
   item: ItemRecord,
-): { version: VersionRecord; workflow: NonNullable<ReturnType<typeof getVersionWorkflow>> } {
+): { requirement: ItemRecord; workflow: NonNullable<ReturnType<typeof getRequirementWorkflowType>> } {
   const parentId = itemParentId(state, item.id);
-  const version = parentId ? state.versions[parentId] : undefined;
-  if (!version || version.deletedAt !== null) {
-    throw new DomainError('INVALID_ARGUMENT', '该事项不属于任何有效版本，无法使用工作流', {
+  const requirement = parentId ? state.items[parentId] : undefined;
+  if (!requirement || !isRequirementItem(requirement)) {
+    throw new DomainError('INVALID_ARGUMENT', '该事项不属于任何需求/子需求，无法使用工作流', {
       nodeId: item.id,
       parentId,
     });
   }
-  const workflow = getVersionWorkflow(version);
+  const workflow = getRequirementWorkflowType(requirement);
   if (!workflow) {
-    throw new DomainError('INVALID_ARGUMENT', '该事项所属版本尚未配置工作流', {
+    throw new DomainError('INVALID_ARGUMENT', '该事项所属子需求尚未绑定工作流类型', {
       nodeId: item.id,
-      versionId: version.id,
+      requirementId: requirement.id,
     });
   }
-  return { version, workflow };
+  return { requirement, workflow };
 }
 
 function writeItemWorkflowState(
@@ -519,6 +556,7 @@ export function execute(
           ctx,
         );
       }
+      assertRequirementWorkflowInput(state, parentKind, parent.id, command.input);
       const siblings = childItemIds(state, command.parentId);
       const item = createItemRecord(
         command.input,
@@ -638,6 +676,18 @@ export function execute(
       }
       const newParent = requireActiveEntity(state, command.newParentId);
       assertNotSystemParent(state, command.newParentId);
+      const newParentKind = kindOf(state, newParent.id);
+      if (
+        isRequirementItem(item) &&
+        newParentKind === 'item' &&
+        isRequirementItem(getItem(state, newParent.id)) &&
+        getRequirementWorkflowTypeId(item) === null
+      ) {
+        throw new DomainError('INVALID_ARGUMENT', '拆分子需求时必须绑定一个工作流类型', {
+          nodeId: item.id,
+          parentId: newParent.id,
+        });
+      }
       const sortOrder = command.sortOrder ?? childItemIds(state, newParent.id).length;
       let next = patchItem(state, item.id, { sortOrder }, now);
       next = setItemParent(next, item.id, newParent.id);
@@ -684,6 +734,9 @@ export function execute(
         throw new DomainError('INVALID_ARGUMENT', '分解必须至少包含一个子事项', {
           nodeId: item.id,
         });
+      }
+      for (const input of command.children) {
+        assertRequirementWorkflowInput(state, 'item', item.id, input);
       }
       const drafts: DraftEvent[] = [];
       let next: ProjectState = patchItem(
@@ -2371,26 +2424,38 @@ export function execute(
       );
     }
 
-    case 'configure_workflow': {
-      const version = getVersion(state, command.versionId);
-      if (version.deletedAt !== null) {
-        throw new DomainError('NODE_NOT_FOUND', `版本已删除：${command.versionId}`, {
-          versionId: command.versionId,
+    case 'set_requirement_workflow': {
+      const item = requireActiveItem(state, command.nodeId);
+      if (!isRequirementItem(item)) {
+        throw new DomainError('INVALID_ARGUMENT', '只有需求事项可以绑定工作流类型', {
+          nodeId: item.id,
+          type: item.type,
         });
       }
-      const template = findWorkflowTemplate(command.templateId);
-      if (!template) {
-        throw new DomainError('INVALID_ARGUMENT', `未知工作流模板：${command.templateId}`, {
-          templateId: command.templateId,
-          available: listWorkflowTemplates().map((entry) => entry.id),
+      const workflow = findWorkflowType(command.workflowType);
+      if (!workflow) {
+        throw new DomainError('INVALID_ARGUMENT', `未知工作流类型：${command.workflowType}`, {
+          workflowType: command.workflowType,
+          available: listWorkflowTypes().map((entry) => entry.id),
         });
       }
-      const existing = getVersionWorkflow(version);
-      const instance = workflowInstanceFromTemplate(template, existing, now, command.name);
-      const next = patchVersion(
+      const existingRequirement =
+        item.metadata?.requirement && typeof item.metadata.requirement === 'object' && !Array.isArray(item.metadata.requirement)
+          ? (item.metadata.requirement as Record<string, unknown>)
+          : {};
+      const next = patchItem(
         state,
-        version.id,
-        { metadata: { ...version.metadata, workflow: instance } },
+        item.id,
+        {
+          metadata: {
+            ...item.metadata,
+            requirement: {
+              ...existingRequirement,
+              workflowType: workflow.id,
+              updatedAt: now,
+            },
+          },
+        },
         now,
       );
       return commit(
@@ -2398,13 +2463,12 @@ export function execute(
         [
           draftEvent(
             'workflow.configured',
-            version.id,
+            item.id,
             {
-              versionId: version.id,
-              templateId: instance.templateId,
-              name: instance.name,
-              view: instance.view,
-              stages: instance.stages.map((stage) => stage.id),
+              requirementId: item.id,
+              workflowType: workflow.id,
+              view: workflow.view,
+              viewLabel: workflow.viewLabel,
             },
             command.reason ?? null,
           ),
@@ -2415,7 +2479,7 @@ export function execute(
 
     case 'set_workflow_item_stage': {
       const item = requireActiveItem(state, command.nodeId);
-      const { version, workflow } = workflowContextForItem(state, item);
+      const { requirement, workflow } = workflowContextForItem(state, item);
       const stage = workflowStage(workflow, command.stage);
       if (!stage) {
         throw new DomainError('INVALID_ARGUMENT', `未知工作流阶段：${command.stage}`, {
@@ -2440,10 +2504,10 @@ export function execute(
         });
       }
       const nextState: WorkflowItemState = {
+        ...current,
         stage: stage.id,
         note,
         blockedReason: stage.id === 'blocked' ? (note || current.blockedReason || '') : null,
-        acceptance: current.acceptance,
         updatedAt: now,
       };
       const next = writeItemWorkflowState(state, item, nextState, now);
@@ -2454,8 +2518,8 @@ export function execute(
             'workflow.stage_changed',
             item.id,
             {
-              versionId: version.id,
-              templateId: workflow.templateId,
+              requirementId: requirement.id,
+              workflowType: workflow.id,
               from: current.stage,
               to: stage.id,
               note,
@@ -2467,9 +2531,42 @@ export function execute(
       );
     }
 
+    case 'set_workflow_item_detail': {
+      const item = requireActiveItem(state, command.nodeId);
+      const { requirement, workflow } = workflowContextForItem(state, item);
+      if (command.detail.length > 50000) {
+        throw new DomainError('INVALID_ARGUMENT', '详细描述不能超过 50000 字符', {
+          nodeId: item.id,
+        });
+      }
+      const current = getItemWorkflowState(item, workflow);
+      const nextState: WorkflowItemState = {
+        ...current,
+        detail: command.detail,
+        updatedAt: now,
+      };
+      const next = writeItemWorkflowState(state, item, nextState, now);
+      return commit(
+        next,
+        [
+          draftEvent(
+            'workflow.item_detail_updated',
+            item.id,
+            {
+              requirementId: requirement.id,
+              workflowType: workflow.id,
+              length: command.detail.length,
+            },
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
     case 'record_workflow_acceptance': {
       const item = requireActiveItem(state, command.nodeId);
-      const { version, workflow } = workflowContextForItem(state, item);
+      const { requirement, workflow } = workflowContextForItem(state, item);
       const by = command.by.trim();
       if (!by) {
         throw new DomainError('INVALID_ARGUMENT', '验收人不能为空', { nodeId: item.id });
@@ -2491,7 +2588,7 @@ export function execute(
       const targetStage = workflowStage(workflow, targetStageId);
       if (!targetStage) {
         throw new DomainError('INVALID_CONFIG', '工作流验收阶段配置缺失', {
-          versionId: version.id,
+          requirementId: requirement.id,
           stageId: targetStageId,
         });
       }
@@ -2504,8 +2601,8 @@ export function execute(
         recordedAt: now,
       };
       const nextState: WorkflowItemState = {
+        ...current,
         stage: targetStage.id,
-        note: current.note,
         blockedReason: passed ? null : current.blockedReason,
         acceptance,
         updatedAt: now,
@@ -2518,8 +2615,8 @@ export function execute(
             'workflow.acceptance_recorded',
             item.id,
             {
-              versionId: version.id,
-              templateId: workflow.templateId,
+              requirementId: requirement.id,
+              workflowType: workflow.id,
               itemId: item.id,
               result: command.result,
               stage: targetStage.id,

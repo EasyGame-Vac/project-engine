@@ -5,7 +5,7 @@ export type PageKey =
   | 'project'
   | 'projectSettings'
   | 'versions'
-  | 'workflow'
+  | 'requirements'
   | 'mission'
   | 'inbox'
   | 'memory'
@@ -70,11 +70,11 @@ export const PAGES: readonly PageMeta[] = [
     group: 'work',
   },
   {
-    key: 'workflow',
-    label: '工作流',
-    icon: 'card',
-    title: '工作流',
-    subtitle: '按版本选择工作流：清单展示、逐项推进与验收记录',
+    key: 'requirements',
+    label: '需求',
+    icon: 'requirement',
+    title: '需求界面',
+    subtitle: '需求拆分为子需求，每个子需求绑定一个工作流类型并按对应界面完成',
     tint: '#0ea5e9',
     group: 'work',
   },

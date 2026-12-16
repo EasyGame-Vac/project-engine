@@ -34,6 +34,7 @@ const newNodeSchema = z.object({
   owner: z.string().max(64).nullable().optional(),
   plannedStart: z.string().max(32).nullable().optional(),
   plannedEnd: z.string().max(32).nullable().optional(),
+  workflowType: z.string().min(1).max(60).optional(),
   criteria: z
     .array(z.object({ description: z.string().min(1).max(500), required: z.boolean().optional() }))
     .optional(),
@@ -383,10 +384,9 @@ const baseCommandSchema = z.discriminatedUnion('type', [
       .optional(),
   }),
   z.object({
-    type: z.literal('configure_workflow'),
-    versionId: z.string().min(1),
-    templateId: z.string().min(1).max(60),
-    name: z.string().trim().min(1).max(200).optional(),
+    type: z.literal('set_requirement_workflow'),
+    nodeId: z.string().min(1),
+    workflowType: z.string().min(1).max(60),
     reason: z.string().max(500).optional(),
   }),
   z.object({
@@ -394,6 +394,12 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     nodeId: z.string().min(1),
     stage: z.string().min(1).max(60),
     note: z.string().max(2000).optional(),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('set_workflow_item_detail'),
+    nodeId: z.string().min(1),
+    detail: z.string().max(50000),
     reason: z.string().max(500).optional(),
   }),
   z.object({

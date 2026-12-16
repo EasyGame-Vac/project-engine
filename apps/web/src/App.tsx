@@ -31,7 +31,7 @@ import { SettingsPage } from './pages/Settings';
 import { SystemDetailPage } from './pages/SystemDetail';
 import { SystemsPage } from './pages/Systems';
 import { VersionsPage } from './pages/Versions';
-import { WorkflowsPage } from './pages/Workflows';
+import { RequirementsPage } from './pages/Requirements';
 import { WorkPage } from './pages/Work';
 import { allVersionViews, type PageProps } from './pages/shared';
 import type { CreateNodeSpec, NodePatch, ProjectInfoInput } from './pages/shared';
@@ -583,6 +583,7 @@ export default function App() {
         ...(spec.start ? { plannedStart: spec.start } : {}),
         ...(spec.due ? { plannedEnd: spec.due } : {}),
         ...(spec.status ? { status: spec.status } : {}),
+        ...(spec.workflowType ? { workflowType: spec.workflowType } : {}),
         ...(spec.metadata ? { metadata: spec.metadata } : {}),
         ...(spec.systemIds?.length ? { systemIds: spec.systemIds } : {}),
       },
@@ -746,8 +747,8 @@ export default function App() {
         return <ProjectInfoPage {...pageProps} mode="settings" />;
       case 'versions':
         return <VersionsPage {...pageProps} />;
-      case 'workflow':
-        return <WorkflowsPage {...pageProps} />;
+      case 'requirements':
+        return <RequirementsPage {...pageProps} />;
       case 'mission':
         return <MissionPage {...pageProps} />;
       case 'inbox':

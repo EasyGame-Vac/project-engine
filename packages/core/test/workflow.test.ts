@@ -1,53 +1,119 @@
 import { describe, expect, it } from 'vitest';
 import {
   DomainError,
-  WORKFLOW_TEMPLATES,
-  buildWorkflowBoard,
+  WORKFLOW_TYPES,
+  buildRequirementBoard,
+  buildRequirementTree,
   getItemWorkflowState,
-  getVersionWorkflow,
-  listWorkflowTemplates,
+  getRequirementWorkflowType,
+  getRequirementWorkflowTypeId,
+  listWorkflowTypes,
   workflowStage,
 } from '../src/index.js';
 import { addNode, catchDomainError, makeService } from './helpers.js';
 
-describe('工作流 workflow', () => {
-  it('模板目录包含逐项清单与阶段门禁两种工作流，各有展示/推进/验收定义', () => {
-    const templates = listWorkflowTemplates();
-    expect(templates.map((item) => item.id)).toEqual(['skill-checklist', 'stage-gate']);
-    expect(new Set(templates.map((item) => item.view)).size).toBeGreaterThan(1);
-    for (const template of templates) {
-      expect(template.stages.length).toBeGreaterThan(1);
-      expect(template.advancement.description.length).toBeGreaterThan(0);
-      expect(template.acceptance.itemRule.length).toBeGreaterThan(0);
-      expect(template.acceptance.finalRule.length).toBeGreaterThan(0);
-      expect(template.stages.some((stage) => stage.id === template.acceptance.passedStage)).toBe(true);
-      expect(template.stages.some((stage) => stage.id === template.acceptance.failedStage)).toBe(true);
-    }
+function setupRequirement() {
+  const svc = makeService();
+  const version = svc.rootId;
+  const requirement = addNode(svc, version, '牌店挑战2.0', { type: 'requirement' });
+  const subRequirement = addNode(svc, requirement, '新技能开发', {
+    type: 'requirement',
+    workflowType: 'list-table',
+    goal: '所有新技能通过测试同学手动测试',
+  });
+  return { svc, version, requirement, subRequirement };
+}
+
+describe('工作流类型与需求/子需求', () => {
+  it('内置列表型工作流：展示方式为在线表格，有独立阶段与验收标准', () => {
+    const types = listWorkflowTypes();
+    expect(types.map((entry) => entry.id)).toEqual(['list-table']);
+    const list = types[0]!;
+    expect(list.name).toBe('列表型');
+    expect(list.view).toBe('list-table');
+    expect(list.viewLabel).toBe('在线表格');
+    expect(list.stages.some((stage) => stage.id === list.acceptance.passedStage)).toBe(true);
+    expect(list.stages.some((stage) => stage.id === list.acceptance.failedStage)).toBe(true);
+    expect(workflowStage(list, 'qa_passed')?.acceptanceControlled).toBe(true);
   });
 
-  it('为版本启用工作流，并把版本下的事项作为清单行展示与推进', () => {
+  it('拆分子需求时必须且只能绑定一个工作流类型', () => {
     const svc = makeService();
     const version = svc.rootId;
-    const skillA = addNode(svc, version, '技能 A：客户端机制');
-    const skillB = addNode(svc, version, '技能 B：客户端机制');
+    const requirement = addNode(svc, version, '牌店挑战2.0', { type: 'requirement' });
+    // 顶层需求允许不绑定工作流
+    expect(getRequirementWorkflowTypeId(svc.state.items[requirement]!)).toBeNull();
+    expect(buildRequirementTree(svc.state, version)).toHaveLength(1);
 
-    // 未配置工作流时看板 workflow 为 null，set stage 必须失败
-    expect(buildWorkflowBoard(svc.state, version).workflow).toBeNull();
-    const notConfigured = catchDomainError(() =>
-      svc.dispatch({ type: 'set_workflow_item_stage', nodeId: skillA, stage: 'in_progress' }),
+    // 子需求没有工作流类型必须失败
+    const missing = catchDomainError(() =>
+      svc.dispatch({
+        type: 'create_node',
+        parentId: requirement,
+        input: { name: '新技能开发', type: 'requirement' },
+      }),
     );
-    expect(notConfigured.code).toBe('INVALID_ARGUMENT');
-    expect(notConfigured.message).toContain('尚未配置工作流');
+    expect(missing.code).toBe('INVALID_ARGUMENT');
+    expect(missing.message).toContain('必须绑定一个工作流类型');
 
-    svc.dispatch({ type: 'configure_workflow', versionId: version, templateId: 'skill-checklist' });
-    const versionRecord = svc.state.versions[version]!;
-    const workflow = getVersionWorkflow(versionRecord)!;
-    expect(workflow.templateId).toBe('skill-checklist');
-    expect(workflow.name).toBe('逐项清单工作流');
-    expect(workflowStage(workflow, 'qa_passed')?.acceptanceControlled).toBe(true);
-    expect(svc.state.events.at(-1)?.type).toBe('workflow.configured');
+    // 未知工作流类型必须失败
+    const invalid = catchDomainError(() =>
+      svc.dispatch({
+        type: 'create_node',
+        parentId: requirement,
+        input: { name: '新技能开发', type: 'requirement', workflowType: 'nope' },
+      }),
+    );
+    expect(invalid.code).toBe('INVALID_ARGUMENT');
+    expect(invalid.details['available']).toEqual(['list-table']);
 
-    let board = buildWorkflowBoard(svc.state, version);
+    // 合法创建子需求，恰好绑定一个工作流类型
+    const subId = addNode(svc, requirement, '新技能开发', {
+      type: 'requirement',
+      workflowType: 'list-table',
+    });
+    const sub = svc.state.items[subId]!;
+    expect(getRequirementWorkflowTypeId(sub)).toBe('list-table');
+    expect(getRequirementWorkflowType(sub)?.viewLabel).toBe('在线表格');
+
+    // 已有子需求可通过命令更换工作流类型，但仍只能一个
+    const setResult = svc.dispatch({
+      type: 'set_requirement_workflow',
+      nodeId: subId,
+      workflowType: 'list-table',
+      reason: '确认使用列表型',
+    });
+    expect(setResult.at(-1)?.type).toBe('workflow.configured');
+
+    const tree = buildRequirementTree(svc.state, version);
+    expect(tree[0]?.name).toBe('牌店挑战2.0');
+    expect(tree[0]?.children[0]?.name).toBe('新技能开发');
+    expect(tree[0]?.children[0]?.workflowType).toBe('list-table');
+  });
+
+  it('非需求事项不能绑定工作流类型；非列表型的行事项不能推进', () => {
+    const svc = makeService();
+    const task = addNode(svc, svc.rootId, '普通任务');
+    const error = catchDomainError(() =>
+      svc.dispatch({ type: 'set_requirement_workflow', nodeId: task, workflowType: 'list-table' }),
+    );
+    expect(error.code).toBe('INVALID_ARGUMENT');
+
+    const row = addNode(svc, task, '子任务');
+    const flowError = catchDomainError(() =>
+      svc.dispatch({ type: 'set_workflow_item_stage', nodeId: row, stage: 'in_progress' }),
+    );
+    expect(flowError.code).toBe('INVALID_ARGUMENT');
+    expect(flowError.message).toContain('不属于任何需求/子需求');
+  });
+
+  it('列表型工作流：行事项逐项推进、验收通过/不通过与最终完成', () => {
+    const { svc, subRequirement } = setupRequirement();
+    const skillA = addNode(svc, subRequirement, '技能 A：客户端机制');
+    const skillB = addNode(svc, subRequirement, '技能 B：客户端机制');
+
+    let board = buildRequirementBoard(svc.state, subRequirement);
+    expect(board.workflow?.viewLabel).toBe('在线表格');
     expect(board.items).toHaveLength(2);
     expect(board.summary.notStarted).toBe(2);
     expect(board.summary.percent).toBe(0);
@@ -55,19 +121,17 @@ describe('工作流 workflow', () => {
     expect(board.summary.nextAction).toContain('开始推进');
 
     svc.dispatch({ type: 'set_workflow_item_stage', nodeId: skillA, stage: 'in_progress' });
-    expect(getItemWorkflowState(svc.state.items[skillA]!, workflow).stage).toBe('in_progress');
-    board = buildWorkflowBoard(svc.state, version);
+    expect(getItemWorkflowState(svc.state.items[skillA]!, board.workflow!).stage).toBe('in_progress');
+    board = buildRequirementBoard(svc.state, subRequirement);
     expect(board.summary.inProgress).toBe(1);
     expect(board.items.find((item) => item.itemId === skillA)?.stageLabel).toBe('实现中');
 
-    // 直接改到验收阶段被拒绝，必须通过验收命令
     const direct = catchDomainError(() =>
       svc.dispatch({ type: 'set_workflow_item_stage', nodeId: skillA, stage: 'qa_passed' }),
     );
     expect(direct.code).toBe('INVALID_ARGUMENT');
     expect(direct.message).toContain('验收命令');
 
-    // 验收人和说明必填
     const missingBy = catchDomainError(() =>
       svc.dispatch({
         type: 'record_workflow_acceptance',
@@ -89,7 +153,6 @@ describe('工作流 workflow', () => {
     );
     expect(missingNote.code).toBe('INVALID_ARGUMENT');
 
-    // 记录不通过 → 失败阶段 → 返工后可再次验收通过
     svc.dispatch({
       type: 'record_workflow_acceptance',
       nodeId: skillA,
@@ -97,7 +160,7 @@ describe('工作流 workflow', () => {
       by: '测试同学',
       note: '技能 A 数值不符',
     });
-    board = buildWorkflowBoard(svc.state, version);
+    board = buildRequirementBoard(svc.state, subRequirement);
     expect(board.items.find((item) => item.itemId === skillA)?.failed).toBe(true);
     expect(board.summary.failed).toBe(1);
 
@@ -110,7 +173,7 @@ describe('工作流 workflow', () => {
       note: '修正后手动测试通过',
       evidenceUri: 'https://example.com/qa/1',
     });
-    board = buildWorkflowBoard(svc.state, version);
+    board = buildRequirementBoard(svc.state, subRequirement);
     const itemA = board.items.find((item) => item.itemId === skillA)!;
     expect(itemA.passed).toBe(true);
     expect(itemA.acceptance?.by).toBe('测试同学');
@@ -119,7 +182,6 @@ describe('工作流 workflow', () => {
     expect(board.summary.finalReady).toBe(false);
     expect(board.summary.nextItemId).toBe(skillB);
 
-    // 阻塞阶段必须有说明
     const blockedNoReason = catchDomainError(() =>
       svc.dispatch({ type: 'set_workflow_item_stage', nodeId: skillB, stage: 'blocked' }),
     );
@@ -130,15 +192,13 @@ describe('工作流 workflow', () => {
       stage: 'blocked',
       note: '等待配置表导出',
     });
-    board = buildWorkflowBoard(svc.state, version);
+    board = buildRequirementBoard(svc.state, subRequirement);
     const itemB = board.items.find((item) => item.itemId === skillB)!;
     expect(itemB.blockedBy).toEqual([]);
     expect(itemB.stage).toBe('blocked');
     expect(itemB.blockedReason).toBe('等待配置表导出');
     expect(itemB.ready).toBe(false);
-    expect(board.summary.blocked).toBe(1);
 
-    // 解除阻塞并验收通过 → 全部完成
     svc.dispatch({ type: 'set_workflow_item_stage', nodeId: skillB, stage: 'ready_for_qa' });
     svc.dispatch({
       type: 'record_workflow_acceptance',
@@ -147,23 +207,20 @@ describe('工作流 workflow', () => {
       by: '测试同学',
       note: '技能 B 手动测试通过',
     });
-    board = buildWorkflowBoard(svc.state, version);
+    board = buildRequirementBoard(svc.state, subRequirement);
     expect(board.summary.passed).toBe(2);
     expect(board.summary.percent).toBe(100);
     expect(board.summary.finalReady).toBe(true);
     expect(board.summary.nextAction).toBeNull();
-    expect(board.items.every((item) => item.passed)).toBe(true);
   });
 
-  it('依赖会阻塞后续事项，前置事项通过验收后自动解除', () => {
-    const svc = makeService();
-    const version = svc.rootId;
-    const first = addNode(svc, version, '技能 A');
-    const second = addNode(svc, version, '技能 B');
-    svc.dispatch({ type: 'configure_workflow', versionId: version, templateId: 'skill-checklist' });
+  it('依赖会阻塞后续行事项，前置事项通过验收后自动解除', () => {
+    const { svc, subRequirement } = setupRequirement();
+    const first = addNode(svc, subRequirement, '技能 A');
+    const second = addNode(svc, subRequirement, '技能 B');
     svc.dispatch({ type: 'add_dependency', prerequisiteId: first, dependentId: second });
 
-    let board = buildWorkflowBoard(svc.state, version);
+    let board = buildRequirementBoard(svc.state, subRequirement);
     const bBefore = board.items.find((item) => item.itemId === second)!;
     expect(bBefore.blockedBy.map((entry) => entry.id)).toEqual([first]);
     expect(bBefore.ready).toBe(false);
@@ -177,57 +234,76 @@ describe('工作流 workflow', () => {
       by: '测试同学',
       note: '通过',
     });
-    board = buildWorkflowBoard(svc.state, version);
+    board = buildRequirementBoard(svc.state, subRequirement);
     const bAfter = board.items.find((item) => item.itemId === second)!;
     expect(bAfter.blockedBy).toEqual([]);
     expect(bAfter.ready).toBe(true);
     expect(board.summary.nextItemId).toBe(second);
   });
 
-  it('阶段门禁工作流有独立阶段与验收阶段，未知模板与非法阶段显式报错', () => {
-    const svc = makeService();
-    const version = svc.rootId;
-    const item = addNode(svc, version, '接口开发');
-    svc.dispatch({ type: 'configure_workflow', versionId: version, templateId: 'stage-gate' });
-    const workflow = getVersionWorkflow(svc.state.versions[version]!)!;
-    expect(workflow.view).toBe('stage-board');
-    expect(workflow.stages.map((stage) => stage.id)).toContain('requirement');
-    expect(workflow.acceptance.passedStage).toBe('delivered');
+  it('列表型行事项可以保存详细描述，阶段变化和验收不会丢失详情', () => {
+    const { svc, subRequirement } = setupRequirement();
+    const row = addNode(svc, subRequirement, '26：生命值替代费用');
+    const detail = '## 26：生命值替代费用\n\n**效果**：打出这张卡不消耗费用，转而消耗生命值。\n\n- 消耗基地血量';
+    svc.dispatch({ type: 'set_workflow_item_detail', nodeId: row, detail });
+    let board = buildRequirementBoard(svc.state, subRequirement);
+    let rowView = board.items.find((item) => item.itemId === row)!;
+    expect(rowView.detail).toBe(detail);
+    expect(svc.state.events.at(-1)?.type).toBe('workflow.item_detail_updated');
 
-    svc.dispatch({ type: 'set_workflow_item_stage', nodeId: item, stage: 'implementation' });
+    svc.dispatch({ type: 'set_workflow_item_stage', nodeId: row, stage: 'in_progress', note: '实现中' });
+    board = buildRequirementBoard(svc.state, subRequirement);
+    rowView = board.items.find((item) => item.itemId === row)!;
+    expect(rowView.detail).toBe(detail);
+    expect(rowView.stage).toBe('in_progress');
+
     svc.dispatch({
       type: 'record_workflow_acceptance',
-      nodeId: item,
+      nodeId: row,
       result: 'passed',
-      by: '验收人',
-      note: '验证通过',
+      by: '测试同学',
+      note: '手动测试通过',
     });
-    const board = buildWorkflowBoard(svc.state, version);
-    expect(board.items[0]?.stage).toBe('delivered');
-    expect(board.summary.finalReady).toBe(true);
+    board = buildRequirementBoard(svc.state, subRequirement);
+    rowView = board.items.find((item) => item.itemId === row)!;
+    expect(rowView.detail).toBe(detail);
+    expect(rowView.passed).toBe(true);
 
-    const badTemplate = catchDomainError(() =>
-      svc.dispatch({ type: 'configure_workflow', versionId: version, templateId: 'nope' }),
+    const tooLong = catchDomainError(() =>
+      svc.dispatch({ type: 'set_workflow_item_detail', nodeId: row, detail: 'x'.repeat(50001) }),
     );
-    expect(badTemplate).toBeInstanceOf(DomainError);
-    expect(badTemplate.code).toBe('INVALID_ARGUMENT');
-    expect(badTemplate.details['available']).toEqual(WORKFLOW_TEMPLATES.map((entry) => entry.id));
-
-    const badStage = catchDomainError(() =>
-      svc.dispatch({ type: 'set_workflow_item_stage', nodeId: item, stage: 'missing-stage' }),
-    );
-    expect(badStage.code).toBe('INVALID_ARGUMENT');
+    expect(tooLong.code).toBe('INVALID_ARGUMENT');
   });
 
-  it('不属于版本的事项不能使用工作流', () => {
-    const svc = makeService();
-    const parent = addNode(svc, svc.rootId, '父事项');
-    const child = addNode(svc, parent, '子事项');
-    svc.dispatch({ type: 'configure_workflow', versionId: svc.rootId, templateId: 'skill-checklist' });
-    const error = catchDomainError(() =>
-      svc.dispatch({ type: 'set_workflow_item_stage', nodeId: child, stage: 'in_progress' }),
+  it('decompose_node 拆子需求时同样强制绑定工作流类型', () => {
+    const { svc, requirement } = setupRequirement();
+    const missing = catchDomainError(() =>
+      svc.dispatch({
+        type: 'decompose_node',
+        nodeId: requirement,
+        children: [{ name: '新的子需求', type: 'requirement' }],
+      }),
     );
-    expect(error.code).toBe('INVALID_ARGUMENT');
-    expect(error.message).toContain('不属于任何有效版本');
+    expect(missing.code).toBe('INVALID_ARGUMENT');
+    expect(missing.message).toContain('必须绑定一个工作流类型');
+
+    svc.dispatch({
+      type: 'decompose_node',
+      nodeId: requirement,
+      children: [{ name: '客户端配置', type: 'requirement', workflowType: 'list-table' }],
+    });
+    const tree = buildRequirementTree(svc.state, svc.rootId);
+    expect(tree[0]?.children.some((child) => child.name === '客户端配置' && child.workflowType === 'list-table')).toBe(true);
+  });
+
+  it('需求工作流类型注册表与命令保持一致', () => {
+    expect(WORKFLOW_TYPES.length).toBeGreaterThan(0);
+    const svc = makeService();
+    const requirement = addNode(svc, svc.rootId, '需求', { type: 'requirement' });
+    const bad = catchDomainError(() =>
+      svc.dispatch({ type: 'set_requirement_workflow', nodeId: requirement, workflowType: 'missing' }),
+    );
+    expect(bad).toBeInstanceOf(DomainError);
+    expect(bad.details['available']).toEqual(WORKFLOW_TYPES.map((entry) => entry.id));
   });
 });

@@ -275,6 +275,7 @@ export type DomainEventType =
   | 'change.recorded'
   | 'workflow.configured'
   | 'workflow.stage_changed'
+  | 'workflow.item_detail_updated'
   | 'workflow.acceptance_recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */

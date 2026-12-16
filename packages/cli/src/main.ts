@@ -25,8 +25,11 @@ import {
   buildVersionRetro,
   buildWorkEpisode,
   buildWorkThread,
-  buildWorkflowBoard,
-  listWorkflowTemplates,
+  buildRequirementBoard,
+  buildRequirementTree,
+  findWorkflowType,
+  isRequirementItem,
+  listWorkflowTypes,
   changesForItem,
   checkPlan,
   checkVersionDraft,
@@ -199,19 +202,23 @@ const HELP = `研发中台 CLI（rdhub）
    qa confirm <id> [--undo]               标记已确认 / 取消确认
    qa rm <id>                             删除一条 Q&A
 
-工作流（按任务选择不同展示/推进/验收方式）
-  workflow templates                    列出内置工作流模板
-  workflow status --version <版本> [--json] 查看版本工作流看板与下一步
-  workflow next --version <版本> [--json]  只输出下一项与建议动作
-  workflow configure <模板id> --version <版本> [--name <名称>] [--reason <原因>]
-                                        为版本启用工作流模板
-  workflow set <事项> <阶段> [--note <说明>] [--reason <原因>]
-                                        更新事项工作流阶段（验收阶段需用 workflow qa）
-  workflow qa <事项> passed|failed --by <验收人> --note <说明> [--evidence <链接>] [--reason <原因>]
+需求与工作流（每个子需求必须绑定一个工作流类型）
+  requirement list [--version <版本>] [--json] 查看需求/子需求树
+  requirement add <名称> --parent <版本|需求> [--goal <目标>] [--workflow <类型>]
+                                        新建需求；拆分子需求时必须指定 --workflow
+  requirement workflow <需求> <工作流类型> [--reason <原因>]
+                                        设置/更换需求绑定的工作流类型
+  requirement view <需求> [--json]      查看需求绑定的工作流界面数据（如在线表格）
+  workflow types                        列出工作流类型
+  workflow set <行事项> <阶段> [--note <说明>] [--reason <原因>]
+                                        更新列表型需求下的事项阶段（验收阶段需用 workflow qa）
+  workflow detail <行事项> --text <说明> | --file <md文件> [--reason <原因>]
+                                        设置列表型行事项的详细描述（Markdown，支持从文件导入）
+  workflow qa <行事项> passed|failed --by <验收人> --note <说明> [--evidence <链接>] [--reason <原因>]
                                         记录验收结果；通过/失败由验收结论进入对应阶段
 
 写入（节点可用 id、名称或路径）
-  add <名称> [--parent <节点>] [--type <类型>] [--weight <w>] [--owner <人>] [--due YYYY-MM-DD] [--goal <目标>] [--system <系统>]
+  add <名称> [--parent <节点>] [--type <类型>] [--workflow <类型>] [--weight <w>] [--owner <人>] [--due YYYY-MM-DD] [--goal <目标>] [--system <系统>]
   update <节点> [--goal <目标>] [--due YYYY-MM-DD] [--priority P0|P1|P2|P3|off]
                 [--owner <人>] [--name <名称>] [--sort <n>] [--doc-link <链接>] [--doc-link-rm <链接>] [--doc-title <标题>]
   apply <文件> [--dry-run] [--json] [--verbose] [--id <id>] [--reason <原因>]
@@ -1877,6 +1884,33 @@ async function sendCommand(
   return ctx.client.command(projectId, command, state.project.revision);
 }
 
+function requireVersionRecord(state: ProjectState, model: ItemReadModel, ref: string) {
+  const node = resolveNode(model, ref);
+  const version = state.versions[node.id];
+  if (!version || version.deletedAt !== null) fail(`不是有效版本：${ref}`);
+  return version;
+}
+
+function resolveNodeId(state: ProjectState, model: ItemReadModel, ref: string): string {
+  if (state.versions[ref] || state.items[ref] || state.systems[ref]) return ref;
+  return resolveNode(model, ref).id;
+}
+
+function requireRequirementRecord(state: ProjectState, model: ItemReadModel, ref: string) {
+  const id = resolveNodeId(state, model, ref);
+  const item = state.items[id];
+  if (!item || item.deletedAt !== null) fail(`不是有效事项：${ref}`);
+  if (!isRequirementItem(item)) fail(`不是需求事项：${ref}`);
+  return item;
+}
+
+function requireWorkflowRow(state: ProjectState, model: ItemReadModel, ref: string) {
+  const id = resolveNodeId(state, model, ref);
+  const item = state.items[id];
+  if (!item || item.deletedAt !== null) fail(`不是有效事项：${ref}`);
+  return item;
+}
+
 type Handler = (ctx: Ctx, args: ParsedArgs) => Promise<void>;
 
 const handlers: Record<string, Handler> = {
@@ -3194,6 +3228,7 @@ const handlers: Record<string, Handler> = {
         ...(flagNumber(args.flags, 'weight') ? { weight: flagNumber(args.flags, 'weight') } : {}),
         ...(flagString(args.flags, 'owner') ? { owner: flagString(args.flags, 'owner') } : {}),
         ...(due ? { plannedEnd: due } : {}),
+        ...(flagString(args.flags, 'workflow') ? { workflowType: flagString(args.flags, 'workflow') } : {}),
       },
     });
     const systemRef = flagString(args.flags, 'system');
@@ -5254,117 +5289,185 @@ const handlers: Record<string, Handler> = {
     print({ ok: true, id });
   },
 
-  async 'workflow templates'() {
-    print(listWorkflowTemplates());
+  async 'requirement list'(ctx, args) {
+    const { state, model } = await loadModel(ctx, args);
+    const versionRef = flagString(args.flags, 'version');
+    const versions = versionRef
+      ? [requireVersionRecord(state, model, versionRef)]
+      : Object.values(state.versions)
+          .filter((version) => version.deletedAt === null && version.status !== 'cancelled')
+          .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+    const payload = versions.map((version) => ({
+      versionId: version.id,
+      versionName: version.name,
+      requirements: buildRequirementTree(state, version.id),
+    }));
+    if (flagBool(args.flags, 'json')) {
+      print(versionRef ? payload[0] : payload);
+      return;
+    }
+    const lines: string[] = [];
+    for (const entry of payload) {
+      lines.push(`版本：${entry.versionName}`);
+      if (entry.requirements.length === 0) {
+        lines.push('  （暂无需求）');
+        continue;
+      }
+      const render = (nodes: ReturnType<typeof buildRequirementTree>, depth: number) => {
+        for (const node of nodes) {
+          const workflow = node.workflowType ? findWorkflowType(node.workflowType) : undefined;
+          const badge = workflow ? `[${workflow.name} · ${workflow.viewLabel}]` : '[需求容器]';
+          lines.push(`${'  '.repeat(depth + 1)}- ${node.name} ${badge}${node.goal ? `：${node.goal}` : ''}`);
+          render(node.children, depth + 1);
+        }
+      };
+      render(entry.requirements, 0);
+    }
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
-  async 'workflow status'(ctx, args) {
-    const versionRef = flagString(args.flags, 'version');
-    if (!versionRef) fail('请用 --version 指定版本（id 或名称）');
-    const { state, model } = await loadModel(ctx, args);
-    const node = resolveNode(model, versionRef);
-    if (!state.versions[node.id] || state.versions[node.id]!.deletedAt !== null) {
-      fail(`不是有效版本：${versionRef}`);
+  async 'requirement add'(ctx, args) {
+    const name = args.positionals[0];
+    if (!name) fail('用法：rdhub requirement add <名称> --parent <版本|需求> [--goal <目标>] [--workflow <类型>]');
+    const parentRef = flagString(args.flags, 'parent');
+    if (!parentRef) fail('请用 --parent 指定父版本或父需求');
+    const { project, state, model } = await loadModel(ctx, args);
+    const parentId = resolveNodeId(state, model, parentRef);
+    const parentVersion = state.versions[parentId];
+    const parentItem = state.items[parentId];
+    if (!parentVersion && !(parentItem && isRequirementItem(parentItem))) {
+      fail('--parent 必须是版本或需求事项');
     }
-    const board = buildWorkflowBoard(state, node.id);
+    const goal = flagString(args.flags, 'goal');
+    const workflowType = flagString(args.flags, 'workflow');
+    const reason = flagString(args.flags, 'reason');
+    const result = await sendCommand(ctx, project.id, {
+      type: 'create_node',
+      parentId,
+      input: {
+        name,
+        type: 'requirement',
+        ...(goal ? { goal } : {}),
+        ...(workflowType ? { workflowType } : {}),
+      },
+    });
+    const created = (result.events as Array<{ type?: string; nodeId?: string | null }>).find(
+      (event) => event.type === 'item.created',
+    );
+    if (!created?.nodeId) fail('需求已创建，但服务器没有返回新节点 id');
+    print({
+      ok: true,
+      id: created.nodeId,
+      name,
+      parentId,
+      ...(workflowType ? { workflowType } : {}),
+      ...(reason ? { reason } : {}),
+      revision: result.revision,
+    });
+  },
+
+  async 'requirement workflow'(ctx, args) {
+    const ref = args.positionals[0];
+    const workflowType = args.positionals[1];
+    if (!ref || !workflowType) fail('用法：rdhub requirement workflow <需求> <工作流类型> [--reason <原因>]');
+    const { project, state, model } = await loadModel(ctx, args);
+    const item = requireRequirementRecord(state, model, ref);
+    if (!findWorkflowType(workflowType)) {
+      fail(`未知工作流类型：${workflowType}；可用：${listWorkflowTypes().map((entry) => entry.id).join('、')}`);
+    }
+    const reason = flagString(args.flags, 'reason');
+    const result = await sendCommand(ctx, project.id, {
+      type: 'set_requirement_workflow',
+      nodeId: item.id,
+      workflowType,
+      ...(reason ? { reason } : {}),
+    });
+    print({ ok: true, requirement: item.name, workflowType, revision: result.revision });
+  },
+
+  async 'requirement view'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub requirement view <需求> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const requirement = requireRequirementRecord(state, model, ref);
+    const board = buildRequirementBoard(state, requirement.id);
     if (flagBool(args.flags, 'json')) {
       print(board);
       return;
     }
-    const lines = [`工作流：${board.workflow?.name ?? '未配置'}（${board.versionName}，${board.workflow?.templateId ?? '—'}）`];
+    const lines: string[] = [];
     if (!board.workflow) {
-      lines.push('尚未配置工作流；可用 rdhub workflow configure skill-checklist --version <版本> 启用。');
+      lines.push(`需求：${board.requirementName}`);
+      lines.push('尚未绑定工作流类型；拆分子需求时请用 requirement add <名称> --parent <需求> --workflow <类型> 绑定。');
       process.stdout.write(`${lines.join('\n')}\n`);
       return;
     }
     const s = board.summary;
+    lines.push(`需求：${board.requirementName}（${board.workflow.name} · ${board.workflow.viewLabel}）`);
     lines.push(`进度：${s.percent}%（${s.passed}/${s.total} 通过；失败 ${s.failed}；阻塞 ${s.blocked}；进行中 ${s.inProgress}；未开始 ${s.notStarted}）`);
     lines.push(`推进方式：${board.workflow.advancement.description}`);
     lines.push(`验收标准：${board.workflow.acceptance.itemRule}`);
     lines.push(`最终完成：${s.finalReady ? '已达到（全部通过）' : '未达到'}`);
     lines.push(`下一项：${s.nextAction ?? '无'}`);
-    lines.push('事项：');
-    if (board.items.length === 0) lines.push('  （暂无事项）');
+    lines.push('表格行：');
+    if (board.items.length === 0) lines.push('  （暂无任务）');
     for (const item of board.items) {
       const icon = item.passed ? '✓' : item.failed ? '✗' : item.blockedBy.length > 0 || item.stage === 'blocked' ? '⛔' : item.ready ? '▶' : '·';
       const blocked = item.blockedBy.length > 0 ? `；阻塞于：${item.blockedBy.map((x) => x.name).join('、')}` : '';
       const acceptance = item.acceptance ? `；验收：${item.acceptance.result === 'passed' ? '通过' : '不通过'}（${item.acceptance.by}：${item.acceptance.note}）` : '';
-      lines.push(`  ${icon} ${item.name} [${item.stageLabel}]${blocked}${acceptance}`);
+      const detail = item.detail ? `；详情 ${item.detail.length} 字` : '';
+      lines.push(`  ${icon} ${item.name} [${item.stageLabel}]${detail}${blocked}${acceptance}`);
     }
     process.stdout.write(`${lines.join('\n')}\n`);
   },
 
-  async 'workflow next'(ctx, args) {
-    const versionRef = flagString(args.flags, 'version');
-    if (!versionRef) fail('请用 --version 指定版本（id 或名称）');
-    const { state, model } = await loadModel(ctx, args);
-    const node = resolveNode(model, versionRef);
-    if (!state.versions[node.id] || state.versions[node.id]!.deletedAt !== null) {
-      fail(`不是有效版本：${versionRef}`);
-    }
-    const board = buildWorkflowBoard(state, node.id);
-    if (flagBool(args.flags, 'json')) {
-      print({
-        versionId: board.versionId,
-        versionName: board.versionName,
-        workflow: board.workflow,
-        nextItemId: board.summary.nextItemId,
-        nextAction: board.summary.nextAction,
-        summary: board.summary,
-      });
-      return;
-    }
-    process.stdout.write(
-      `${board.summary.nextAction ?? '没有可推进的事项'}\n进度：${board.summary.percent}%（${board.summary.passed}/${board.summary.total} 通过）\n`,
-    );
-  },
-
-  async 'workflow configure'(ctx, args) {
-    const templateId = args.positionals[0];
-    if (!templateId) fail('用法：rdhub workflow configure <模板id> --version <版本> [--name <名称>] [--reason <原因>]');
-    const versionRef = flagString(args.flags, 'version');
-    if (!versionRef) fail('请用 --version 指定版本（id 或名称）');
-    const { project, state, model } = await loadModel(ctx, args);
-    const node = resolveNode(model, versionRef);
-    if (!state.versions[node.id] || state.versions[node.id]!.deletedAt !== null) {
-      fail(`不是有效版本：${versionRef}`);
-    }
-    const name = flagString(args.flags, 'name');
-    const reason = flagString(args.flags, 'reason');
-    const result = await sendCommand(ctx, project.id, {
-      type: 'configure_workflow',
-      versionId: node.id,
-      templateId,
-      ...(name ? { name } : {}),
-      ...(reason ? { reason } : {}),
-    });
-    print({ ok: true, versionId: node.id, templateId, ...(name ? { name } : {}), revision: result.revision });
+  async 'workflow types'() {
+    print(listWorkflowTypes());
   },
 
   async 'workflow set'(ctx, args) {
     const ref = args.positionals[0];
     const stage = args.positionals[1];
-    if (!ref || !stage) fail('用法：rdhub workflow set <事项> <阶段> [--note <说明>] [--reason <原因>]');
+    if (!ref || !stage) fail('用法：rdhub workflow set <行事项> <阶段> [--note <说明>] [--reason <原因>]');
     const { project, state, model } = await loadModel(ctx, args);
-    const node = resolveNode(model, ref);
-    if (!state.items[node.id] || state.items[node.id]!.deletedAt !== null) fail(`不是有效事项：${ref}`);
+    const item = requireWorkflowRow(state, model, ref);
     const note = flagString(args.flags, 'note');
     const reason = flagString(args.flags, 'reason');
     const result = await sendCommand(ctx, project.id, {
       type: 'set_workflow_item_stage',
-      nodeId: node.id,
+      nodeId: item.id,
       stage,
       ...(note !== undefined ? { note } : {}),
       ...(reason ? { reason } : {}),
     });
-    print({ ok: true, node: node.name, stage, revision: result.revision });
+    print({ ok: true, node: item.name, stage, revision: result.revision });
+  },
+
+  async 'workflow detail'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub workflow detail <行事项> --text <说明> | --file <md文件> [--reason <原因>]');
+    const file = flagString(args.flags, 'file');
+    const text = flagString(args.flags, 'text');
+    if (file !== undefined && text !== undefined) fail('--file 与 --text 只能二选一');
+    if (file === undefined && text === undefined) fail('请用 --text 或 --file 提供详细描述');
+    const detail = file !== undefined ? readFileSync(file, 'utf8') : (text ?? '');
+    const reason = flagString(args.flags, 'reason');
+    const { project, state, model } = await loadModel(ctx, args);
+    const item = requireWorkflowRow(state, model, ref);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'set_workflow_item_detail',
+      nodeId: item.id,
+      detail,
+      ...(reason ? { reason } : {}),
+    });
+    print({ ok: true, node: item.name, length: detail.length, revision: result.revision });
   },
 
   async 'workflow qa'(ctx, args) {
     const ref = args.positionals[0];
     const resultArg = args.positionals[1];
     if (!ref || (resultArg !== 'passed' && resultArg !== 'failed')) {
-      fail('用法：rdhub workflow qa <事项> passed|failed --by <验收人> --note <说明> [--evidence <链接>] [--reason <原因>]');
+      fail('用法：rdhub workflow qa <行事项> passed|failed --by <验收人> --note <说明> [--evidence <链接>] [--reason <原因>]');
     }
     const by = flagString(args.flags, 'by')?.trim();
     const note = flagString(args.flags, 'note')?.trim();
@@ -5373,18 +5476,17 @@ const handlers: Record<string, Handler> = {
     const evidenceUri = flagString(args.flags, 'evidence')?.trim();
     const reason = flagString(args.flags, 'reason');
     const { project, state, model } = await loadModel(ctx, args);
-    const node = resolveNode(model, ref);
-    if (!state.items[node.id] || state.items[node.id]!.deletedAt !== null) fail(`不是有效事项：${ref}`);
+    const item = requireWorkflowRow(state, model, ref);
     const result = await sendCommand(ctx, project.id, {
       type: 'record_workflow_acceptance',
-      nodeId: node.id,
+      nodeId: item.id,
       result: resultArg,
       by,
       note,
       ...(evidenceUri ? { evidenceUri } : {}),
       ...(reason ? { reason } : {}),
     });
-    print({ ok: true, node: node.name, result: resultArg, by, revision: result.revision });
+    print({ ok: true, node: item.name, result: resultArg, by, revision: result.revision });
   },
 
   async events(ctx, args) {
@@ -5425,7 +5527,7 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'workflow']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'workflow', 'requirement']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }

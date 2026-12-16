@@ -22,6 +22,8 @@ export interface CreateNodeSpec {
   due?: string;
   start?: string;
   status?: 'draft' | 'not_started' | 'in_progress';
+  /** 需求事项绑定的工作流类型；拆分子需求时必须填写。 */
+  workflowType?: string;
   metadata?: Record<string, unknown>;
   /** 新建时一并关联的系统 id（事项 ↔ 系统是多对多，不是父子） */
   systemIds?: string[];
