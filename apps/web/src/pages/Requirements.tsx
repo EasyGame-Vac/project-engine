@@ -141,6 +141,16 @@ function findRequirementPath(nodes: readonly RequirementView[], id: string): Req
   return [];
 }
 
+/** 默认打开第一个绑定了工作流的子需求，直接进入在线表格界面。 */
+function findInitialRequirementId(nodes: readonly RequirementView[]): string | null {
+  for (const node of nodes) {
+    if (node.workflowType) return node.id;
+    const child = findInitialRequirementId(node.children);
+    if (child) return child;
+  }
+  return nodes[0]?.id ?? null;
+}
+
 function plainGoalSummary(goal: string): string {
   const text = goal
     .replace(/^#+\s*/gm, '')
@@ -773,7 +783,7 @@ export function RequirementsPage({
   }, [selectedNodeIsRequirement, selectedNodeId]);
   useEffect(() => {
     if (selectedRequirementId && findTreeNode(tree, selectedRequirementId)) return;
-    setSelectedRequirementId(tree[0]?.id ?? null);
+    setSelectedRequirementId(findInitialRequirementId(tree));
   }, [tree, selectedRequirementId]);
 
   const selectedRequirement = selectedRequirementId ? state.items[selectedRequirementId] ?? null : null;
