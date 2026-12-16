@@ -255,12 +255,6 @@ function ListTableWorkflowView({
     setQaEvidence('');
   };
 
-  const blockerText = (item: WorkflowItemView): string | null => {
-    if (item.blockedBy.length > 0) return `阻塞于：${item.blockedBy.map((entry) => entry.name).join('、')}`;
-    if (item.stage === 'blocked') return item.blockedReason || '—';
-    return null;
-  };
-
   const columns: SheetColumn<WorkflowRow>[] = [
     {
       key: 'code',
@@ -322,13 +316,15 @@ function ListTableWorkflowView({
       },
     },
     {
-      key: 'blocker',
-      title: '阻塞 / 依赖',
-      width: 170,
-      render: (row) => {
-        const text = blockerText(row.item);
-        return text ? <span className="sheet-blocker">{text}</span> : <span className="sheet-muted">—</span>;
-      },
+      key: 'progressNote',
+      title: '进度描述',
+      width: 190,
+      render: (row) =>
+        row.item.note ? (
+          <span className="sheet-progress-note">{row.item.note}</span>
+        ) : (
+          <span className="sheet-muted">—</span>
+        ),
     },
     {
       key: 'acceptance',
@@ -418,13 +414,6 @@ function ListTableWorkflowView({
             onChange={setFilterStage}
           />
         </div>
-        <div className="sheet-toolbar-right">
-          {board.summary.nextAction ? (
-            <span className="sheet-next-action" title={board.summary.nextAction}>
-              下一项：{board.summary.nextAction}
-            </span>
-          ) : null}
-        </div>
       </div>
 
       <SheetTable<WorkflowRow>
@@ -468,7 +457,7 @@ function ListTableWorkflowView({
               </button>
             </div>
             {detailItem.note ? (
-              <div className="sheet-drawer-note">当前备注：{detailItem.note}</div>
+              <div className="sheet-drawer-note">进度描述：{detailItem.note}</div>
             ) : null}
             {deleteError ? <p className="notice notice-error">{deleteError}</p> : null}
             <div className="task-detail-acceptance">
@@ -539,75 +528,76 @@ function ListTableWorkflowView({
               ) : null}
               <div className="sheet-drawer-section-title">详细描述</div>
               {editingDetail ? (
+                <textarea
+                  className="sheet-detail-textarea task-detail-textarea"
+                  value={detailDraft}
+                  onChange={(event) => setDetailDraft(event.target.value)}
+                  placeholder="支持 Markdown：## 标题、- 列表、**重点**、`代码`"
+                />
+              ) : (
+                <div className="task-detail-markdown">
+                  <MarkdownView text={detailItem.detail} />
+                </div>
+              )}
+            </div>
+            <div className="task-detail-modal-footer">
+              {editingDetail ? (
                 <>
-                  <textarea
-                    className="sheet-detail-textarea task-detail-textarea"
-                    value={detailDraft}
-                    onChange={(event) => setDetailDraft(event.target.value)}
-                    placeholder="支持 Markdown：## 标题、- 列表、**重点**、`代码`"
-                  />
-                  <div className="sheet-drawer-actions">
-                    <button
-                      type="button"
-                      className="sheet-primary"
-                      disabled={busy}
-                      onClick={() => void saveDetail()}
-                    >
-                      保存详情
-                    </button>
-                    <button
-                      type="button"
-                      className="sheet-ghost"
-                      onClick={() => {
-                        setDetailDraft(detailItem.detail);
-                        setEditingDetail(false);
-                      }}
-                    >
-                      取消
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    className="sheet-primary"
+                    disabled={busy}
+                    onClick={() => void saveDetail()}
+                  >
+                    保存详情
+                  </button>
+                  <button
+                    type="button"
+                    className="sheet-ghost"
+                    onClick={() => {
+                      setDetailDraft(detailItem.detail);
+                      setEditingDetail(false);
+                    }}
+                  >
+                    取消
+                  </button>
                 </>
               ) : (
                 <>
-                  <div className="task-detail-markdown">
-                    <MarkdownView text={detailItem.detail} />
-                  </div>
-                  <div className="sheet-drawer-actions">
-                    {writable ? (
-                      <button
-                        type="button"
-                        className="sheet-primary"
-                        onClick={() => setModalQaOpen((value) => !value)}
-                      >
-                        {modalQaOpen ? '收起验收' : '记录验收'}
-                      </button>
-                    ) : null}
+                  {writable ? (
                     <button
                       type="button"
-                      className="sheet-header-btn"
-                      disabled={!writable}
-                      onClick={() => {
-                        setModalQaOpen(false);
-                        setDetailDraft(detailItem.detail);
-                        setEditingDetail(true);
-                      }}
+                      className="sheet-primary"
+                      onClick={() => setModalQaOpen((value) => !value)}
                     >
-                      编辑详细描述
+                      {modalQaOpen ? '收起验收' : '记录验收'}
                     </button>
-                    <button type="button" className="sheet-ghost" onClick={closeDetail}>
-                      关闭
+                  ) : null}
+                  <button
+                    type="button"
+                    className="sheet-header-btn"
+                    disabled={!writable}
+                    onClick={() => {
+                      setModalQaOpen(false);
+                      setDetailDraft(detailItem.detail);
+                      setEditingDetail(true);
+                    }}
+                  >
+                    编辑详细描述
+                  </button>
+                  <button type="button" className="sheet-ghost" onClick={closeDetail}>
+                    关闭
+                  </button>
+                  {writable ? (
+                    <button
+                      type="button"
+                      className="sheet-danger-btn"
+                      disabled={busy}
+                      onClick={() => void handleDeleteTask()}
+                    >
+                      删除任务
                     </button>
-                    {writable ? (
-                      <button
-                        type="button"
-                        className="sheet-danger-btn"
-                        disabled={busy}
-                        onClick={() => void handleDeleteTask()}
-                      >
-                        删除任务
-                      </button>
-                    ) : null}
-                  </div>
+                  ) : null}
                 </>
               )}
             </div>
@@ -1288,11 +1278,6 @@ export function RequirementsPage({
               <span className="sheet-detail-title">任务列表</span>
               <span className="sheet-title-sep" />
               <span className="sheet-context-name">{activeSubRequirement.name}</span>
-              {activeWorkflow ? (
-                <span className="workflow-pill workflow-pill-active sheet-workflow-pill">
-                  {activeWorkflow.name} · {activeWorkflow.viewLabel}
-                </span>
-              ) : null}
             </div>
             <div className="sheet-title-right">
               {writable && board?.workflow ? (

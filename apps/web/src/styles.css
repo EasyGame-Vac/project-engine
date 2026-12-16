@@ -9701,7 +9701,8 @@ input[type='range'] {
 .task-detail-modal-title { min-width: 0; }
 .task-detail-modal-title h3 { margin: 0; font-size: 18px; line-height: 1.4; }
 .task-detail-modal-meta { display: flex; align-items: flex-start; gap: 8px; margin-top: 8px; font-size: 13px; color: #646a73; line-height: 1.5; }
-.task-detail-modal-body { overflow: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
+.task-detail-modal-body { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
+.task-detail-modal-footer { flex: none; display: flex; align-items: center; gap: 8px; padding-top: 12px; border-top: 1px solid #eef0f2; background: #ffffff; }
 .task-detail-acceptance { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: 6px; background: #f7f8fa; }
 .task-detail-qa { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border-radius: 6px; background: #f8fbff; border: 1px solid #e4e6e9; }
 .sheet-inline-actions { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
@@ -9808,6 +9809,7 @@ input[type='range'] {
 .sheet-muted { color: #98a1b0; }
 .sheet-cell-effect { color: #4b5563; }
 .sheet-blocker { color: #b91c1c; font-size: 12px; }
+.sheet-progress-note { color: #4b5563; font-size: 12px; line-height: 1.5; }
 .sheet-acceptance-note { color: #6b7280; }
 .sheet-status-select { border-radius: 6px; padding: 4px 8px; font-size: 12px; }
 .sheet-status-select.tone-neutral { background: #f3f4f6; color: #6b7280; }
