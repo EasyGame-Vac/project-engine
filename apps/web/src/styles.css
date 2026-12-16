@@ -9679,6 +9679,7 @@ input[type='range'] {
 .requirement-list-progress { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: #646a73; white-space: nowrap; }
 .requirement-list-progress .sheet-progress-bar { width: 44px; flex: none; }
 .requirement-list-progress > span:last-child { white-space: nowrap; }
+.sheet-progress-empty { display: inline-block; min-height: 1em; }
 .sheet-back-link { border: none; background: transparent; color: #646a73; padding: 4px 6px; margin-left: -6px; border-radius: 5px; font-size: 13px; cursor: pointer; white-space: nowrap; }
 .sheet-back-link:hover { background: #f2f3f5; color: #1f2329; }
 .sheet-detail-title { font-size: 16px; font-weight: 600; color: #1f2329; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
