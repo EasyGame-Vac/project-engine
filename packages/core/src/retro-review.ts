@@ -165,7 +165,7 @@ export interface RetroRiskSummary {
 /**
  * 复盘债务的固定 code 顺序。
  *
- * 前 13 个与任务台发现一一对应（直接消费，不重写规则）；
+ * 前 17 个与任务台发现一一对应（直接消费，不重写规则）；
  * 后 3 个只描述交付裁决状态。排序永远按这个数组，再按实体 id。
  */
 export const RETRO_DEBT_CODES = [
@@ -182,6 +182,10 @@ export const RETRO_DEBT_CODES = [
   'unconfirmed_qa',
   'criterion_check_failed',
   'criterion_check_stale',
+  'promise_alignment_missing',
+  'promise_alignment_stale',
+  'promise_clause_uncovered',
+  'goal_outside_promise',
   'delivery_decision_missing',
   'delivery_decision_hold',
   'delivery_decision_stale',

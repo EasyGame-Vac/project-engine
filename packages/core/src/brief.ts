@@ -1,3 +1,11 @@
+import {
+  buildAlignment,
+  type AlignmentClauseView,
+  type AlignmentCounts,
+  type AlignmentStatus,
+  type AlignmentSupportGoalView,
+  type AlignmentUnmappedGoal,
+} from './alignment.js';
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import { buildInquiries, type InquiryEntry } from './inquiry.js';
@@ -1433,6 +1441,29 @@ export interface BriefBlockedItem extends BriefScopedItem {
   }>;
 }
 
+/** 对账分节的子句 / 未映射目标展示上限：提醒不是完整清单。 */
+export const BRIEF_ALIGNMENT_LIMIT = 5;
+
+/**
+ * 版本开工包里的对账分节：alignment/v1 的只读摘要。
+ *
+ * 只是提示：不改变缺口、下一步或任何命令合法性。
+ * 子句与未映射目标有上限；supportGoals 与 counts 保留完整统计。
+ */
+export interface BriefAlignment {
+  status: AlignmentStatus;
+  /** 最近一次对账记录的承诺；没有记录时为 null。 */
+  promise: string | null;
+  /** 子句当前视图，最多 BRIEF_ALIGNMENT_LIMIT 条。 */
+  clauses: AlignmentClauseView[];
+  /** clauses 是否被截断。 */
+  truncated: boolean;
+  /** 未被任何子句 / 支撑目标引用的版本目标，最多 BRIEF_ALIGNMENT_LIMIT 条。 */
+  unmappedGoals: AlignmentUnmappedGoal[];
+  supportGoals: AlignmentSupportGoalView[];
+  counts: AlignmentCounts;
+}
+
 /**
  * 版本级开工包。
  *
@@ -1476,6 +1507,8 @@ export interface VersionBrief {
   nextAdvances: AdvanceSuggestion[];
   /** 开工前事实缺口；与事项开工包共用固定规则与排序。 */
   gaps: BriefGap[];
+  /** 对账只读摘要：承诺、子句、未映射目标与计数；不改变任何门禁。 */
+  alignment: BriefAlignment;
   /** 决策上下文：版本目标内容、预期修订、最近推进记录与已确认 Q&A。 */
   context: BriefContext;
   /** 版本范围内的有效记忆；只读提示，不改变任何门禁。 */
@@ -1558,6 +1591,29 @@ export function buildBrief(
   return resolveBriefKind(state, target) === 'version'
     ? buildVersionBrief(state, target, options)
     : buildWorkBrief(state, target, options);
+}
+
+/**
+ * 对账分节：直接复用 alignment/v1 投影，只做展示上限，不重算状态或过期原因。
+ *
+ * promise 取最近一条记录的承诺（记录时的版本交付）；没有记录时为 null。
+ */
+function buildBriefAlignment(
+  state: ProjectState,
+  versionId: string,
+  generatedAt: string,
+): BriefAlignment {
+  const alignment = buildAlignment(state, versionId, { generatedAt });
+  const clauses = alignment.clauses.slice(0, BRIEF_ALIGNMENT_LIMIT);
+  return {
+    status: alignment.status,
+    promise: alignment.latest?.promise ?? null,
+    clauses,
+    truncated: alignment.clauses.length > clauses.length,
+    unmappedGoals: alignment.unmappedGoals.slice(0, BRIEF_ALIGNMENT_LIMIT),
+    supportGoals: alignment.supportGoals,
+    counts: alignment.counts,
+  };
 }
 
 /**
@@ -1720,6 +1776,7 @@ export function buildVersionBrief(
     risks,
     nextAdvances: nextAdvances(state, version.id),
     gaps,
+    alignment: buildBriefAlignment(state, version.id, options.generatedAt),
     context,
     memory,
     inquiries,

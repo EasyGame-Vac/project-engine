@@ -3,6 +3,8 @@ import {
   DomainError,
   MISSION_SCHEMA_VERSION,
   MISSION_SECTIONS,
+  buildDeliveryReview,
+  buildInbox,
   buildMissionBoard,
   buildVersionBrief,
   checkPlan,
@@ -11,6 +13,8 @@ import {
   draftMissionHandoff,
   draftMissionPlan,
   simulatePlan,
+  type AlignmentMapClauseInput,
+  type AlignmentMapSupportGoalInput,
   type Command,
   type MissionBoard,
 } from '../src/index.js';
@@ -43,6 +47,46 @@ function addCriterion(
   svc.dispatch({ type: 'add_criterion', nodeId: itemId, description, required });
   const criteria = svc.state.items[itemId]!.criteria;
   return criteria[criteria.length - 1]!.id;
+}
+
+function addVersionWithDelivery(
+  svc: ReturnType<typeof makeService>,
+  name: string,
+  delivery: string,
+): string {
+  const version = addVersion(svc, name);
+  svc.dispatch({ type: 'update_node', nodeId: version, patch: { goal: delivery } });
+  return version;
+}
+
+function addVersionGoal(
+  svc: ReturnType<typeof makeService>,
+  versionId: string,
+  name: string,
+): string {
+  return svc.dispatch({
+    type: 'create_goal',
+    name,
+    content: `${name} 的内容`,
+    scope: 'version',
+    versionId,
+  })[0]!.nodeId!;
+}
+
+function recordAlignment(
+  svc: ReturnType<typeof makeService>,
+  versionId: string,
+  clauses: AlignmentMapClauseInput[],
+  supportGoals: AlignmentMapSupportGoalInput[] = [],
+): void {
+  svc.dispatch({
+    type: 'record_alignment',
+    versionId,
+    promise: svc.state.versions[versionId]!.description,
+    clauses,
+    supportGoals,
+    reason: '测试对账',
+  });
 }
 
 describe('版本任务台 mission/v1', () => {
@@ -825,6 +869,185 @@ describe('版本任务台 mission/v1', () => {
     );
     expect(first).toHaveLength(1);
     expect(second).toEqual(first);
+  });
+
+  it('对账缺失：只在有交付文本且有非取消目标时提醒一条 warning', () => {
+    const svc = makeService();
+
+    // 有目标但没有交付文本：不提醒。
+    const noDelivery = addVersion(svc, '无交付');
+    addVersionGoal(svc, noDelivery, '无交付目标');
+    expect(
+      mission(svc.state, noDelivery).findings.some(
+        (finding) => finding.code === 'promise_alignment_missing',
+      ),
+    ).toBe(false);
+
+    // 有交付文本但没有目标：不提醒。
+    const noGoal = addVersionWithDelivery(svc, '无目标', '有交付但没有目标');
+    expect(
+      mission(svc.state, noGoal).findings.some(
+        (finding) => finding.code === 'promise_alignment_missing',
+      ),
+    ).toBe(false);
+
+    const version = addVersionWithDelivery(svc, 'V0.1', '这一版交付对账');
+    const goal = addVersionGoal(svc, version, '目标');
+    const findings = mission(svc.state, version).findings.filter(
+      (finding) => finding.code === 'promise_alignment_missing',
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({ severity: 'warning', entityId: version });
+    expect(findings[0]?.closeHint).toContain('rdhub align');
+
+    // 已有记录后不再报缺失。
+    recordAlignment(svc, version, [{ key: 'c1', text: '覆盖目标', goalIds: [goal] }]);
+    expect(
+      mission(svc.state, version).findings.some(
+        (finding) => finding.code === 'promise_alignment_missing',
+      ),
+    ).toBe(false);
+  });
+
+  it('对账发现：uncovered / unmapped 进入任务台，全量映射后消失，承诺变化后 stale', () => {
+    const svc = makeService();
+    const version = addVersionWithDelivery(svc, 'V0.1', '这一版交付对账');
+    const goalA = addVersionGoal(svc, version, '目标 A');
+    const goalB = addVersionGoal(svc, version, '目标 B');
+
+    recordAlignment(svc, version, [
+      { key: 'covered-a', text: '覆盖 A', goalIds: [goalA] },
+      { key: 'empty', text: '没有目标承载', goalIds: [] },
+    ]);
+    let board = mission(svc.state, version);
+    expect(
+      board.findings
+        .filter((finding) => finding.code === 'promise_clause_uncovered')
+        .map((finding) => finding.entityId),
+    ).toEqual([`${version}:empty`]);
+    expect(
+      board.findings
+        .filter((finding) => finding.code === 'goal_outside_promise')
+        .map((finding) => finding.entityId),
+    ).toEqual([goalB]);
+    expect(
+      board.findings.some((finding) => finding.code === 'promise_alignment_stale'),
+    ).toBe(true);
+    expect(board.contract.alignment.status).toBe('stale');
+    expect(board.contract.alignment.promise).toBe('这一版交付对账');
+
+    // 全量映射：每个目标都被引用，每条子句都覆盖有效目标。
+    recordAlignment(svc, version, [
+      { key: 'covered-a', text: '覆盖 A', goalIds: [goalA] },
+      { key: 'covered-b', text: '覆盖 B', goalIds: [goalB] },
+    ]);
+    board = mission(svc.state, version);
+    expect(
+      board.findings.filter((finding) =>
+        ['promise_clause_uncovered', 'goal_outside_promise', 'promise_alignment_stale'].includes(
+          finding.code,
+        ),
+      ),
+    ).toEqual([]);
+    expect(board.contract.alignment.status).toBe('current');
+
+    // 修改承诺：记录过期，message 列出 staleReasons。
+    svc.dispatch({
+      type: 'update_node',
+      nodeId: version,
+      patch: { goal: '改过的交付' },
+    });
+    board = mission(svc.state, version);
+    const stale = board.findings.find(
+      (finding) => finding.code === 'promise_alignment_stale',
+    );
+    expect(stale).toMatchObject({ severity: 'warning', entityId: version });
+    expect(stale?.message).toContain('promise_changed');
+    expect(stale?.closeHint).toContain('rdhub align');
+    expect(board.contract.alignment.status).toBe('stale');
+  });
+
+  it('对账发现按上限收敛：子句每类最多 5 条（超出合并），未映射目标最多 5 条', () => {
+    const svc = makeService();
+
+    const version = addVersionWithDelivery(svc, 'V0.1', '交付 A');
+    const mapped = addVersionGoal(svc, version, '已映射目标');
+    const clauses: AlignmentMapClauseInput[] = [
+      { key: 'mapped', text: '覆盖目标', goalIds: [mapped] },
+    ];
+    for (let index = 0; index < 7; index += 1) {
+      clauses.push({ key: `empty-${index}`, text: `空子句 ${index}`, goalIds: [] });
+    }
+    recordAlignment(svc, version, clauses);
+
+    const uncovered = mission(svc.state, version).findings.filter(
+      (finding) => finding.code === 'promise_clause_uncovered',
+    );
+    expect(uncovered).toHaveLength(5);
+    expect(uncovered.filter((finding) => finding.message.includes('已合并'))).toHaveLength(1);
+    expect(uncovered.find((finding) => finding.message.includes('已合并'))?.message).toContain(
+      '3 条',
+    );
+
+    const versionB = addVersionWithDelivery(svc, 'V0.2', '交付 B');
+    for (let index = 0; index < 7; index += 1) {
+      addVersionGoal(svc, versionB, `目标 ${index}`);
+    }
+    recordAlignment(svc, versionB, [{ key: 'empty', text: '空子句', goalIds: [] }]);
+    expect(
+      mission(svc.state, versionB).findings.filter(
+        (finding) => finding.code === 'goal_outside_promise',
+      ),
+    ).toHaveLength(5);
+  });
+
+  it('对账发现原样进入判断台 finding 与交付审查 mission 条目', () => {
+    const svc = makeService();
+    const version = addVersionWithDelivery(svc, 'V0.1', '这一版交付对账');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    const goal = svc.dispatch({
+      type: 'create_goal',
+      name: '目标',
+      content: '内容',
+      scope: 'version',
+      versionId: version,
+      itemIds: [item],
+    })[0]!.nodeId!;
+    recordAlignment(svc, version, [{ key: 'empty', text: '空子句', goalIds: [] }]);
+
+    const inbox = buildInbox(svc.state, { generatedAt: GENERATED_AT });
+    const inboxEntries = inbox.entries.filter(
+      (entry) =>
+        entry.sourceId === 'promise_clause_uncovered' ||
+        entry.sourceId === 'goal_outside_promise',
+    );
+    expect(inboxEntries).toHaveLength(2);
+    expect(inboxEntries.every((entry) => entry.type === 'finding')).toBe(true);
+    expect(inboxEntries.every((entry) => entry.severity === 'warning')).toBe(true);
+    expect(
+      inboxEntries.find((entry) => entry.sourceId === 'promise_clause_uncovered')?.entityId,
+    ).toBe(`${version}:empty`);
+    expect(
+      inboxEntries.find((entry) => entry.sourceId === 'goal_outside_promise')?.entityId,
+    ).toBe(goal);
+
+    const review = buildDeliveryReview(svc.state, version, {
+      generatedAt: GENERATED_AT,
+    });
+    const missionEntries = [...review.blocking, ...review.warning].filter(
+      (entry) =>
+        entry.source === 'mission' &&
+        (entry.code === 'promise_clause_uncovered' ||
+          entry.code === 'goal_outside_promise'),
+    );
+    expect(missionEntries.map((entry) => entry.code)).toEqual([
+      'promise_clause_uncovered',
+      'goal_outside_promise',
+    ]);
+    expect(missionEntries.every((entry) => entry.severity === 'warning')).toBe(true);
+    expect(review.warning.map((entry) => entry.code)).toEqual(
+      expect.arrayContaining(['promise_clause_uncovered', 'goal_outside_promise']),
+    );
   });
 
   it('固定排序：blocking 按规则顺序在前，warning 在后', () => {

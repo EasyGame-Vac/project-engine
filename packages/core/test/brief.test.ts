@@ -13,6 +13,8 @@ import {
   listGoals,
   simulatePlan,
   summarizeWorkThread,
+  type AlignmentMapClauseInput,
+  type AlignmentMapSupportGoalInput,
   type Command,
   type ProjectState,
   type VersionBrief,
@@ -62,6 +64,46 @@ function applyRound(
 
 function addVersion(svc: ReturnType<typeof makeService>, name: string): string {
   return addNode(svc, svc.state.project.rootId, name, { type: 'version' });
+}
+
+function addVersionWithDelivery(
+  svc: ReturnType<typeof makeService>,
+  name: string,
+  delivery: string,
+): string {
+  const version = addVersion(svc, name);
+  svc.dispatch({ type: 'update_node', nodeId: version, patch: { goal: delivery } });
+  return version;
+}
+
+function addVersionGoal(
+  svc: ReturnType<typeof makeService>,
+  versionId: string,
+  name: string,
+): string {
+  return svc.dispatch({
+    type: 'create_goal',
+    name,
+    content: `${name} 的内容`,
+    scope: 'version',
+    versionId,
+  })[0]!.nodeId!;
+}
+
+function recordAlignment(
+  svc: ReturnType<typeof makeService>,
+  versionId: string,
+  clauses: AlignmentMapClauseInput[],
+  supportGoals: AlignmentMapSupportGoalInput[] = [],
+): void {
+  svc.dispatch({
+    type: 'record_alignment',
+    versionId,
+    promise: svc.state.versions[versionId]!.description,
+    clauses,
+    supportGoals,
+    reason: '测试对账',
+  });
 }
 
 function actionIds(actions: WorkBrief['next']['allowed']): string[] {
@@ -437,6 +479,73 @@ describe('版本开工包 brief/v1', () => {
     expect(result.notes.some((note) => note.includes('仍需回归版本预期'))).toBe(true);
     // 协议里没有「版本完成」字段：100% 只代表可进入语义评估。
     expect('completed' in result).toBe(false);
+  });
+});
+
+describe('版本开工包对账分节 alignment', () => {
+  it('事项开工包不变；版本开工包无记录时显式 missing', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项');
+
+    expect('alignment' in brief(svc.state, item)).toBe(false);
+    expect(versionBrief(svc.state, version).alignment).toEqual({
+      status: 'missing',
+      promise: null,
+      clauses: [],
+      truncated: false,
+      unmappedGoals: [],
+      supportGoals: [],
+      counts: {
+        clauses: 0,
+        covered: 0,
+        uncovered: 0,
+        mappedGoals: 0,
+        unmappedGoals: 0,
+        supportGoals: 0,
+      },
+    });
+  });
+
+  it('有记录时输出承诺、截断的子句 / 未映射目标、支撑目标与计数，且不改变缺口 / 下一步 / 可开工', () => {
+    const svc = makeService();
+    const version = addVersionWithDelivery(svc, 'V0.1', '这一版交付对账');
+    const goals: string[] = [];
+    for (let index = 0; index < 7; index += 1) {
+      goals.push(addVersionGoal(svc, version, `目标 ${index}`));
+    }
+
+    const before = versionBrief(svc.state, version);
+    const clauses: AlignmentMapClauseInput[] = [];
+    for (let index = 0; index < 7; index += 1) {
+      clauses.push({ key: `empty-${index}`, text: `空子句 ${index}`, goalIds: [] });
+    }
+    recordAlignment(svc, version, clauses, [
+      { goalId: goals[0]!, reason: '作为支撑目标' },
+    ]);
+    const after = versionBrief(svc.state, version);
+
+    expect(after.alignment.status).toBe('stale');
+    expect(after.alignment.promise).toBe('这一版交付对账');
+    expect(after.alignment.clauses).toHaveLength(5);
+    expect(after.alignment.truncated).toBe(true);
+    expect(after.alignment.unmappedGoals).toHaveLength(5);
+    expect(after.alignment.supportGoals.map((entry) => entry.goalId)).toEqual([goals[0]]);
+    expect(after.alignment.counts).toEqual({
+      clauses: 7,
+      covered: 0,
+      uncovered: 7,
+      mappedGoals: 1,
+      unmappedGoals: 6,
+      supportGoals: 1,
+    });
+
+    // 对账只是提示：缺口、下一步、可开工 / 被阻塞与进度都不变。
+    expect(after.gaps).toEqual(before.gaps);
+    expect(after.nextAdvances).toEqual(before.nextAdvances);
+    expect(after.readyItems).toEqual(before.readyItems);
+    expect(after.blockedItems).toEqual(before.blockedItems);
+    expect(after.progress).toEqual(before.progress);
   });
 });
 

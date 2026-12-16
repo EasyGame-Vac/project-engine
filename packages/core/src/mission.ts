@@ -1,3 +1,4 @@
+import { buildAlignment } from './alignment.js';
 import {
   buildVersionBrief,
   type BriefGapCode,
@@ -154,7 +155,11 @@ export type MissionFindingCode =
   | 'unknown_progress'
   | 'unconfirmed_qa'
   | 'criterion_check_failed'
-  | 'criterion_check_stale';
+  | 'criterion_check_stale'
+  | 'promise_alignment_missing'
+  | 'promise_alignment_stale'
+  | 'promise_clause_uncovered'
+  | 'goal_outside_promise';
 
 /**
  * 一条对齐发现。
@@ -193,7 +198,14 @@ const FINDING_RULE_ORDER: readonly MissionFindingCode[] = [
   'unconfirmed_qa',
   'criterion_check_failed',
   'criterion_check_stale',
+  'promise_alignment_missing',
+  'promise_alignment_stale',
+  'promise_clause_uncovered',
+  'goal_outside_promise',
 ];
+
+/** 对账发现每类最多展开的明细条数；其余合并为一条摘要。 */
+const ALIGNMENT_FINDING_LIMIT = 5;
 
 const FINDING_SEVERITY_RANK: Record<MissionFindingSeverity, number> = {
   blocking: 0,
@@ -361,6 +373,74 @@ function missionFindings(
           `复核后修订：rdhub expect ${version.name} <新预期> --reason <原因>；若预期仍成立则无需改动`,
         );
       }
+    }
+  }
+
+  // 对账发现：只在有交付文本 / 已有记录时提醒；全部是 warning，不改变任何门禁。
+  const alignment = buildAlignment(state, version.id, {
+    generatedAt: contract.generatedAt,
+  });
+  const alignHint = `rdhub align ${version.name}`;
+  const recordHint = 'rdhub align record <文件>';
+
+  if (
+    version.description.trim().length > 0 &&
+    contract.goals.length > 0 &&
+    alignment.latest === null
+  ) {
+    push(
+      'promise_alignment_missing',
+      'warning',
+      `版本「${version.name}」已有交付文本与 ${contract.goals.length} 个目标，但没有对账记录：承诺与目标的映射尚未核对`,
+      version.id,
+      alignHint,
+    );
+  }
+
+  if (alignment.latest !== null && alignment.status === 'stale') {
+    push(
+      'promise_alignment_stale',
+      'warning',
+      `版本「${version.name}」的对账已过期（${alignment.staleReasons.join('、')}）：承诺或目标已变化，请重新对账`,
+      version.id,
+      recordHint,
+    );
+  }
+
+  if (alignment.latest !== null) {
+    const uncovered = alignment.clauses.filter((clause) => !clause.covered);
+    // 每类最多 5 条：超过时最后一条改为合并摘要，仍只带数量，不逐条刷屏。
+    const detailCount =
+      uncovered.length > ALIGNMENT_FINDING_LIMIT
+        ? ALIGNMENT_FINDING_LIMIT - 1
+        : uncovered.length;
+    for (const clause of uncovered.slice(0, detailCount)) {
+      push(
+        'promise_clause_uncovered',
+        'warning',
+        `对账子句「${clause.text}」（${clause.key}）没有覆盖任何当前有效目标：承诺的这条要求没有目标承载`,
+        `${version.id}:${clause.key}`,
+        recordHint,
+      );
+    }
+    if (uncovered.length > ALIGNMENT_FINDING_LIMIT) {
+      push(
+        'promise_clause_uncovered',
+        'warning',
+        `另有 ${uncovered.length - detailCount} 条对账子句没有覆盖任何当前有效目标：已合并，请重新对账`,
+        `${version.id}:uncovered`,
+        recordHint,
+      );
+    }
+
+    for (const goal of alignment.unmappedGoals.slice(0, ALIGNMENT_FINDING_LIMIT)) {
+      push(
+        'goal_outside_promise',
+        'warning',
+        `版本目标「${goal.name}」未被任何对账子句或支撑目标引用：在当前承诺之外`,
+        goal.id,
+        recordHint,
+      );
     }
   }
 
