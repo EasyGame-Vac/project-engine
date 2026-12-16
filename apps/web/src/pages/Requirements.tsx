@@ -66,6 +66,14 @@ function splitTaskName(name: string, fallbackIndex: number): { code: string; tit
   return { code: String(fallbackIndex + 1).padStart(2, '0'), title: name };
 }
 
+function formatDateTime(value: string | null | undefined): string {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const pad = (part: number) => String(part).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 interface WorkflowRow {
   item: WorkflowItemView;
   index: number;
@@ -79,6 +87,7 @@ function ListTableWorkflowView({
   onCommand,
   onAddRow,
   onSaveDetail,
+  onDeleteTask,
   subTabs,
   addTaskSignal = 0,
 }: {
@@ -89,6 +98,7 @@ function ListTableWorkflowView({
   onCommand: PageProps['onCommand'];
   onAddRow: (input: { name: string; goal: string; detail: string }) => Promise<boolean>;
   onSaveDetail: (itemId: string, detail: string) => Promise<boolean>;
+  onDeleteTask: (itemId: string) => Promise<string | null>;
   subTabs?: ReactNode;
   addTaskSignal?: number;
 }) {
@@ -106,6 +116,7 @@ function ListTableWorkflowView({
   const [detailItemId, setDetailItemId] = useState<string | null>(null);
   const [editingDetail, setEditingDetail] = useState(false);
   const [detailDraft, setDetailDraft] = useState('');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const detailItem = detailItemId ? board.items.find((item) => item.itemId === detailItemId) ?? null : null;
   useEffect(() => {
@@ -172,12 +183,14 @@ function ListTableWorkflowView({
     setDetailItemId(null);
     setEditingDetail(false);
     setModalQaOpen(false);
+    setDeleteError(null);
   };
 
   const openDetail = (itemId: string) => {
     setDetailItemId(itemId);
     setEditingDetail(false);
     setModalQaOpen(false);
+    setDeleteError(null);
     setQaBy(meName);
     setQaResult('passed');
     setQaNote('');
@@ -188,6 +201,18 @@ function ListTableWorkflowView({
     if (!detailItem) return;
     const ok = await onSaveDetail(detailItem.itemId, detailDraft);
     if (ok) setEditingDetail(false);
+  };
+
+  const handleDeleteTask = async () => {
+    if (!detailItem) return;
+    if (!window.confirm(`删除任务「${detailItem.name}」？删除后将从任务列表移除。`)) return;
+    setDeleteError(null);
+    const message = await onDeleteTask(detailItem.itemId);
+    if (message) {
+      setDeleteError(message);
+    } else {
+      closeDetail();
+    }
   };
 
   const changeStage = (item: WorkflowItemView, nextStage: string) => {
@@ -240,14 +265,14 @@ function ListTableWorkflowView({
     {
       key: 'code',
       title: '编号',
-      width: 62,
+      width: 54,
       cellClassName: 'sheet-cell-code',
       render: (row) => splitTaskName(row.item.name, row.index).code,
     },
     {
       key: 'task',
       title: '任务',
-      width: 270,
+      width: 210,
       render: (row) => {
         const { title } = splitTaskName(row.item.name, row.index);
         const isNext = board.summary.nextItemId === row.item.itemId;
@@ -270,7 +295,7 @@ function ListTableWorkflowView({
     {
       key: 'status',
       title: '状态',
-      width: 132,
+      width: 116,
       render: (row) => {
         const item = row.item;
         const currentStage = workflow.stages.find((stage) => stage.id === item.stage) ?? workflow.stages[0]!;
@@ -299,7 +324,7 @@ function ListTableWorkflowView({
     {
       key: 'blocker',
       title: '阻塞 / 依赖',
-      width: 210,
+      width: 170,
       render: (row) => {
         const text = blockerText(row.item);
         return text ? <span className="sheet-blocker">{text}</span> : <span className="sheet-muted">—</span>;
@@ -308,7 +333,7 @@ function ListTableWorkflowView({
     {
       key: 'acceptance',
       title: '验收记录',
-      width: 210,
+      width: 190,
       render: (row) => {
         const item = row.item;
         return item.acceptance ? (
@@ -445,6 +470,7 @@ function ListTableWorkflowView({
             {detailItem.note ? (
               <div className="sheet-drawer-note">当前备注：{detailItem.note}</div>
             ) : null}
+            {deleteError ? <p className="notice notice-error">{deleteError}</p> : null}
             <div className="task-detail-acceptance">
               <span className="sheet-drawer-kicker">验收记录</span>
               {detailItem.acceptance ? (
@@ -571,6 +597,16 @@ function ListTableWorkflowView({
                     <button type="button" className="sheet-ghost" onClick={closeDetail}>
                       关闭
                     </button>
+                    {writable ? (
+                      <button
+                        type="button"
+                        className="sheet-danger-btn"
+                        disabled={busy}
+                        onClick={() => void handleDeleteTask()}
+                      >
+                        删除任务
+                      </button>
+                    ) : null}
                   </div>
                 </>
               )}
@@ -675,6 +711,8 @@ export function RequirementsPage({
     percent: number;
     finalReady: boolean;
     statusKey: RequirementStatusKey;
+    createdAt: string;
+    completedAt: string | null;
   }
 
   /** 汇总一个需求节点的进度；includeSelf=false 时忽略节点自身的 workflow（用于大需求）。 */
@@ -685,6 +723,9 @@ export function RequirementsPage({
     let passed = 0;
     let failed = 0;
     let blocked = 0;
+    let hasWorkflowNodes = false;
+    let allWorkflowDone = true;
+    let latestCompletionMs: number | null = null;
     const walk = (entry: RequirementView, isRoot: boolean) => {
       if (isRoot && !includeSelf) {
         for (const child of entry.children) walk(child, false);
@@ -694,6 +735,7 @@ export function RequirementsPage({
         const item = state.items[entry.id];
         const workflowType = item ? getRequirementWorkflowType(item) : null;
         if (item && workflowType) {
+          hasWorkflowNodes = true;
           if (!seen.has(workflowType.id)) {
             seen.add(workflowType.id);
             usedWorkflows.push(workflowType);
@@ -703,12 +745,29 @@ export function RequirementsPage({
           passed += childBoard.summary.passed;
           failed += childBoard.summary.failed;
           blocked += childBoard.summary.blocked;
+          if (childBoard.summary.finalReady) {
+            const acceptanceTimes = childBoard.items
+              .map((task) => task.acceptance?.recordedAt)
+              .filter((time): time is string => Boolean(time));
+            const times = acceptanceTimes
+              .map((time) => Date.parse(time))
+              .filter((time) => Number.isFinite(time));
+            const completedMs = times.length > 0 ? Math.max(...times) : Date.parse(item.updatedAt);
+            if (Number.isFinite(completedMs)) {
+              latestCompletionMs = latestCompletionMs === null
+                ? completedMs
+                : Math.max(latestCompletionMs, completedMs);
+            }
+          } else {
+            allWorkflowDone = false;
+          }
         }
         return;
       }
       for (const child of entry.children) walk(child, false);
     };
     walk(rootNode, true);
+    const rootItem = state.items[rootNode.id];
     const finalReady = total > 0 && passed === total;
     const statusKey: RequirementStatusKey =
       usedWorkflows.length === 0
@@ -732,6 +791,11 @@ export function RequirementsPage({
       percent: total === 0 ? 0 : Math.round((passed / total) * 100),
       finalReady,
       statusKey,
+      createdAt: rootItem?.createdAt ?? '',
+      completedAt:
+        hasWorkflowNodes && allWorkflowDone && latestCompletionMs !== null
+          ? new Date(latestCompletionMs).toISOString()
+          : null,
     };
   };
 
@@ -785,17 +849,23 @@ export function RequirementsPage({
     'no_workflow',
   ];
 
-  const makeFilterOptions = (rows: RequirementListRow[]): SheetFilterOption[] => {
+  const makeFilterOptions = (
+    rows: RequirementListRow[],
+    labels: Record<RequirementStatusKey, string> = statusLabelMap,
+  ): SheetFilterOption[] => {
     const counts = new Map<RequirementStatusKey, number>();
     for (const row of rows) counts.set(row.statusKey, (counts.get(row.statusKey) ?? 0) + 1);
     return [
       { value: 'all', label: '全部', count: rows.length },
       ...statusOrder
         .filter((key) => (counts.get(key) ?? 0) > 0)
-        .map((key) => ({ value: key, label: statusLabelMap[key], count: counts.get(key) ?? 0 })),
+        .map((key) => ({ value: key, label: labels[key], count: counts.get(key) ?? 0 })),
     ];
   };
-  const listFilterOptions = makeFilterOptions(requirementRows);
+  const listFilterOptions = makeFilterOptions(requirementRows, {
+    ...statusLabelMap,
+    no_workflow: '暂无子需求',
+  });
   const subFilterOptions = makeFilterOptions(subRequirementRows);
 
   const listQueryText = listQuery.trim().toLowerCase();
@@ -972,16 +1042,39 @@ export function RequirementsPage({
     });
   };
 
+  const deleteTask = async (itemId: string): Promise<string | null> => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.sendCommand(state.project.id, {
+        type: 'delete_node',
+        nodeId: itemId,
+        reason: '任务详情内删除',
+      });
+      await onReload();
+      return null;
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : String(caught);
+      setError(message);
+      return message;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const makeSummaryColumns = (
     firstTitle: string,
     onEdit: (nodeId: string) => void,
     includeVersion: boolean,
+    includeStatus: boolean,
+    includeWorkflow: boolean,
+    includeTimestamps: boolean,
   ): SheetColumn<RequirementListRow>[] => {
     const columns: SheetColumn<RequirementListRow>[] = [
     {
       key: 'name',
       title: firstTitle,
-      width: 260,
+      width: includeTimestamps ? 200 : 220,
       render: (row) => (
         <>
           <div className="sheet-task-title">
@@ -1002,8 +1095,26 @@ export function RequirementsPage({
           {
             key: 'version',
             title: '所属版本',
-            width: 160,
+            width: 110,
             render: () => <span>{selectedVersion?.name ?? '—'}</span>,
+          },
+        ]
+      : []),
+    ...(includeTimestamps
+      ? [
+          {
+            key: 'createdAt',
+            title: '创建时间',
+            width: 145,
+            cellClassName: 'sheet-cell-time',
+            render: (row: RequirementListRow) => formatDateTime(row.createdAt),
+          },
+          {
+            key: 'completedAt',
+            title: '完成时间',
+            width: 145,
+            cellClassName: 'sheet-cell-time',
+            render: (row: RequirementListRow) => formatDateTime(row.completedAt),
           },
         ]
       : []),
@@ -1014,27 +1125,31 @@ export function RequirementsPage({
       render: (row) =>
         row.node.goal ? plainGoalSummary(row.node.goal) : <span className="sheet-muted">—</span>,
     },
-    {
-      key: 'workflow',
-      title: '工作流类型',
-      width: 220,
-      render: (row) =>
-        row.workflowTypes.length > 0 ? (
-          <div className="sheet-pill-row">
-            {row.workflowTypes.map((workflow) => (
-              <span key={workflow.id} className="workflow-pill workflow-pill-active">
-                {workflow.name} · {workflow.viewLabel}
-              </span>
-            ))}
-          </div>
-        ) : (
-          <span className="sheet-muted">—</span>
-        ),
-    },
+    ...(includeWorkflow
+      ? [
+          {
+            key: 'workflow',
+            title: '工作流类型',
+            width: 145,
+            render: (row: RequirementListRow) =>
+              row.workflowTypes.length > 0 ? (
+                <div className="sheet-pill-row">
+                  {row.workflowTypes.map((workflow) => (
+                    <span key={workflow.id} className="workflow-pill workflow-pill-active">
+                      {workflow.name} · {workflow.viewLabel}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <span className="sheet-muted">—</span>
+              ),
+          },
+        ]
+      : []),
     {
       key: 'progress',
       title: '进度',
-      width: 190,
+      width: includeTimestamps ? 135 : 145,
       render: (row) =>
         row.total > 0 ? (
           <div className="requirement-list-progress">
@@ -1049,30 +1164,34 @@ export function RequirementsPage({
           <span className="sheet-muted">—</span>
         ),
     },
-    {
-      key: 'status',
-      title: '当前状态',
-      width: 140,
-      render: (row) => {
-        if (row.statusKey === 'no_workflow' || row.statusKey === 'not_started') {
-          return <span className="workflow-pill workflow-pill-neutral">{statusLabelMap[row.statusKey]}</span>;
-        }
-        if (row.statusKey === 'done') {
-          return <span className="workflow-pill workflow-pill-success">{statusLabelMap.done}</span>;
-        }
-        if (row.statusKey === 'blocked') {
-          return <span className="workflow-pill workflow-pill-danger">阻塞 {row.blocked}</span>;
-        }
-        if (row.statusKey === 'failed') {
-          return <span className="workflow-pill workflow-pill-danger">不通过 {row.failed}</span>;
-        }
-        return <span className="workflow-pill workflow-pill-warning">{statusLabelMap.progress}</span>;
-      },
-    },
+    ...(includeStatus
+      ? [
+          {
+            key: 'status',
+            title: '当前状态',
+            width: 110,
+            render: (row: RequirementListRow) => {
+              if (row.statusKey === 'no_workflow' || row.statusKey === 'not_started') {
+                return <span className="workflow-pill workflow-pill-neutral">{statusLabelMap[row.statusKey]}</span>;
+              }
+              if (row.statusKey === 'done') {
+                return <span className="workflow-pill workflow-pill-success">{statusLabelMap.done}</span>;
+              }
+              if (row.statusKey === 'blocked') {
+                return <span className="workflow-pill workflow-pill-danger">阻塞 {row.blocked}</span>;
+              }
+              if (row.statusKey === 'failed') {
+                return <span className="workflow-pill workflow-pill-danger">不通过 {row.failed}</span>;
+              }
+              return <span className="workflow-pill workflow-pill-warning">{statusLabelMap.progress}</span>;
+            },
+          },
+        ]
+      : []),
     {
       key: 'actions',
       title: '操作',
-      width: 90,
+      width: 70,
       cellClassName: 'sheet-cell-actions',
       render: (row) => (
         <button type="button" className="sheet-link-btn" onClick={() => onEdit(row.node.id)}>
@@ -1088,10 +1207,16 @@ export function RequirementsPage({
     '需求',
     (nodeId) => openEditRequirement(nodeId, 'requirement'),
     true,
+    false,
+    false,
+    true,
   );
   const subRequirementColumns = makeSummaryColumns(
     '子需求',
     (nodeId) => openEditRequirement(nodeId, 'subrequirement'),
+    false,
+    false,
+    true,
     false,
   );
 
@@ -1252,6 +1377,7 @@ export function RequirementsPage({
           onCommand={onCommand}
           onAddRow={addRow}
           onSaveDetail={saveDetail}
+          onDeleteTask={deleteTask}
           addTaskSignal={addTaskSignal}
         />
       ) : (

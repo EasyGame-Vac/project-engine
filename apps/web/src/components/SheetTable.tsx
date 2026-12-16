@@ -55,10 +55,21 @@ export function SheetTable<T>({
     const width = toCssSize(column.width);
     return column.align ? { width, textAlign: column.align } : { width };
   });
+  const tableMinWidth = columns.reduce((sum, column) => {
+    if (typeof column.width === 'number') return sum + column.width;
+    if (typeof column.width === 'string' && column.width.endsWith('px')) {
+      const parsed = Number.parseFloat(column.width);
+      return Number.isFinite(parsed) ? sum + parsed : sum + 180;
+    }
+    return sum + 180;
+  }, 0);
 
   return (
     <div className={wrapClassName}>
-      <table className={`sheet-table${tableClassName ? ` ${tableClassName}` : ''}`}>
+      <table
+        className={`sheet-table${tableClassName ? ` ${tableClassName}` : ''}`}
+        style={{ minWidth: tableMinWidth }}
+      >
         <colgroup>
           {columns.map((column, index) => (
             <col key={column.key} style={colStyles[index]} />
