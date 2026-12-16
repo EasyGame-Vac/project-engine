@@ -19,6 +19,14 @@ import {
 } from './delivery.js';
 import { buildDeliveryReview } from './delivery-review.js';
 import { ProjectCalculator } from './derived.js';
+import {
+  WORK_CONTRACT_ASSUMPTION_LIMIT,
+  WORK_CONTRACT_CRITERIA_LIMIT,
+  WORK_CONTRACT_INTENT_MAX_LENGTH,
+  WORK_CONTRACT_REASON_MAX_LENGTH,
+  WORK_CONTRACT_STOP_LIMIT,
+  WORK_CONTRACT_TEXT_MAX_LENGTH,
+} from './contract.js';
 import { findExpectation, requireGoal, requireVersion } from './evolution.js';
 import { DomainError } from './errors.js';
 import {
@@ -400,6 +408,21 @@ export type Command =
       supportGoals?: AlignmentMapSupportGoalInput[];
       /** 去空白后 1–2000 字。 */
       reason: string;
+    }
+  | {
+      type: 'record_work_contract';
+      /** 必须是存在、未删除、未完成 / 取消的事项。 */
+      itemId: string;
+      /** 1–20 条，去重，必须属于该事项的验收条件。 */
+      criteriaIds: string[];
+      /** 去空白后 1–500 字。 */
+      intent: string;
+      /** 1–5 条，每条去空白后 1–200 字。 */
+      stopConditions: string[];
+      /** 0–5 条，每条去空白后 1–200 字。 */
+      assumptions?: string[];
+      /** 去空白后 1–2000 字。 */
+      reason: string;
     };
 
 function assertPatchKeys(patch: NodePatch): void {
@@ -477,6 +500,44 @@ function entityEvent(prefix: 'item' | 'system' | 'version', action: string): Dom
 }
 
 type DomainEventName = Parameters<typeof draftEvent>[0];
+
+/**
+ * 契约文本列表：去空白并校验条数 / 单条长度。
+ * min=0 时允许缺省（视为空数组）；其余缺失、非数组、超限都 fail fast。
+ */
+function contractTexts(
+  label: string,
+  rawValues: readonly string[] | undefined,
+  limit: number,
+  min: number,
+): string[] {
+  if (rawValues === undefined) {
+    if (min === 0) return [];
+    throw new DomainError('INVALID_ARGUMENT', `${label}至少需要 ${min} 条`, { min });
+  }
+  if (!Array.isArray(rawValues) || rawValues.length < min || rawValues.length > limit) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `${label}必须是 ${min}–${limit} 条：${
+        Array.isArray(rawValues) ? rawValues.length : '非数组'
+      }`,
+      { count: Array.isArray(rawValues) ? rawValues.length : null, limit },
+    );
+  }
+  const result: string[] = [];
+  for (const [index, raw] of rawValues.entries()) {
+    const text = typeof raw === 'string' ? raw.trim() : '';
+    if (text.length === 0 || text.length > WORK_CONTRACT_TEXT_MAX_LENGTH) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `第 ${index} 条${label}去空白后必须是 1–${WORK_CONTRACT_TEXT_MAX_LENGTH} 字：${text.length}`,
+        { index, length: text.length, limit: WORK_CONTRACT_TEXT_MAX_LENGTH },
+      );
+    }
+    result.push(text);
+  }
+  return result;
+}
 
 function kindOf(state: ProjectState, id: string): 'item' | 'system' | 'version' {
   if (state.items[id] !== undefined) return 'item';
@@ -2899,6 +2960,122 @@ export function execute(
               supportGoals,
               reason,
               reviewedRevision: state.project.revision,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_work_contract': {
+      // 契约是记录事实：只追加一条 work.contract_recorded，不改事项、条件或状态。
+      const item = state.items[command.itemId];
+      if (item === undefined || item.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${command.itemId}`, {
+          itemId: command.itemId,
+        });
+      }
+      if (item.status === 'cancelled') {
+        throw new DomainError('INVALID_ARGUMENT', `已取消事项不能记录回合契约：${item.name}`, {
+          itemId: item.id,
+          status: item.status,
+        });
+      }
+      if (item.status === 'completed') {
+        throw new DomainError('INVALID_ARGUMENT', `已完成事项不能记录回合契约：${item.name}`, {
+          itemId: item.id,
+          status: item.status,
+        });
+      }
+
+      const rawCriteria = command.criteriaIds;
+      if (
+        !Array.isArray(rawCriteria) ||
+        rawCriteria.length < 1 ||
+        rawCriteria.length > WORK_CONTRACT_CRITERIA_LIMIT
+      ) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `契约验收条件必须是 1–${WORK_CONTRACT_CRITERIA_LIMIT} 条：${
+            Array.isArray(rawCriteria) ? rawCriteria.length : '非数组'
+          }`,
+          {
+            itemId: item.id,
+            count: Array.isArray(rawCriteria) ? rawCriteria.length : null,
+            limit: WORK_CONTRACT_CRITERIA_LIMIT,
+          },
+        );
+      }
+      const criteriaIds: string[] = [];
+      const seenCriteria = new Set<string>();
+      for (const raw of rawCriteria) {
+        const criterionId = typeof raw === 'string' ? raw.trim() : '';
+        if (criterionId.length === 0) {
+          throw new DomainError('INVALID_ARGUMENT', '契约验收条件不能包含空 id', {
+            itemId: item.id,
+          });
+        }
+        if (seenCriteria.has(criterionId)) {
+          throw new DomainError('DUPLICATE', `契约验收条件重复：${criterionId}`, {
+            itemId: item.id,
+            criterionId,
+          });
+        }
+        if (!item.criteria.some((criterion) => criterion.id === criterionId)) {
+          throw new DomainError(
+            'NODE_NOT_FOUND',
+            `验收条件不属于该事项：${criterionId}（事项 ${item.id}）`,
+            { itemId: item.id, criterionId },
+          );
+        }
+        seenCriteria.add(criterionId);
+        criteriaIds.push(criterionId);
+      }
+
+      const intent = typeof command.intent === 'string' ? command.intent.trim() : '';
+      if (intent.length === 0 || intent.length > WORK_CONTRACT_INTENT_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `契约意图去空白后必须是 1–${WORK_CONTRACT_INTENT_MAX_LENGTH} 字：${intent.length}`,
+          { length: intent.length, limit: WORK_CONTRACT_INTENT_MAX_LENGTH },
+        );
+      }
+      const stopConditions = contractTexts(
+        '停止条件',
+        command.stopConditions,
+        WORK_CONTRACT_STOP_LIMIT,
+        1,
+      );
+      const assumptions = contractTexts(
+        '假设',
+        command.assumptions,
+        WORK_CONTRACT_ASSUMPTION_LIMIT,
+        0,
+      );
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > WORK_CONTRACT_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `契约原因去空白后必须是 1–${WORK_CONTRACT_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: WORK_CONTRACT_REASON_MAX_LENGTH },
+        );
+      }
+
+      return commit(
+        state,
+        [
+          draftEvent(
+            'work.contract_recorded',
+            item.id,
+            {
+              contractId: ctx.ids.next('contract'),
+              itemId: item.id,
+              criteriaIds,
+              intent,
+              stopConditions,
+              assumptions,
+              reason,
             },
             reason,
           ),

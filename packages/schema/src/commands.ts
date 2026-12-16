@@ -459,6 +459,20 @@ const baseCommandSchema = z.discriminatedUnion('type', [
       .optional(),
     reason: z.string().trim().min(1).max(2000),
   }),
+  z.object({
+    type: z.literal('record_work_contract'),
+    itemId: z.string().min(1),
+    // 与 core 同口径：1–20 条；去重 / 条件归属由命令层校验。
+    criteriaIds: z.array(z.string().trim().min(1)).min(1).max(20),
+    // 与 core 同口径：去空白后 1–500 字。
+    intent: z.string().trim().min(1).max(500),
+    // 与 core 同口径：1–5 条，每条去空白后 1–200 字。
+    stopConditions: z.array(z.string().trim().min(1).max(200)).min(1).max(5),
+    // 可选 0–5 条假设，每条去空白后 1–200 字。
+    assumptions: z.array(z.string().trim().min(1).max(200)).max(5).optional(),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+  }),
 ]);
 
 const proposalCheckFindingSchema = z.object({

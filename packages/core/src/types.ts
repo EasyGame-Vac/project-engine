@@ -276,7 +276,8 @@ export type DomainEventType =
   | 'change.recorded'
   | 'inquiry.recorded'
   | 'inquiry.answered'
-  | 'alignment.recorded';
+  | 'alignment.recorded'
+  | 'work.contract_recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -490,6 +491,31 @@ export interface AlignmentRecordedPayload {
   reason: string;
   /** 记录时被对账的 revision；事件自身提交后项目 revision 为 +1。 */
   reviewedRevision: number;
+}
+
+// ---------------------------------------------------------------------------
+// 回合契约：work.contract_recorded 事件的 payload
+// ---------------------------------------------------------------------------
+
+/**
+ * work.contract_recorded 事件 payload。
+ *
+ * 只记录这一回合的意图、引用的验收条件、停止条件与假设；
+ * 不修改事项状态、字段或验收条件，也不阻断任何流程。
+ */
+export interface WorkContractRecordedPayload {
+  contractId: string;
+  itemId: string;
+  /** 1–20 条，去重，必须属于该事项。 */
+  criteriaIds: string[];
+  /** 去空白后 1–500 字。 */
+  intent: string;
+  /** 1–5 条，每条去空白后 1–200 字。 */
+  stopConditions: string[];
+  /** 0–5 条，每条去空白后 1–200 字。 */
+  assumptions: string[];
+  /** 去空白后 1–2000 字。 */
+  reason: string;
 }
 
 // ---------------------------------------------------------------------------

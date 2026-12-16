@@ -35,6 +35,7 @@ import {
   buildProjectMemory,
   buildReviewPacket,
   buildVersionRetro,
+  buildWorkContract,
   buildWorkEpisode,
   buildWorkThread,
   changesForItem,
@@ -122,6 +123,7 @@ import {
   type VersionBrief,
   type VersionRetro,
   type WorkBrief,
+  type WorkContract,
   type WorkEpisode,
   type WorkThread,
 } from '@project-engine/core';
@@ -218,6 +220,9 @@ const HELP = `研发中台 CLI（rdhub）
                                        记录假设审查：确认或推翻，只追加 assumption.reviewed
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
+  work contract <事项> --criterion <id>... --intent <文本> --stop <文本>... [--assumption <文本>...] --reason <原因> [--dry-run] [--json]
+                                       记录回合契约：只追加 work.contract_recorded，不改事项 / 条件 / 状态；
+                                       条件 id 可直接从 work <事项> 的验收条件里复制；--dry-run 只预演不落库
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
                                        回合裁决：接受完成 / 打回返工 / 改向；--dry-run 只预演不落库；
                                        accept 前检查最新审查：当前有效的 reject 会拒绝（REVIEW_REJECTED），
@@ -670,8 +675,55 @@ function renderBriefChanges(changes: BriefChanges): string[] {
   return lines;
 }
 
+/** 回合契约分节：最新记录 + 条件现状 + 契约之后的改动；只读，不判断是否遵守。 */
+function renderWorkContract(contract: WorkContract): string[] {
+  const lines: string[] = [];
+  if (contract.latest === null) {
+    lines.push('回合契约：未记录');
+    lines.push(
+      '  记录：rdhub work contract <事项> --criterion <id> --intent <文本> --stop <文本> --reason <原因>',
+    );
+    return lines;
+  }
+  const latest = contract.latest;
+  lines.push(`回合契约：${latest.contractId} · revision ${latest.revision}（${latest.recordedAt}）`);
+  lines.push(`  意图：${latest.intent}`);
+  lines.push(`  停止条件：${latest.stopConditions.length} 条`);
+  for (const stop of latest.stopConditions) lines.push(`    - ${stop}`);
+  if (latest.assumptions.length === 0) {
+    lines.push('  假设：（无）');
+  } else {
+    lines.push(`  假设：${latest.assumptions.length} 条`);
+    for (const assumption of latest.assumptions) lines.push(`    - ${assumption}`);
+  }
+  lines.push(`  原因：${latest.reason}`);
+  lines.push(`  条件现状：${contract.criteria.length} 条`);
+  if (contract.criteria.length === 0) lines.push('    （无）');
+  for (const criterion of contract.criteria) {
+    const mark = criterion.status === 'met' ? '✓' : criterion.status === 'unmet' ? '✗' : '?';
+    const check =
+      criterion.latestCheck === null
+        ? '无检查'
+        : criterion.latestCheck === 'pass'
+          ? '检查通过'
+          : criterion.latestCheck === 'fail'
+            ? '检查未通过'
+            : '检查过期';
+    lines.push(
+      `    ${mark} ${criterion.description}（${criterion.required ? '必要' : '可选'}）  id=${criterion.id}  证据 ${criterion.evidenceCount}  ${check}`,
+    );
+  }
+  lines.push(`  自契约以来改动：${contract.changesSince.count} 条`);
+  for (const change of contract.changesSince.recent) {
+    lines.push(
+      `    - revision ${change.revision} · ${change.commit.slice(0, 7)} · ${change.summary}`,
+    );
+  }
+  return lines;
+}
+
 /** 工作回合的人读分节；--json 时才输出完整协议。 */
-function renderWorkEpisode(episode: WorkEpisode): string {
+function renderWorkEpisode(episode: WorkEpisode, workContract: WorkContract): string {
   const lines: string[] = [];
   const contract = episode.contract;
   const required = contract.criteria.filter((criterion) => criterion.required).length;
@@ -816,6 +868,9 @@ function renderWorkEpisode(episode: WorkEpisode): string {
       }
     }
   }
+  lines.push('');
+
+  lines.push(...renderWorkContract(workContract));
   lines.push('');
 
   lines.push(`待决问题：${episode.openQuestions.length} 条`);
@@ -3680,11 +3735,99 @@ const handlers: Record<string, Handler> = {
       versionQa,
       ...(sinceRevision === undefined ? {} : { sinceRevision }),
     });
+    // 回合契约是同一事件流上的只读投影：与 episode 一起输出，不另存一份。
+    const workContract = buildWorkContract(state, target.id);
     if (flagBool(args.flags, 'json')) {
-      print(episode);
+      print({ ...episode, workContract });
       return;
     }
-    process.stdout.write(`${renderWorkEpisode(episode)}\n`);
+    process.stdout.write(`${renderWorkEpisode(episode, workContract)}\n`);
+  },
+
+  /**
+   * 记录回合契约：只追加一条 work.contract_recorded，不改事项 / 条件 / 状态。
+   * --dry-run 在本地走同一命令层校验并展示预演后的契约，不落库。
+   */
+  async 'work contract'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub work contract <事项> --criterion <id>... --intent <文本> --stop <文本>... [--assumption <文本>...] --reason <原因> [--dry-run] [--json]',
+      );
+    }
+    const criteriaIds = flagList(args.lists, 'criterion');
+    if (args.flags['criterion'] !== undefined && criteriaIds.length === 0) {
+      fail('--criterion 需要验收条件 id');
+    }
+    if (criteriaIds.length === 0) {
+      fail('至少给出一个 --criterion <验收条件 id>（可从 work <事项> 的条件里复制）');
+    }
+    const intent = flagString(args.flags, 'intent');
+    if (intent === undefined || intent.trim().length === 0) fail('必须给出 --intent <文本>');
+    const stopConditions = flagList(args.lists, 'stop');
+    if (args.flags['stop'] !== undefined && stopConditions.length === 0) {
+      fail('--stop 需要停止条件文本');
+    }
+    if (stopConditions.length === 0) fail('至少给出一个 --stop <停止条件>');
+    const assumptions = flagList(args.lists, 'assumption');
+    if (args.flags['assumption'] !== undefined && assumptions.length === 0) {
+      fail('--assumption 需要假设文本');
+    }
+    const reason = flagString(args.flags, 'reason');
+    if (reason === undefined || reason.trim().length === 0) fail('必须给出 --reason <原因>');
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`work contract 只支持事项：${target.name}`);
+
+    const command: Command = {
+      type: 'record_work_contract',
+      itemId: target.id,
+      criteriaIds,
+      intent,
+      stopConditions,
+      ...(assumptions.length === 0 ? {} : { assumptions }),
+      reason,
+    };
+
+    if (flagBool(args.flags, 'dry-run')) {
+      const simulation = simulatePlan(
+        state,
+        [command],
+        createSystemContext({ actor: { id: 'work-contract', type: 'agent' } }),
+      );
+      if (!simulation.ok) {
+        const failure = simulation.failure!;
+        fail(`回合契约预演失败：${failure.code} ${failure.message}`);
+      }
+      const contract = buildWorkContract(simulation.state, target.id);
+      if (flagBool(args.flags, 'json')) {
+        print({ ok: true, dryRun: true, revision: simulation.finalRevision, contract });
+        return;
+      }
+      process.stdout.write(
+        `回合契约预演通过（不落库）：${target.name}（${target.id}）\n` +
+          `${renderWorkContract(contract).join('\n')}\n` +
+          `revision：${simulation.finalRevision}（未写入）\n`,
+      );
+      return;
+    }
+
+    const result = await sendCommand(ctx, project.id, command);
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'work.contract_recorded');
+    const contractId =
+      typeof event?.payload?.['contractId'] === 'string' ? event.payload['contractId'] : null;
+    if (flagBool(args.flags, 'json')) {
+      print({ ok: true, revision: result.revision, contractId });
+      return;
+    }
+    process.stdout.write(
+      `已记录回合契约：${target.name}（${target.id}） · revision ${result.revision}\n` +
+        `契约：${contractId ?? '（未知）'} · 条件 ${criteriaIds.length} 条 · 停止条件 ${stopConditions.length} 条 · 假设 ${assumptions.length} 条\n` +
+        `提示：契约只是记录，不阻断流程；用 rdhub work ${target.name} 读回。\n`,
+    );
   },
 
   /**
@@ -6125,8 +6268,8 @@ async function main(): Promise<void> {
   ) {
     key = 'align';
   }
-  // work 默认是单段命令（work <事项>）；只有 work close 才是裁决子命令。
-  if (first === 'work' && second === 'close') key = 'work close';
+  // work 默认是单段命令（work <事项>）；只有 work close / work contract 才是子命令。
+  if (first === 'work' && (second === 'close' || second === 'contract')) key = `work ${second}`;
   // memory 默认是单段只读命令；memory add / memory retract 才是写入子命令。
   if (first === 'memory' && (second === 'add' || second === 'retract')) key = `memory ${second}`;
   // finding 默认是单段只读命令；只有 finding resolve 才是处置子命令。
