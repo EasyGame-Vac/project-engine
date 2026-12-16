@@ -13,6 +13,7 @@ import {
   type WorkflowStageTone,
   type WorkflowTypeDef,
 } from '@project-engine/core';
+import { SheetTable, type SheetColumn } from '../components/SheetTable';
 import { api } from '../lib/api';
 import { canWrite, type PageProps } from './shared';
 
@@ -209,219 +210,9 @@ function RequirementTree({
   );
 }
 
-function SheetItemRow({
-  item,
-  index,
-  workflow,
-  writable,
-  meName,
-  isNext,
-  selectedDetailId,
-  onSelectDetail,
-  onCommand,
-}: {
+interface WorkflowRow {
   item: WorkflowItemView;
   index: number;
-  workflow: WorkflowTypeDef;
-  writable: boolean;
-  meName: string;
-  isNext: boolean;
-  selectedDetailId: string | null;
-  onSelectDetail: (itemId: string) => void;
-  onCommand: PageProps['onCommand'];
-}) {
-  const [qaOpen, setQaOpen] = useState(false);
-  const [qaResult, setQaResult] = useState<'passed' | 'failed'>('passed');
-  const [qaBy, setQaBy] = useState(meName);
-  const [qaNote, setQaNote] = useState('');
-  const [qaEvidence, setQaEvidence] = useState('');
-
-  const { code, title } = splitTaskName(item.name, index);
-  const currentStage = workflow.stages.find((stage) => stage.id === item.stage) ?? workflow.stages[0]!;
-  const selectableStages = workflow.stages.filter(
-    (stage) => !stage.acceptanceControlled || stage.id === item.stage,
-  );
-
-  const changeStage = (nextStage: string) => {
-    if (nextStage === item.stage) return;
-    if (nextStage === 'blocked') {
-      const reason = window.prompt('请填写阻塞原因', item.blockedReason ?? item.note ?? '')?.trim();
-      if (!reason) return;
-      onCommand({ type: 'set_workflow_item_stage', nodeId: item.itemId, stage: nextStage, note: reason });
-      return;
-    }
-    onCommand({
-      type: 'set_workflow_item_stage',
-      nodeId: item.itemId,
-      stage: nextStage,
-      ...(item.note ? { note: item.note } : {}),
-    });
-  };
-
-  const submitQa = () => {
-    const by = qaBy.trim();
-    const note = qaNote.trim();
-    if (!by) {
-      window.alert('请填写验收人');
-      return;
-    }
-    if (!note) {
-      window.alert('请填写验收说明');
-      return;
-    }
-    onCommand({
-      type: 'record_workflow_acceptance',
-      nodeId: item.itemId,
-      result: qaResult,
-      by,
-      note,
-      ...(qaEvidence.trim() ? { evidenceUri: qaEvidence.trim() } : {}),
-    });
-    setQaOpen(false);
-    setQaNote('');
-    setQaEvidence('');
-  };
-
-  const blockerText = item.blockedBy.length > 0
-    ? `阻塞于：${item.blockedBy.map((entry) => entry.name).join('、')}`
-    : item.stage === 'blocked'
-      ? item.blockedReason || '—'
-      : null;
-
-  return (
-    <>
-      <tr
-        className={`sheet-row${isNext ? ' is-next' : ''}${selectedDetailId === item.itemId ? ' is-selected' : ''}`}
-        onClick={(event) => {
-          if ((event.target as HTMLElement).closest('button,select,a,input,textarea')) return;
-          onSelectDetail(item.itemId);
-        }}
-      >
-        <td className="sheet-cell sheet-cell-code">{code}</td>
-        <td className="sheet-cell">
-          <div className="sheet-task-title">
-            {isNext ? <span className="sheet-next-dot" title="下一项">▶</span> : null}
-            <span>{title}</span>
-          </div>
-          {item.detail ? (
-            <button type="button" className="sheet-detail-link" onClick={() => onSelectDetail(item.itemId)}>
-              详细描述 · {item.detail.length} 字
-            </button>
-          ) : (
-            <button type="button" className="sheet-detail-link muted" onClick={() => onSelectDetail(item.itemId)}>
-              填写详细描述
-            </button>
-          )}
-        </td>
-        <td className="sheet-cell sheet-cell-effect">{item.goal || <span className="sheet-muted">—</span>}</td>
-        <td className="sheet-cell">
-          {writable && !currentStage.acceptanceControlled ? (
-            <select
-              className={TONE_SELECT_CLASS[currentStage.tone]}
-              value={item.stage}
-              onChange={(event) => changeStage(event.target.value)}
-              aria-label={`${item.name} 阶段`}
-              title={item.note || currentStage.label}
-            >
-              {selectableStages.map((stage) => (
-                <option key={stage.id} value={stage.id}>
-                  {stage.label}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <StagePill stage={currentStage} />
-          )}
-        </td>
-        <td className="sheet-cell">
-          {blockerText ? <span className="sheet-blocker">{blockerText}</span> : <span className="sheet-muted">—</span>}
-        </td>
-        <td className="sheet-cell">
-          {item.acceptance ? (
-            <div className="sheet-acceptance">
-              <span className={item.acceptance.result === 'passed' ? 'workflow-pill workflow-pill-success' : 'workflow-pill workflow-pill-danger'}>
-                {item.acceptance.result === 'passed' ? '通过' : '不通过'}
-              </span>
-              <span className="sheet-acceptance-note">{item.acceptance.by}：{item.acceptance.note}</span>
-              {item.acceptance.evidenceUri ? (
-                <a href={item.acceptance.evidenceUri} target="_blank" rel="noreferrer" className="sheet-detail-link">
-                  查看证据
-                </a>
-              ) : null}
-            </div>
-          ) : (
-            <span className="sheet-muted">尚未验收</span>
-          )}
-        </td>
-        <td className="sheet-cell sheet-cell-actions">
-          <button
-            type="button"
-            className="sheet-link-btn"
-            disabled={!writable}
-            onClick={() => {
-              setQaBy(meName);
-              setQaResult('passed');
-              setQaOpen((value) => !value);
-            }}
-          >
-            记录验收
-          </button>
-          <button type="button" className="sheet-link-btn" onClick={() => onSelectDetail(item.itemId)}>
-            查看详情
-          </button>
-        </td>
-      </tr>
-      {qaOpen ? (
-        <tr className="sheet-qa-row">
-          <td colSpan={7}>
-            <div className="sheet-qa-form">
-              <div className="sheet-qa-title">记录「{item.name}」验收结果</div>
-              <div className="sheet-qa-fields">
-                <label className="sheet-field">
-                  <span>结果</span>
-                  <select
-                    value={qaResult}
-                    onChange={(event) => setQaResult(event.target.value as 'passed' | 'failed')}
-                  >
-                    <option value="passed">通过</option>
-                    <option value="failed">不通过</option>
-                  </select>
-                </label>
-                <label className="sheet-field">
-                  <span>验收人</span>
-                  <input value={qaBy} onChange={(event) => setQaBy(event.target.value)} placeholder="测试同学" />
-                </label>
-                <label className="sheet-field sheet-field-wide">
-                  <span>验收说明</span>
-                  <input
-                    value={qaNote}
-                    onChange={(event) => setQaNote(event.target.value)}
-                    placeholder="例如：技能效果、数值、异常分支人工测试通过"
-                  />
-                </label>
-                <label className="sheet-field sheet-field-wide">
-                  <span>证据链接（可选）</span>
-                  <input
-                    value={qaEvidence}
-                    onChange={(event) => setQaEvidence(event.target.value)}
-                    placeholder="测试报告 / 截图 / 记录链接"
-                  />
-                </label>
-              </div>
-              <div className="sheet-qa-actions">
-                <button type="button" className="sheet-primary small" onClick={submitQa}>
-                  提交验收结果
-                </button>
-                <button type="button" className="sheet-ghost small" onClick={() => setQaOpen(false)}>
-                  取消
-                </button>
-              </div>
-            </div>
-          </td>
-        </tr>
-      ) : null}
-    </>
-  );
 }
 
 function ListTableWorkflowView({
@@ -453,6 +244,11 @@ function ListTableWorkflowView({
   const [selectedDetailId, setSelectedDetailId] = useState<string | null>(null);
   const [editingDetail, setEditingDetail] = useState(false);
   const [detailDraft, setDetailDraft] = useState('');
+  const [qaOpenItemId, setQaOpenItemId] = useState<string | null>(null);
+  const [qaResult, setQaResult] = useState<'passed' | 'failed'>('passed');
+  const [qaBy, setQaBy] = useState(meName);
+  const [qaNote, setQaNote] = useState('');
+  const [qaEvidence, setQaEvidence] = useState('');
 
   const selectedRow = board.items.find((item) => item.itemId === selectedDetailId) ?? null;
   useEffect(() => {
@@ -466,10 +262,16 @@ function ListTableWorkflowView({
     setDetailDraft(selectedRow.detail);
     setEditingDetail(false);
   }, [selectedRow?.itemId, selectedRow?.detail]);
+  useEffect(() => {
+    if (qaOpenItemId && !board.items.some((item) => item.itemId === qaOpenItemId)) {
+      setQaOpenItemId(null);
+    }
+  }, [board.items, qaOpenItemId]);
 
-  const filteredItems = filterStage
-    ? board.items.filter((item) => item.stage === filterStage)
-    : board.items;
+  const allRows: WorkflowRow[] = board.items.map((item, index) => ({ item, index }));
+  const filteredRows = filterStage
+    ? allRows.filter((row) => row.item.stage === filterStage)
+    : allRows;
   const counts = new Map<string, number>();
   for (const item of board.items) counts.set(item.stage, (counts.get(item.stage) ?? 0) + 1);
   const filterStages = workflow.stages.filter((stage) => (counts.get(stage.id) ?? 0) > 0);
@@ -477,6 +279,11 @@ function ListTableWorkflowView({
   const closeDetail = () => {
     setSelectedDetailId(null);
     setEditingDetail(false);
+  };
+
+  const toggleDetail = (itemId: string) => {
+    if (selectedDetailId === itemId) closeDetail();
+    else setSelectedDetailId(itemId);
   };
 
   const submitAddRow = async () => {
@@ -496,9 +303,289 @@ function ListTableWorkflowView({
     if (ok) setEditingDetail(false);
   };
 
+  const changeStage = (item: WorkflowItemView, nextStage: string) => {
+    if (nextStage === item.stage) return;
+    if (nextStage === 'blocked') {
+      const reason = window.prompt('请填写阻塞原因', item.blockedReason ?? item.note ?? '')?.trim();
+      if (!reason) return;
+      onCommand({ type: 'set_workflow_item_stage', nodeId: item.itemId, stage: nextStage, note: reason });
+      return;
+    }
+    onCommand({
+      type: 'set_workflow_item_stage',
+      nodeId: item.itemId,
+      stage: nextStage,
+      ...(item.note ? { note: item.note } : {}),
+    });
+  };
+
+  const openQa = (itemId: string) => {
+    if (qaOpenItemId === itemId) {
+      setQaOpenItemId(null);
+      return;
+    }
+    setQaOpenItemId(itemId);
+    setQaBy(meName);
+    setQaResult('passed');
+    setQaNote('');
+    setQaEvidence('');
+  };
+
+  const submitQa = (item: WorkflowItemView) => {
+    const by = qaBy.trim();
+    const note = qaNote.trim();
+    if (!by) {
+      window.alert('请填写验收人');
+      return;
+    }
+    if (!note) {
+      window.alert('请填写验收说明');
+      return;
+    }
+    onCommand({
+      type: 'record_workflow_acceptance',
+      nodeId: item.itemId,
+      result: qaResult,
+      by,
+      note,
+      ...(qaEvidence.trim() ? { evidenceUri: qaEvidence.trim() } : {}),
+    });
+    setQaOpenItemId(null);
+    setQaNote('');
+    setQaEvidence('');
+  };
+
+  const blockerText = (item: WorkflowItemView): string | null => {
+    if (item.blockedBy.length > 0) return `阻塞于：${item.blockedBy.map((entry) => entry.name).join('、')}`;
+    if (item.stage === 'blocked') return item.blockedReason || '—';
+    return null;
+  };
+
+  const columns: SheetColumn<WorkflowRow>[] = [
+    {
+      key: 'code',
+      title: '编号',
+      width: 62,
+      cellClassName: 'sheet-cell-code',
+      render: (row) => splitTaskName(row.item.name, row.index).code,
+    },
+    {
+      key: 'task',
+      title: '任务',
+      width: 270,
+      render: (row) => {
+        const { title } = splitTaskName(row.item.name, row.index);
+        const isNext = board.summary.nextItemId === row.item.itemId;
+        return (
+          <>
+            <div className="sheet-task-title">
+              {isNext ? <span className="sheet-next-dot" title="下一项">▶</span> : null}
+              <span>{title}</span>
+            </div>
+            {row.item.detail ? (
+              <button type="button" className="sheet-detail-link" onClick={() => toggleDetail(row.item.itemId)}>
+                详细描述 · {row.item.detail.length} 字
+              </button>
+            ) : (
+              <button type="button" className="sheet-detail-link muted" onClick={() => toggleDetail(row.item.itemId)}>
+                填写详细描述
+              </button>
+            )}
+          </>
+        );
+      },
+    },
+    {
+      key: 'effect',
+      title: '效果 / 目标',
+      cellClassName: 'sheet-cell-effect',
+      render: (row) => row.item.goal || <span className="sheet-muted">—</span>,
+    },
+    {
+      key: 'status',
+      title: '状态',
+      width: 132,
+      render: (row) => {
+        const item = row.item;
+        const currentStage = workflow.stages.find((stage) => stage.id === item.stage) ?? workflow.stages[0]!;
+        const selectableStages = workflow.stages.filter(
+          (stage) => !stage.acceptanceControlled || stage.id === item.stage,
+        );
+        return writable && !currentStage.acceptanceControlled ? (
+          <select
+            className={TONE_SELECT_CLASS[currentStage.tone]}
+            value={item.stage}
+            onChange={(event) => changeStage(item, event.target.value)}
+            aria-label={`${item.name} 阶段`}
+            title={item.note || currentStage.label}
+          >
+            {selectableStages.map((stage) => (
+              <option key={stage.id} value={stage.id}>
+                {stage.label}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <StagePill stage={currentStage} />
+        );
+      },
+    },
+    {
+      key: 'blocker',
+      title: '阻塞 / 依赖',
+      width: 210,
+      render: (row) => {
+        const text = blockerText(row.item);
+        return text ? <span className="sheet-blocker">{text}</span> : <span className="sheet-muted">—</span>;
+      },
+    },
+    {
+      key: 'acceptance',
+      title: '验收记录',
+      width: 210,
+      render: (row) => {
+        const item = row.item;
+        return item.acceptance ? (
+          <div className="sheet-acceptance">
+            <span className={item.acceptance.result === 'passed' ? 'workflow-pill workflow-pill-success' : 'workflow-pill workflow-pill-danger'}>
+              {item.acceptance.result === 'passed' ? '通过' : '不通过'}
+            </span>
+            <span className="sheet-acceptance-note">{item.acceptance.by}：{item.acceptance.note}</span>
+            {item.acceptance.evidenceUri ? (
+              <a href={item.acceptance.evidenceUri} target="_blank" rel="noreferrer" className="sheet-detail-link">
+                查看证据
+              </a>
+            ) : null}
+          </div>
+        ) : (
+          <span className="sheet-muted">尚未验收</span>
+        );
+      },
+    },
+    {
+      key: 'actions',
+      title: '操作',
+      width: 132,
+      cellClassName: 'sheet-cell-actions',
+      render: (row) => (
+        <>
+          <button
+            type="button"
+            className="sheet-link-btn"
+            disabled={!writable}
+            onClick={() => openQa(row.item.itemId)}
+          >
+            记录验收
+          </button>
+          <button type="button" className="sheet-link-btn" onClick={() => toggleDetail(row.item.itemId)}>
+            查看详情
+          </button>
+        </>
+      ),
+    },
+  ];
+
   const detailStage = selectedRow
     ? workflow.stages.find((stage) => stage.id === selectedRow.stage) ?? workflow.stages[0]!
     : null;
+
+  const insertRow = addingRow ? (
+    <tr className="sheet-row sheet-add-row">
+      <td className="sheet-cell sheet-cell-code">—</td>
+      <td className="sheet-cell">
+        <input
+          className="sheet-input"
+          value={newRowName}
+          onChange={(event) => setNewRowName(event.target.value)}
+          placeholder="例如：58：手牌【可交易】+ 入阵护盾"
+          autoFocus
+        />
+      </td>
+      <td className="sheet-cell">
+        <input
+          className="sheet-input"
+          value={newRowGoal}
+          onChange={(event) => setNewRowGoal(event.target.value)}
+          placeholder="效果 / 目标（可选）"
+        />
+      </td>
+      <td className="sheet-cell">
+        <span className="workflow-pill workflow-pill-neutral">未开始</span>
+      </td>
+      <td className="sheet-cell sheet-muted">—</td>
+      <td className="sheet-cell sheet-muted">尚未验收</td>
+      <td className="sheet-cell sheet-cell-actions">
+        <button
+          type="button"
+          className="sheet-primary small"
+          disabled={busy || !newRowName.trim()}
+          onClick={() => void submitAddRow()}
+        >
+          保存
+        </button>
+        <button
+          type="button"
+          className="sheet-link-btn"
+          onClick={() => {
+            setAddingRow(false);
+            setNewRowName('');
+            setNewRowGoal('');
+          }}
+        >
+          取消
+        </button>
+      </td>
+    </tr>
+  ) : null;
+
+  const renderExpandedRow = (row: WorkflowRow) => {
+    if (qaOpenItemId !== row.item.itemId) return null;
+    return (
+      <div className="sheet-qa-form">
+        <div className="sheet-qa-title">记录「{row.item.name}」验收结果</div>
+        <div className="sheet-qa-fields">
+          <label className="sheet-field">
+            <span>结果</span>
+            <select
+              value={qaResult}
+              onChange={(event) => setQaResult(event.target.value as 'passed' | 'failed')}
+            >
+              <option value="passed">通过</option>
+              <option value="failed">不通过</option>
+            </select>
+          </label>
+          <label className="sheet-field">
+            <span>验收人</span>
+            <input value={qaBy} onChange={(event) => setQaBy(event.target.value)} placeholder="测试同学" />
+          </label>
+          <label className="sheet-field sheet-field-wide">
+            <span>验收说明</span>
+            <input
+              value={qaNote}
+              onChange={(event) => setQaNote(event.target.value)}
+              placeholder="例如：技能效果、数值、异常分支人工测试通过"
+            />
+          </label>
+          <label className="sheet-field sheet-field-wide">
+            <span>证据链接（可选）</span>
+            <input
+              value={qaEvidence}
+              onChange={(event) => setQaEvidence(event.target.value)}
+              placeholder="测试报告 / 截图 / 记录链接"
+            />
+          </label>
+        </div>
+        <div className="sheet-qa-actions">
+          <button type="button" className="sheet-primary small" onClick={() => submitQa(row.item)}>
+            提交验收结果
+          </button>
+          <button type="button" className="sheet-ghost small" onClick={() => setQaOpenItemId(null)}>
+            取消
+          </button>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="sheet-work-area">
@@ -552,104 +639,21 @@ function ListTableWorkflowView({
         </div>
       </div>
 
-      <div className="sheet-table-wrap">
-        <table className="sheet-table">
-          <colgroup>
-            <col style={{ width: 62 }} />
-            <col style={{ width: 270 }} />
-            <col />
-            <col style={{ width: 132 }} />
-            <col style={{ width: 210 }} />
-            <col style={{ width: 210 }} />
-            <col style={{ width: 132 }} />
-          </colgroup>
-          <thead>
-            <tr>
-              <th>编号</th>
-              <th>任务</th>
-              <th>效果 / 目标</th>
-              <th>状态</th>
-              <th>阻塞 / 依赖</th>
-              <th>验收记录</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredItems.map((item, index) => (
-              <SheetItemRow
-                key={item.itemId}
-                item={item}
-                index={index}
-                workflow={workflow}
-                writable={writable}
-                meName={meName}
-                isNext={board.summary.nextItemId === item.itemId}
-                selectedDetailId={selectedDetailId}
-                onSelectDetail={(id) => {
-                  if (selectedDetailId === id) closeDetail();
-                  else setSelectedDetailId(id);
-                }}
-                onCommand={onCommand}
-              />
-            ))}
-            {addingRow ? (
-              <tr className="sheet-row sheet-add-row">
-                <td className="sheet-cell sheet-cell-code">—</td>
-                <td className="sheet-cell">
-                  <input
-                    className="sheet-input"
-                    value={newRowName}
-                    onChange={(event) => setNewRowName(event.target.value)}
-                    placeholder="例如：58：手牌【可交易】+ 入阵护盾"
-                    autoFocus
-                  />
-                </td>
-                <td className="sheet-cell">
-                  <input
-                    className="sheet-input"
-                    value={newRowGoal}
-                    onChange={(event) => setNewRowGoal(event.target.value)}
-                    placeholder="效果 / 目标（可选）"
-                  />
-                </td>
-                <td className="sheet-cell">
-                  <span className="workflow-pill workflow-pill-neutral">未开始</span>
-                </td>
-                <td className="sheet-cell sheet-muted">—</td>
-                <td className="sheet-cell sheet-muted">尚未验收</td>
-                <td className="sheet-cell sheet-cell-actions">
-                  <button
-                    type="button"
-                    className="sheet-primary small"
-                    disabled={busy || !newRowName.trim()}
-                    onClick={() => void submitAddRow()}
-                  >
-                    保存
-                  </button>
-                  <button
-                    type="button"
-                    className="sheet-link-btn"
-                    onClick={() => {
-                      setAddingRow(false);
-                      setNewRowName('');
-                      setNewRowGoal('');
-                    }}
-                  >
-                    取消
-                  </button>
-                </td>
-              </tr>
-            ) : null}
-            {filteredItems.length === 0 && !addingRow ? (
-              <tr>
-                <td colSpan={7} className="sheet-empty-cell">
-                  {filterStage ? '这个状态下暂时没有任务。' : '还没有任务，点击「＋ 添加任务」创建第一行。'}
-                </td>
-              </tr>
-            ) : null}
-          </tbody>
-        </table>
-      </div>
+      <SheetTable<WorkflowRow>
+        columns={columns}
+        rows={filteredRows}
+        rowKey={(row) => row.item.itemId}
+        onRowClick={(row) => toggleDetail(row.item.itemId)}
+        selectedRowKey={selectedDetailId}
+        rowClassName={(row) =>
+          board.summary.nextItemId === row.item.itemId ? 'is-next' : undefined
+        }
+        renderInsertRow={insertRow}
+        renderExpandedRow={renderExpandedRow}
+        emptyText={
+          filterStage ? '这个状态下暂时没有任务。' : '还没有任务，点击「＋ 添加任务」创建第一行。'
+        }
+      />
 
       {selectedRow && detailStage ? (
         <div className="sheet-drawer-backdrop" onClick={closeDetail}>
@@ -928,6 +932,74 @@ export function RequirementsPage({
 
   const childRequirements = selectedTreeNode?.children ?? [];
 
+  interface SubRequirementRow {
+    child: RequirementView;
+    workflowType: WorkflowTypeDef | null;
+    board: WorkflowBoard | null;
+  }
+
+  const subRequirementRows: SubRequirementRow[] = childRequirements.map((child) => {
+    const childItem = state.items[child.id];
+    return {
+      child,
+      workflowType: childItem ? getRequirementWorkflowType(childItem) : null,
+      board: childItem ? buildRequirementBoard(state, child.id) : null,
+    };
+  });
+
+  const subRequirementColumns: SheetColumn<SubRequirementRow>[] = [
+    {
+      key: 'name',
+      title: '子需求',
+      width: 230,
+      render: (row) => <span className="sheet-task-title">{row.child.name}</span>,
+    },
+    {
+      key: 'workflow',
+      title: '工作流类型',
+      width: 200,
+      render: (row) =>
+        row.workflowType ? (
+          <span className="workflow-pill workflow-pill-active">
+            {row.workflowType.name} · {row.workflowType.viewLabel}
+          </span>
+        ) : (
+          <span className="workflow-pill workflow-pill-warning">未绑定工作流</span>
+        ),
+    },
+    {
+      key: 'goal',
+      title: '目标 / 说明',
+      cellClassName: 'sheet-cell-effect',
+      render: (row) =>
+        row.child.goal ? plainGoalSummary(row.child.goal) : <span className="sheet-muted">—</span>,
+    },
+    {
+      key: 'progress',
+      title: '进度',
+      width: 130,
+      render: (row) =>
+        row.board?.workflow
+          ? `${row.board.summary.passed}/${row.board.summary.total}（${row.board.summary.percent}%）`
+          : '—',
+    },
+    {
+      key: 'actions',
+      title: '操作',
+      width: 100,
+      cellClassName: 'sheet-cell-actions',
+      render: (row) => (
+        <button
+          type="button"
+          className="sheet-link-btn"
+          onClick={() => setSelectedRequirementId(row.child.id)}
+        >
+          打开
+        </button>
+      ),
+    },
+  ];
+
   return (
     <div className="sheet-page">
       <div className="sheet-topbars">
@@ -1081,79 +1153,14 @@ export function RequirementsPage({
               </button>
             </div>
           </div>
-          <div className="sheet-table-wrap">
-            <table className="sheet-table sheet-sub-table">
-              <colgroup>
-                <col style={{ width: 230 }} />
-                <col style={{ width: 200 }} />
-                <col />
-                <col style={{ width: 130 }} />
-                <col style={{ width: 100 }} />
-              </colgroup>
-              <thead>
-                <tr>
-                  <th>子需求</th>
-                  <th>工作流类型</th>
-                  <th>目标 / 说明</th>
-                  <th>进度</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {childRequirements.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="sheet-empty-cell">
-                      这个需求还没有子需求。点击「＋ 拆分子需求」，为子需求选择工作流类型后创建。
-                    </td>
-                  </tr>
-                ) : (
-                  childRequirements.map((child) => {
-                    const childItem = state.items[child.id];
-                    const childWorkflow = childItem ? getRequirementWorkflowType(childItem) : null;
-                    const childBoard = childItem ? buildRequirementBoard(state, child.id) : null;
-                    return (
-                      <tr
-                        key={child.id}
-                        className="sheet-row is-clickable"
-                        onClick={() => setSelectedRequirementId(child.id)}
-                      >
-                        <td className="sheet-cell sheet-task-title">{child.name}</td>
-                        <td className="sheet-cell">
-                          {childWorkflow ? (
-                            <span className="workflow-pill workflow-pill-active">
-                              {childWorkflow.name} · {childWorkflow.viewLabel}
-                            </span>
-                          ) : (
-                            <span className="workflow-pill workflow-pill-warning">未绑定工作流</span>
-                          )}
-                        </td>
-                        <td className="sheet-cell sheet-cell-effect">
-                          {child.goal ? plainGoalSummary(child.goal) : <span className="sheet-muted">—</span>}
-                        </td>
-                        <td className="sheet-cell">
-                          {childBoard?.workflow
-                            ? `${childBoard.summary.passed}/${childBoard.summary.total}（${childBoard.summary.percent}%）`
-                            : '—'}
-                        </td>
-                        <td className="sheet-cell sheet-cell-actions">
-                          <button
-                            type="button"
-                            className="sheet-link-btn"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              setSelectedRequirementId(child.id);
-                            }}
-                          >
-                            打开
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+          <SheetTable<SubRequirementRow>
+            columns={subRequirementColumns}
+            rows={subRequirementRows}
+            rowKey={(row) => row.child.id}
+            onRowClick={(row) => setSelectedRequirementId(row.child.id)}
+            tableClassName="sheet-sub-table"
+            emptyText="这个需求还没有子需求。点击「＋ 拆分子需求」，为子需求选择工作流类型后创建。"
+          />
         </div>
       )}
 

@@ -9627,6 +9627,7 @@ input[type='range'] {
 .sheet-input:focus { border-color: #3370ff; box-shadow: 0 0 0 2px rgba(51, 112, 255, .12); }
 .sheet-empty-cell { padding: 28px 12px; text-align: center; color: #8f959e; }
 .sheet-qa-row td { background: #f8fbff; padding: 10px 14px; }
+.sheet-expanded-row td { background: #f8fbff; padding: 10px 14px; }
 .sheet-qa-form { display: flex; flex-direction: column; gap: 10px; }
 .sheet-qa-title { font-weight: 600; font-size: 13px; }
 .sheet-qa-fields { display: grid; grid-template-columns: repeat(2, minmax(180px, 1fr)); gap: 10px; }
