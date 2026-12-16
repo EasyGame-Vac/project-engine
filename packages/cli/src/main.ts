@@ -2,50 +2,81 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
+  ASSUMPTION_SCHEMA_VERSION,
+  CHANGE_FILE_LIMIT,
+  CHANGE_SUMMARY_LIMIT,
   CHECK_OUTPUT_LIMIT,
   DomainError,
   INBOX_SEVERITIES,
   INTAKE_ENTITY_KINDS,
   PROPOSAL_COMMAND_LIMIT,
+  REVIEW_FINDING_KINDS,
+  REVIEW_FINDING_STATUSES,
   ProjectCalculator,
   assertProposalApplicable,
   buildBrief,
+  buildDeliveryReview,
   buildHandoff,
   buildInbox,
   buildIntakeContext,
   buildMissionBoard,
   buildProjectMemory,
+  buildReviewPacket,
+  buildVersionRetro,
   buildWorkEpisode,
   buildWorkThread,
+  changesForItem,
   checkPlan,
+  checkVersionDraft,
+  compileVersionDraftIncremental,
+  compileVersionDraftStructure,
+  compileVersionDraftWiring,
   containingVersionId,
   createSystemContext,
+  diffVersionDraft,
   draftMissionHandoff,
   draftMissionPlan,
   draftPlanFor,
   draftWorkVerdictPlan,
+  exportVersionDraft,
   listGoals,
   listProgressRecords,
   estimateGoalProgress,
   evaluateVersion,
   findExpectation,
   findProposal,
+  hasVersionDraftEntities,
   isItemActive,
+  isRiskReviewDate,
   nextAdvances,
+  normalizeChangeCommit,
+  normalizeRecordedChange,
+  parseVersionDraft,
   planMetaOfEvent,
+  projectAssumptions,
+  projectChanges,
   projectProposals,
+  projectRiskDispositions,
+  riskDispositionStatus,
   simulatePlan,
+  versionDraftPlanId,
+  versionDraftUpdatePlanId,
   type Command,
   type NodeStatus,
   type PlanCheckFinding,
   type ProjectState,
+  type AssumptionEntry,
+  type AssumptionStatus,
   type ItemReadModel,
   type ProposalRecord,
+  type VersionDraft,
+  type VersionDraftGap,
   type BriefChanges,
   type BriefContext,
   type BriefGap,
   type BriefMemory,
   type BriefVersionQa,
+  type DeliveryReview,
   type Handoff,
   type Inbox,
   type InboxResolvedKind,
@@ -55,16 +86,23 @@ import {
   type MissionBoard,
   type MissionFinding,
   type ProjectMemory,
+  type ReviewFinding,
+  type ReviewFindingKind,
+  type ReviewFindingStatus,
+  type ReviewPacket,
+  type ReviewRecord,
+  type RiskDispositionDecision,
   type VersionBrief,
+  type VersionRetro,
   type WorkBrief,
   type WorkEpisode,
   type WorkThread,
 } from '@project-engine/core';
 import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/schema';
-import { flagBool, flagNumber, flagString, parseArgv, type ParsedArgs } from './args.js';
+import { flagBool, flagList, flagNumber, flagString, parseArgv, type ParsedArgs } from './args.js';
 import { HubClient, HubError, type ProjectListItem } from './client.js';
 import { configPath, loadConfig, readConfigFile, saveConfig, type CliConfig } from './config.js';
-import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
+import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, readGitChange, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
 import { renderPlanDiff, renderTree } from './render.js';
 import { registerAuxNodes, resolveNode, resolveProject } from './resolve.js';
 
@@ -97,6 +135,28 @@ const HELP = `研发中台 CLI（rdhub）
                                        --check 只列对齐发现，有 blocking 时退出码 1
   mission plan <版本> [--out <文件>] [--dry-run] [--json]
                                        把对齐发现转成可审查的变更集骨架（带基线 revision；TODO 需先补全）
+  delivery <版本> [--json]              交付审查：任务台发现 + 交付级规则，给出 ready / blocking / warning 与结论（只读）
+  delivery record <版本> ship|hold --reason <原因> [--json]
+                                       记录交付裁决：只追加 delivery.recorded 事件并快照当时审查
+  risk dispose <风险> accept|mitigate|watch --reason <原因> [--review-at YYYY-MM-DD] [--json]
+                                       记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
+  risk dispositions [--risk <风险>] [--json]
+                                       风险处置投影（最新在前，只读；处置 ≠ 关闭，风险状态不变）
+  review <事项> [--json]               审查包：契约 / 条件与证据 / 检查 / 可证伪性 / 未决问题 / 最新结论与历史（只读）
+  review record <事项> --verdict approve|reject --reason <原因>
+         [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]]...
+                                       记录审查结论：只追加 review.recorded 并快照当时条件状态；
+                                       kind 可选 evidence|check|counterexample|drift|other，缺省 other
+  changes [--item <节点>] [--json]
+                                       改动记录：按 revision 倒序读回 change.recorded（只读；--item 只看指定事项）
+  change record <事项> --commit <sha> --summary <说明> --file <路径>... [--json]
+  change record <事项> --from-git [rev] --summary <说明> [--json]
+                                       记录一次改动：commit 去空白后 7–64 位十六进制，summary 1–2000 字；
+                                       文件路径唯一，超过 200 个时按路径截断、总数保留；
+                                       --from-git 从本机仓库采集（默认 HEAD），与 --commit / --file 互斥；
+                                       只追加 change.recorded，不改事项字段
+  retro <版本> [--json]                版本复盘：承诺（预期/修订数）、事实（交付/目标/事项/风险/检查）、
+                                       未清债务（固定 code 顺序，每条带关闭提示；只读）
   inbox [--version <版本>] [--limit N] [--json]
                                        判断队列：跨版本聚合待判断事实（只读；默认只看未取消版本）
   intake <文本> [--version <版本>] [--json]
@@ -107,10 +167,17 @@ const HELP = `研发中台 CLI（rdhub）
              [--id <实体>] [--supersedes <id,...>] [--reason <原因>]
                                        记录一条显式结论（走命令层，留下事件）
   memory retract <结论 id> --reason <原因>  撤回一条有效结论（必须给出原因）
+  assumptions [--status open|confirmed|refuted] [--json]
+                                       假设审查视图：假设结论 + 最新审查与历史（只读）
+  assumption review <假设 id> --status confirmed|refuted --reason <原因> [--evidence <uri>]
+                                       记录假设审查：确认或推翻，只追加 assumption.reviewed
   work <事项> [--since <revision>] [--json]
                                        工作回合：契约摘要 + 区间变更集 + 推进记录/证据 + 验收与裁决（只读，T1 只支持事项）
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
                                        回合裁决：接受完成 / 打回返工 / 改向；--dry-run 只预演不落库；
+                                       accept 前检查最新审查：当前有效的 reject 会拒绝（REVIEW_REJECTED），
+                                       重审（review record ... --verdict approve）或改判 rework|redirect 即可；
+                                       无审查或审查已过期不阻断；这是回合裁决规则，不改变 complete 的验收门禁；
                                        --handoff 额外生成并应用可逆的版本意图回流建议（独立变更集）
   thread <事项> [--json]               工作线程：全部回合（裁决/回流/命令/产出）+ 未决清单（只读）
   state                                 完整事实状态（JSON）
@@ -136,6 +203,12 @@ const HELP = `研发中台 CLI（rdhub）
                 [--owner <人>] [--name <名称>] [--sort <n>] [--doc-link <链接>] [--doc-link-rm <链接>] [--doc-title <标题>]
   apply <文件> [--dry-run] [--json] [--verbose] [--id <id>] [--reason <原因>]
                                         批量命令：预演或原子应用（文件内 commands 1–50 条）
+  draft diff <文件> [--json]           对比草案与现状：新增 / 漂移 / 缺失（只读；缺失只报告不删除）
+  draft check <文件> [--json]           校验版本草案（结构 / 引用 / 命令上限），有 blocking 时退出码 1
+  draft export <版本> [--out <文件>]    把现有版本导出成可编辑草案（默认 stdout，只读）
+  draft apply <文件> [--dry-run] [--json]
+                                       首次两阶段落地：结构 draft:<id>:structure → 接线 draft:<id>:wiring；
+                                       已有 draftKey 时走增量 draft:<id>:update:<revision>，只补差异
   plan init <节点|版本> [--out <文件>] [--dry-run]
                                         从当前状态生成可预演的变更集骨架（默认 stdout）
   plan check <文件> [--target <节点>] [--intent <文本>] [--json] [--id <id>] [--reason <原因>]
@@ -675,6 +748,58 @@ function formatThreadValue(value: unknown): string {
 }
 
 /**
+ * 工作线程的审查分节：最新结论、过期状态、逐条条件发现与历史。
+ * 不在这里重判过期或重排历史，全部来自核心 thread/v1。
+ */
+function renderThreadReview(review: WorkThread['review']): string[] {
+  const lines: string[] = [];
+  const latest = review.latest;
+  if (latest === null) {
+    lines.push('审查：尚无结论');
+    return lines;
+  }
+  lines.push(
+    `审查：最新 ${latest.verdict ?? '未知'} · revision ${latest.projectRevision}（审查于 ${
+      latest.reviewedRevision ?? '未知'
+    }） · ${latest.recordedAt}`,
+  );
+  lines.push(`  原因：${latest.reason ?? '（无原因）'}`);
+  lines.push(
+    `  状态：${review.expired ? '已过期（审查后契约变更，请重新审查）' : '有效'}${
+      latest.expiredBy === null
+        ? ''
+        : ` · 过期于 ${latest.expiredBy.type} revision ${latest.expiredBy.revision}`
+    }`,
+  );
+  if (latest.roundRevision !== null) {
+    lines.push(`  归属回合：revision ${latest.roundRevision}`);
+  }
+  if (review.findings.length === 0) {
+    lines.push('  条件发现：（无）');
+  } else {
+    lines.push('  条件发现：');
+    for (const finding of review.findings) {
+      const label =
+        finding.description === null
+          ? `未知条件（${finding.criterionId}）`
+          : `${finding.description}（${finding.criterionId}）`;
+      lines.push(
+        `    - ${finding.status} · ${label}${finding.note.length === 0 ? '' : ` · ${finding.note}`}`,
+      );
+    }
+  }
+  lines.push(`  历史：${review.history.length} 条（最新在前）`);
+  for (const entry of review.history) {
+    lines.push(
+      `    - ${entry.verdict ?? '未知'} · revision ${entry.projectRevision} · ${
+        entry.expired ? '已过期' : '有效'
+      }${entry.roundRevision === null ? '' : ` · 回合 ${entry.roundRevision}`}`,
+    );
+  }
+  return lines;
+}
+
+/**
  * 工作线程的人读分节：历史回合 + 当前未决。
  * 不在这里重算裁决或回流状态，全部来自核心 thread/v1。
  */
@@ -684,6 +809,8 @@ function renderThread(thread: WorkThread): string {
   lines.push(
     `  类型：${thread.target.type}  状态：${thread.target.status}  进度：${formatPercent(thread.progress)}`,
   );
+  lines.push('');
+  lines.push(...renderThreadReview(thread.review));
   lines.push('');
 
   lines.push(`回合：${thread.rounds.length} 个（revision 倒序）`);
@@ -855,6 +982,352 @@ function renderMission(board: MissionBoard): string {
   return lines.join('\n');
 }
 
+/**
+ * 交付审查的人读分节：先给结论与计数，再按固定顺序列出 blocking / warning。
+ * 不在这里重算规则：条目全部来自 core 的 delivery/v1 投影。
+ */
+function renderDelivery(review: DeliveryReview): string {
+  const lines: string[] = [];
+  lines.push(`交付审查：${review.target.name}  (${review.schemaVersion})`);
+  lines.push(
+    `  结论：${review.ready ? '可交付' : '不可交付'}  blocking ${review.blocking.length} / warning ${review.warning.length}`,
+  );
+  lines.push(
+    `  状态：${review.target.status}  预期：${review.target.expectation ?? '（未定义）'}  交付进度：${formatPercent(review.target.progress)}`,
+  );
+
+  const entries = [...review.blocking, ...review.warning];
+  if (entries.length === 0) {
+    lines.push('  （空态：没有可审查的交付条目）');
+  } else {
+    for (const entry of review.blocking) {
+      lines.push(`  [blocking] ${entry.code}  ${entry.message}  (entity=${entry.entityId})`);
+      lines.push(`      关闭：${entry.closeHint}`);
+    }
+    for (const entry of review.warning) {
+      lines.push(`  [warning] ${entry.code}  ${entry.message}  (entity=${entry.entityId})`);
+      lines.push(`      关闭：${entry.closeHint}`);
+    }
+  }
+
+  lines.push('完成说明：');
+  if (review.completion.reasons.length === 0) lines.push('  （无阻塞原因）');
+  for (const reason of review.completion.reasons) lines.push(`  - ${reason}`);
+  lines.push('');
+  lines.push(`revision：${review.revision}（生成于 ${review.generatedAt}）`);
+  return lines.join('\n');
+}
+
+/** 审查发现的条件名：悬空 id 显示为未知，不抛错。 */
+function reviewCriterionLabel(
+  criterionId: string,
+  descriptionOf: ReadonlyMap<string, string>,
+): string {
+  const description = descriptionOf.get(criterionId);
+  return description === undefined
+    ? `未知条件（${criterionId}）`
+    : `${description}（${criterionId}）`;
+}
+
+/** 发现目标的读时解析表：找不到的 id 显示未知，不伪造。 */
+interface ReviewFindingTargets {
+  evidenceOf: ReadonlyMap<string, string>;
+  changeOf: ReadonlyMap<string, string>;
+}
+
+function reviewFindingTargetLines(
+  finding: ReviewFinding,
+  targets: ReviewFindingTargets | undefined,
+): string[] {
+  const parts: string[] = [];
+  if (finding.evidenceId !== undefined) {
+    const uri = targets?.evidenceOf.get(finding.evidenceId);
+    parts.push(
+      uri === undefined
+        ? `未知证据（${finding.evidenceId}）`
+        : `证据 ${uri}（${finding.evidenceId}）`,
+    );
+  }
+  if (finding.changeId !== undefined) {
+    const commit = targets?.changeOf.get(finding.changeId);
+    parts.push(
+      commit === undefined
+        ? `未知改动（${finding.changeId}）`
+        : `改动 ${commit.slice(0, 12)}（${finding.changeId}）`,
+    );
+  }
+  return parts;
+}
+
+function renderReviewRecord(
+  record: ReviewRecord,
+  label: string,
+  descriptionOf: ReadonlyMap<string, string>,
+  targets?: ReviewFindingTargets,
+): string[] {
+  const lines: string[] = [];
+  lines.push(
+    `  ${label}：${record.verdict ?? '未知结论'} · revision ${record.projectRevision}（审查于 ${
+      record.reviewedRevision ?? '未知'
+    }） · ${record.recordedAt}`,
+  );
+  lines.push(`    原因：${record.reason ?? '（无原因）'}`);
+  for (const finding of record.findings) {
+    const details = [
+      finding.status,
+      ...(finding.kind === undefined || finding.kind === 'other' ? [] : [finding.kind]),
+      reviewCriterionLabel(finding.criterionId, descriptionOf),
+      ...reviewFindingTargetLines(finding, targets),
+      ...(finding.note.length === 0 ? [] : [finding.note]),
+    ];
+    lines.push(`    - ${details.join(' · ')}`);
+  }
+  if (record.criteria.length > 0) {
+    lines.push(
+      `    条件快照：${record.criteria
+        .map((entry) => `${reviewCriterionLabel(entry.criterionId, descriptionOf)}=${entry.status}`)
+        .join('、')}`,
+    );
+  }
+  return lines;
+}
+
+/**
+ * 审查包的人读分节：契约 → 条件与证据 → 检查 → 可证伪性 → 未决问题 → 最新结论与历史。
+ * 不在这里重算规则：全部来自 core 的 review/v1 投影。
+ */
+function renderReview(packet: ReviewPacket, state: ProjectState): string {
+  const lines: string[] = [];
+  const descriptionOf = new Map(
+    packet.criteria.map((criterion) => [criterion.id, criterion.description]),
+  );
+  // 目标读时解析：证据来自完整审查包，改动来自该事项全部改动（不受分节截断影响）。
+  const targets: ReviewFindingTargets = {
+    evidenceOf: new Map(packet.evidence.map((evidence) => [evidence.id, evidence.uri])),
+    changeOf: new Map(
+      changesForItem(state, packet.item.id).map((change) => [change.changeId, change.commit]),
+    ),
+  };
+
+  lines.push(`审查包：${packet.item.name}（${packet.item.id}）  ${packet.schemaVersion}`);
+  lines.push(
+    `  状态：${packet.item.status}  进度：${formatPercent(
+      packet.contract.progress.value,
+    )}  可执行：${packet.contract.ready ? '是' : '否'}`,
+  );
+  lines.push(`  目标：${packet.item.goal || '（未填写）'}`);
+  lines.push(`  验收：${packet.contract.acceptance.accepted ? '通过' : '未通过'}`);
+  for (const reason of packet.contract.acceptance.reasons) lines.push(`    - ${reason}`);
+
+  lines.push(
+    `  验收条件：${packet.criteria.length} 条（必要 ${
+      packet.criteria.filter((criterion) => criterion.required).length
+    }）`,
+  );
+  if (packet.criteria.length === 0) lines.push('    （无）');
+  for (const criterion of packet.criteria) {
+    lines.push(
+      `    - [${criterion.status}] ${criterion.description}（${criterion.id}） 证据 ${
+        criterion.evidenceIds.length
+      } · 检查 ${criterion.check}${criterion.required ? '' : ' · 可选'}`,
+    );
+  }
+
+  lines.push(`  证据：${packet.evidence.length} 条`);
+  for (const evidence of packet.evidence) {
+    lines.push(
+      `    - ${evidence.uri}（${evidence.id}）${evidence.description ? ` ${evidence.description}` : ''}`,
+    );
+  }
+
+  const checked = packet.checks.filter((check) => check.outcome !== 'none');
+  lines.push(`  检查结论：${checked.length} 条`);
+  for (const check of checked) {
+    lines.push(
+      `    - ${reviewCriterionLabel(check.criterionId, descriptionOf)}：${check.outcome}${
+        check.exitCode === null ? '' : `（exit ${check.exitCode}）`
+      }${check.command === null ? '' : ` · ${check.command}`}`,
+    );
+  }
+
+  lines.push('  可证伪性（启发式提示，不是审查结论）：');
+  if (packet.falsification.length === 0) lines.push('    （无必要条件）');
+  for (const entry of packet.falsification) {
+    const evidence =
+      entry.evidence.count === 0
+        ? '证据 0'
+        : `证据 ${entry.evidence.count}${
+            entry.evidence.summary === null ? '' : ` · ${entry.evidence.summary}`
+          }`;
+    const change = entry.latestChangeRevision === null ? '（无）' : `r${entry.latestChangeRevision}`;
+    const review =
+      entry.latestReviewRevision === null ? '（无）' : `r${entry.latestReviewRevision}`;
+    const hints = entry.hints.length === 0 ? '（无）' : `[${entry.hints.join(', ')}]`;
+    lines.push(
+      `    - ${entry.claim}（${entry.criterionId}） · ${evidence} · 检查 ${entry.check} · 改动 ${change} · 审查 ${review} · 提示 ${hints}`,
+    );
+  }
+
+  lines.push('  未决问题：');
+  if (packet.openQuestions.length === 0) lines.push('    （无）');
+  for (const question of packet.openQuestions) {
+    lines.push(`    - [${question.code}] ${question.message}`);
+  }
+
+  lines.push('');
+  if (packet.latest === null) {
+    lines.push('最新结论：（未审查）');
+  } else {
+    lines.push(...renderReviewRecord(packet.latest, '最新结论', descriptionOf, targets));
+  }
+
+  const older = packet.history.filter((record) => record.eventId !== packet.latest?.eventId);
+  lines.push(
+    `历史：${older.length} 条${packet.sinceRevision === undefined ? '' : `（since ${packet.sinceRevision}）`}`,
+  );
+  for (const record of older) {
+    lines.push(...renderReviewRecord(record, '历史', descriptionOf, targets));
+  }
+
+  lines.push('');
+  lines.push(`revision：${packet.revision}（生成于 ${packet.generatedAt}）`);
+  return lines.join('\n');
+}
+
+/**
+ * 解析 --finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]。
+ *
+ * - 旧格式 <条件>:<status>[:说明] 继续可用，kind 记为 other；
+ * - 新格式在 status 之后先给 kind（固定五种），再给说明；
+ * - 描述或说明本身可以含冒号：以第一个合法状态段为界切分；status 之后只有一段时
+ *   永远是说明（即使恰好是 kind 词），保证旧格式不被误读。
+ */
+function parseReviewFinding(value: string): {
+  ref: string;
+  status: ReviewFindingStatus;
+  kind: ReviewFindingKind;
+  note: string;
+} {
+  const parts = value.split(':');
+  const statusIndex = parts.findIndex(
+    (part, index) =>
+      index > 0 && (REVIEW_FINDING_STATUSES as readonly string[]).includes(part),
+  );
+  if (statusIndex < 0) {
+    fail(
+      `--finding 格式：<条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]：${value}`,
+    );
+  }
+  const ref = parts.slice(0, statusIndex).join(':').trim();
+  if (ref.length === 0) fail(`--finding 缺少验收条件：${value}`);
+  const status = parts[statusIndex] as ReviewFindingStatus;
+  const rest = parts.slice(statusIndex + 1);
+  const kind =
+    rest.length >= 2 && (REVIEW_FINDING_KINDS as readonly string[]).includes(rest[0]!)
+      ? (rest[0] as ReviewFindingKind)
+      : 'other';
+  const note = (kind === 'other' ? rest : rest.slice(1)).join(':').trim();
+  return { ref, status, kind, note };
+}
+
+/** 条件引用按 id 优先，其次唯一描述；重名时不猜。 */
+function resolveCriterionRef(
+  criteria: readonly { id: string; description: string }[],
+  ref: string,
+): string {
+  const byId = criteria.find((criterion) => criterion.id === ref);
+  if (byId !== undefined) return byId.id;
+  const matches = criteria.filter((criterion) => criterion.description === ref);
+  if (matches.length === 1) return matches[0]!.id;
+  if (matches.length > 1) {
+    fail(`有 ${matches.length} 个验收条件描述为「${ref}」，请用条件 id 指定`);
+  }
+  fail(`验收条件不存在：${ref}`);
+}
+
+/** 交付裁决状态的中文标签；与 core 的 DeliveryShipState 一一对应。 */
+const RISK_DISPOSITION_LABEL: Record<RiskDispositionDecision, string> = {
+  accept: '接受',
+  mitigate: '缓解',
+  watch: '观察',
+};
+
+const RETRO_DELIVERY_STATE_LABEL: Record<VersionRetro['delivery']['state'], string> = {
+  missing: '未裁决',
+  hold: '暂缓（hold）',
+  stale: '裁决已过期',
+  current: '有效（ship）',
+};
+
+/**
+ * 版本复盘的人读分节：承诺 / 事实 / 未清债务。
+ * 不在这里重算规则：目标、事项、风险、检查与债务全部来自 core 的 retro/v1 投影。
+ */
+function renderRetro(retro: VersionRetro): string {
+  const lines: string[] = [];
+  lines.push(`版本复盘：${retro.target.name}  (${retro.schemaVersion})`);
+  lines.push(
+    `  承诺：${retro.target.expectation ?? '（未定义）'}  修订 ${retro.target.expectationRevisions} 次  交付进度：${formatPercent(retro.target.progress.value)}`,
+  );
+
+  const delivery = retro.delivery;
+  const decision = delivery.decision === null ? '' : `  裁决：${delivery.decision}`;
+  const reason = delivery.reason === null ? '' : `  原因：${delivery.reason}`;
+  lines.push(`  交付：${RETRO_DELIVERY_STATE_LABEL[delivery.state]}${decision}${reason}`);
+
+  lines.push(`目标：${retro.goals.length} 个`);
+  if (retro.goals.length === 0) lines.push('  （无）');
+  for (const goal of retro.goals) {
+    const removal =
+      goal.removalKind === null
+        ? ''
+        : `  移除：${goal.removalKind}${goal.removalReason === null ? '' : `（${goal.removalReason}）`}`;
+    lines.push(
+      `  - ${goal.name} (${goal.status})  进度 ${formatPercent(goal.progress)}  挂载 ${goal.itemIds.length}  活跃 ${goal.activeItemIds.length}${removal}`,
+    );
+  }
+
+  const byStatus = Object.entries(retro.items.byStatus)
+    .filter(([, count]) => count > 0)
+    .map(([status, count]) => `${status} ${count}`)
+    .join(' / ');
+  lines.push(
+    `事项：${retro.items.total} 个${byStatus === '' ? '' : `（${byStatus}）`}  重开 ${retro.items.reopenedCount} 个 / ${retro.items.reopenTotal} 次  未知进度 ${retro.items.unknownProgressCount} 个`,
+  );
+  if (retro.items.unknownProgress.length > 0) {
+    lines.push(`  未知进度：${retro.items.unknownProgress.join('、')}（未知不等于 0）`);
+  }
+
+  lines.push(`风险：${retro.risks.length} 条（单列，不进入事项计数）`);
+  if (retro.risks.length === 0) lines.push('  （无）');
+  for (const risk of retro.risks) {
+    lines.push(
+      `  - ${risk.name} (${risk.status})  严重度 ${risk.severity ?? '未知'}${risk.mitigation === null ? '' : `  应对：${risk.mitigation}`}`,
+    );
+  }
+
+  const outcomes = Object.entries(retro.checks.byOutcome)
+    .filter(([, count]) => count > 0)
+    .map(([outcome, count]) => `${outcome} ${count}`)
+    .join(' / ');
+  lines.push(
+    `验收检查：${retro.checks.total} 条条件${outcomes === '' ? '' : `（${outcomes}）`}`,
+  );
+
+  lines.push(`未清债务：${retro.debts.length} 条`);
+  if (retro.debts.length === 0) lines.push('  （无）');
+  for (const debt of retro.debts) {
+    lines.push(
+      `  [${debt.severity}] ${debt.code}  ${debt.message}  (entity=${debt.entityId})`,
+    );
+    lines.push(`      关闭：${debt.closeHint}`);
+  }
+
+  lines.push('');
+  lines.push(`revision：${retro.revision}（生成于 ${retro.generatedAt}）`);
+  return lines.join('\n');
+}
+
 /** 缺口清单：--check 的唯一输出；blocking 在前、warning 在后（核心已固定排序）。 */
 function renderGaps(gaps: readonly BriefGap[]): string {
   const blocking = gaps.filter((gap) => gap.severity === 'blocking').length;
@@ -865,6 +1338,92 @@ function renderGaps(gaps: readonly BriefGap[]): string {
     lines.push(`  [${gap.severity}] ${gap.code}  ${gap.message}  (entity=${gap.entityId})`);
   }
   return lines.join('\n');
+}
+
+/** 草案缺口清单：按严重度分组，blocking 在前（核心已固定排序），并给出关闭提示。 */
+function renderDraftGaps(gaps: readonly VersionDraftGap[]): string {
+  const blocking = gaps.filter((gap) => gap.severity === 'blocking');
+  const warning = gaps.filter((gap) => gap.severity === 'warning');
+  const lines = [
+    `草案缺口：${gaps.length} 条（blocking ${blocking.length} / warning ${warning.length}）`,
+  ];
+  if (gaps.length === 0) lines.push('  （无）');
+  for (const [label, entries] of [
+    ['blocking', blocking],
+    ['warning', warning],
+  ] as const) {
+    if (entries.length === 0) continue;
+    lines.push(`  ${label}：`);
+    for (const gap of entries) {
+      const where = gap.entityKey === null ? '' : `  (${gap.entityKey})`;
+      lines.push(`    ${gap.code}${where}  ${gap.message}`);
+    }
+  }
+  lines.push(
+    blocking.length > 0
+      ? '  存在 blocking：draft apply 会被拒绝；修复后重跑 draft check。'
+      : '  没有 blocking：draft apply 可以继续；warning 不阻止落地，可按需处理。',
+  );
+  return lines.join('\n');
+}
+
+/** 读文件 + 结构校验；非法草案在这里就结束，绝不发出任何命令。 */
+function readVersionDraft(file: string): VersionDraft {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
+  } catch (error) {
+    fail(`无法读取草案文件：${error instanceof Error ? error.message : String(error)}`);
+  }
+  try {
+    return parseVersionDraft(parsed);
+  } catch (error) {
+    if (error instanceof DomainError) failDomain(error);
+    throw error;
+  }
+}
+
+interface DraftPhaseSummary {
+  phase: 'structure' | 'wiring';
+  planId: string;
+  commands: number;
+  startRevision: number;
+  revision: number;
+  diff?: { added: number; updated: number; removed: number };
+}
+
+/** 两阶段不是原子的：失败时把已落地 / 未落地阶段写进错误消息与 details。 */
+function draftApplyFailure(
+  draftId: string,
+  landed: readonly string[],
+  pending: readonly string[],
+  cause: unknown,
+): HubError {
+  const code =
+    cause instanceof HubError
+      ? cause.code
+      : cause instanceof DomainError
+        ? cause.code
+        : 'INTERNAL';
+  const status = cause instanceof HubError ? cause.status : 0;
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  const causeDetails =
+    cause instanceof HubError
+      ? cause.details
+      : cause instanceof DomainError
+        ? cause.details
+        : undefined;
+  const report =
+    `草案应用未完成：${draftId}；` +
+    `已落地阶段：${landed.length === 0 ? '（无）' : landed.join('、')}；` +
+    `未落地阶段：${pending.length === 0 ? '（无）' : pending.join('、')}；` +
+    `原因：${reason}`;
+  return new HubError(code, report, status, {
+    draftId,
+    landedPhases: [...landed],
+    pendingPhases: [...pending],
+    ...(causeDetails === undefined ? {} : { cause: causeDetails }),
+  });
 }
 
 /** 对齐发现清单：mission --check 的唯一输出；blocking 在前（核心已固定排序）。 */
@@ -1071,6 +1630,51 @@ function renderMemory(memory: ProjectMemory): string {
       lines.push(`      取代：${entry.supersedes.join(', ')}`);
     }
     if (entry.reason !== null) lines.push(`      原因：${entry.reason}`);
+    if (entry.retractedReason !== null) lines.push(`      撤回原因：${entry.retractedReason}`);
+  }
+  return lines.join('\n');
+}
+
+const ASSUMPTION_STATUS_LABEL: Record<AssumptionStatus, string> = {
+  open: '待审查',
+  confirmed: '已确认',
+  refuted: '已推翻',
+};
+
+/** 假设视图的人读输出：状态 + 来源 + 最新审查 + 历史，空态显式说明。 */
+function renderAssumptions(entries: readonly AssumptionEntry[], revision: number): string {
+  const lines: string[] = [];
+  lines.push(`假设：${ASSUMPTION_SCHEMA_VERSION} · revision ${revision} · ${entries.length} 条`);
+  if (entries.length === 0) {
+    lines.push('');
+    lines.push('（空：用 memory add "<假设>" --kind assumption 记录一条假设。）');
+    return lines.join('\n');
+  }
+  for (const entry of entries) {
+    const retracted = entry.retracted ? ' · 已撤回' : '';
+    lines.push('');
+    lines.push(`  - [${ASSUMPTION_STATUS_LABEL[entry.status]}]${retracted} ${entry.text}`);
+    lines.push(
+      `      id：${entry.conclusionId} · 范围：${entry.scope ?? '（未知）'}` +
+        (entry.scopeId === null ? '' : `/${entry.scopeId}`),
+    );
+    if (entry.latestReview === null) {
+      lines.push('      审查：（未审查）');
+    } else {
+      const review = entry.latestReview;
+      lines.push(
+        `      最新审查：${review.status} · revision ${review.projectRevision}` +
+          (review.reviewedRevision === null
+            ? ''
+            : `（审查时 revision ${review.reviewedRevision}）`) +
+          ` · ${review.reviewedAt}`,
+      );
+      if (review.reason !== null) lines.push(`      原因：${review.reason}`);
+      if (review.evidence !== null) lines.push(`      证据：${review.evidence}`);
+    }
+    if (entry.reviews.length > 1) {
+      lines.push(`      历史：${entry.reviews.map((review) => review.status).join(' → ')}`);
+    }
     if (entry.retractedReason !== null) lines.push(`      撤回原因：${entry.retractedReason}`);
   }
   return lines.join('\n');
@@ -1527,6 +2131,428 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 交付审查：任务台发现 + 交付级固定规则的只读投影。
+   * generatedAt 注入 project.updatedAt，同一 revision 连续执行输出完全一致。
+   */
+  async delivery(ctx, args) {
+    if (args.positionals[0] === 'record') {
+      const ref = args.positionals[1];
+      const decision = args.positionals[2];
+      if (!ref || (decision !== 'ship' && decision !== 'hold')) {
+        fail('用法：rdhub delivery record <版本> ship|hold --reason <原因> [--json]');
+      }
+      const reason = flagString(args.flags, 'reason')?.trim();
+      if (!reason || reason.length > 2000) {
+        fail('--reason 必须是去空白后 1–2000 字');
+      }
+      const { project, model } = await loadModel(ctx, args);
+      const version = resolveNode(model, ref);
+      const result = await sendCommand(ctx, project.id, {
+        type: 'record_delivery',
+        versionId: version.id,
+        decision,
+        reason,
+      });
+      const event = (
+        result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+      ).find((entry) => entry.type === 'delivery.recorded');
+      const delivery = event?.payload ?? {};
+      if (flagBool(args.flags, 'json')) {
+        print({ ok: true, revision: result.revision, delivery });
+        return;
+      }
+      const decisionText = decision === 'ship' ? '交付' : '暂缓';
+      process.stdout.write(
+        `已记录交付裁决：${version.name} · ${decisionText}（${decision}）\n` +
+          `原因：${reason}\n` +
+          `revision：${result.revision}\n`,
+      );
+      return;
+    }
+
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub delivery <版本> [--json]');
+    const { project, state } = await loadModel(ctx, args);
+    const generatedAt = state.project.updatedAt;
+    const base = buildDeliveryReview(state, ref, { generatedAt });
+    const versionQa = await ctx.client.listVersionQa(project.id, base.target.id);
+    const review =
+      versionQa.length === 0
+        ? base
+        : buildDeliveryReview(state, ref, { generatedAt, versionQa });
+    if (flagBool(args.flags, 'json')) {
+      print(review);
+      return;
+    }
+    process.stdout.write(`${renderDelivery(review)}\n`);
+  },
+
+  /**
+   * 风险处置：写入一条审计事实，或只读列出处置投影。
+   * 处置 ≠ 关闭：命令层与投影都不修改风险的状态、字段、进度或归属。
+   */
+  async risk(ctx, args) {
+    const sub = args.positionals[0];
+
+    if (sub === 'dispose') {
+      const ref = args.positionals[1];
+      const decision = args.positionals[2];
+      if (
+        !ref ||
+        (decision !== 'accept' && decision !== 'mitigate' && decision !== 'watch')
+      ) {
+        fail(
+          '用法：rdhub risk dispose <风险> accept|mitigate|watch --reason <原因> [--review-at YYYY-MM-DD] [--json]',
+        );
+      }
+      const reason = flagString(args.flags, 'reason')?.trim();
+      if (!reason || reason.length > 2000) {
+        fail('--reason 必须是去空白后 1–2000 字');
+      }
+      const reviewAtRaw = flagString(args.flags, 'review-at');
+      if (args.flags['review-at'] !== undefined && reviewAtRaw === undefined) {
+        fail('--review-at 需要 YYYY-MM-DD');
+      }
+      const reviewAt = reviewAtRaw?.trim();
+      if (reviewAt !== undefined && !isRiskReviewDate(reviewAt)) {
+        fail('--review-at 必须是 YYYY-MM-DD 的真实日期');
+      }
+      const { project, model } = await loadModel(ctx, args);
+      const risk = resolveNode(model, ref);
+      const result = await sendCommand(ctx, project.id, {
+        type: 'record_risk_disposition',
+        riskId: risk.id,
+        decision,
+        reason,
+        ...(reviewAt === undefined ? {} : { reviewAt }),
+      });
+      const event = (
+        result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+      ).find((entry) => entry.type === 'risk.disposition_recorded');
+      const disposition = event?.payload ?? {};
+      if (flagBool(args.flags, 'json')) {
+        print({ ok: true, revision: result.revision, disposition });
+        return;
+      }
+      process.stdout.write(
+        `已记录风险处置：${risk.name} · ${RISK_DISPOSITION_LABEL[decision]}（${decision}）\n` +
+          `原因：${reason}\n` +
+          `复核：${reviewAt ?? '未设置'}\n` +
+          `revision：${result.revision}\n` +
+          '处置 ≠ 关闭：风险仍保持开放\n',
+      );
+      return;
+    }
+
+    if (sub === 'dispositions') {
+      const { state, model } = await loadModel(ctx, args);
+      const riskRef = flagString(args.flags, 'risk');
+      let filterId: string | null = null;
+      if (riskRef !== undefined) {
+        const resolved = resolveNode(model, riskRef);
+        const item = state.items[resolved.id];
+        if (item === undefined || item.type !== 'risk') {
+          fail(`不是风险事项：${riskRef}`);
+        }
+        filterId = resolved.id;
+      }
+      const records = projectRiskDispositions(state).filter(
+        (record) => filterId === null || record.riskId === filterId,
+      );
+      if (flagBool(args.flags, 'json')) {
+        print(records);
+        return;
+      }
+      const today = new Date().toISOString().slice(0, 10);
+      const lines = [`风险处置：${records.length} 条（最新在前；处置 ≠ 关闭）`];
+      if (records.length === 0) lines.push('  （无）');
+      for (const record of records) {
+        const name =
+          record.riskId === null
+            ? '未知风险'
+            : (state.items[record.riskId]?.name ?? record.riskId);
+        const status = riskDispositionStatus(record, today);
+        const review =
+          record.reviewAt === null
+            ? '未设复核点'
+            : `复核 ${record.reviewAt}${status === 'expired' ? '（已过期）' : ''}`;
+        const label =
+          record.decision === null ? '未知决策' : RISK_DISPOSITION_LABEL[record.decision];
+        lines.push(
+          `  - ${name}（${record.riskId ?? '?'}） ${label} · ${record.reason ?? '（无原因）'} · ${review} · revision ${record.projectRevision}`,
+        );
+      }
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    fail('用法：rdhub risk dispose <风险> accept|mitigate|watch --reason <原因> | rdhub risk dispositions [--risk <风险>] [--json]');
+  },
+
+  /**
+   * 审查：读取审查包，或记录一条审查结论。
+   * 结论只追加 review.recorded，不改事项状态或字段；条件描述等读时解析。
+   */
+  async review(ctx, args) {
+    if (args.positionals[0] === 'record') {
+      const ref = args.positionals[1];
+      if (!ref) {
+        fail(
+          '用法：rdhub review record <事项> --verdict approve|reject --reason <原因> [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]]...',
+        );
+      }
+      const verdict = flagString(args.flags, 'verdict');
+      if (verdict !== 'approve' && verdict !== 'reject') {
+        fail('--verdict 必须是 approve 或 reject');
+      }
+      const reason = flagString(args.flags, 'reason')?.trim();
+      if (!reason || reason.length > 2000) {
+        fail('--reason 必须是去空白后 1–2000 字');
+      }
+      const { project, state, model } = await loadModel(ctx, args);
+      const node = resolveNode(model, ref);
+      const item = state.items[node.id];
+      if (item === undefined) fail(`不是事项：${ref}`);
+      const findings: ReviewFinding[] = [];
+      for (const raw of flagList(args.lists, 'finding')) {
+        const parsed = parseReviewFinding(raw);
+        const criterionId = resolveCriterionRef(item.criteria, parsed.ref);
+        if (findings.some((finding) => finding.criterionId === criterionId)) {
+          fail(`同一验收条件重复发现：${parsed.ref}`);
+        }
+        findings.push({
+          criterionId,
+          status: parsed.status,
+          kind: parsed.kind,
+          note: parsed.note,
+        });
+      }
+      const result = await sendCommand(ctx, project.id, {
+        type: 'record_review',
+        itemId: item.id,
+        verdict,
+        reason,
+        ...(findings.length === 0 ? {} : { findings }),
+      });
+      const event = (
+        result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+      ).find((entry) => entry.type === 'review.recorded');
+      const review = event?.payload ?? {};
+      if (flagBool(args.flags, 'json')) {
+        print({ ok: true, revision: result.revision, review });
+        return;
+      }
+      process.stdout.write(
+        `已记录审查结论：${item.name} · ${verdict === 'approve' ? '通过' : '驳回'}（${verdict}）\n` +
+          `原因：${reason}\n` +
+          `发现：${findings.length} 条\n` +
+          `revision：${result.revision}\n`,
+      );
+      return;
+    }
+
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub review <事项> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const item = resolveNode(model, ref);
+    try {
+      const packet = buildReviewPacket(state, item.id, {
+        generatedAt: state.project.updatedAt,
+      });
+      if (flagBool(args.flags, 'json')) {
+        print(packet);
+        return;
+      }
+      process.stdout.write(`${renderReview(packet, state)}\n`);
+    } catch (error) {
+      failDomain(error);
+    }
+  },
+
+  /**
+   * 改动记录：只读投影，或记录一条改动事实。
+   * 记录只追加 change.recorded，不改事项状态、进度、验收条件或证据。
+   */
+  async changes(ctx, args) {
+    const { state, model } = await loadModel(ctx, args);
+    const itemRef = flagString(args.flags, 'item');
+    if (args.flags['item'] !== undefined && itemRef === undefined) {
+      fail('--item 需要事项 id、名称或路径');
+    }
+    let records = projectChanges(state);
+    if (itemRef !== undefined) {
+      const item = resolveNode(model, itemRef);
+      if (state.items[item.id] === undefined) fail(`不是事项：${itemRef}`);
+      records = changesForItem(state, item.id);
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print(records);
+      return;
+    }
+    if (records.length === 0) {
+      process.stdout.write('没有改动记录\n');
+      return;
+    }
+    const lines = [`改动记录（${records.length} 条，最新在前）`];
+    for (const record of records) {
+      const name = record.itemName ?? record.itemId;
+      const files = record.stats.files ?? record.files.length;
+      const additions = record.stats.additions === null ? '?' : `+${record.stats.additions}`;
+      const deletions = record.stats.deletions === null ? '?' : `-${record.stats.deletions}`;
+      lines.push(
+        `  - ${record.recordedAt} · ${name}（${record.itemId}） · ${record.commit.slice(0, 12)} · ${record.summary}`,
+        `    文件 ${files}${record.filesTruncated ? '+' : ''} · ${additions} ${deletions} · revision ${record.recordedRevision}`,
+      );
+    }
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  async 'change record'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub change record <事项> (--commit <sha> --file <路径>... | --from-git [rev]) --summary <说明> [--json]',
+      );
+    }
+    const summary = flagString(args.flags, 'summary')?.trim();
+    if (!summary || summary.length > CHANGE_SUMMARY_LIMIT) {
+      fail(`--summary 必须是去空白后 1–${CHANGE_SUMMARY_LIMIT} 字`);
+    }
+
+    const fromGitRaw = args.flags['from-git'];
+    const fromGit = fromGitRaw !== undefined;
+    const fileFlags = args.lists['file'] ?? [];
+    if (fromGit) {
+      if (args.flags['commit'] !== undefined || args.flags['file'] !== undefined) {
+        fail('--from-git 不能与 --commit / --file 同时使用');
+      }
+      if (args.positionals.length > 1) {
+        fail(`多余参数：${args.positionals.slice(1).join(' ')}（revision 写在 --from-git 后）`);
+      }
+      if (typeof fromGitRaw === 'string' && fromGitRaw.trim().length === 0) {
+        fail('--from-git 的 revision 不能为空');
+      }
+    } else {
+      const commit = flagString(args.flags, 'commit')?.trim();
+      if (!commit || normalizeChangeCommit(commit) === null) {
+        fail('--commit 必须是 7–64 位十六进制 sha（或改用 --from-git）');
+      }
+      if (fileFlags.length === 0) fail('至少提供一个 --file <路径>（或改用 --from-git）');
+      if (fileFlags.length > CHANGE_FILE_LIMIT) fail(`--file 最多 ${CHANGE_FILE_LIMIT} 个`);
+    }
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    if (state.items[node.id] === undefined) fail(`不是事项：${ref}`);
+
+    let commit: string;
+    let files: Array<{
+      path: string;
+      status?: 'added' | 'modified' | 'deleted' | 'renamed';
+      additions?: number | null;
+      deletions?: number | null;
+    }>;
+    let totals: { files?: number; additions?: number; deletions?: number } | undefined;
+
+    if (fromGit) {
+      // 本地仓库根：优先项目的 localPath，否则当前目录；git 只在 CLI 本地执行。
+      const root = getLocalProject(project.id).localPath ?? process.cwd();
+      const collected = readGitChange(
+        root,
+        typeof fromGitRaw === 'string' ? fromGitRaw : undefined,
+      );
+      commit = collected.commit;
+      // 复用 core 的规范化：按路径排序截断，统计覆盖全量文件。
+      const normalized = normalizeRecordedChange({
+        commit,
+        summary,
+        files: collected.files,
+        totals: {
+          files: collected.stats.files,
+          ...(collected.stats.additions === null
+            ? {}
+            : { additions: collected.stats.additions }),
+          ...(collected.stats.deletions === null
+            ? {}
+            : { deletions: collected.stats.deletions }),
+        },
+      });
+      files = normalized.files.map((file) => ({
+        path: file.path,
+        status: file.status ?? 'modified',
+        additions: file.additions,
+        deletions: file.deletions,
+      }));
+      totals = {
+        files: normalized.stats.files ?? normalized.files.length,
+        ...(normalized.stats.additions === null
+          ? {}
+          : { additions: normalized.stats.additions }),
+        ...(normalized.stats.deletions === null
+          ? {}
+          : { deletions: normalized.stats.deletions }),
+      };
+    } else {
+      commit = flagString(args.flags, 'commit')!.trim();
+      files = fileFlags.map((path) => ({ path }));
+    }
+
+    const result = await sendCommand(ctx, project.id, {
+      type: 'record_change',
+      itemId: node.id,
+      commit,
+      summary,
+      files,
+      ...(totals === undefined ? {} : { totals }),
+    });
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'change.recorded');
+    const change = event?.payload ?? {};
+    if (flagBool(args.flags, 'json')) {
+      print({ ok: true, revision: result.revision, change });
+      return;
+    }
+    const totalFiles = totals?.files;
+    const truncated = totalFiles !== undefined && totalFiles > files.length;
+    process.stdout.write(
+      `已记录改动：${node.name} · ${commit.slice(0, 12)}\n` +
+        `说明：${summary}\n` +
+        `文件：${files.length} 个${truncated ? `（共 ${totalFiles} 个，列表已截断）` : ''}\n` +
+        `revision：${result.revision}\n`,
+    );
+  },
+
+  /**
+   * 版本复盘：承诺 / 事实 / 未清债务的只读投影。
+   * 版本解析与 mission / delivery 同一口径；generatedAt 注入 project.updatedAt，
+   * 保证同一 revision 连续执行输出完全一致。
+   */
+  async retro(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub retro <版本> [--json]');
+    const { project, state } = await loadModel(ctx, args);
+    const generatedAt = state.project.updatedAt;
+    let base: VersionRetro;
+    try {
+      base = buildVersionRetro(state, ref, { generatedAt });
+    } catch (error) {
+      return failDomain(error);
+    }
+    const versionQa = await ctx.client.listVersionQa(project.id, base.target.id);
+    const retro =
+      versionQa.length === 0
+        ? base
+        : buildVersionRetro(state, ref, { generatedAt, versionQa });
+    if (flagBool(args.flags, 'json')) {
+      print(retro);
+      return;
+    }
+    process.stdout.write(`${renderRetro(retro)}\n`);
+  },
+
+  /**
    * 判断队列：跨版本聚合待判断事实的只读投影。
    * 默认只看未取消版本；--version 与 mission 同口径解析；--limit 截断输出。
    * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
@@ -1600,6 +2626,33 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderIntake(context)}\n`);
+  },
+
+  /**
+   * 假设审查视图：只读投影，不做门禁。
+   * --status 只过滤 open|confirmed|refuted；固定排序由 core 保证。
+   */
+  async assumptions(ctx, args) {
+    const status = flagString(args.flags, 'status');
+    if (args.flags['status'] !== undefined && status === undefined) {
+      fail('--status 需要 open|confirmed|refuted');
+    }
+    if (status !== undefined && status !== 'open' && status !== 'confirmed' && status !== 'refuted') {
+      fail(`--status 必须是 open|confirmed|refuted：${status}`);
+    }
+    const { state } = await loadModel(ctx, args);
+    const all = projectAssumptions(state);
+    const entries = status === undefined ? all : all.filter((entry) => entry.status === status);
+    if (flagBool(args.flags, 'json')) {
+      print({
+        schemaVersion: ASSUMPTION_SCHEMA_VERSION,
+        projectId: state.project.id,
+        revision: state.project.revision,
+        entries,
+      });
+      return;
+    }
+    process.stdout.write(`${renderAssumptions(entries, state.project.revision)}\n`);
   },
 
   /**
@@ -1739,6 +2792,38 @@ const handlers: Record<string, Handler> = {
       reason,
     });
     print({ ok: true, conclusionId, revision: result.revision });
+  },
+
+  /**
+   * 假设审查：只追加 assumption.reviewed，不改假设文本或任何实体字段。
+   * 假设存在性 / 未撤回 / kind / status / 理由长度都由命令层校验。
+   */
+  async 'assumption review'(ctx, args) {
+    const conclusionId = args.positionals[0]?.trim();
+    if (!conclusionId) {
+      fail(
+        '用法：rdhub assumption review <假设 id> --status confirmed|refuted --reason <原因> [--evidence <uri>]',
+      );
+    }
+    const status = flagString(args.flags, 'status');
+    if (status !== 'confirmed' && status !== 'refuted') {
+      fail('--status 必须是 confirmed|refuted');
+    }
+    const reason = flagString(args.flags, 'reason');
+    if (reason === undefined) fail('必须给出 --reason <原因>');
+    const evidence = flagString(args.flags, 'evidence');
+    if (args.flags['evidence'] !== undefined && evidence === undefined) {
+      fail('--evidence 需要证据地址');
+    }
+    const { project } = await loadModel(ctx, args);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'record_assumption_review',
+      conclusionId,
+      status,
+      reason,
+      ...(evidence === undefined ? {} : { evidence }),
+    });
+    print({ ok: true, conclusionId, status, revision: result.revision });
   },
 
   /**
@@ -2349,6 +3434,433 @@ const handlers: Record<string, Handler> = {
     lines.push(
       `注意：批量内每条命令各自提交，revision 增加命令条数（+${result.revisionDelta}），不是 +1。`,
     );
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /** 草案差异：只读当前状态，列出新增 / 漂移 / 缺失；缺失只报告不删除。 */
+  async 'draft diff'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub draft diff <文件> [--json]');
+    const draft = readVersionDraft(file);
+    const { state } = await loadModel(ctx, args);
+    let diff;
+    try {
+      diff = diffVersionDraft(state, draft);
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        draftId: draft.draftId,
+        version: draft.version,
+        counts: {
+          added: diff.added.length,
+          drifted: diff.drifted.length,
+          missing: diff.missing.length,
+        },
+        added: diff.added,
+        drifted: diff.drifted,
+        missing: diff.missing,
+      });
+      return;
+    }
+
+    const renderEntries = (entries: typeof diff.added, empty: string): string[] =>
+      entries.length === 0
+        ? [`    ${empty}`]
+        : entries.map((entry) => {
+            const changes =
+              entry.changes.length === 0 ? '' : `（${entry.changes.join('、')}）`;
+            return `    ${entry.kind} ${entry.key}  ${entry.name}${changes}`;
+          });
+    const lines = [
+      `草案差异：${draft.draftId}（目标版本 ${draft.version}）`,
+      `  新增：${diff.added.length}`,
+      ...renderEntries(diff.added, '（无）'),
+      `  漂移：${diff.drifted.length}`,
+      ...renderEntries(diff.drifted, '（无）'),
+      `  缺失：${diff.missing.length}（只报告，不删除）`,
+      ...renderEntries(diff.missing, '（无）'),
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /** 版本导出成草案：只读状态，默认 stdout，--out 写文件。 */
+  async 'draft export'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub draft export <版本> [--out <文件>]');
+    const { state } = await loadModel(ctx, args);
+    let draft: VersionDraft;
+    try {
+      draft = exportVersionDraft(state, ref);
+    } catch (error) {
+      return failDomain(error);
+    }
+    const text = `${JSON.stringify(draft, null, 2)}\n`;
+    const out = flagString(args.flags, 'out');
+    if (out) {
+      writeFileSync(out, text, 'utf8');
+      process.stdout.write(
+        `草案已导出：${out}（版本 ${draft.version}，目标 ${draft.goals.length} / 系统 ${draft.systems.length} / 事项 ${draft.items.length}）\n`,
+      );
+      return;
+    }
+    process.stdout.write(text);
+  },
+
+  /** 草案校验：只读当前状态并跑核心缺口规则，不发出任何命令。 */
+  async 'draft check'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub draft check <文件> [--json]');
+    const draft = readVersionDraft(file);
+    const { state } = await loadModel(ctx, args);
+    const gaps = checkVersionDraft(state, draft);
+    const blocking = gaps.filter((entry) => entry.severity === 'blocking').length;
+    const warning = gaps.length - blocking;
+
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: blocking === 0,
+        draftId: draft.draftId,
+        version: draft.version,
+        blocking,
+        warning,
+        gaps,
+      });
+    } else {
+      const lines = [
+        `草案检查：${draft.draftId}（目标版本 ${draft.version}）`,
+        `  目标：${draft.goals.length} 个  系统：${draft.systems.length} 个  事项：${draft.items.length} 个`,
+        renderDraftGaps(gaps),
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+    }
+    if (blocking > 0) process.exitCode = 1;
+  },
+
+  /**
+   * 草案两阶段落地：先检查 blocking，再按固定 planId 调两次现有批量接口。
+   * 每批都使用当前最新 revision；不做跨阶段回滚，失败时明确报告阶段状态。
+   */
+  async 'draft apply'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub draft apply <文件> [--dry-run] [--json]');
+    const draft = readVersionDraft(file);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const json = flagBool(args.flags, 'json');
+    const { project, state } = await loadModel(ctx, args);
+
+    const gaps = checkVersionDraft(state, draft);
+    const blockingGaps = gaps.filter((entry) => entry.severity === 'blocking');
+    if (blockingGaps.length > 0) {
+      if (json) {
+        print({
+          ok: false,
+          draftId: draft.draftId,
+          version: draft.version,
+          blocking: blockingGaps.length,
+          warning: gaps.length - blockingGaps.length,
+          gaps,
+        });
+      } else {
+        process.stdout.write(`${renderDraftGaps(gaps)}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const structurePlanId = versionDraftPlanId(draft, 'structure');
+    const wiringPlanId = versionDraftPlanId(draft, 'wiring');
+    const phaseApplied = (planId: string): boolean =>
+      state.events.some((event) => planMetaOfEvent(event)?.id === planId);
+    const hasStructure = phaseApplied(structurePlanId);
+    const hasWiring = phaseApplied(wiringPlanId);
+
+    // 已有 draftKey（或草案应用过）时不再新建树：按差异增量落地，0 条命令即已是最新。
+    if (hasStructure || hasWiring || hasVersionDraftEntities(state, draft.draftId)) {
+      const updatePlanId = versionDraftUpdatePlanId(draft, state.project.revision);
+      let commands: Command[];
+      try {
+        commands = compileVersionDraftIncremental(state, draft);
+      } catch (error) {
+        return failDomain(error);
+      }
+
+      if (dryRun) {
+        let startRevision = state.project.revision;
+        let revision = startRevision;
+        let summary: { added: number; updated: number; removed: number } | undefined;
+        if (commands.length > 0) {
+          const simulation = simulatePlan(
+            state,
+            commands,
+            createSystemContext({
+              actor: { id: 'draft-apply', type: 'agent' },
+              plan: { id: updatePlanId, reason: `草案 ${draft.draftId} 增量预演` },
+            }),
+          );
+          if (!simulation.ok) {
+            fail(
+              `增量预演失败：第 ${simulation.failure!.index + 1} 条 ${simulation.failure!.type}（${simulation.failure!.code}）${simulation.failure!.message}`,
+            );
+          }
+          startRevision = simulation.startRevision;
+          revision = simulation.finalRevision;
+          summary = simulation.diff.summary;
+        }
+        if (json) {
+          print({
+            ok: true,
+            dryRun: true,
+            mode: 'update',
+            draftId: draft.draftId,
+            version: draft.version,
+            planId: updatePlanId,
+            commands: commands.length,
+            startRevision,
+            revision,
+            ...(summary === undefined ? {} : { diff: summary }),
+          });
+          return;
+        }
+        process.stdout.write(
+          `草案增量预演：${draft.draftId}（未落库）\n  ${commands.length} 条命令` +
+            (commands.length === 0 ? '\n' : `，revision ${startRevision} → ${revision}\n`),
+        );
+        return;
+      }
+
+      if (commands.length === 0) {
+        if (json) {
+          print({
+            ok: true,
+            mode: 'update',
+            draftId: draft.draftId,
+            version: draft.version,
+            planId: updatePlanId,
+            commands: 0,
+          });
+          return;
+        }
+        process.stdout.write(`草案已是最新：${draft.draftId}（0 条命令）\n`);
+        return;
+      }
+
+      let result;
+      try {
+        const request = {
+          commands,
+          expectedRevision: state.project.revision,
+          planId: updatePlanId,
+          reason: `草案 ${draft.draftId} 增量落地`,
+        };
+        result = await ctx.client.commandBatch(project.id, request);
+      } catch (error) {
+        throw draftApplyFailure(draft.draftId, [], ['update'], error);
+      }
+      if (json) {
+        print({
+          ok: true,
+          mode: 'update',
+          draftId: draft.draftId,
+          version: draft.version,
+          planId: updatePlanId,
+          commands: commands.length,
+          startRevision: result.startRevision,
+          revision: result.revision,
+        });
+        return;
+      }
+      process.stdout.write(
+        `草案已增量应用：${draft.draftId}（${commands.length} 条命令，revision ${result.startRevision} → ${result.revision}）\n`,
+      );
+      return;
+    }
+
+    const phases: DraftPhaseSummary[] = [];
+    const landed: string[] = [];
+    let current = state;
+
+    if (dryRun) {
+      if (hasStructure) {
+        landed.push('structure');
+      } else {
+        let commands: Command[];
+        try {
+          commands = compileVersionDraftStructure(current, draft);
+        } catch (error) {
+          return failDomain(error);
+        }
+        if (commands.length > 0) {
+          const simulation = simulatePlan(
+            current,
+            commands,
+            createSystemContext({
+              actor: { id: 'draft-apply', type: 'agent' },
+              plan: { id: structurePlanId, reason: `草案 ${draft.draftId} 结构预演` },
+            }),
+          );
+          if (!simulation.ok) {
+            fail(
+              `结构阶段预演失败：第 ${simulation.failure!.index + 1} 条 ${simulation.failure!.type}（${simulation.failure!.code}）${simulation.failure!.message}`,
+            );
+          }
+          current = simulation.state;
+          phases.push({
+            phase: 'structure',
+            planId: structurePlanId,
+            commands: commands.length,
+            startRevision: simulation.startRevision,
+            revision: simulation.finalRevision,
+            diff: simulation.diff.summary,
+          });
+          landed.push('structure');
+        }
+      }
+
+      let wiringCommands: Command[];
+      try {
+        wiringCommands = compileVersionDraftWiring(current, draft);
+      } catch (error) {
+        return failDomain(error);
+      }
+      if (wiringCommands.length > 0) {
+        const simulation = simulatePlan(
+          current,
+          wiringCommands,
+          createSystemContext({
+            actor: { id: 'draft-apply', type: 'agent' },
+            plan: { id: wiringPlanId, reason: `草案 ${draft.draftId} 接线预演` },
+          }),
+        );
+        if (!simulation.ok) {
+          fail(
+            `接线阶段预演失败：第 ${simulation.failure!.index + 1} 条 ${simulation.failure!.type}（${simulation.failure!.code}）${simulation.failure!.message}`,
+          );
+        }
+        phases.push({
+          phase: 'wiring',
+          planId: wiringPlanId,
+          commands: wiringCommands.length,
+          startRevision: simulation.startRevision,
+          revision: simulation.finalRevision,
+          diff: simulation.diff.summary,
+        });
+        landed.push('wiring');
+      }
+
+      if (json) {
+        print({
+          ok: true,
+          dryRun: true,
+          draftId: draft.draftId,
+          version: draft.version,
+          planIds: { structure: structurePlanId, wiring: wiringPlanId },
+          landed,
+          phases,
+        });
+        return;
+      }
+      const lines = [`草案预演：${draft.draftId}（未落库）`];
+      if (phases.length === 0) lines.push('  （没有待落地命令）');
+      for (const phase of phases) {
+        lines.push(
+          `  ${phase.phase}：${phase.commands} 条命令，revision ${phase.startRevision} → ${phase.revision}`,
+        );
+      }
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    if (hasStructure) {
+      landed.push('structure');
+    } else {
+      let commands: Command[];
+      try {
+        commands = compileVersionDraftStructure(current, draft);
+      } catch (error) {
+        return failDomain(error);
+      }
+      if (commands.length > 0) {
+        let result;
+        try {
+          const request = {
+            commands,
+            expectedRevision: current.project.revision,
+            planId: structurePlanId,
+            reason: `草案 ${draft.draftId} 结构落地`,
+          };
+          result = await ctx.client.commandBatch(project.id, request);
+        } catch (error) {
+          throw draftApplyFailure(draft.draftId, landed, ['structure', 'wiring'], error);
+        }
+        phases.push({
+          phase: 'structure',
+          planId: structurePlanId,
+          commands: commands.length,
+          startRevision: result.startRevision,
+          revision: result.revision,
+        });
+        landed.push('structure');
+      }
+      // 下一阶段必须基于结构落地后的最新事实与 revision。
+      try {
+        current = await ctx.client.getState(project.id);
+      } catch (error) {
+        throw draftApplyFailure(draft.draftId, landed, ['wiring'], error);
+      }
+    }
+
+    let wiringCommands: Command[];
+    try {
+      wiringCommands = compileVersionDraftWiring(current, draft);
+    } catch (error) {
+      throw draftApplyFailure(draft.draftId, landed, ['wiring'], error);
+    }
+    if (wiringCommands.length > 0) {
+      let result;
+      try {
+        const request = {
+          commands: wiringCommands,
+          expectedRevision: current.project.revision,
+          planId: wiringPlanId,
+          reason: `草案 ${draft.draftId} 接线落地`,
+        };
+        result = await ctx.client.commandBatch(project.id, request);
+      } catch (error) {
+        throw draftApplyFailure(draft.draftId, landed, ['wiring'], error);
+      }
+      phases.push({
+        phase: 'wiring',
+        planId: wiringPlanId,
+        commands: wiringCommands.length,
+        startRevision: result.startRevision,
+        revision: result.revision,
+      });
+      landed.push('wiring');
+    }
+
+    if (json) {
+      print({
+        ok: true,
+        draftId: draft.draftId,
+        version: draft.version,
+        planIds: { structure: structurePlanId, wiring: wiringPlanId },
+        landed,
+        phases,
+      });
+      return;
+    }
+    const lines = [`草案已应用：${draft.draftId}（目标版本 ${draft.version}）`];
+    if (phases.length === 0) lines.push('  （没有待落地命令）');
+    for (const phase of phases) {
+      lines.push(
+        `  ${phase.phase}：${phase.commands} 条命令，revision ${phase.startRevision} → ${phase.revision}`,
+      );
+    }
+    lines.push(`  已落地阶段：${landed.length === 0 ? '（无）' : landed.join('、')}`);
     process.stdout.write(`${lines.join('\n')}\n`);
   },
 
@@ -3767,7 +5279,7 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }

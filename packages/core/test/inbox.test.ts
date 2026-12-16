@@ -75,7 +75,15 @@ function roundContext(state: ProjectState, planId: string, idStart = 1000) {
 function expectConsistent(result: Inbox): void {
   expect(result.counts.total).toBe(result.entries.length);
   const bySeverity = { blocking: 0, warning: 0, info: 0 };
-  const byType = { finding: 0, round: 0, risk: 0, review: 0, blocked: 0, proposal: 0 };
+  const byType = {
+    finding: 0,
+    round: 0,
+    risk: 0,
+    review: 0,
+    delivery: 0,
+    blocked: 0,
+    proposal: 0,
+  };
   for (const entry of result.entries) {
     expect(entry.closeHint.trim().length).toBeGreaterThan(0);
     bySeverity[entry.severity] += 1;
@@ -99,7 +107,15 @@ describe('判断队列 inbox/v1', () => {
     expect(result.counts).toEqual({
       total: 0,
       bySeverity: { blocking: 0, warning: 0, info: 0 },
-      byType: { finding: 0, round: 0, risk: 0, review: 0, blocked: 0, proposal: 0 },
+      byType: {
+        finding: 0,
+        round: 0,
+        risk: 0,
+        review: 0,
+        delivery: 0,
+        blocked: 0,
+        proposal: 0,
+      },
     });
     // 没有可归类的闭环事件时是显式空数组。
     expect(result.resolved).toEqual([]);
@@ -215,10 +231,78 @@ describe('判断队列 inbox/v1', () => {
       expect(
         rank[previous.severity] < rank[current.severity] ||
           (rank[previous.severity] === rank[current.severity] &&
-            ['finding', 'round', 'risk', 'review', 'blocked', 'proposal'].indexOf(previous.type) <=
-              ['finding', 'round', 'risk', 'review', 'blocked', 'proposal'].indexOf(current.type)),
+            ['finding', 'round', 'risk', 'review', 'delivery', 'blocked', 'proposal'].indexOf(
+              previous.type,
+            ) <=
+              ['finding', 'round', 'risk', 'review', 'delivery', 'blocked', 'proposal'].indexOf(
+                current.type,
+              )),
       ).toBe(true);
     }
+  });
+
+  it('版本交付：review 且未裁决时 blocking，带版本归属与 ship 命令', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+
+    const result = inbox(svc.state);
+    const entry = result.entries.find((candidate) => candidate.type === 'delivery');
+    expect(entry).toMatchObject({
+      type: 'delivery',
+      severity: 'blocking',
+      versionId: version,
+      versionName: 'V0.1',
+    });
+    expect(entry?.message).toContain('尚未记录交付裁决');
+    expect(entry?.closeHint).toContain('rdhub delivery record V0.1 ship');
+    expectConsistent(result);
+  });
+
+  it('版本交付：ship 过期与 hold 分别说明原因', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '审查通过',
+    });
+    svc.dispatch({ type: 'set_version_expectation', versionId: version, expectation: '预期' });
+
+    const stale = inbox(svc.state).entries.find((candidate) => candidate.type === 'delivery');
+    expect(stale?.message).toContain('过期');
+    expect(stale?.message).toContain('请重新裁决');
+
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'hold',
+      reason: '还有阻塞',
+    });
+    const held = inbox(svc.state).entries.find((candidate) => candidate.type === 'delivery');
+    expect(held?.message).toContain('hold');
+    expect(held?.message).toContain('还有阻塞');
+  });
+
+  it('版本交付：当前 ship 后条目消失并进入最近处理', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '同意交付',
+    });
+
+    const result = inbox(svc.state);
+    expect(result.entries.some((entry) => entry.type === 'delivery')).toBe(false);
+    const resolved = result.resolved.find((entry) => entry.message.includes('交付裁决'));
+    expect(resolved).toMatchObject({ entityId: version, entityName: 'V0.1' });
+    expect(resolved?.message).toContain('交付');
+    expectConsistent(result);
   });
 
   it('回合：无裁决且回流待处理合并成一条，保留时间与年龄', () => {
@@ -719,6 +803,268 @@ describe('判断队列 inbox/v1', () => {
     unparseable.versions[version]!.updatedAt = '不是时间';
     const unknown = inbox(unparseable, { versionQa: [qa] });
     expect(unknown.entries.some((entry) => entry.entityId === 'qa-no-time')).toBe(false);
+  });
+});
+
+describe('判断队列：审查结论', () => {
+  function setup(name = '待审查事项') {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, name, { status: 'in_progress' });
+    mount(svc, version, [item]);
+    const criterion = addCriterion(svc, item, '单元测试通过');
+    return { svc, version, item, criterion };
+  }
+
+  function reject(
+    svc: Service,
+    item: string,
+    criterion: string,
+    reason = '证据不足',
+  ): void {
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason,
+      findings: [{ criterionId: criterion, status: 'fail', note: '没有测试报告' }],
+    });
+  }
+
+  it('有效 reject 是 blocking，消息列出失败条件，关闭方式指向复核 / 重审；只读', () => {
+    const { svc, version, item, criterion } = setup();
+    reject(svc, item, criterion);
+    const before = JSON.stringify(svc.state);
+    const eventsBefore = svc.state.events.length;
+    const revisionBefore = svc.state.project.revision;
+
+    const result = inbox(svc.state);
+    const entry = result.entries.find((candidate) => candidate.sourceId === 'review_verdict');
+    expect(entry).toMatchObject({
+      entityId: item,
+      type: 'review',
+      sourceId: 'review_verdict',
+      severity: 'blocking',
+      versionId: version,
+      versionName: 'V0.1',
+    });
+    expect(entry?.message).toContain('reject');
+    expect(entry?.message).toContain('证据不足');
+    expect(entry?.message).toContain('单元测试通过');
+    expect(entry?.message).toContain('没有测试报告');
+    expect(entry?.closeHint).toContain('rdhub review');
+    expect(entry?.closeHint).toContain('review record');
+    expectConsistent(result);
+
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(svc.state.events.length).toBe(eventsBefore);
+    expect(svc.state.project.revision).toBe(revisionBefore);
+    expect(inbox(svc.state)).toEqual(result);
+  });
+
+  it('approve 不产生审查结论条目', () => {
+    const { svc, item, criterion } = setup();
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '验收通过',
+      findings: [{ criterionId: criterion, status: 'pass', note: '已核对' }],
+    });
+    const result = inbox(svc.state);
+    expect(result.entries.some((entry) => entry.sourceId === 'review_verdict')).toBe(false);
+    expectConsistent(result);
+  });
+
+  it('审查后契约变更：reject 降为 warning 并提示重新审查', () => {
+    const { svc, item, criterion } = setup();
+    reject(svc, item, criterion);
+    svc.dispatch({
+      type: 'update_criterion',
+      nodeId: item,
+      criterionId: criterion,
+      description: '新口径',
+    });
+
+    const result = inbox(svc.state);
+    const entry = result.entries.find((candidate) => candidate.sourceId === 'review_verdict');
+    expect(entry?.severity).toBe('warning');
+    expect(entry?.message).toContain('已过期');
+    expect(entry?.message).toContain('重新审查');
+    expect(entry?.message).toContain('criterion.updated');
+    expect(entry?.closeHint).toContain('重新审查');
+    expectConsistent(result);
+  });
+
+  it('契约变更集合固定：条件 / 证据 / 状态 / 目标变化过期，推进记录不过期', () => {
+    const cases: Array<{
+      type: string;
+      change: (svc: Service, item: string, criterion: string) => void;
+    }> = [
+      {
+        type: 'criterion.updated',
+        change: (svc, item, criterion) =>
+          svc.dispatch({
+            type: 'update_criterion',
+            nodeId: item,
+            criterionId: criterion,
+            description: '新口径',
+          }),
+      },
+      {
+        type: 'evidence.submitted',
+        change: (svc, item, criterion) =>
+          svc.dispatch({
+            type: 'submit_evidence',
+            nodeId: item,
+            uri: 'repo://evidence.txt',
+            criterionIds: [criterion],
+          }),
+      },
+      {
+        type: 'item.status_changed',
+        change: (svc, item) =>
+          svc.dispatch({ type: 'change_status', nodeId: item, to: 'paused' }),
+      },
+      {
+        type: 'goal.changed',
+        change: (svc, item) =>
+          svc.dispatch({ type: 'change_goal', nodeId: item, goal: '新目标' }),
+      },
+    ];
+
+    for (const entry of cases) {
+      const { svc, item, criterion } = setup();
+      reject(svc, item, criterion);
+      entry.change(svc, item, criterion);
+      const verdict = inbox(svc.state).entries.find(
+        (candidate) => candidate.sourceId === 'review_verdict',
+      );
+      expect(verdict?.severity, entry.type).toBe('warning');
+      expect(verdict?.message, entry.type).toContain(entry.type);
+    }
+
+    // 推进记录不属于契约变更：驳回仍然有效。
+    const { svc, item, criterion } = setup();
+    reject(svc, item, criterion);
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item,
+      kind: 'implementation',
+      content: '继续推进',
+    });
+    const effective = inbox(svc.state).entries.find(
+      (candidate) => candidate.sourceId === 'review_verdict',
+    );
+    expect(effective?.severity).toBe('blocking');
+    expect(effective?.message).not.toContain('已过期');
+  });
+
+  it('同一事项处于 review 且已有有效驳回时只保留一条，不重复刷屏', () => {
+    const { svc, item, criterion } = setup();
+    submitForReview(svc, item);
+    reject(svc, item, criterion);
+
+    const result = inbox(svc.state);
+    const entries = result.entries.filter((entry) => entry.entityId === item);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.type).toBe('review');
+    expect(entries[0]?.sourceId).toBe('review_verdict');
+    expect(entries[0]?.severity).toBe('blocking');
+    expect(result.counts.byType.review).toBe(1);
+    expectConsistent(result);
+  });
+});
+
+describe('判断队列：风险处置', () => {
+  const TODAY = '2026-12-15';
+
+  it('风险条目带处置文案：无处置按严重度，有效处置降为 info', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const medium = addNode(svc, version, '中风险', {
+      type: 'risk',
+      metadata: { severity: 'medium' },
+    });
+    const disposed = addNode(svc, version, '已接受风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: disposed,
+      decision: 'accept',
+      reason: '影响可控',
+      reviewAt: '2026-12-20',
+    });
+
+    const result = inbox(svc.state, { today: TODAY });
+    const mediumEntry = result.entries.find(
+      (entry) => entry.entityId === medium && entry.type === 'risk',
+    );
+    expect(mediumEntry?.severity).toBe('warning');
+
+    const disposedEntry = result.entries.find(
+      (entry) => entry.entityId === disposed && entry.type === 'risk',
+    );
+    expect(disposedEntry?.severity).toBe('info');
+    expect(disposedEntry?.message).toContain('接受');
+    expect(disposedEntry?.message).toContain('影响可控');
+    expect(disposedEntry?.message).toContain('复核点 2026-12-20');
+    expect(disposedEntry?.message).toContain('有效');
+    expectConsistent(result);
+  });
+
+  it('过期处置升为 blocking，关闭提示补充重新处置命令', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const low = addNode(svc, version, '低风险', {
+      type: 'risk',
+      metadata: { severity: 'low' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: low,
+      decision: 'watch',
+      reason: '稍后复核',
+      reviewAt: '2026-12-01',
+    });
+
+    const first = inbox(svc.state, { today: TODAY });
+    const entry = first.entries.find((candidate) => candidate.entityId === low);
+    // 低风险本来只是 info；过期后风险条目升级为 blocking，压过任务台的 warning。
+    expect(entry?.type).toBe('risk');
+    expect(entry?.severity).toBe('blocking');
+    expect(entry?.message).toContain('已过期');
+    expect(entry?.message).toContain('观察');
+    expect(entry?.closeHint).toContain('risk dispose');
+    expect(inbox(svc.state, { today: TODAY })).toEqual(first);
+    expectConsistent(first);
+  });
+
+  it('复核点当天仍有效；次日才过期，today 完全由调用方注入', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const risk = addNode(svc, version, '风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'accept',
+      reason: '复核后接受',
+      reviewAt: TODAY,
+    });
+
+    expect(
+      inbox(svc.state, { today: TODAY }).entries.find((entry) => entry.entityId === risk)?.severity,
+    ).toBe('info');
+    expect(
+      inbox(svc.state, { today: '2026-12-16' }).entries.find(
+        (entry) => entry.entityId === risk,
+      )?.severity,
+    ).toBe('blocking');
   });
 });
 

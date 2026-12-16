@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  changesForItem,
   isItemActive,
   listGoals,
   listProgressRecords,
@@ -10,6 +11,16 @@ import { DetailBar } from '../components/DetailBar';
 import { NodeDialog } from '../components/NodeDialog';
 import { Tag } from '../components/Pills';
 import { createGoalProgressResolver } from '../lib/goal-progress';
+import {
+  CHANGE_EMPTY_TEXT,
+  changeErrorText,
+  changeFileText,
+  changeFormError,
+  changeStatsText,
+  recordChangeCommand,
+  shortCommit,
+  type ChangeForm,
+} from './changes';
 import { canWrite, type PageProps } from './shared';
 
 function flatten(node: ItemReadModel): ItemReadModel[] {
@@ -36,6 +47,7 @@ export function ItemDetailPage({
   workspace,
   me,
   onCommand,
+  onRunCommands,
   onNavigate,
   onBack,
   onUpdateNode,
@@ -63,12 +75,24 @@ export function ItemDetailPage({
     () => listProgressRecords(state).filter((record) => record.nodeId === selectedNodeId),
     [state, selectedNodeId],
   );
+  // 改动事实来自 core 的事件投影（与 CLI `rdhub changes --item` 同一函数），不在页面重算。
+  const changes = useMemo(
+    () => (selectedNodeId ? changesForItem(state, selectedNodeId) : []),
+    [state, selectedNodeId],
+  );
   const active = selectedNodeId ? isItemActive(state, selectedNodeId) : false;
   const overrides = selectedNodeId
     ? state.itemActivities.filter((item) => item.nodeId === selectedNodeId && item.systemId !== null)
     : [];
 
-  const [tab, setTab] = useState<'all' | 'goals' | 'history'>('all');
+  const [tab, setTab] = useState<'all' | 'goals' | 'history' | 'changes'>('all');
+  const [recordingChange, setRecordingChange] = useState(false);
+  const [changeCommit, setChangeCommit] = useState('');
+  const [changeSummary, setChangeSummary] = useState('');
+  const [changeFiles, setChangeFiles] = useState('');
+  const [changeError, setChangeError] = useState<string | null>(null);
+  const [changeNotice, setChangeNotice] = useState<string | null>(null);
+  const [changeSaving, setChangeSaving] = useState(false);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
   const [newScope, setNewScope] = useState<'version' | 'longterm'>('longterm');
@@ -158,6 +182,41 @@ export function ItemDetailPage({
     setRecordCognition('');
     setRecordDecision('');
     setRecording(false);
+  };
+
+  /**
+   * 记录改动：只构造 record_change 命令并交给服务端。
+   * 成功与否以服务端结果为准：不做乐观更新，时间线由工作区刷新后重新投影。
+   */
+  const submitChange = () => {
+    const form: ChangeForm = {
+      commit: changeCommit,
+      summary: changeSummary,
+      files: changeFiles,
+    };
+    const invalid = changeFormError(form);
+    if (invalid !== null) {
+      setChangeError(invalid);
+      setChangeNotice(null);
+      return;
+    }
+    setChangeSaving(true);
+    setChangeError(null);
+    setChangeNotice(null);
+    void (async () => {
+      try {
+        await onRunCommands([recordChangeCommand(node.id, form)]);
+        setChangeCommit('');
+        setChangeSummary('');
+        setChangeFiles('');
+        setRecordingChange(false);
+        setChangeNotice('已记录改动；时间线以服务端刷新后的结果为准。');
+      } catch (caught) {
+        setChangeError(changeErrorText(caught));
+      } finally {
+        setChangeSaving(false);
+      }
+    })();
   };
 
   const goalCard = (goal: GoalRecord) => {
@@ -261,6 +320,110 @@ export function ItemDetailPage({
           </div>
         ))}
         {records.length === 0 ? <p className="muted small">暂无推进记录。</p> : null}
+      </div>
+    </div>
+  );
+
+  const changeTimeline = (
+    <div className="panel">
+      <div className="between">
+        <h2>改动时间线 ({changes.length})</h2>
+        {writable ? (
+          <button
+            type="button"
+            onClick={() => {
+              setRecordingChange((value) => !value);
+              setChangeError(null);
+              setChangeNotice(null);
+            }}
+          >
+            ＋ 记录改动
+          </button>
+        ) : null}
+      </div>
+      {recordingChange && writable ? (
+        <div className="evo-form">
+          <div className="form-row">
+            <label>
+              commit
+              <input
+                value={changeCommit}
+                disabled={changeSaving}
+                placeholder="7–64 位十六进制"
+                onChange={(event) => {
+                  setChangeCommit(event.target.value);
+                  setChangeError(null);
+                  setChangeNotice(null);
+                }}
+              />
+            </label>
+            <label>
+              说明
+              <input
+                value={changeSummary}
+                disabled={changeSaving}
+                placeholder="这次改了什么"
+                onChange={(event) => {
+                  setChangeSummary(event.target.value);
+                  setChangeError(null);
+                  setChangeNotice(null);
+                }}
+              />
+            </label>
+          </div>
+          <label>
+            文件（每行一个相对路径）
+            <textarea
+              rows={4}
+              value={changeFiles}
+              disabled={changeSaving}
+              placeholder={'src/a.ts\nsrc/b.ts'}
+              onChange={(event) => {
+                setChangeFiles(event.target.value);
+                setChangeError(null);
+                setChangeNotice(null);
+              }}
+            />
+          </label>
+          <div className="form-row">
+            <button type="button" disabled={changeSaving} onClick={submitChange}>
+              {changeSaving ? '提交中…' : '保存改动'}
+            </button>
+            <button
+              type="button"
+              disabled={changeSaving}
+              onClick={() => setRecordingChange(false)}
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      ) : null}
+      {changeError === null ? null : <p className="notice notice-warn">{changeError}</p>}
+      {changeNotice === null ? null : <p className="notice notice-ok">{changeNotice}</p>}
+      <div className="timeline">
+        {changes.map((change) => (
+          <div className="timeline-event" key={change.changeId}>
+            <div className="timeline-head">
+              <small>{stamp(change.recordedAt)}</small>
+              <Tag tone="neutral">revision {change.recordedRevision}</Tag>
+              <code>{shortCommit(change.commit)}</code>
+              {change.filesTruncated ? <Tag tone="warn">文件已截断</Tag> : null}
+            </div>
+            <strong>{change.summary.length === 0 ? '（未填写摘要）' : change.summary}</strong>
+            <p className="muted small">{changeStatsText(change.stats)}</p>
+            {change.files.length === 0 ? (
+              <p className="muted small">（没有文件记录）</p>
+            ) : (
+              <ul className="change-files">
+                {change.files.map((file) => (
+                  <li key={file.path}>{changeFileText(file)}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ))}
+        {changes.length === 0 ? <p className="muted small">{CHANGE_EMPTY_TEXT}</p> : null}
       </div>
     </div>
   );
@@ -490,10 +653,12 @@ export function ItemDetailPage({
           <button type="button" className={tab === 'all' ? 'tab active' : 'tab'} onClick={() => setTab('all')}>事项概览</button>
           <button type="button" className={tab === 'goals' ? 'tab active' : 'tab'} onClick={() => setTab('goals')}>挂载目标</button>
           <button type="button" className={tab === 'history' ? 'tab active' : 'tab'} onClick={() => setTab('history')}>推进记录</button>
+          <button type="button" className={tab === 'changes' ? 'tab active' : 'tab'} onClick={() => setTab('changes')}>改动记录</button>
         </div>
 
-        {tab !== 'history' ? goalPanel : null}
-        {tab !== 'goals' ? timeline : null}
+        {tab !== 'history' && tab !== 'changes' ? goalPanel : null}
+        {tab !== 'goals' && tab !== 'changes' ? timeline : null}
+        {tab !== 'goals' && tab !== 'history' ? changeTimeline : null}
 
         {editingItem ? (
           <NodeDialog

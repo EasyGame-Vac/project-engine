@@ -8,6 +8,7 @@
  */
 
 import type { Command } from './commands.js';
+import type { ReviewCriterionSnapshot, ReviewFinding, ReviewVerdict } from './review.js';
 
 // ---------------------------------------------------------------------------
 // 通用值类型（生命周期状态值可复用，但实体各自独立定义，不共用实体结构）
@@ -266,7 +267,12 @@ export type DomainEventType =
   | 'plan.approved'
   | 'plan.rejected'
   | 'conclusion.recorded'
-  | 'conclusion.retracted';
+  | 'conclusion.retracted'
+  | 'assumption.reviewed'
+  | 'delivery.recorded'
+  | 'risk.disposition_recorded'
+  | 'review.recorded'
+  | 'change.recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -309,6 +315,105 @@ export interface ConclusionRecordedPayload {
 export interface ConclusionRetractedPayload {
   conclusionId: string;
   reason?: string | null;
+}
+
+/**
+ * assumption.reviewed 事件 payload。
+ * 假设仍来自 conclusion.recorded（kind=assumption）；这里只追加审查事实。
+ */
+export interface AssumptionReviewedPayload {
+  conclusionId: string;
+  /** confirmed 表示确认，refuted 表示推翻。 */
+  status: 'confirmed' | 'refuted';
+  reason: string;
+  /** 可选证据地址；未提供时为 null。 */
+  evidence?: string | null;
+  /** 记录时被审查的 revision；事件自身提交后项目 revision 为 +1。 */
+  reviewedRevision: number;
+}
+
+// ---------------------------------------------------------------------------
+// 交付裁决：delivery.recorded 事件的 payload 与只读投影
+// ---------------------------------------------------------------------------
+
+/** 人的交付决定：交付 / 暂缓。审查只是提示，裁决才是明确表态。 */
+export type DeliveryDecision = 'ship' | 'hold';
+
+/**
+ * delivery.recorded 事件 payload。
+ * 新事件写全字段；旧事件缺失字段由投影兼容为 null，不伪造默认值。
+ */
+export interface DeliveryRecordedPayload {
+  deliveryId: string;
+  versionId: string;
+  decision: DeliveryDecision;
+  reason: string;
+  /** 记录时被审查的 revision；事件自身提交后项目 revision 为 +1。 */
+  reviewedRevision: number;
+  blocking: number;
+  warning: number;
+  /** delivery/v1 条目键 `code:entityId`，固定 blocking 在前、warning 在后。 */
+  findingKeys: string[];
+}
+
+// ---------------------------------------------------------------------------
+// 审查结论：review.recorded 事件的 payload
+// ---------------------------------------------------------------------------
+
+/**
+ * review.recorded 事件 payload。
+ * 只存结论、reviewedRevision 与当时的条件状态快照；名称 / 条件描述读时从当前状态解析。
+ */
+export interface ReviewRecordedPayload {
+  reviewId: string;
+  itemId: string;
+  verdict: ReviewVerdict;
+  reason: string;
+  /** 记录时被审查的 revision；事件自身提交后项目 revision 为 +1。 */
+  reviewedRevision: number;
+  findings: ReviewFinding[];
+  /** 当时的验收条件状态快照，不复制条件描述。 */
+  criteria: ReviewCriterionSnapshot[];
+}
+
+// ---------------------------------------------------------------------------
+// 风险处置：risk.disposition_recorded 事件的 payload 与只读投影
+// ---------------------------------------------------------------------------
+
+/**
+ * 人对风险的态度：接受 / 缓解 / 观察。
+ * 处置只是可审计的事实，不是关闭风险；风险仍由 complete_node / cancel_node 结束。
+ */
+export type RiskDispositionDecision = 'accept' | 'mitigate' | 'watch';
+
+/**
+ * risk.disposition_recorded 事件 payload。
+ * 新事件写全字段；旧事件缺失字段由投影兼容为 null，不伪造默认值。
+ */
+export interface RiskDispositionRecordedPayload {
+  dispositionId: string;
+  riskId: string;
+  decision: RiskDispositionDecision;
+  reason: string;
+  /** 复核日期 YYYY-MM-DD；未设置时为 null。 */
+  reviewAt: string | null;
+}
+
+/**
+ * 一条风险处置事实：事件 payload + 事件元信息。
+ * 旧事件缺失的 payload 字段为 null；eventId / revision / 时间 / actor 来自事件本身。
+ */
+export interface RiskDispositionRecord {
+  dispositionId: string | null;
+  riskId: string | null;
+  decision: RiskDispositionDecision | null;
+  reason: string | null;
+  reviewAt: string | null;
+  eventId: string;
+  projectRevision: number;
+  recordedAt: string;
+  actorId: string;
+  actorType: ActorType;
 }
 
 // ---------------------------------------------------------------------------

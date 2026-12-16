@@ -8,11 +8,18 @@ import {
   type BuildWorkBriefOptions,
   type WorkBrief,
 } from './brief.js';
+import { changesForItem, projectChanges, type ChangeRecord } from './changes.js';
 import { projectChecks, type CriterionCheck } from './checks.js';
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
 import { planMetaOfEvent } from './plan.js';
-import { buildWorkThread, summarizeWorkThread, type WorkThreadSummary } from './thread.js';
+import { latestReviewFor } from './review.js';
+import {
+  buildWorkThread,
+  reviewExpiredBy,
+  summarizeWorkThread,
+  type WorkThreadSummary,
+} from './thread.js';
 import {
   RISK_ITEM_TYPE,
   type AcceptanceResult,
@@ -51,6 +58,28 @@ export interface WorkVerdict {
   id: WorkVerdictId;
   /** 为什么给出这个裁决；只解释规则，不改写事实。 */
   reason: string;
+  /**
+   * 最新审查的提醒：自审、审查后仍有改动。
+   *
+   * 只是提示，不是门禁：不改变裁决 id，也绝不阻止 accept。
+   */
+  reviewWarnings: WorkReviewWarning[];
+}
+
+/** 回合裁决的审查提醒码；固定顺序见 WORK_REVIEW_WARNING_CODES。 */
+export type WorkReviewWarningCode = 'self_review' | 'change_after_review';
+
+export const WORK_REVIEW_WARNING_CODES: readonly WorkReviewWarningCode[] = [
+  'self_review',
+  'change_after_review',
+];
+
+/** 一条审查提醒：只陈述事实，不评价审查质量。 */
+export interface WorkReviewWarning {
+  code: WorkReviewWarningCode;
+  /** 相关审查 id：优先 reviewId，旧事件退回 eventId。 */
+  reviewId: string;
+  message: string;
 }
 
 /** 可落库的回合裁决；continue 只是只读提示，不产生命令。 */
@@ -158,6 +187,17 @@ export interface WorkEpisode {
   plans: BriefChangePlan[];
   /** 区间总体；无 --since 时为 null。 */
   changes: BriefChanges | null;
+  /**
+   * 本回合窗口内的改动事实：`recordedRevision` 落在 (回合起始, 当前] 区间，
+   * 按 revision 倒序（最新在前），最多 limit 条。
+   *
+   * 窗口起点优先用 `sinceRevision`，否则用最近一个工作回合的 revision；
+   * 都没有时为空数组。这里逐条列出 `change.recorded` 事实，
+   * 与上面的 `changes`（变更集聚合）并存，不代表审查结论。
+   */
+  changeFacts: ChangeRecord[];
+  /** 窗口内的改动总数（截断前）；`changeFacts.length < changeCount` 表示已截断。 */
+  changeCount: number;
   /** 区间起始时刻之后的推进记录（固定排序、限量）。 */
   records: BriefContextRecord[];
   /** 区间起始时刻之后的证据（固定排序、限量）。 */
@@ -299,8 +339,37 @@ function byRecentThenId<T extends { id: string; createdAt: string }>(a: T, b: T)
   return bt - at || a.id.localeCompare(b.id);
 }
 
+/**
+ * 最新审查的提醒：自审、审查后仍有改动。
+ *
+ * 只读事件事实：独立性来自 review 事件快照；改动窗口以审查事件自身的 revision 为界，
+ * 旧审查缺少 reviewedRevision 也能判断。提醒不是门禁。
+ */
+function reviewWarningsOf(state: ProjectState, itemId: string): WorkReviewWarning[] {
+  const latest = latestReviewFor(state, itemId);
+  if (latest === null) return [];
+  const reviewId = latest.reviewId ?? latest.eventId;
+  const warnings: WorkReviewWarning[] = [];
+  if (latest.independence === 'self') {
+    warnings.push({
+      code: 'self_review',
+      reviewId,
+      message: `最新审查由同一操作者记录（${latest.actorId}）：自审不冒充独立审查`,
+    });
+  }
+  const latestChange = changesForItem(state, itemId)[0] ?? null;
+  if (latestChange !== null && latestChange.recordedRevision > latest.projectRevision) {
+    warnings.push({
+      code: 'change_after_review',
+      reviewId,
+      message: `最新审查（revision ${latest.projectRevision}）之后仍有改动（最新 revision ${latestChange.recordedRevision}）：结论可能已过期`,
+    });
+  }
+  return warnings;
+}
+
 /** 固定规则：先匹配先返回，顺序与 WORK_VERDICT_ORDER 一致。 */
-function verdictOf(contract: WorkBrief): WorkVerdict {
+function verdictRule(contract: WorkBrief): { id: WorkVerdictId; reason: string } {
   const status = contract.target.status;
   const accepted = contract.acceptance.accepted;
 
@@ -329,6 +398,14 @@ function verdictOf(contract: WorkBrief): WorkVerdict {
     return { id: 'continue', reason: '被前置阻塞：等待前置完成，或先处理阻塞根因' };
   }
   return { id: 'continue', reason: '仍在推进：继续完成剩余工作' };
+}
+
+/** 裁决 = 固定规则 + 审查提醒；提醒不改变 id，也不阻止 accept。 */
+function verdictOf(state: ProjectState, contract: WorkBrief): WorkVerdict {
+  return {
+    ...verdictRule(contract),
+    reviewWarnings: reviewWarningsOf(state, contract.target.id),
+  };
 }
 
 /** 待决问题只来自固定的三类来源，顺序即缺口排序 + 条件顺序 + 检查顺序。 */
@@ -528,6 +605,52 @@ export function draftWorkVerdictPlan(
   }
 
   if (input.verdict === 'accept') {
+    // 回合裁决规则：最新审查若仍是当前有效的 reject，先拒绝 accept。
+    // 无审查、approve 或审查后契约已变更（过期）都不阻断；这不是 complete_node 的验收门禁。
+    const latestReview = latestReviewFor(state, item.id);
+    if (
+      latestReview !== null &&
+      latestReview.verdict === 'reject' &&
+      reviewExpiredBy(state, item.id, latestReview) === null
+    ) {
+      const descriptionOf = new Map(
+        item.criteria.map((criterion) => [criterion.id, criterion.description] as const),
+      );
+      const failedCriteria = latestReview.findings
+        .filter((finding) => finding.status === 'fail' || finding.status === 'blocked')
+        .map((finding) => ({
+          criterionId: finding.criterionId,
+          description: descriptionOf.get(finding.criterionId) ?? null,
+          status: finding.status,
+          note: finding.note,
+        }));
+      const reviewId = latestReview.reviewId ?? latestReview.eventId;
+      const failedText =
+        failedCriteria.length === 0
+          ? ''
+          : `；失败条件：${failedCriteria
+              .map((entry) =>
+                entry.description === null
+                  ? `${entry.criterionId}（${entry.status}）`
+                  : `${entry.description}（${entry.criterionId}，${entry.status}）`,
+              )
+              .join('、')}`;
+      throw new DomainError(
+        'REVIEW_REJECTED',
+        `审查驳回（${reviewId}）：${latestReview.reason ?? '未说明原因'}${failedText}。` +
+          `请处理后重审（rdhub review record ${item.name} --verdict approve --reason <原因>），` +
+          '或改判 --verdict rework|redirect',
+        {
+          itemId: item.id,
+          verdict: input.verdict,
+          reviewId: latestReview.reviewId,
+          reviewEventId: latestReview.eventId,
+          reason: latestReview.reason,
+          failedCriteria,
+        },
+      );
+    }
+
     const review = buildReview(state, contract);
     if (!review.readyToComplete) {
       throw new DomainError(
@@ -784,6 +907,7 @@ export function draftMissionHandoff(
  * - 目标只解析事项；版本目标显式拒绝；
  * - 契约直接复用 buildWorkBrief，不重写验收 / 依赖 / 缺口 / --since 规则；
  * - plans / changes 只是契约里变更对照的切片；
+ * - changeFacts / changeCount 是本回合窗口内的改动事实：revision 区间、最新在前、限量；
  * - records / evidence 按区间起始时刻过滤并限量，未知进度保持 null；
  * - thread 是 buildWorkThread 的压缩摘要（与 thread 命令同口径），无 --since 也带上一回合；
  * - generatedAt 由调用方注入，所有列表固定排序。
@@ -825,6 +949,18 @@ export function buildWorkEpisode(
     buildWorkThread(state, contract.target.id, { generatedAt: options.generatedAt }),
   );
 
+  // 回合窗口：优先调用方给的 --since 起点，否则用最近一个工作回合的 revision。
+  // 起点 revision 本身不计入（projectRevision > roundStart），与 brief --since 同口径。
+  const roundStart = options.sinceRevision ?? thread.previousRound?.revision ?? null;
+  const windowChanges =
+    roundStart === null
+      ? []
+      : projectChanges(state).filter(
+          (record) =>
+            record.recordedRevision > roundStart &&
+            record.recordedRevision <= state.project.revision,
+        );
+
   return {
     schemaVersion: WORK_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -842,10 +978,12 @@ export function buildWorkEpisode(
       types: [...plan.types],
     })),
     changes: contract.changes ?? null,
+    changeFacts: windowChanges.slice(0, limit),
+    changeCount: windowChanges.length,
     records,
     evidence,
     outcome,
-    verdict: verdictOf(contract),
+    verdict: verdictOf(state, contract),
     openQuestions: openQuestionsOf(contract, review),
     thread,
   };

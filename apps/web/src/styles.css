@@ -8341,6 +8341,31 @@ input[type='range'] {
   font-size: 15px;
 }
 
+/* ---------------- 改动记录：事项分组、commit 短标签与文件清单 ---------------- */
+.change-group + .change-group {
+  margin-top: 14px;
+}
+
+.change-group-title {
+  margin: 12px 0 8px;
+  font-size: 13px;
+}
+
+.change-commit {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12px;
+}
+
+.change-files {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
 .work-section .markdown-body {
   font-size: 13px;
 }

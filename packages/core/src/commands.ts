@@ -1,8 +1,20 @@
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
 import { CHECK_OUTPUT_LIMIT } from './checks.js';
+import {
+  assertDeliveryShipCurrent,
+  DELIVERY_REASON_MAX_LENGTH,
+  deliveryDecisionSnapshot,
+} from './delivery.js';
+import { buildDeliveryReview } from './delivery-review.js';
 import { ProjectCalculator } from './derived.js';
 import { findExpectation, requireGoal, requireVersion } from './evolution.js';
 import { DomainError } from './errors.js';
+import {
+  normalizeRecordedChange,
+  projectChanges,
+  type ChangeFileInput,
+  type ChangeTotals,
+} from './changes.js';
 import {
   childItemIds,
   getEntity,
@@ -16,6 +28,25 @@ import {
 } from './graph.js';
 import { assertProposalDraft, assertProposalResolution } from './proposal.js';
 import { projectMemoryEntries } from './memory.js';
+import {
+  ASSUMPTION_EVIDENCE_MAX_LENGTH,
+  ASSUMPTION_REASON_MAX_LENGTH,
+  ASSUMPTION_REVIEW_STATUSES,
+  type AssumptionReviewStatus,
+} from './assumption.js';
+import {
+  RISK_DISPOSITION_DECISIONS,
+  RISK_REASON_MAX_LENGTH,
+  isRiskReviewDate,
+} from './risk.js';
+import {
+  REVIEW_FINDING_KINDS,
+  REVIEW_FINDING_STATUSES,
+  REVIEW_REASON_MAX_LENGTH,
+  reviewIndependenceFor,
+  type ReviewFinding,
+  type ReviewVerdict,
+} from './review.js';
 import {
   buildCriteria,
   createItemRecord,
@@ -41,6 +72,7 @@ import type {
   ConclusionKind,
   ConclusionScope,
   CriterionStatus,
+  DeliveryDecision,
   EvaluationConfig,
   GoalDelta,
   GoalKind,
@@ -56,6 +88,7 @@ import type {
   ProposalCheckSummary,
   ProposalDiffSummary,
   ProposalResolutionDecision,
+  RiskDispositionDecision,
   SystemRecord,
   VersionExpectationRecord,
   VersionRecord,
@@ -233,6 +266,57 @@ export type Command =
       conclusionId: string;
       /** 必须给出原因，且只能撤回有效结论。 */
       reason: string;
+    }
+  | {
+      type: 'record_assumption_review';
+      /** 必须是存在、未被撤回的 assumption 结论。 */
+      conclusionId: string;
+      /** confirmed 表示确认，refuted 表示推翻。 */
+      status: AssumptionReviewStatus;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+      /** 可选证据地址（uri）；提供时不能为空。 */
+      evidence?: string;
+    }
+  | {
+      type: 'record_delivery';
+      versionId: string;
+      decision: DeliveryDecision;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+    }
+  | {
+      type: 'record_risk_disposition';
+      /** 必须是存在、未删除、未完成/取消的风险事项。 */
+      riskId: string;
+      decision: RiskDispositionDecision;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+      /** 可选复核日期 YYYY-MM-DD，必须是真实日期。 */
+      reviewAt?: string;
+    }
+  | {
+      type: 'record_review';
+      /** 必须是存在、未删除、未完成/取消的事项。 */
+      itemId: string;
+      verdict: ReviewVerdict;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+      /** 每条发现必须引用存在的验收条件，且同一条件只能出现一次。 */
+      findings?: ReviewFinding[];
+    }
+  | {
+      type: 'record_change';
+      /** 必须是存在、未删除的事项。 */
+      itemId: string;
+      /** 去空白后 7–64 位十六进制，统一转小写。 */
+      commit: string;
+      /** 去空白后 1–2000 字。 */
+      summary: string;
+      /** 至少 1 条；超过上限时由命令层按路径截断并保留总数。路径规范化后必须唯一，拒绝绝对路径与 ..。 */
+      files: ChangeFileInput[];
+      /** 可选总计；files 不得小于 files.length，缺省时由文件清单求和。 */
+      totals?: ChangeTotals;
     };
 
 function assertPatchKeys(patch: NodePatch): void {
@@ -634,6 +718,10 @@ export function execute(
             );
           }
         }
+      }
+      // 版本完成是交付决定：验收通过还不够，必须有一次针对当前 revision 的 ship 裁决。
+      if (kindOf(state, entity.id) === 'version') {
+        assertDeliveryShipCurrent(state, entity.id);
       }
       const next = patchEntity(
         state,
@@ -1754,6 +1842,292 @@ export function execute(
       );
     }
 
+    case 'record_delivery': {
+      // 裁决是快照事实：只追加一条 delivery.recorded，不改任何实体字段。
+      const version = state.versions[command.versionId];
+      if (version === undefined || version.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `版本不存在或已删除：${command.versionId}`, {
+          versionId: command.versionId,
+        });
+      }
+      if (version.status === 'cancelled') {
+        throw new DomainError('INVALID_ARGUMENT', '已取消版本不能记录交付裁决', {
+          versionId: version.id,
+          status: version.status,
+        });
+      }
+      if (version.status === 'completed') {
+        throw new DomainError('INVALID_ARGUMENT', '已完成版本不能记录交付裁决', {
+          versionId: version.id,
+          status: version.status,
+        });
+      }
+      if (command.decision !== 'ship' && command.decision !== 'hold') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `裁决 decision 非法：${String(command.decision)}`,
+          { decision: command.decision },
+        );
+      }
+      const reason = command.reason.trim();
+      if (reason.length === 0 || reason.length > DELIVERY_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `裁决原因去空白后必须是 1–${DELIVERY_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: DELIVERY_REASON_MAX_LENGTH },
+        );
+      }
+      const review = buildDeliveryReview(state, version.id, { generatedAt: now });
+      const snapshot = deliveryDecisionSnapshot(review);
+      return commit(
+        state,
+        [
+          draftEvent(
+            'delivery.recorded',
+            version.id,
+            {
+              deliveryId: ctx.ids.next('delivery'),
+              versionId: version.id,
+              decision: command.decision,
+              reason,
+              reviewedRevision: state.project.revision,
+              blocking: snapshot.blocking,
+              warning: snapshot.warning,
+              findingKeys: snapshot.findingKeys,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_risk_disposition': {
+      // 处置是审计事实：只追加一条 risk.disposition_recorded，不改风险字段或状态。
+      const risk = state.items[command.riskId];
+      if (risk === undefined || risk.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `风险不存在或已删除：${command.riskId}`, {
+          riskId: command.riskId,
+        });
+      }
+      if (risk.type !== RISK_ITEM_TYPE) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `只有风险事项可以记录处置：${command.riskId}（type=${risk.type}）`,
+          { riskId: risk.id, type: risk.type },
+        );
+      }
+      if (risk.status === 'completed' || risk.status === 'cancelled') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `已完成或已取消的风险不能再记录处置：${risk.name}（${risk.status}）`,
+          { riskId: risk.id, status: risk.status },
+        );
+      }
+      if (!RISK_DISPOSITION_DECISIONS.includes(command.decision)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `处置 decision 非法：${String(command.decision)}（可选 accept / mitigate / watch）`,
+          { decision: command.decision },
+        );
+      }
+      const reason = command.reason.trim();
+      if (reason.length === 0 || reason.length > RISK_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `处置原因去空白后必须是 1–${RISK_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: RISK_REASON_MAX_LENGTH },
+        );
+      }
+      const reviewAt = command.reviewAt === undefined ? null : command.reviewAt.trim();
+      if (reviewAt !== null && !isRiskReviewDate(reviewAt)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `复核日期必须是 YYYY-MM-DD 的真实日期：${command.reviewAt}`,
+          { reviewAt: command.reviewAt },
+        );
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'risk.disposition_recorded',
+            risk.id,
+            {
+              dispositionId: ctx.ids.next('riskdisposition'),
+              riskId: risk.id,
+              decision: command.decision,
+              reason,
+              reviewAt,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_review': {
+      // 审查结论是快照事实：只追加一条 review.recorded，不改事项状态或字段。
+      const item = state.items[command.itemId];
+      if (item === undefined || item.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${command.itemId}`, {
+          itemId: command.itemId,
+        });
+      }
+      if (item.status === 'completed' || item.status === 'cancelled') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `已完成或已取消的事项不能再记录审查：${item.name}（${item.status}）`,
+          { itemId: item.id, status: item.status },
+        );
+      }
+      if (command.verdict !== 'approve' && command.verdict !== 'reject') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `审查 verdict 非法：${String(command.verdict)}（可选 approve / reject）`,
+          { verdict: command.verdict },
+        );
+      }
+      const reason = command.reason.trim();
+      if (reason.length === 0 || reason.length > REVIEW_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `审查原因去空白后必须是 1–${REVIEW_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: REVIEW_REASON_MAX_LENGTH },
+        );
+      }
+      const findings: ReviewFinding[] = [];
+      const seenCriteria = new Set<string>();
+      const changes =
+        (command.findings ?? []).some((finding) => finding.changeId !== undefined)
+          ? projectChanges(state)
+          : [];
+      for (const raw of command.findings ?? []) {
+        const criterionId = raw.criterionId?.trim() ?? '';
+        const criterion = item.criteria.find((entry) => entry.id === criterionId);
+        if (criterion === undefined) {
+          throw new DomainError('NODE_NOT_FOUND', `验收条件不存在：${raw.criterionId}`, {
+            itemId: item.id,
+            criterionId: raw.criterionId,
+          });
+        }
+        if (seenCriteria.has(criterionId)) {
+          throw new DomainError('DUPLICATE', `同一验收条件重复发现：${criterionId}`, {
+            itemId: item.id,
+            criterionId,
+          });
+        }
+        seenCriteria.add(criterionId);
+        if (!REVIEW_FINDING_STATUSES.includes(raw.status)) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `审查发现状态非法：${String(raw.status)}（可选 pass / fail / blocked / concern）`,
+            { criterionId, status: raw.status },
+          );
+        }
+        const kind = raw.kind ?? 'other';
+        if (!REVIEW_FINDING_KINDS.includes(kind)) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `审查发现类型非法：${String(raw.kind)}（可选 evidence / check / counterexample / drift / other）`,
+            { criterionId, kind: raw.kind },
+          );
+        }
+        const evidenceId = raw.evidenceId === undefined ? undefined : raw.evidenceId.trim();
+        if (evidenceId !== undefined) {
+          if (evidenceId.length === 0) {
+            throw new DomainError('INVALID_ARGUMENT', '证据 id 不能为空', { criterionId });
+          }
+          const evidence = item.evidence.find((entry) => entry.id === evidenceId);
+          if (evidence === undefined) {
+            throw new DomainError('NODE_NOT_FOUND', `证据不存在：${evidenceId}`, {
+              itemId: item.id,
+              criterionId,
+              evidenceId,
+            });
+          }
+          if (!criterion.evidenceIds.includes(evidenceId)) {
+            throw new DomainError(
+              'INVALID_ARGUMENT',
+              `证据不属于该条件：${evidenceId}（条件 ${criterionId}）`,
+              { itemId: item.id, criterionId, evidenceId },
+            );
+          }
+        }
+        const changeId = raw.changeId === undefined ? undefined : raw.changeId.trim();
+        if (changeId !== undefined) {
+          if (changeId.length === 0) {
+            throw new DomainError('INVALID_ARGUMENT', '改动 id 不能为空', { criterionId });
+          }
+          const change = changes.find((entry) => entry.changeId === changeId);
+          if (change === undefined) {
+            throw new DomainError('NODE_NOT_FOUND', `改动不存在：${changeId}`, {
+              itemId: item.id,
+              criterionId,
+              changeId,
+            });
+          }
+          if (change.itemId !== item.id) {
+            throw new DomainError(
+              'INVALID_ARGUMENT',
+              `改动不属于该事项：${changeId}（属于 ${change.itemId}）`,
+              { itemId: item.id, criterionId, changeId, changeItemId: change.itemId },
+            );
+          }
+        }
+        findings.push({
+          criterionId,
+          status: raw.status,
+          kind,
+          ...(evidenceId === undefined ? {} : { evidenceId }),
+          ...(changeId === undefined ? {} : { changeId }),
+          note: raw.note?.trim() ?? '',
+        });
+      }
+      if (command.verdict === 'approve') {
+        const blocking = findings.filter(
+          (finding) => finding.status === 'fail' || finding.status === 'blocked',
+        );
+        if (blocking.length > 0) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `approve 不能携带 fail / blocked 发现：${blocking
+              .map((finding) => finding.criterionId)
+              .join('、')}`,
+            { criterionIds: blocking.map((finding) => finding.criterionId) },
+          );
+        }
+      }
+      // 独立性由事实算出并快照：与该事项此前最近一条完成性事件的 actor 比较。
+      // 只陈述操作者是否相同，不评价审查质量，也不阻止任何命令。
+      const independence = reviewIndependenceFor(state, item.id, ctx.actor.id);
+      return commit(
+        state,
+        [
+          draftEvent(
+            'review.recorded',
+            item.id,
+            {
+              reviewId: ctx.ids.next('review'),
+              itemId: item.id,
+              verdict: command.verdict,
+              reason,
+              reviewedRevision: state.project.revision,
+              findings,
+              criteria: item.criteria.map((criterion) => ({
+                criterionId: criterion.id,
+                status: criterion.status,
+              })),
+              ...independence,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
     case 'retract_conclusion': {
       const reason = command.reason.trim();
       if (reason.length === 0) {
@@ -1790,6 +2164,128 @@ export function execute(
             null,
             { conclusionId: entry.id, reason },
             reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_assumption_review': {
+      // 审查是快照事实：只追加 assumption.reviewed，不改假设文本或任何实体字段。
+      const conclusionId = command.conclusionId.trim();
+      if (conclusionId.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '假设 id 不能为空', {});
+      }
+      const entries = new Map(projectMemoryEntries(state).map((entry) => [entry.id, entry]));
+      const target = entries.get(conclusionId);
+      if (target === undefined) {
+        throw new DomainError(
+          'NODE_NOT_FOUND',
+          `结论不存在：${conclusionId}（只能引用当前项目的结论）`,
+          { conclusionId },
+        );
+      }
+      if (target.kind !== 'conclusion' || target.conclusionKind !== 'assumption') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `不是假设：${conclusionId}（来源 ${target.source.type}` +
+            `${target.conclusionKind === null ? '' : `/${target.conclusionKind}`}）`,
+          { conclusionId, source: target.source.type, kind: target.conclusionKind },
+        );
+      }
+      if (target.status === 'retracted') {
+        throw new DomainError('INVALID_ARGUMENT', `假设已撤回：${conclusionId}`, {
+          conclusionId,
+          status: target.status,
+        });
+      }
+      if (!ASSUMPTION_REVIEW_STATUSES.includes(command.status)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `审查 status 非法：${String(command.status)}（可选 confirmed / refuted）`,
+          { status: command.status },
+        );
+      }
+      const reason = command.reason.trim();
+      if (reason.length === 0 || reason.length > ASSUMPTION_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `审查原因去空白后必须是 1–${ASSUMPTION_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: ASSUMPTION_REASON_MAX_LENGTH },
+        );
+      }
+      const evidence = command.evidence === undefined ? null : command.evidence.trim();
+      if (
+        evidence !== null &&
+        (evidence.length === 0 || evidence.length > ASSUMPTION_EVIDENCE_MAX_LENGTH)
+      ) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `证据去空白后必须是 1–${ASSUMPTION_EVIDENCE_MAX_LENGTH} 字：${evidence.length}`,
+          { length: evidence.length, limit: ASSUMPTION_EVIDENCE_MAX_LENGTH },
+        );
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'assumption.reviewed',
+            null,
+            {
+              conclusionId: target.id,
+              status: command.status,
+              reason,
+              evidence,
+              reviewedRevision: state.project.revision,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_change': {
+      // 改动记录是审计事实：只追加一条 change.recorded，不改事项状态或字段。
+      const item = state.items[command.itemId];
+      if (item === undefined || item.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${command.itemId}`, {
+          itemId: command.itemId,
+        });
+      }
+      const normalized = normalizeRecordedChange({
+        commit: command.commit,
+        summary: command.summary,
+        files: command.files,
+        ...(command.totals === undefined ? {} : { totals: command.totals }),
+      });
+      const duplicate = projectChanges(state).find(
+        (record) => record.itemId === item.id && record.commit === normalized.commit,
+      );
+      if (duplicate !== undefined) {
+        throw new DomainError(
+          'CHANGE_ALREADY_RECORDED',
+          `该事项已记录同一 commit：${item.name} · ${normalized.commit}`,
+          { itemId: item.id, commit: normalized.commit, changeId: duplicate.changeId },
+        );
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'change.recorded',
+            item.id,
+            {
+              changeId: ctx.ids.next('change'),
+              itemId: item.id,
+              itemName: item.name,
+              commit: normalized.commit,
+              summary: normalized.summary,
+              files: normalized.files,
+              stats: normalized.stats,
+              filesTruncated: normalized.filesTruncated,
+            },
+            normalized.summary,
           ),
         ],
         ctx,

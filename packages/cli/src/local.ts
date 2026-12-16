@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { HubError } from './client.js';
@@ -173,4 +174,199 @@ export function removeLocalDoc(projectId: string, input: string): boolean {
     writeStore(store);
   }
   return changed;
+}
+
+/** git 采集到的单个文件改动；增删行数未知（二进制 / 无行数）时为 null，不伪装 0。 */
+export interface GitChangeFile {
+  path: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  additions: number | null;
+  deletions: number | null;
+}
+
+/**
+ * git 采集结果：只暴露「commit + 标题 + 文件 + 统计」，
+ * 具体 git 命令与输出格式留在本模块，core 不认识 git。
+ */
+export interface GitChange {
+  commit: string;
+  title: string;
+  files: GitChangeFile[];
+  stats: { files: number; additions: number | null; deletions: number | null };
+}
+
+interface GitOutput {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+/** 在 root 下执行 git；spawn 失败（如找不到 git）直接 fail fast。 */
+function runGit(root: string, args: readonly string[]): GitOutput {
+  const result = spawnSync('git', [...args], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const error = result.error as NodeJS.ErrnoException | undefined;
+  if (error !== undefined) {
+    fail(
+      error.code === 'ENOENT'
+        ? '找不到 git 可执行文件'
+        : `无法执行 git：${error.message}`,
+    );
+  }
+  return {
+    ok: result.status === 0,
+    stdout: result.stdout ?? '',
+    stderr: (result.stderr ?? '').trim(),
+  };
+}
+
+function gitOrFail(root: string, args: readonly string[]): string {
+  const result = runGit(root, args);
+  if (!result.ok) {
+    fail(result.stderr.length > 0 ? result.stderr : `git ${args.join(' ')} 失败`);
+  }
+  return result.stdout;
+}
+
+function changeStatusOf(code: string): GitChangeFile['status'] {
+  switch (code) {
+    case 'A':
+    case 'C':
+      return 'added';
+    case 'D':
+      return 'deleted';
+    case 'R':
+      return 'renamed';
+    default:
+      return 'modified';
+  }
+}
+
+/**
+ * 解析 `git show --name-status -z` 输出（固定输出可测）。
+ * 重命名 / 复制取新路径；状态码只映射到协议允许的四种。
+ */
+export function parseGitNameStatus(output: string): Array<{
+  status: GitChangeFile['status'];
+  path: string;
+}> {
+  const tokens = output.split('\0');
+  if (tokens[tokens.length - 1] === '') tokens.pop();
+  const entries: Array<{ status: GitChangeFile['status']; path: string }> = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const code = tokens[index]!;
+    const letter = code[0] ?? '';
+    if (letter === 'R' || letter === 'C') {
+      const oldPath = tokens[index + 1];
+      const newPath = tokens[index + 2];
+      index += 2;
+      if (oldPath === undefined || newPath === undefined) {
+        fail(`git name-status 输出不完整：${code}`);
+      }
+      entries.push({ status: changeStatusOf(letter), path: newPath });
+    } else {
+      const path = tokens[index + 1];
+      index += 1;
+      if (path === undefined) fail(`git name-status 输出不完整：${code}`);
+      entries.push({ status: changeStatusOf(letter), path });
+    }
+  }
+  return entries;
+}
+
+function lineCountOf(value: string): number | null {
+  if (value === '-') return null;
+  if (!/^\d+$/.test(value)) fail(`git numstat 行数非法：${value}`);
+  return Number(value);
+}
+
+/**
+ * 解析 `git show --numstat -z` 输出（固定输出可测）。
+ * `-` 表示二进制 / 无行数，返回 null；重命名记录的多余路径字段被跳过。
+ */
+export function parseGitNumstat(output: string): Array<{
+  additions: number | null;
+  deletions: number | null;
+}> {
+  const tokens = output.split('\0');
+  if (tokens[tokens.length - 1] === '') tokens.pop();
+  const entries: Array<{ additions: number | null; deletions: number | null }> = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
+    const first = token.indexOf('\t');
+    const second = token.indexOf('\t', first + 1);
+    if (first < 0 || second < 0) fail(`git numstat 输出非法：${token}`);
+    const additions = lineCountOf(token.slice(0, first));
+    const deletions = lineCountOf(token.slice(first + 1, second));
+    if (token.slice(second + 1) === '') index += 2; // rename/copy：旧路径与新路径各占一个字段
+    entries.push({ additions, deletions });
+  }
+  return entries;
+}
+
+function sumOf(values: readonly (number | null)[]): number | null {
+  let total = 0;
+  for (const value of values) {
+    if (value === null) return null;
+    total += value;
+  }
+  return total;
+}
+
+/**
+ * 从本地仓库采集一次改动的第一手事实。
+ * rev 缺省 HEAD；非 git 仓库、未知 revision、空改动都明确报错。
+ * merge 提交按第一父提交取差异，保证有可解释的改动集。
+ */
+export function readGitChange(inputRoot: string, rev?: string): GitChange {
+  const root = resolve(inputRoot.trim());
+  if (!existsSync(root) || !statSync(root).isDirectory()) {
+    fail(`本地路径不存在或不是目录：${root}`);
+  }
+  const inside = runGit(root, ['rev-parse', '--is-inside-work-tree']);
+  if (!inside.ok || inside.stdout.trim() !== 'true') {
+    fail(`不是 git 仓库：${root}`);
+  }
+  const target = rev?.trim() ?? '';
+  if (target.startsWith('-')) fail(`未知 revision：${target}`);
+  const revision = target.length === 0 ? 'HEAD' : target;
+  const resolved = runGit(root, ['rev-parse', '--verify', '--quiet', `${revision}^{commit}`]);
+  if (!resolved.ok || resolved.stdout.trim().length === 0) {
+    fail(`未知 revision：${revision}`);
+  }
+  const commit = resolved.stdout.trim();
+  const title = gitOrFail(root, ['show', '-s', '--format=%s', commit]).trim();
+  const nameStatus = parseGitNameStatus(
+    gitOrFail(root, ['show', '--format=', '--name-status', '-z', '-m', '--first-parent', commit]),
+  );
+  if (nameStatus.length === 0) {
+    fail(`该 revision 没有改动：${revision}`);
+  }
+  const numstat = parseGitNumstat(
+    gitOrFail(root, ['show', '--format=', '--numstat', '-z', '-m', '--first-parent', commit]),
+  );
+  if (numstat.length !== nameStatus.length) {
+    fail(
+      `git 输出不一致：name-status ${nameStatus.length} 条，numstat ${numstat.length} 条`,
+    );
+  }
+  const files: GitChangeFile[] = nameStatus.map((entry, index) => ({
+    path: entry.path,
+    status: entry.status,
+    additions: numstat[index]!.additions,
+    deletions: numstat[index]!.deletions,
+  }));
+  return {
+    commit,
+    title,
+    files,
+    stats: {
+      files: files.length,
+      additions: sumOf(files.map((file) => file.additions)),
+      deletions: sumOf(files.map((file) => file.deletions)),
+    },
+  };
 }

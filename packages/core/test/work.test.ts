@@ -11,8 +11,10 @@ import {
   createSystemContext,
   draftMissionHandoff,
   draftWorkVerdictPlan,
+  latestReviewFor,
   missionHandoffPlanId,
   projectChecks,
+  reviewExpiredBy,
   simulatePlan,
   summarizeWorkThread,
   type ProjectState,
@@ -160,6 +162,73 @@ describe('工作回合 work/v1', () => {
       startRevision: since + 1,
       endRevision: since + 2,
     });
+  });
+
+  it('回合窗口内的改动事实：起始 revision 不计入，最新在前并限量；不产生事件', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '改动事项', { status: 'in_progress' });
+    const before = svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'a'.repeat(40),
+      summary: '回合前改动',
+      files: [{ path: 'before.ts', additions: 1, deletions: 1 }],
+    });
+    expect(before).toHaveLength(1);
+    // 起点 revision 本身就是「回合前」事件的 revision：窗口不含起点。
+    const roundRevision = svc.state.project.revision;
+    expect(before[0]!.projectRevision).toBe(roundRevision);
+
+    const applied = simulatePlan(
+      svc.state,
+      [
+        {
+          type: 'record_change',
+          itemId: item,
+          commit: 'b'.repeat(40),
+          summary: '回合内一',
+          files: [{ path: 'b.ts', additions: 2, deletions: 1 }],
+        },
+        {
+          type: 'record_change',
+          itemId: item,
+          commit: 'c'.repeat(40),
+          summary: '回合内二',
+          files: [{ path: 'c.ts' }],
+        },
+      ],
+      planContext(svc.state, `work:${item}:${roundRevision}`),
+    );
+    expect(applied.ok).toBe(true);
+    const eventsBefore = applied.state.events.length;
+
+    const result = episode(applied.state, item, { sinceRevision: roundRevision });
+    expect(result.changeFacts.map((change) => change.summary)).toEqual([
+      '回合内二',
+      '回合内一',
+    ]);
+    expect(result.changeCount).toBe(2);
+    expect(result.changeFacts.some((change) => change.summary === '回合前改动')).toBe(false);
+
+    // 无 --since：窗口起点退回最近一个工作回合的 revision，口径相同。
+    expect(episode(applied.state, item).changeFacts).toEqual(result.changeFacts);
+
+    // 限量只截断列表，changeCount 仍是截断前的总数。
+    const limited = episode(applied.state, item, { sinceRevision: roundRevision, limit: 1 });
+    expect(limited.changeFacts.map((change) => change.summary)).toEqual(['回合内二']);
+    expect(limited.changeCount).toBe(2);
+
+    // 窗口内没有改动时是空数组，不是 null。
+    const empty = episode(applied.state, item, {
+      sinceRevision: applied.state.project.revision,
+    });
+    expect(empty.changeFacts).toEqual([]);
+    expect(empty.changeCount).toBe(0);
+    expect(empty.changeFacts).not.toBeNull();
+
+    // 排序稳定、只读：连续两次完全一致，事件数不变。
+    expect(episode(applied.state, item, { sinceRevision: roundRevision })).toEqual(result);
+    expect(applied.state.events.length).toBe(eventsBefore);
   });
 
   it('无 --since：changes 为 null、plans 为空，契约本身不受影响', () => {
@@ -602,6 +671,151 @@ describe('工作回合 work/v1', () => {
     expect(rejected.code).toBe('ACCEPTANCE_NOT_MET');
     expect(rejected.message).toContain('必须补证据');
     expect(rejected.details['blockingReasons'] as string[]).not.toHaveLength(0);
+  });
+
+  it('裁决 accept 的最小审查门禁：当前 reject 阻断；过期 / approve / 无审查不阻断', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '审查门禁');
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '可选条件',
+      required: false,
+    });
+    const criterionId = svc.state.items[item]!.criteria[0]!.id;
+    submitForReview(svc, item);
+
+    // 无审查：不阻断。
+    expect(
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '无审查' }),
+    ).toEqual([{ type: 'complete_node', nodeId: item, reason: '无审查' }]);
+
+    // 当前有效的 reject：在生成任何命令前失败，带审查 id、原因、失败条件与下一步。
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '证据不足',
+      findings: [{ criterionId, status: 'fail', note: '缺少证明' }],
+    });
+    const review = latestReviewFor(svc.state, item)!;
+    const before = svc.state.project.revision;
+    const blocked = catchDomainError(() =>
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '想直接接受' }),
+    );
+    expect(blocked).toBeInstanceOf(DomainError);
+    expect(blocked.code).toBe('REVIEW_REJECTED');
+    expect(blocked.details['reviewId']).toBe(review.reviewId);
+    expect(blocked.details['reason']).toBe('证据不足');
+    expect(blocked.details['failedCriteria']).toEqual([
+      { criterionId, description: '可选条件', status: 'fail', note: '缺少证明' },
+    ]);
+    expect(blocked.message).toContain('证据不足');
+    expect(blocked.message).toContain('可选条件');
+    expect(blocked.message).toContain('重审');
+    expect(blocked.message).toContain('改判');
+    // 失败发生在写入之前：状态与 revision 不变。
+    expect(svc.state.project.revision).toBe(before);
+    expect(svc.state.items[item]!.status).toBe('review');
+
+    // rework / redirect 不受该门禁影响。
+    expect(
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'rework', reason: '按驳回返工' }).map(
+        (command) => command.type,
+      ),
+    ).toEqual(['change_status', 'add_progress_record']);
+    expect(
+      draftWorkVerdictPlan(svc.state, item, {
+        verdict: 'redirect',
+        reason: '换个方向',
+        goal: '新方向',
+      }).map((command) => command.type),
+    ).toEqual(['change_goal', 'add_progress_record']);
+
+    // 审查后契约变更 → 过期 reject 不阻断。
+    svc.dispatch({
+      type: 'update_criterion',
+      nodeId: item,
+      criterionId,
+      description: '新口径',
+    });
+    expect(reviewExpiredBy(svc.state, item, review)).not.toBeNull();
+    expect(
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '过期后接受' }).map(
+        (command) => command.type,
+      ),
+    ).toEqual(['complete_node']);
+
+    // approve 不绕过原有验收门禁。
+    const gated = addNode(svc, svc.rootId, '验收门禁');
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: gated,
+      description: '必须补证据',
+      required: true,
+    });
+    submitForReview(svc, gated);
+    svc.dispatch({
+      type: 'record_review',
+      itemId: gated,
+      verdict: 'approve',
+      reason: '审查通过但验收未过',
+    });
+    const acceptance = catchDomainError(() =>
+      draftWorkVerdictPlan(svc.state, gated, { verdict: 'accept', reason: '想直接完成' }),
+    );
+    expect(acceptance.code).toBe('ACCEPTANCE_NOT_MET');
+    expect(acceptance.message).toContain('必须补证据');
+  });
+
+  it('审查提醒：自审与审查后改动只提示，不阻止 accept', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '提醒事项');
+    submitForReview(svc, item);
+
+    // 没有审查：没有提醒。
+    expect(episode(svc.state, item).verdict.reviewWarnings).toEqual([]);
+
+    // 同一操作者审查 → self_review。
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '自审通过',
+    });
+    expect(episode(svc.state, item).verdict.reviewWarnings.map((warning) => warning.code)).toEqual([
+      'self_review',
+    ]);
+
+    // 审查后又有改动 → 追加 change_after_review，顺序固定。
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'a'.repeat(40),
+      summary: '审查后改动',
+      files: [{ path: 'src/a.ts', additions: 1, deletions: 1 }],
+    });
+    const warned = episode(svc.state, item);
+    expect(warned.verdict.id).toBe('accept');
+    expect(warned.verdict.reviewWarnings.map((warning) => warning.code)).toEqual([
+      'self_review',
+      'change_after_review',
+    ]);
+
+    // 提醒不是门禁：accept 仍然生成 complete_node。
+    expect(
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '提醒不阻止接受' }),
+    ).toEqual([{ type: 'complete_node', nodeId: item, reason: '提醒不阻止接受' }]);
+
+    // 另一个操作者在改动之后审查：独立且审查后无改动，提醒清空。
+    svc.withActor({ id: 'reviewer', type: 'user' });
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '独立审查',
+    });
+    expect(episode(svc.state, item).verdict.reviewWarnings).toEqual([]);
   });
 
   it('裁决 rework：review 退回进行中，completed 先重开，各写一条推进记录', () => {

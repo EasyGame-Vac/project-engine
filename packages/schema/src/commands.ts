@@ -12,6 +12,19 @@ const evaluationSchema = z.object({
   config: z.record(z.string(), z.unknown()),
 });
 
+/** 与 core 的 isRiskReviewDate 同口径：YYYY-MM-DD 且必须是真实日历日期。 */
+function isRealReviewDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  if (year === undefined || month === undefined || day === undefined) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
 const newNodeSchema = z.object({
   name: z.string().min(1).max(200),
   goal: z.string().optional(),
@@ -290,6 +303,84 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     type: z.literal('retract_conclusion'),
     conclusionId: z.string().min(1),
     reason: z.string().trim().min(1),
+  }),
+  z.object({
+    type: z.literal('record_assumption_review'),
+    conclusionId: z.string().min(1),
+    status: z.enum(['confirmed', 'refuted']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+    // 可选证据 uri：提供时与 core 同口径，去空白后 1–1000 字。
+    evidence: z.string().trim().min(1).max(1000).optional(),
+  }),
+  z.object({
+    type: z.literal('record_delivery'),
+    versionId: z.string().min(1),
+    decision: z.enum(['ship', 'hold']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+  }),
+  z.object({
+    type: z.literal('record_risk_disposition'),
+    riskId: z.string().min(1),
+    decision: z.enum(['accept', 'mitigate', 'watch']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+    // 可选复核日期：必须是真实日历日期，命令层会再次校验。
+    reviewAt: z
+      .string()
+      .refine(isRealReviewDate, '复核日期必须是 YYYY-MM-DD 的真实日期')
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('record_review'),
+    itemId: z.string().min(1),
+    verdict: z.enum(['approve', 'reject']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+    // 条件存在性 / 重复 / approve 不得带 fail|blocked / kind 与目标 id 由命令层校验。
+    findings: z
+      .array(
+        z.object({
+          criterionId: z.string().min(1),
+          status: z.enum(['pass', 'fail', 'blocked', 'concern']),
+          // 与 core 同口径：kind 固定五种，缺省 other。
+          kind: z.enum(['evidence', 'check', 'counterexample', 'drift', 'other']).optional(),
+          // 目标只允许现有 id：证据必须属于该条件，改动必须属于该事项（命令层校验）。
+          evidenceId: z.string().trim().min(1).optional(),
+          changeId: z.string().trim().min(1).optional(),
+          note: z.string().max(2000).optional().default(''),
+        }),
+      )
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('record_change'),
+    itemId: z.string().min(1),
+    // 与 core 同口径：去空白后 7–64 位十六进制，命令层统一转小写。
+    commit: z.string().trim().regex(/^[0-9a-fA-F]{7,64}$/, 'commit 必须是 7–64 位十六进制'),
+    // 与 core 同口径：去空白后 1–2000 字。
+    summary: z.string().trim().min(1).max(2000),
+    // 与 core 的 CHANGE_FILE_LIMIT 一致；路径规范化 / 唯一性由命令层校验。
+    files: z
+      .array(
+        z.object({
+          path: z.string().min(1),
+          status: z.enum(['added', 'modified', 'deleted', 'renamed']).optional(),
+          additions: z.number().int().min(0).nullable().optional(),
+          deletions: z.number().int().min(0).nullable().optional(),
+        }),
+      )
+      .min(1)
+      .max(200),
+    // 可选总计；totals.files 不得小于 files.length 由命令层校验。
+    totals: z
+      .object({
+        files: z.number().int().min(0).optional(),
+        additions: z.number().int().min(0).optional(),
+        deletions: z.number().int().min(0).optional(),
+      })
+      .optional(),
   }),
 ]);
 

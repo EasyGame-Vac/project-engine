@@ -1,15 +1,21 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
+  REVIEW_FINDING_STATUSES,
+  buildReviewPacket,
   buildWorkEpisode,
   buildWorkThread,
   type BriefChangePlan,
   type BriefChanges,
   type BriefContextRecord,
   type BriefEvidence,
+  type Command,
   type CriterionCheck,
   type ProjectState,
+  type ReviewPacket,
+  type ReviewVerdict,
   type ThreadPendingEntry,
   type ThreadPendingSource,
+  type ThreadReviewEntry,
   type ThreadRound,
   type ThreadRoundOutputs,
   type WorkEpisode,
@@ -28,8 +34,32 @@ import {
   checkOutputSummary,
   copyText,
   rerunCheckCommand,
+  canWrite,
   type PageProps,
 } from './shared';
+import {
+  CHANGE_EMPTY_TEXT,
+  changeFileText,
+  changeListView,
+  changeStatsText,
+  shortCommit,
+} from './changes';
+import {
+  REVIEW_FINDING_DRAFT_STATUS_LABEL,
+  REVIEW_VERDICT_LABEL,
+  createReviewSubmitLock,
+  reconcileReviewDrafts,
+  reviewErrorText,
+  reviewExpiryView,
+  reviewFindingDrafts,
+  reviewFormError,
+  reviewHistoryView,
+  reviewPacketSections,
+  reviewRecordCommand,
+  reviewVerdictLabel,
+  type ReviewFindingDraft,
+  type ReviewForm,
+} from './review';
 
 /**
  * 工作回合审阅页。
@@ -584,18 +614,386 @@ function ThreadPanel({
   );
 }
 
+/**
+ * 改动记录分节：只读消费 WorkEpisode 的改动事实（与 CLI `rdhub changes` 同源）。
+ *
+ * 不重新推导统计、不合并记录，也不把未知统计当成 0；
+ * 分组、短标签与截断提示全部来自 changes.ts 的纯函数。
+ */
+function ChangeFactsPanel({ episode }: { episode: WorkEpisode }) {
+  const view = changeListView(episode.changeFacts, episode.changeCount);
+  return (
+    <section className="work-section change-facts">
+      <header className="work-flags">
+        <h2>改动记录</h2>
+        <span className="muted small">
+          共 {view.total} 条 · 与 CLI <code>rdhub changes</code> 同源
+        </span>
+      </header>
+      {view.truncatedNote === null ? null : (
+        <p className="muted small">{view.truncatedNote}</p>
+      )}
+      {view.empty ? (
+        <p className="muted small">{CHANGE_EMPTY_TEXT}</p>
+      ) : (
+        view.groups.map((group) => (
+          <div key={group.itemId} className="change-group">
+            <h3 className="change-group-title">
+              {group.itemName ?? group.itemId}
+              <span className="muted small">
+                {' '}
+                {group.itemId} · {group.records.length} 条
+              </span>
+            </h3>
+            <ol className="work-check-list">
+              {group.records.map((record) => (
+                <li key={record.changeId} className="work-check">
+                  <div className="work-check-head">
+                    <code className="change-commit">{shortCommit(record.commit)}</code>
+                    <span>{record.summary}</span>
+                  </div>
+                  <p className="muted small">
+                    {changeStatsText(record.stats)} · revision {record.recordedRevision} ·{' '}
+                    {record.recordedAt}
+                    {record.filesTruncated ? ' · 文件列表已截断' : ''}
+                  </p>
+                  {record.files.length === 0 ? null : (
+                    <ul className="change-files">
+                      {record.files.map((file) => (
+                        <li key={file.path}>{changeFileText(file)}</li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </div>
+        ))
+      )}
+    </section>
+  );
+}
+
 type WorkResult =
   | { kind: 'empty' }
-  | { kind: 'ready'; episode: WorkEpisode; thread: WorkThread }
+  | { kind: 'ready'; episode: WorkEpisode; thread: WorkThread; packet: ReviewPacket }
   | { kind: 'error'; message: string };
+
+const REVIEW_VERDICT_ORDER: readonly ReviewVerdict[] = ['approve', 'reject'];
+
+/**
+ * 独立审查面板。
+ *
+ * 审查包来自 core 的 buildReviewPacket（与 CLI 同一函数）；表单只构造 record_review 命令，
+ * 通过 onRunCommands 写入。成功与否只以服务端结果为准：不做乐观成功，不改本地 state。
+ */
+function ReviewPanel({
+  packet,
+  latestReview,
+  writable,
+  onSubmit,
+}: {
+  packet: ReviewPacket;
+  latestReview: ThreadReviewEntry | null;
+  writable: boolean;
+  onSubmit: (command: Command) => Promise<void>;
+}) {
+  const [verdict, setVerdict] = useState<ReviewVerdict>('approve');
+  const [reason, setReason] = useState('');
+  const [drafts, setDrafts] = useState<ReviewFindingDraft[]>(() => reviewFindingDrafts(packet));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const submitLock = useRef(createReviewSubmitLock());
+
+  const expiry = reviewExpiryView(latestReview);
+  const sections = useMemo(() => reviewPacketSections(packet), [packet]);
+  const history = useMemo(
+    () => reviewHistoryView(packet.history, packet.criteria),
+    [packet.history, packet.criteria],
+  );
+  const effectiveDrafts = useMemo(
+    () => reconcileReviewDrafts(drafts, packet.criteria),
+    [drafts, packet.criteria],
+  );
+  const draftById = useMemo(
+    () => new Map(effectiveDrafts.map((draft) => [draft.criterionId, draft] as const)),
+    [effectiveDrafts],
+  );
+
+  const updateDraft = (
+    criterionId: string,
+    patch: Partial<Pick<ReviewFindingDraft, 'status' | 'note'>>,
+  ) => {
+    setNotice(null);
+    setDrafts(
+      effectiveDrafts.map((draft) =>
+        draft.criterionId === criterionId ? { ...draft, ...patch } : draft,
+      ),
+    );
+  };
+
+  const submit = () => {
+    if (!writable) return;
+    // state 更新要等下一次渲染；同一 tick 的重复点击靠同步锁挡住。
+    if (!submitLock.current.tryLock()) return;
+    const form: ReviewForm = { verdict, reason, findings: effectiveDrafts };
+    const invalid = reviewFormError(form, packet.criteria);
+    if (invalid !== null) {
+      submitLock.current.unlock();
+      setError(invalid);
+      setNotice(null);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    void (async () => {
+      try {
+        await onSubmit(reviewRecordCommand(packet.item.id, form));
+        setReason('');
+        setDrafts(reviewFindingDrafts(packet));
+        setNotice(`已记录审查：${reviewVerdictLabel(verdict)}；审查包与历史已重新计算。`);
+      } catch (caught) {
+        setError(reviewErrorText(caught));
+      } finally {
+        submitLock.current.unlock();
+        setBusy(false);
+      }
+    })();
+  };
+
+  return (
+    <section className="work-section review-panel" aria-busy={busy}>
+      <header className="work-flags">
+        <h2>独立审查</h2>
+        <span className={`work-badge ${expiry.state === 'expired' ? 'work-stale' : ''}`}>
+          {expiry.label}
+        </span>
+        <span className="muted small">
+          {packet.schemaVersion} · 与 CLI <code>rdhub review</code> 同源
+        </span>
+      </header>
+      <p
+        className={
+          expiry.tone === 'warn'
+            ? 'notice notice-warn'
+            : expiry.tone === 'ok'
+              ? 'notice notice-ok'
+              : 'muted small'
+        }
+      >
+        {expiry.detail}
+      </p>
+
+      <div className="review-packet">
+        {sections.map((section) => (
+          <section key={section.id} className="review-packet-section">
+            <h3>{section.title}</h3>
+            <SectionBody section={section} />
+          </section>
+        ))}
+      </div>
+
+      {!writable ? (
+        <p className="notice notice-warn">只读成员可以查看审查包与历史，但不能提交审查结论。</p>
+      ) : null}
+
+      <form
+        className="review-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
+        }}
+      >
+        <h3>记录审查结论</h3>
+        <div className="field">
+          <span>结论</span>
+          <div className="inbox-verdict-options">
+            {REVIEW_VERDICT_ORDER.map((value) => (
+              <label key={value} className="inbox-verdict-option">
+                <input
+                  type="radio"
+                  name="review-verdict"
+                  value={value}
+                  checked={verdict === value}
+                  disabled={busy || !writable}
+                  onChange={() => {
+                    setVerdict(value);
+                    setError(null);
+                    setNotice(null);
+                  }}
+                />
+                <span>{REVIEW_VERDICT_LABEL[value]}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+        <label className="field">
+          <span>
+            原因<em className="required">必填</em>
+          </span>
+          <textarea
+            rows={3}
+            value={reason}
+            disabled={busy || !writable}
+            placeholder="为什么通过 / 驳回…（去空白后 1–2000 字）"
+            onChange={(event) => {
+              setReason(event.target.value);
+              setError(null);
+              setNotice(null);
+            }}
+          />
+        </label>
+
+        <section className="review-findings">
+          <h4>逐条条件发现（{packet.criteria.length}）</h4>
+          <p className="muted small">
+            「不记录」不进入命令；approve 不能携带 fail / blocked，reject 不限。
+          </p>
+          {packet.criteria.length === 0 ? (
+            <p className="muted small">（该事项没有验收条件，只能提交整体结论。）</p>
+          ) : (
+            <ul className="work-check-list">
+              {packet.criteria.map((criterion) => {
+                const draft = draftById.get(criterion.id) ?? {
+                  criterionId: criterion.id,
+                  status: 'none' as const,
+                  note: '',
+                };
+                return (
+                  <li key={criterion.id} className={`work-check work-check-${criterion.check}`}>
+                    <div className="work-check-head">
+                      <span className="work-check-name">{criterion.description}</span>
+                      <code className="work-check-id">{criterion.id}</code>
+                      <span className="muted small">
+                        {criterion.required ? '必要' : '可选'} · 条件
+                        {criterion.status} · 检查{CHECK_OUTCOME_LABEL[criterion.check]}
+                      </span>
+                    </div>
+                    <div className="review-finding-row">
+                      <label className="field">
+                        <span>发现</span>
+                        <select
+                          value={draft.status}
+                          disabled={busy || !writable}
+                          onChange={(event) =>
+                            updateDraft(criterion.id, {
+                              status: event.target.value as ReviewFindingDraft['status'],
+                            })
+                          }
+                        >
+                          {(
+                            ['none', ...REVIEW_FINDING_STATUSES] as ReviewFindingDraft['status'][]
+                          ).map((status) => (
+                            <option key={status} value={status}>
+                              {REVIEW_FINDING_DRAFT_STATUS_LABEL[status]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="field review-finding-note">
+                        <span>说明</span>
+                        <input
+                          type="text"
+                          value={draft.note}
+                          disabled={busy || !writable || draft.status === 'none'}
+                          placeholder={
+                            draft.status === 'none' ? '选择发现后可填写' : '可选，最多 2000 字'
+                          }
+                          onChange={(event) => updateDraft(criterion.id, { note: event.target.value })}
+                        />
+                      </label>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+
+        {error === null ? null : <p className="notice notice-warn">{error}</p>}
+        {notice === null ? null : <p className="notice notice-ok">{notice}</p>}
+
+        <div className="modal-actions">
+          <button type="submit" className="primary" disabled={busy || !writable}>
+            {busy ? '提交中…' : `提交审查（${verdict === 'approve' ? '通过' : '驳回'}）`}
+          </button>
+        </div>
+      </form>
+
+      <section className="review-history">
+        <h3>审查历史（{history.total}）</h3>
+        {history.empty ? (
+          <p className="muted small">（还没有审查结论）</p>
+        ) : (
+          <ol className="work-check-list">
+            {history.entries.map((entry) => (
+              <li key={entry.record.eventId} className="work-check">
+                <div className="work-check-head">
+                  <span
+                    className={`work-check-badge ${
+                      entry.record.verdict === 'approve'
+                        ? 'work-check-badge-pass'
+                        : entry.record.verdict === 'reject'
+                          ? 'work-check-badge-fail'
+                          : ''
+                    }`}
+                  >
+                    {entry.verdictLabel}
+                  </span>
+                  <span className="muted small">
+                    revision {entry.record.projectRevision} · 审查于{' '}
+                    {entry.record.reviewedRevision ?? UNKNOWN} · {entry.record.recordedAt} ·{' '}
+                    {entry.record.actorId}
+                  </span>
+                  <code className="work-check-id">
+                    {entry.record.reviewId ?? entry.record.eventId}
+                  </code>
+                </div>
+                <p>{entry.reason}</p>
+                {entry.findings.length === 0 ? null : (
+                  <ul>
+                    {entry.findings.map((finding) => (
+                      <li key={finding.criterionId}>
+                        {finding.statusLabel} ·{' '}
+                        {finding.description ?? `未知条件（${finding.criterionId}）`}
+                        {finding.note.length === 0 ? '' : ` · ${finding.note}`}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {entry.criteria.length === 0 ? null : (
+                  <p className="muted small">
+                    条件快照：
+                    {entry.criteria
+                      .map(
+                        (snapshot) =>
+                          `${snapshot.description ?? `未知条件（${snapshot.criterionId}）`}=${
+                            snapshot.status
+                          }`,
+                      )
+                      .join('、')}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ol>
+        )}
+      </section>
+    </section>
+  );
+}
 
 export function WorkPage({
   workspace,
+  me,
   query,
   onQuery,
   selectedNodeId,
   onNavigate,
   onOpen,
+  onRunCommands,
 }: PageProps) {
   const state = workspace.service.state;
   const [since, setSince] = useState('');
@@ -623,6 +1021,8 @@ export function WorkPage({
         }),
         // 线程时间线只取 core 的同一投影，不在页面里重算回合、裁决或未决。
         thread: buildWorkThread(state, selectedNodeId, { generatedAt }),
+        // 审查包与 CLI `rdhub review` 是同一个 core 投影，字段不在页面里重算。
+        packet: buildReviewPacket(state, selectedNodeId, { generatedAt }),
       };
     } catch (caught) {
       return {
@@ -634,6 +1034,7 @@ export function WorkPage({
 
   const episode = result.kind === 'ready' ? result.episode : null;
   const thread = result.kind === 'ready' ? result.thread : null;
+  const packet = result.kind === 'ready' ? result.packet : null;
   const markdown = useMemo(() => (episode ? renderWorkMarkdown(episode) : ''), [episode]);
 
   const onSelectTarget = (value: string) => {
@@ -722,6 +1123,15 @@ export function WorkPage({
               ) : null}
             </div>
             {thread ? <ThreadPanel thread={thread} state={state} onOpen={onOpen} /> : null}
+            {packet ? (
+              <ReviewPanel
+                key={packet.item.id}
+                packet={packet}
+                latestReview={thread?.review.latest ?? null}
+                writable={canWrite(me.role)}
+                onSubmit={(command) => onRunCommands([command])}
+              />
+            ) : null}
             {workSections(episode).map((section) => (
               <section key={section.id} className="work-section">
                 <h2>{section.title}</h2>
@@ -734,6 +1144,7 @@ export function WorkPage({
                 ) : null}
               </section>
             ))}
+            <ChangeFactsPanel episode={episode} />
           </>
         ) : (
           <div className="work-empty">

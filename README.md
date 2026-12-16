@@ -82,6 +82,10 @@ node packages/cli/bin/rdhub.mjs memory --status active
 node packages/cli/bin/rdhub.mjs memory add "先完成 V0.2 记忆闭环" --kind decision --scope project
 node packages/cli/bin/rdhub.mjs memory retract <结论 id> --reason "结论已过时"
 node packages/cli/bin/rdhub.mjs handoff --version <版本> --limit 5
+node packages/cli/bin/rdhub.mjs delivery <版本>
+node packages/cli/bin/rdhub.mjs delivery record <版本> ship --reason "验收通过"
+node packages/cli/bin/rdhub.mjs risk dispose <风险> mitigate --reason "准备降级方案" --review-at 2026-12-31
+node packages/cli/bin/rdhub.mjs risk dispositions --risk <风险>
 node packages/cli/bin/rdhub.mjs show <节点>
 node packages/cli/bin/rdhub.mjs status <节点> in_progress
 node packages/cli/bin/rdhub.mjs progress <叶节点> 60
@@ -133,6 +137,59 @@ node packages/cli/bin/rdhub.mjs plan apply demo-proposal
 
 `check` 在本地执行 `--` 后的命令，记录退出码与输出尾部（默认最多 2000 字符，`--no-output` 可关闭）；检查失败也会记录。它是检查事实，不是服务端的执行证明。
 
+### 版本草案：先检查，再落地
+
+```bash
+# 1. 把现有版本导出成可编辑草案（只读，默认 stdout；--out 写文件）
+node packages/cli/bin/rdhub.mjs draft export <版本> --out draft.json
+
+# 2. 校验结构与引用（含命令上限）；有 blocking 时退出码 1
+node packages/cli/bin/rdhub.mjs draft check draft.json
+
+# 3. 对比草案与现状：新增 / 漂移 / 缺失（缺失只报告，不删除）
+node packages/cli/bin/rdhub.mjs draft diff draft.json
+
+# 4. 预演后落地：结构 → 接线两个阶段；已有 draftKey 时改为增量补差
+node packages/cli/bin/rdhub.mjs draft apply draft.json --dry-run
+node packages/cli/bin/rdhub.mjs draft apply draft.json
+```
+
+草案只编译现有命令，不替代验收门禁；两阶段不是原子的，失败时按「已落地 / 未落地阶段」报告，
+修好后重跑即可。协议口径见 [实现决策](docs/实现决策.md) §31。
+
+### 独立审查：先看包，再记结论
+
+```bash
+# 1. 审查包只读：契约、条件与证据、检查、未决问题、最新结论与历史
+node packages/cli/bin/rdhub.mjs review <事项>
+
+# 2. 记录结论：只追加 review.recorded，不改事项状态或字段
+node packages/cli/bin/rdhub.mjs review record <事项> --verdict approve --reason "验收通过"
+node packages/cli/bin/rdhub.mjs review record <事项> --verdict reject --reason "证据不足" \
+  --finding <条件 id|描述>:fail:"缺少证明"
+```
+
+无审查不阻断；当前有效的 reject 会让 `work close --verdict accept` 返回 `REVIEW_REJECTED`，
+但审查本身不替代验收门禁：`approve` 也不会让未满足的验收条件通过。协议口径见
+[实现决策](docs/实现决策.md) §32。
+
+### 改动记录：提交事实，不是验收
+
+```bash
+# 1. 读回改动：只读投影，最新在前；--item 只看指定事项
+node packages/cli/bin/rdhub.mjs changes
+node packages/cli/bin/rdhub.mjs changes --item <事项> --json
+
+# 2. 记录一次改动：手工提供 commit 与文件，或从本机 git 采集
+node packages/cli/bin/rdhub.mjs change record <事项> --commit <sha> --summary "修复订单校验" --file src/order.ts
+node packages/cli/bin/rdhub.mjs change record <事项> --from-git HEAD --summary "修复订单校验"
+```
+
+改动只追加 `change.recorded`：commit、文件清单与统计是事实。**凭据是事实，判断仍由审查承担**：
+它不替代验收、依赖、ready 或交付裁决，也不是代码审查或知识库，不改变事项状态或字段。
+git 采集只在 CLI 本地执行；核心与 Web 不运行 git。协议口径见
+[实现决策](docs/实现决策.md) §33。
+
 ## 目录结构
 
 ```text
@@ -169,7 +226,7 @@ project-engine/
 
 ## 状态
 
-当前为 **V0.2**：领域引擎、Web 界面、后台 API 与 CLI 已可用。后续方向包括风险登记、汇报留档、MCP 工具与审批流增强。详见 [项目管理能力差距](docs/项目管理能力差距.md)。
+当前为 **V0.2**：领域引擎、Web 界面、后台 API 与 CLI 已可用。后续方向包括汇报留档、MCP 工具与审批流增强。详见 [项目管理能力差距](docs/项目管理能力差距.md)。
 
 ## 贡献
 

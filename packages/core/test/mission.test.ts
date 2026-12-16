@@ -17,12 +17,17 @@ import {
 import { addNode, catchDomainError, makeService } from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
+const TODAY = '2026-12-15';
 
 function mission(
   state: Parameters<typeof buildMissionBoard>[0],
   target: string,
+  today?: string,
 ): MissionBoard {
-  return buildMissionBoard(state, target, { generatedAt: GENERATED_AT });
+  return buildMissionBoard(state, target, {
+    generatedAt: GENERATED_AT,
+    ...(today === undefined ? {} : { today }),
+  });
 }
 
 function addVersion(svc: ReturnType<typeof makeService>, name: string): string {
@@ -474,6 +479,114 @@ describe('版本任务台 mission/v1', () => {
     );
     expect(findings.map((entry) => entry.entityId)).toEqual([risk]);
     expect(findings[0]?.severity).toBe('blocking');
+  });
+
+  it('风险处置：无处置仍 unmitigated blocking；有效 accept 抑制该发现', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const risk = addNode(svc, version, '高风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+
+    const before = mission(svc.state, version, TODAY).findings.filter(
+      (entry) => entry.entityId === risk,
+    );
+    expect(before).toHaveLength(1);
+    expect(before[0]).toMatchObject({ code: 'unmitigated_high_risk', severity: 'blocking' });
+
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'accept',
+      reason: '影响可控',
+      reviewAt: '2026-12-20',
+    });
+    expect(mission(svc.state, version, TODAY).findings.filter((entry) => entry.entityId === risk)).toEqual(
+      [],
+    );
+  });
+
+  it('风险处置：复核点过期后重新 blocking，且同一风险只出一条', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const risk = addNode(svc, version, '高风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'accept',
+      reason: '先接受',
+      reviewAt: '2026-12-15',
+    });
+
+    // 复核点当天仍有效。
+    expect(mission(svc.state, version, '2026-12-15').findings.filter((entry) => entry.entityId === risk)).toEqual(
+      [],
+    );
+
+    // 次日过期：即使没有 mitigation，也只报过期一条（过期优先于未缓解）。
+    const expired = mission(svc.state, version, '2026-12-16').findings.filter(
+      (entry) => entry.entityId === risk,
+    );
+    expect(expired).toHaveLength(1);
+    expect(expired[0]).toMatchObject({
+      code: 'risk_disposition_expired',
+      severity: 'blocking',
+      entityId: risk,
+    });
+    expect(expired[0]?.message).toContain('已过期');
+    expect(expired[0]?.closeHint).toContain('risk dispose');
+  });
+
+  it('风险处置：accept 没有复核点时是 warning，并保留原因', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const risk = addNode(svc, version, '高风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'accept',
+      reason: '暂时接受',
+    });
+
+    const findings = mission(svc.state, version, TODAY).findings.filter(
+      (entry) => entry.entityId === risk,
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({
+      code: 'risk_accepted_without_review',
+      severity: 'warning',
+      entityId: risk,
+    });
+    expect(findings[0]?.message).toContain('暂时接受');
+    expect(findings[0]?.closeHint).toContain('risk dispose');
+  });
+
+  it('风险处置：中 / 低风险的过期处置是 warning，高 / 严重才是 blocking', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const medium = addNode(svc, version, '中风险', {
+      type: 'risk',
+      metadata: { severity: 'medium' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: medium,
+      decision: 'watch',
+      reason: '到期复核',
+      reviewAt: '2026-12-01',
+    });
+
+    const finding = mission(svc.state, version, TODAY).findings.find(
+      (entry) => entry.entityId === medium,
+    );
+    expect(finding).toMatchObject({ code: 'risk_disposition_expired', severity: 'warning' });
   });
 
   it('no_ready_item：有未完成事项但没有可开工事项', () => {
