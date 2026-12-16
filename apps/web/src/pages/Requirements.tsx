@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import {
   buildRequirementBoard,
   buildRequirementTree,
@@ -17,33 +17,6 @@ import { SheetFilterChips, SheetSearch, type SheetFilterOption } from '../compon
 import { SheetTable, type SheetColumn } from '../components/SheetTable';
 import { api } from '../lib/api';
 import { canWrite, type PageProps } from './shared';
-
-const PAGE_STATE_PREFIX = 'hub:page-state:';
-
-interface SavedRequirementsView {
-  versionId: string | null;
-  requirementId: string | null;
-  subRequirementId: string | null;
-}
-
-function requirementsStateKey(projectId: string): string {
-  return `${PAGE_STATE_PREFIX}${projectId}:requirements`;
-}
-
-function readSavedRequirementsView(projectId: string): SavedRequirementsView | null {
-  try {
-    const raw = sessionStorage.getItem(requirementsStateKey(projectId));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<SavedRequirementsView>;
-    return {
-      versionId: typeof parsed.versionId === 'string' ? parsed.versionId : null,
-      requirementId: typeof parsed.requirementId === 'string' ? parsed.requirementId : null,
-      subRequirementId: typeof parsed.subRequirementId === 'string' ? parsed.subRequirementId : null,
-    };
-  } catch {
-    return null;
-  }
-}
 
 const TONE_CLASS: Record<WorkflowStageTone, string> = {
   neutral: 'workflow-pill workflow-pill-neutral',
@@ -639,6 +612,8 @@ export function RequirementsPage({
   workspace,
   me,
   selectedNodeId,
+  routeParams,
+  onUpdateRouteParams,
   onCommand,
   onCreateNode,
   onReload,
@@ -655,88 +630,43 @@ export function RequirementsPage({
     [state.versions],
   );
 
-  const [savedView] = useState(() => readSavedRequirementsView(state.project.id));
-
-  const initialVersionId = () => {
+  const defaultVersionId = useMemo(() => {
     if (selectedNodeId && state.versions[selectedNodeId]?.deletedAt === null) return selectedNodeId;
-    if (savedView?.versionId && versions.some((version) => version.id === savedView.versionId)) {
-      return savedView.versionId;
-    }
     const withRequirements = versions.find((version) => buildRequirementTree(state, version.id).length > 0);
     if (withRequirements) return withRequirements.id;
     const nonRoot = versions.find((version) => version.id !== state.project.rootId);
     return nonRoot?.id ?? versions[0]?.id ?? '';
-  };
-  const [versionId, setVersionId] = useState(initialVersionId);
-  useEffect(() => {
-    if (selectedNodeId && state.versions[selectedNodeId]?.deletedAt === null) {
-      setVersionId(selectedNodeId);
-    }
-  }, [selectedNodeId, state.versions]);
-  useEffect(() => {
-    if (versionId && versions.some((version) => version.id === versionId)) return;
-    setVersionId(initialVersionId());
-  }, [versions]);
+  }, [selectedNodeId, state, versions]);
 
-  const selectedVersion = versions.find((version) => version.id === versionId) ?? versions[0] ?? null;
+  const routeVersionId =
+    routeParams.version && versions.some((version) => version.id === routeParams.version)
+      ? routeParams.version
+      : null;
+  const selectedVersion =
+    versions.find((version) => version.id === (routeVersionId ?? defaultVersionId)) ??
+    versions[0] ??
+    null;
   const tree = useMemo(
     () => (selectedVersion ? buildRequirementTree(state, selectedVersion.id) : []),
     [state, selectedVersion],
   );
 
-  const restoredRequirementId =
-    savedView?.requirementId && findTreeNode(tree, savedView.requirementId)
-      ? savedView.requirementId
+  const activeRequirementId =
+    routeParams.requirement && findTreeNode(tree, routeParams.requirement)
+      ? routeParams.requirement
       : null;
-  const restoredSubRequirementId =
-    savedView?.subRequirementId &&
-    restoredRequirementId &&
+  const activeSubRequirementId =
+    routeParams.sub &&
+    activeRequirementId &&
     state.itemParents.some(
-      (link) => link.itemId === savedView.subRequirementId && link.parentId === restoredRequirementId,
+      (link) => link.itemId === routeParams.sub && link.parentId === activeRequirementId,
     ) &&
-    state.items[savedView.subRequirementId] &&
-    state.items[savedView.subRequirementId]!.deletedAt === null
-      ? savedView.subRequirementId
+    state.items[routeParams.sub] &&
+    state.items[routeParams.sub]!.deletedAt === null
+      ? routeParams.sub
       : null;
-
-  const [activeRequirementId, setActiveRequirementId] = useState<string | null>(restoredRequirementId);
-  const [activeSubRequirementId, setActiveSubRequirementId] = useState<string | null>(restoredSubRequirementId);
   const activeRequirement = activeRequirementId ? state.items[activeRequirementId] ?? null : null;
   const activeTreeNode = activeRequirementId ? findTreeNode(tree, activeRequirementId) : null;
-
-  const previousVersionIdRef = useRef(selectedVersion?.id ?? '');
-  useEffect(() => {
-    const nextVersionId = selectedVersion?.id ?? '';
-    if (previousVersionIdRef.current === nextVersionId) return;
-    previousVersionIdRef.current = nextVersionId;
-    setActiveRequirementId(null);
-    setActiveSubRequirementId(null);
-  }, [selectedVersion?.id]);
-  useEffect(() => {
-    if (activeRequirementId && !findTreeNode(tree, activeRequirementId)) {
-      setActiveRequirementId(null);
-      setActiveSubRequirementId(null);
-    }
-  }, [tree, activeRequirementId]);
-  useEffect(() => {
-    if (activeSubRequirementId && !state.items[activeSubRequirementId]) {
-      setActiveSubRequirementId(null);
-    }
-  }, [state.items, activeSubRequirementId]);
-  useEffect(() => {
-    try {
-      sessionStorage.setItem(
-        requirementsStateKey(state.project.id),
-        JSON.stringify({
-          versionId: selectedVersion?.id ?? null,
-          requirementId: activeRequirementId,
-          subRequirementId: activeSubRequirementId,
-        } satisfies SavedRequirementsView),
-      );
-    } catch {
-      /* sessionStorage 不可用时仅放弃刷新恢复 */
-    }
-  }, [state.project.id, selectedVersion?.id, activeRequirementId, activeSubRequirementId]);
 
   const activeSubRequirement = activeSubRequirementId ? state.items[activeSubRequirementId] ?? null : null;
   const activeWorkflow = activeSubRequirement ? getRequirementWorkflowType(activeSubRequirement) : null;
@@ -958,23 +888,21 @@ export function RequirementsPage({
   };
 
   const enterRequirement = (requirementId: string) => {
-    setActiveSubRequirementId(null);
-    setActiveRequirementId(requirementId);
+    onUpdateRouteParams({ requirement: requirementId, sub: null });
     setSubStatusFilter('all');
     setSubQuery('');
   };
 
   const enterSubRequirement = (subRequirementId: string) => {
-    setActiveSubRequirementId(subRequirementId);
+    onUpdateRouteParams({ sub: subRequirementId });
   };
 
   const backToList = () => {
-    setActiveRequirementId(null);
-    setActiveSubRequirementId(null);
+    onUpdateRouteParams({ requirement: null, sub: null });
   };
 
   const backToSubRequirements = () => {
-    setActiveSubRequirementId(null);
+    onUpdateRouteParams({ sub: null });
   };
 
   const openAddSub = () => {
@@ -1279,7 +1207,16 @@ export function RequirementsPage({
     versions.length > 0 ? (
       <label className="sheet-version-picker">
         <span className="sheet-version-label">版本</span>
-        <select value={selectedVersion?.id ?? ''} onChange={(event) => setVersionId(event.target.value)}>
+        <select
+          value={selectedVersion?.id ?? ''}
+          onChange={(event) =>
+            onUpdateRouteParams({
+              version: event.target.value,
+              requirement: null,
+              sub: null,
+            })
+          }
+        >
           {versions.map((version) => (
             <option key={version.id} value={version.id}>
               {version.name}

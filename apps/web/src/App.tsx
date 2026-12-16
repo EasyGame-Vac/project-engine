@@ -59,27 +59,26 @@ interface NavEntry {
 }
 
 /** URL hash 保存当前页签、子系统与打开的节点，刷新后不再总回到概览。 */
-/** 点击左侧页签时清除页面内部视图状态，回到该页签初始界面。 */
-function clearPageViewState(): void {
-  try {
-    for (let index = sessionStorage.length - 1; index >= 0; index -= 1) {
-      const key = sessionStorage.key(index);
-      if (key?.startsWith('hub:page-state:')) sessionStorage.removeItem(key);
-    }
-  } catch {
-    /* sessionStorage 不可用时忽略 */
-  }
-}
-
-function readLocation(): { page: PageKey; systemId: string | null; nodeId: string | null } {
+function readLocation(): {
+  page: PageKey;
+  systemId: string | null;
+  nodeId: string | null;
+  routeParams: Record<string, string>;
+} {
   const raw = window.location.hash.replace(/^#\/?/, '');
   const [path, search = ''] = raw.split('?');
   const params = new URLSearchParams(search);
   const known = PAGES.some((item) => item.key === path);
+  const routeParams: Record<string, string> = {};
+  for (const [key, value] of params) {
+    if (key === 'system' || key === 'node' || value === '') continue;
+    routeParams[key] = value;
+  }
   return {
     page: (known ? path : 'overview') as PageKey,
     systemId: params.get('system'),
     nodeId: params.get('node'),
+    routeParams,
   };
 }
 
@@ -232,6 +231,7 @@ export default function App() {
 
   const [initial] = useState(readLocation);
   const [page, setPage] = useState<PageKey>(initial.page);
+  const [routeParams, setRouteParams] = useState<Record<string, string>>(initial.routeParams);
   const [pageResetKey, setPageResetKey] = useState(0);
   const [devSystemId, setDevSystemId] = useState<string | null>(initial.systemId);
   const [navStack, setNavStack] = useState<NavEntry[]>([]);
@@ -241,12 +241,15 @@ export default function App() {
 
   useEffect(() => {
     const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(routeParams)) {
+      if (value) params.set(key, value);
+    }
     if (devSystemId) params.set('system', devSystemId);
     if (selectedId) params.set('node', selectedId);
     const search = params.toString();
     const next = `#/${page}${search ? `?${search}` : ''}`;
     if (window.location.hash !== next) window.history.replaceState(null, '', next);
-  }, [page, devSystemId, selectedId]);
+  }, [page, devSystemId, selectedId, routeParams]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -254,6 +257,7 @@ export default function App() {
       setPage(loc.page);
       setDevSystemId(loc.systemId);
       setSelectedId(loc.nodeId);
+      setRouteParams(loc.routeParams);
       setNavStack([]);
       setQuery('');
     };
@@ -577,6 +581,7 @@ export default function App() {
     if (page === 'goalDetail' && selectedId === goalId) return;
     setNavStack((prev) => [...prev, { page, nodeId: selectedId, systemId: devSystemId }]);
     setPage('goalDetail');
+    setRouteParams({});
     setQuery('');
     setDevSystemId(null);
     setSelectedId(goalId);
@@ -681,9 +686,21 @@ export default function App() {
     if (ROOT_PAGES.has(key)) setNavStack([]);
     else setNavStack((prev) => [...prev, { page, nodeId: selectedId, systemId: devSystemId }]);
     setPage(key);
+    setRouteParams({});
     setQuery('');
     setDevSystemId(null);
     setSelectedId(nodeId ?? null);
+  };
+
+  const updateRouteParams = (updates: Record<string, string | null>) => {
+    setRouteParams((previous) => {
+      const next = { ...previous };
+      for (const [key, value] of Object.entries(updates)) {
+        if (value === null || value === '') delete next[key];
+        else next[key] = value;
+      }
+      return next;
+    });
   };
 
   /** 所有列表/表格的行点击都走这里，按实体类型打开对应详情页，不再一半走 Drawer、一半走页面。 */
@@ -703,6 +720,8 @@ export default function App() {
     onQuery: setQuery,
     onOpen: openEntityById,
     onNavigate: navigateTo,
+    routeParams,
+    onUpdateRouteParams: updateRouteParams,
     onBack: () => {
       setQuery('');
       if (navStack.length === 0) {
@@ -825,8 +844,8 @@ export default function App() {
       <Sidebar
         active={page}
         onSelect={(key) => {
-          clearPageViewState();
           setPage(key);
+          setRouteParams({});
           setQuery('');
           setSelectedId(null);
           setNavStack([]);
@@ -845,6 +864,7 @@ export default function App() {
         onSelectProject={(id) => {
           setMenuOpen(false);
           setSelectedId(null);
+          setRouteParams({});
           void loadRemote(id);
         }}
         onCreateProject={() => {
@@ -855,6 +875,7 @@ export default function App() {
         }}
         onOpenProjectInfo={() => {
           setMenuOpen(false);
+          setRouteParams({});
           setQuery('');
           setNavStack([]);
           setPage('project');
@@ -863,6 +884,7 @@ export default function App() {
         }}
         onOpenProjectSettings={() => {
           setMenuOpen(false);
+          setRouteParams({});
           setQuery('');
           setNavStack([]);
           setPage('projectSettings');
@@ -871,6 +893,7 @@ export default function App() {
         }}
         onOpenSettings={() => {
           setMenuOpen(false);
+          setRouteParams({});
           setQuery('');
           setNavStack([]);
           setPage('settings');

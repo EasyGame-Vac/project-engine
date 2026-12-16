@@ -65,6 +65,10 @@ export interface PageProps {
    * 关闭风险这类需要「先 review 再 complete」的页面用它保证顺序与失败提示。
    */
   onRunCommands: (commands: readonly Command[]) => Promise<void>;
+  /** 当前页面 URL query 参数（不含 system/node），用于刷新/分享/后退恢复视图。 */
+  routeParams: Readonly<Record<string, string>>;
+  /** 更新当前页面 URL query 参数；值为 null 或空字符串时删除该参数。 */
+  onUpdateRouteParams: (updates: Record<string, string | null>) => void;
   /** 当前用户跟进的目标 id；个人视图状态，不写入项目共享状态。 */
   followedGoalIds: readonly string[];
   onToggleGoalFollow: (goalId: string, followed: boolean) => Promise<void>;
