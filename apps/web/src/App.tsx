@@ -21,7 +21,7 @@ import { InboxPage } from './pages/Inbox';
 import { ItemsPage } from './pages/Items';
 import { BriefPage } from './pages/Brief';
 import { MissionPage } from './pages/Mission';
-import { MemoryPage } from './pages/Memory';
+import { MemoryPage } from './pages/ProjectMemory';
 import { ItemDetailPage } from './pages/ItemDetail';
 import { OverviewPage } from './pages/Overview';
 import { PlanReviewPage } from './pages/PlanReview';
