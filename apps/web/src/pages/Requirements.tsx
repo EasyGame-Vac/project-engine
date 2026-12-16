@@ -662,12 +662,28 @@ export function RequirementsPage({
     return nonRoot?.id ?? versions[0]?.id ?? '';
   }, [selectedNodeId, state, versions]);
 
+  const versionFilters = usePageFilters({
+    scope: 'requirements:version',
+    projectId: state.project.id,
+    userId: me.id,
+    defaults: { versionId: '' },
+    options: { versionId: ['', ...versions.map((version) => version.id)] },
+  });
+  const persistedVersionId = versionFilters.filters.versionId;
   const routeVersionId =
     routeParams.version && versions.some((version) => version.id === routeParams.version)
       ? routeParams.version
       : null;
+  useEffect(() => {
+    if (routeVersionId && routeVersionId !== persistedVersionId) {
+      versionFilters.setFilter('versionId', routeVersionId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeVersionId]);
   const selectedVersion =
-    versions.find((version) => version.id === (routeVersionId ?? defaultVersionId)) ??
+    versions.find(
+      (version) => version.id === (routeVersionId ?? (persistedVersionId || defaultVersionId)),
+    ) ??
     versions[0] ??
     null;
   const tree = useMemo(
@@ -1294,13 +1310,15 @@ export function RequirementsPage({
         <span className="sheet-version-label">版本</span>
         <select
           value={selectedVersion?.id ?? ''}
-          onChange={(event) =>
+          onChange={(event) => {
+            const nextVersion = event.target.value;
+            versionFilters.setFilter('versionId', nextVersion);
             onUpdateRouteParams({
-              version: event.target.value,
+              version: nextVersion,
               requirement: null,
               sub: null,
-            })
-          }
+            });
+          }}
         >
           {versions.map((version) => (
             <option key={version.id} value={version.id}>
