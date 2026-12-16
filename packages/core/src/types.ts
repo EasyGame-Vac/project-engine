@@ -273,7 +273,9 @@ export type DomainEventType =
   | 'risk.disposition_recorded'
   | 'review.recorded'
   | 'finding.resolved'
-  | 'change.recorded';
+  | 'change.recorded'
+  | 'inquiry.recorded'
+  | 'inquiry.answered';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -400,6 +402,55 @@ export interface FindingResolvedPayload {
   evidenceId: string | null;
   changeId: string | null;
   reviewAt: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// 问询：inquiry.recorded / inquiry.answered 事件的 payload
+// ---------------------------------------------------------------------------
+
+/** 问询范围：与结论范围同一口径（project / version / goal / item / system）。 */
+export type InquiryScope = ConclusionScope;
+
+/** record_inquiry 输入的一条选项；tradeoff 可选。 */
+export interface InquiryOptionInput {
+  label: string;
+  tradeoff?: string | null;
+}
+
+/** 落库的选项：标签与取舍都已去空白；未提供 tradeoff 时为 null。 */
+export interface InquiryOptionRecord {
+  label: string;
+  tradeoff: string | null;
+}
+
+/**
+ * inquiry.recorded 事件 payload。
+ * 只记录问题本身，不修改任何实体、目标、验收条件、依赖或进度。
+ */
+export interface InquiryRecordedPayload {
+  inquiryId: string;
+  scope: InquiryScope;
+  /** project 范围固定为 null；其它范围为同一项目里的实体 id。 */
+  scopeId: string | null;
+  question: string;
+  /** 1–5 条，标签唯一。 */
+  options: InquiryOptionRecord[];
+  /** 0 基建议下标；未提供时为 null。 */
+  recommendationIndex: number | null;
+  blocking: boolean;
+}
+
+/**
+ * inquiry.answered 事件 payload。
+ * 只追加回答事实；同一问询只能回答一次，回答不等于事项完成。
+ */
+export interface InquiryAnsweredPayload {
+  inquiryId: string;
+  /** 0 基选项下标；未选择时为 null。 */
+  optionIndex: number | null;
+  /** 自由回答文本；未填写时为 null。 */
+  text: string | null;
+  reason: string;
 }
 
 // ---------------------------------------------------------------------------

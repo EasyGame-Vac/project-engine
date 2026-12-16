@@ -10,6 +10,12 @@ import {
   FINDING_SCHEMA_VERSION,
   DomainError,
   INBOX_SEVERITIES,
+  INQUIRY_ANSWER_TEXT_MAX_LENGTH,
+  INQUIRY_OPTION_LABEL_MAX_LENGTH,
+  INQUIRY_OPTION_LIMIT,
+  INQUIRY_QUESTION_MAX_LENGTH,
+  INQUIRY_REASON_MAX_LENGTH,
+  INQUIRY_SCOPES,
   INTAKE_ENTITY_KINDS,
   PROPOSAL_COMMAND_LIMIT,
   REVIEW_FINDING_KINDS,
@@ -20,6 +26,7 @@ import {
   buildDeliveryReview,
   buildHandoff,
   buildInbox,
+  buildInquiries,
   buildIntakeContext,
   buildMissionBoard,
   buildProjectMemory,
@@ -46,6 +53,7 @@ import {
   estimateGoalProgress,
   evaluateVersion,
   findExpectation,
+  findInquiry,
   findProposal,
   isFindingReviewDate,
   hasVersionDraftEntities,
@@ -84,6 +92,9 @@ import {
   type Handoff,
   type Inbox,
   type InboxResolvedKind,
+  type InquiryBoard,
+  type InquiryScope,
+  type InquiryStatusFilter,
   type IntakeContext,
   type IntakeEntityKind,
   type MemoryEntry,
@@ -158,6 +169,13 @@ const HELP = `研发中台 CLI（rdhub）
   finding resolve <findingId> --resolution fixed|accepted|deferred|invalid --reason <原因>
          [--evidence <证据 id>] [--change <改动 id>] [--review-at YYYY-MM-DD] [--json]
                                        记录发现处置：只追加 finding.resolved，不改事项状态/条件/证据/进度
+  inquiries [--status open|answered|all] [--json]
+                                       问询投影：inquiry/v1 问询与回答（只读；默认全部，open 在前）
+  inquiry ask "<问题>" --option "<标签>" [--option ...] [--recommend N] [--blocking]
+         [--scope project|version|goal|item|system] [--id <实体>] [--json]
+                                       记录问询：只追加 inquiry.recorded；--recommend 为 0 基下标
+  inquiry answer <id> [--option N] [--text "<回答>"] --reason "<原因>" [--json]
+                                       回答问询：只追加 inquiry.answered；同一问询只能回答一次
   changes [--item <节点>] [--json]
                                        改动记录：按 revision 倒序读回 change.recorded（只读；--item 只看指定事项）
   change record <事项> --commit <sha> --summary <说明> --file <路径>... [--json]
@@ -1545,6 +1563,59 @@ function renderFindingList(records: readonly FindingRecord[], state: ProjectStat
   return lines.join('\n');
 }
 
+/** 问询投影的人读输出：排序与派生字段都由核心给出，这里只排版。 */
+function renderInquiryList(board: InquiryBoard): string {
+  const lines = [
+    `问询（${board.schemaVersion}）：${board.entries.length} 条（open ${board.counts.open} / blocking ${board.counts.blocking} / answered ${board.counts.answered}）${
+      board.truncated ? ' · 已截断' : ''
+    }`,
+  ];
+  if (board.entries.length === 0) {
+    lines.push('  （无）');
+    return lines.join('\n');
+  }
+  for (const entry of board.entries) {
+    const marks = [
+      entry.status,
+      entry.blocking ? 'blocking' : null,
+      entry.staleScope ? '范围已失效' : null,
+    ]
+      .filter((mark): mark is string => mark !== null)
+      .join(' · ');
+    const scope =
+      entry.scope === 'project'
+        ? `项目 ${entry.scopeName ?? '（无法解析）'}`
+        : `${entry.scope} ${entry.scopeName ?? '（无法解析）'}（${entry.scopeId ?? '?'}）`;
+    const age = entry.age === null ? '' : ` · ${entry.age} 天`;
+    lines.push(`  - ${entry.id} [${marks}] ${entry.question}`);
+    lines.push(
+      `      范围：${scope} · 提出：${entry.askedBy} · revision ${entry.askedRevision} · ${entry.askedAt}${age}`,
+    );
+    if (entry.options.length > 0) {
+      const options = entry.options.map((option, index) => {
+        const recommended = entry.recommendationIndex === index ? '（建议）' : '';
+        const tradeoff = option.tradeoff === null ? '' : `｜取舍：${option.tradeoff}`;
+        return `${index}) ${option.label}${recommended}${tradeoff}`;
+      });
+      lines.push(`      选项：${options.join('；')}`);
+    }
+    if (entry.answer !== null) {
+      const picked =
+        entry.answer.optionIndex === null
+          ? ''
+          : `[${entry.answer.optionIndex}] ${entry.answer.optionLabel ?? '未知选项'}`;
+      const text = entry.answer.text ?? '';
+      lines.push(
+        `      回答：${[picked, text].filter((part) => part.length > 0).join(' / ') || '（无内容）'}`,
+      );
+      lines.push(
+        `      原因：${entry.answer.reason} · ${entry.answer.answeredBy} · revision ${entry.answer.answeredRevision} · ${entry.answer.answeredAt}`,
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
 const INBOX_SEVERITY_LABEL: Record<(typeof INBOX_SEVERITIES)[number], string> = {
   blocking: '阻塞（blocking）',
   warning: '警告（warning）',
@@ -2623,6 +2694,196 @@ const handlers: Record<string, Handler> = {
         `复核：${reviewAt ?? '未设置'}\n` +
         `revision：${result.revision}\n` +
         '处置 ≠ 关闭事项：事项状态、验收条件、证据与进度保持不变\n',
+    );
+  },
+
+  /**
+   * 问询投影：只读列出 inquiry/v1 问询与回答，可按 open / answered 过滤。
+   * 问询不是门禁，回答也不等于事项完成。
+   */
+  async inquiries(ctx, args) {
+    const status = flagString(args.flags, 'status');
+    if (args.flags['status'] !== undefined && status === undefined) {
+      fail('--status 需要 open|answered|all');
+    }
+    if (status !== undefined && status !== 'open' && status !== 'answered' && status !== 'all') {
+      fail(`--status 必须是 open|answered|all：${status}`);
+    }
+    const { state } = await loadModel(ctx, args);
+    const board = buildInquiries(state, {
+      generatedAt: state.project.updatedAt,
+      ...(status === undefined ? {} : { status: status as InquiryStatusFilter }),
+    });
+    if (flagBool(args.flags, 'json')) {
+      print(board);
+      return;
+    }
+    process.stdout.write(`${renderInquiryList(board)}\n`);
+  },
+
+  /**
+   * 记录问询：写入一条 inquiry.recorded，不改任何实体或进度。
+   * 范围解析与结论同一口径：project 不接受 --id，其它范围必须是未删除实体。
+   */
+  async 'inquiry ask'(ctx, args) {
+    const question = args.positionals.join(' ').trim();
+    if (!question) {
+      fail(
+        '用法：rdhub inquiry ask "<问题>" --option "<标签>" [--option ...] [--recommend N] [--blocking] [--scope project|version|goal|item|system] [--id <实体>] [--json]',
+      );
+    }
+    if (question.length > INQUIRY_QUESTION_MAX_LENGTH) {
+      fail(`问题去空白后必须是 1–${INQUIRY_QUESTION_MAX_LENGTH} 字`);
+    }
+    const optionInputs = flagList(args.lists, 'option');
+    if (optionInputs.length === 0 || optionInputs.length > INQUIRY_OPTION_LIMIT) {
+      fail(`--option 必须是 1–${INQUIRY_OPTION_LIMIT} 条`);
+    }
+    const options = optionInputs.map((raw, index) => {
+      const label = raw.trim();
+      if (label.length === 0 || label.length > INQUIRY_OPTION_LABEL_MAX_LENGTH) {
+        fail(`第 ${index} 条 --option 去空白后必须是 1–${INQUIRY_OPTION_LABEL_MAX_LENGTH} 字`);
+      }
+      return { label };
+    });
+
+    const scopeRaw = flagString(args.flags, 'scope') ?? 'project';
+    if (args.flags['scope'] !== undefined && flagString(args.flags, 'scope') === undefined) {
+      fail('--scope 需要 project|version|goal|item|system');
+    }
+    if (!(INQUIRY_SCOPES as readonly string[]).includes(scopeRaw)) {
+      fail('--scope 必须是 project|version|goal|item|system');
+    }
+    const scope = scopeRaw as InquiryScope;
+    const scopeIdRaw = flagString(args.flags, 'id');
+    if (args.flags['id'] !== undefined && scopeIdRaw === undefined) {
+      fail('--id 需要实体 id 或名称');
+    }
+    if (scope === 'project' && scopeIdRaw !== undefined) fail('project 范围不接受 --id');
+    if (scope !== 'project' && scopeIdRaw === undefined) {
+      fail(`${scope} 范围必须指定 --id <实体>`);
+    }
+
+    const recommendRaw = flagString(args.flags, 'recommend');
+    if (args.flags['recommend'] !== undefined && recommendRaw === undefined) {
+      fail('--recommend 需要 0 基下标');
+    }
+    if (recommendRaw !== undefined && !/^\d+$/.test(recommendRaw.trim())) {
+      fail(`--recommend 必须是 0 基非负整数下标：${recommendRaw}`);
+    }
+    const recommend = recommendRaw === undefined ? undefined : Number(recommendRaw.trim());
+
+    const { project, state, model } = await loadModel(ctx, args);
+    let scopeId = scopeIdRaw;
+    if (scopeIdRaw !== undefined && scope !== 'project') {
+      if (scope === 'goal') {
+        const goal = listGoals(state).find(
+          (entry) => entry.id === scopeIdRaw || entry.name === scopeIdRaw,
+        );
+        if (!goal) fail(`找不到目标「${scopeIdRaw}」`);
+        scopeId = goal.id;
+      } else {
+        scopeId = resolveNode(model, scopeIdRaw).id;
+      }
+    }
+
+    const result = await sendCommand(ctx, project.id, {
+      type: 'record_inquiry',
+      scope,
+      ...(scopeId === undefined ? {} : { scopeId }),
+      question,
+      options,
+      ...(recommend === undefined ? {} : { recommendationIndex: recommend }),
+      blocking: flagBool(args.flags, 'blocking'),
+    });
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'inquiry.recorded');
+    const inquiry = event?.payload ?? {};
+    if (flagBool(args.flags, 'json')) {
+      print({ ok: true, revision: result.revision, inquiry });
+      return;
+    }
+    const inquiryId = typeof inquiry['inquiryId'] === 'string' ? inquiry['inquiryId'] : '?';
+    process.stdout.write(
+      `已记录问询：${inquiryId} · revision ${result.revision}\n` +
+        `问题：${question}\n` +
+        `范围：${scope === 'project' ? '项目' : `${scope} ${scopeId ?? ''}`}\n` +
+        `选项：${options.map((option, index) => `${index}) ${option.label}`).join('；')}\n` +
+        `建议：${recommend === undefined ? '未设置' : `${recommend}) ${options[recommend]?.label ?? '?'}`}\n` +
+        `blocking：${flagBool(args.flags, 'blocking') ? '是' : '否'}\n` +
+        `回答：rdhub inquiry answer ${inquiryId} --option 0 --reason "<原因>"\n`,
+    );
+  },
+
+  /**
+   * 回答问询：写入一条 inquiry.answered；同一问询只能回答一次。
+   * 回答不等于事项完成，也不改变任何完成规则。
+   */
+  async 'inquiry answer'(ctx, args) {
+    const inquiryId = args.positionals[0]?.trim();
+    if (!inquiryId) {
+      fail(
+        '用法：rdhub inquiry answer <id> [--option N] [--text "<回答>"] --reason "<原因>" [--json]',
+      );
+    }
+    const optionRaw = flagString(args.flags, 'option');
+    if (args.flags['option'] !== undefined && optionRaw === undefined) {
+      fail('--option 需要 0 基下标');
+    }
+    if (optionRaw !== undefined && !/^\d+$/.test(optionRaw.trim())) {
+      fail(`--option 必须是 0 基非负整数下标：${optionRaw}`);
+    }
+    const optionIndex = optionRaw === undefined ? undefined : Number(optionRaw.trim());
+
+    const textRaw = flagString(args.flags, 'text');
+    if (args.flags['text'] !== undefined && textRaw === undefined) {
+      fail('--text 需要回答文本');
+    }
+    const text = textRaw?.trim();
+    if (
+      text !== undefined &&
+      (text.length === 0 || text.length > INQUIRY_ANSWER_TEXT_MAX_LENGTH)
+    ) {
+      fail(`--text 去空白后必须是 1–${INQUIRY_ANSWER_TEXT_MAX_LENGTH} 字`);
+    }
+    if (optionIndex === undefined && text === undefined) {
+      fail('--option 与 --text 至少提供一个');
+    }
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason || reason.length > INQUIRY_REASON_MAX_LENGTH) {
+      fail(`--reason 必须是去空白后 1–${INQUIRY_REASON_MAX_LENGTH} 字`);
+    }
+
+    const { project, state } = await loadModel(ctx, args);
+    const current = findInquiry(state, inquiryId);
+    const optionLabel =
+      optionIndex === undefined ? null : (current?.options[optionIndex]?.label ?? null);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'answer_inquiry',
+      inquiryId,
+      ...(optionIndex === undefined ? {} : { optionIndex }),
+      ...(text === undefined ? {} : { text }),
+      reason,
+    });
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'inquiry.answered');
+    const answer = event?.payload ?? {};
+    if (flagBool(args.flags, 'json')) {
+      print({ ok: true, revision: result.revision, answer });
+      return;
+    }
+    process.stdout.write(
+      `已记录回答：${inquiryId} · revision ${result.revision}\n` +
+        `选择：${
+          optionIndex === undefined
+            ? '未选择'
+            : `${optionIndex}) ${optionLabel ?? '未知选项'}`
+        }` +
+        `${text === undefined ? '' : `\n文本：${text}`}\n` +
+        `原因：${reason}\n` +
+        '回答 ≠ 事项完成：不改变状态、验收条件、依赖或进度\n',
     );
   },
 
@@ -5497,7 +5758,7 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'inquiry']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }

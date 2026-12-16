@@ -46,6 +46,15 @@ import {
   isFindingReviewDate,
 } from './findings.js';
 import {
+  INQUIRY_ANSWER_TEXT_MAX_LENGTH,
+  INQUIRY_OPTION_LABEL_MAX_LENGTH,
+  INQUIRY_OPTION_LIMIT,
+  INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
+  INQUIRY_QUESTION_MAX_LENGTH,
+  INQUIRY_REASON_MAX_LENGTH,
+  findInquiry,
+} from './inquiry.js';
+import {
   REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
   REVIEW_REASON_MAX_LENGTH,
@@ -82,6 +91,8 @@ import type {
   EvaluationConfig,
   FindingResolution,
   GoalDelta,
+  InquiryOptionInput,
+  InquiryScope,
   GoalKind,
   GoalRecord,
   GoalRemovalKind,
@@ -338,6 +349,30 @@ export type Command =
       files: ChangeFileInput[];
       /** 可选总计；files 不得小于 files.length，缺省时由文件清单求和。 */
       totals?: ChangeTotals;
+    }
+  | {
+      type: 'record_inquiry';
+      /** project 不接受 scopeId；其它范围必须是当前项目中未删除的实体。 */
+      scope: InquiryScope;
+      scopeId?: string;
+      /** 去空白后 1–2000 字。 */
+      question: string;
+      /** 1–5 条；label 去空白后 1–200 字且唯一，tradeoff 可选且去空白后 ≤500 字。 */
+      options: InquiryOptionInput[];
+      /** 0 基建议下标；提供时必须在选项范围内。 */
+      recommendationIndex?: number;
+      blocking: boolean;
+    }
+  | {
+      type: 'answer_inquiry';
+      /** 必须命中当前项目且仍未回答的问询。 */
+      inquiryId: string;
+      /** 与 text 至少提供一个；0 基下标且必须在选项范围内。 */
+      optionIndex?: number;
+      /** 去空白后 1–2000 字。 */
+      text?: string;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
     };
 
 function assertPatchKeys(patch: NodePatch): void {
@@ -2446,6 +2481,179 @@ export function execute(
       );
     }
 
+    case 'record_inquiry': {
+      // 问询是待回答的事实：只追加 inquiry.recorded，不改任何实体或进度。
+      const scopeId = assertInquiryScope(state, command.scope, command.scopeId);
+      const question = typeof command.question === 'string' ? command.question.trim() : '';
+      if (question.length === 0 || question.length > INQUIRY_QUESTION_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `问题去空白后必须是 1–${INQUIRY_QUESTION_MAX_LENGTH} 字：${question.length}`,
+          { length: question.length, limit: INQUIRY_QUESTION_MAX_LENGTH },
+        );
+      }
+      const rawOptions = command.options ?? [];
+      if (rawOptions.length === 0 || rawOptions.length > INQUIRY_OPTION_LIMIT) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `选项必须是 1–${INQUIRY_OPTION_LIMIT} 条：${rawOptions.length}`,
+          { count: rawOptions.length, limit: INQUIRY_OPTION_LIMIT },
+        );
+      }
+      const options: Array<{ label: string; tradeoff: string | null }> = [];
+      const labels = new Set<string>();
+      for (const [index, raw] of rawOptions.entries()) {
+        const label = raw?.label?.trim() ?? '';
+        if (label.length === 0 || label.length > INQUIRY_OPTION_LABEL_MAX_LENGTH) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `选项标签去空白后必须是 1–${INQUIRY_OPTION_LABEL_MAX_LENGTH} 字：第 ${index} 条 ${label.length}`,
+            { index, length: label.length, limit: INQUIRY_OPTION_LABEL_MAX_LENGTH },
+          );
+        }
+        if (labels.has(label)) {
+          throw new DomainError('DUPLICATE', `选项标签重复：${label}`, { index, label });
+        }
+        labels.add(label);
+        const rawTradeoff = raw?.tradeoff;
+        const tradeoff =
+          rawTradeoff === undefined || rawTradeoff === null
+            ? null
+            : typeof rawTradeoff === 'string'
+              ? rawTradeoff.trim()
+              : '';
+        if (
+          tradeoff !== null &&
+          (tradeoff.length === 0 || tradeoff.length > INQUIRY_OPTION_TRADEOFF_MAX_LENGTH)
+        ) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `选项取舍去空白后必须是 1–${INQUIRY_OPTION_TRADEOFF_MAX_LENGTH} 字：第 ${index} 条 ${tradeoff.length}`,
+            { index, length: tradeoff.length, limit: INQUIRY_OPTION_TRADEOFF_MAX_LENGTH },
+          );
+        }
+        options.push({ label, tradeoff });
+      }
+      const recommendationIndex = command.recommendationIndex;
+      if (recommendationIndex !== undefined) {
+        if (
+          !Number.isInteger(recommendationIndex) ||
+          recommendationIndex < 0 ||
+          recommendationIndex >= options.length
+        ) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `建议下标必须是 0–${options.length - 1} 的整数：${String(recommendationIndex)}`,
+            { recommendationIndex, optionCount: options.length },
+          );
+        }
+      }
+      if (typeof command.blocking !== 'boolean') {
+        throw new DomainError('INVALID_ARGUMENT', 'blocking 必须是布尔值', {
+          blocking: command.blocking,
+        });
+      }
+      return commit(
+        state,
+        [
+          draftEvent('inquiry.recorded', scopeId, {
+            inquiryId: ctx.ids.next('inquiry'),
+            scope: command.scope,
+            scopeId,
+            question,
+            options,
+            recommendationIndex: recommendationIndex ?? null,
+            blocking: command.blocking,
+          }),
+        ],
+        ctx,
+      );
+    }
+
+    case 'answer_inquiry': {
+      // 回答是决定事实：只追加一条 inquiry.answered；同一问询只能回答一次。
+      const inquiryId =
+        typeof command.inquiryId === 'string' ? command.inquiryId.trim() : '';
+      if (inquiryId.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '问询 id 不能为空', {});
+      }
+      const inquiry = findInquiry(state, inquiryId);
+      if (inquiry === null) {
+        throw new DomainError(
+          'NODE_NOT_FOUND',
+          `问询不存在或不属于当前项目：${inquiryId}`,
+          { inquiryId },
+        );
+      }
+      if (inquiry.answer !== null) {
+        throw new DomainError(
+          'DUPLICATE',
+          `问询已回答，不能重复回答：${inquiryId}`,
+          { inquiryId, answeredRevision: inquiry.answer.answeredRevision },
+        );
+      }
+      const optionIndex = command.optionIndex;
+      if (optionIndex !== undefined) {
+        if (
+          !Number.isInteger(optionIndex) ||
+          optionIndex < 0 ||
+          optionIndex >= inquiry.options.length
+        ) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `选项下标必须是 0–${Math.max(0, inquiry.options.length - 1)} 的整数：${String(optionIndex)}`,
+            { optionIndex, optionCount: inquiry.options.length },
+          );
+        }
+      }
+      const text =
+        command.text === undefined
+          ? null
+          : typeof command.text === 'string'
+            ? command.text.trim()
+            : '';
+      if (
+        text !== null &&
+        (text.length === 0 || text.length > INQUIRY_ANSWER_TEXT_MAX_LENGTH)
+      ) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `回答文本去空白后必须是 1–${INQUIRY_ANSWER_TEXT_MAX_LENGTH} 字：${text.length}`,
+          { length: text.length, limit: INQUIRY_ANSWER_TEXT_MAX_LENGTH },
+        );
+      }
+      if (optionIndex === undefined && text === null) {
+        throw new DomainError('INVALID_ARGUMENT', 'optionIndex 与 text 至少提供一个', {
+          inquiryId,
+        });
+      }
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > INQUIRY_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `回答原因去空白后必须是 1–${INQUIRY_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: INQUIRY_REASON_MAX_LENGTH },
+        );
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'inquiry.answered',
+            inquiry.scopeId,
+            {
+              inquiryId,
+              optionIndex: optionIndex ?? null,
+              text,
+              reason,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
     default: {
       const exhaustive: never = command;
       throw new DomainError('INVALID_ARGUMENT', '未知命令', { command: exhaustive });
@@ -2462,14 +2670,15 @@ const CONCLUSION_SCOPES: ReadonlySet<string> = new Set([
   'system',
 ]);
 
-/** 结论范围必须指向同一项目里存在的实体；project 不接受 scopeId。 */
-function assertConclusionScope(
+/** 范围必须指向同一项目里存在的实体；project 不接受 scopeId。 */
+function assertScopeTarget(
   state: ProjectState,
   scope: ConclusionScope,
   rawScopeId: string | undefined,
+  label: string,
 ): string | null {
   if (!CONCLUSION_SCOPES.has(scope)) {
-    throw new DomainError('INVALID_ARGUMENT', `结论 scope 非法：${String(scope)}`, { scope });
+    throw new DomainError('INVALID_ARGUMENT', `${label} scope 非法：${String(scope)}`, { scope });
   }
   const provided = rawScopeId?.trim() ?? '';
   if (scope === 'project') {
@@ -2501,6 +2710,24 @@ function assertConclusionScope(
     throw new DomainError('NODE_NOT_FOUND', `系统已删除：${provided}`, { systemId: provided });
   }
   return system.id;
+}
+
+/** 结论范围：与问询同一口径，错误信息带领域名。 */
+function assertConclusionScope(
+  state: ProjectState,
+  scope: ConclusionScope,
+  rawScopeId: string | undefined,
+): string | null {
+  return assertScopeTarget(state, scope, rawScopeId, '结论');
+}
+
+/** 问询范围：project 不接受 scopeId，其它范围必须命中未删除实体。 */
+function assertInquiryScope(
+  state: ProjectState,
+  scope: InquiryScope,
+  rawScopeId: string | undefined,
+): string | null {
+  return assertScopeTarget(state, scope, rawScopeId, '问询');
 }
 
 /** 把全部显式取代边（含本次新增）当有向图检查环；旧事件里的环也 fail fast。 */

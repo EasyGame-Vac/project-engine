@@ -397,6 +397,35 @@ const baseCommandSchema = z.discriminatedUnion('type', [
       })
       .optional(),
   }),
+  z.object({
+    type: z.literal('record_inquiry'),
+    scope: z.enum(['project', 'version', 'goal', 'item', 'system']),
+    scopeId: z.string().trim().min(1).optional(),
+    // 与 core 同口径：去空白后 1–2000 字。
+    question: z.string().trim().min(1).max(2000),
+    // 与 core 同口径：1–5 条，标签唯一 / 长度由命令层再次校验。
+    options: z
+      .array(
+        z.object({
+          label: z.string().trim().min(1).max(200),
+          tradeoff: z.string().trim().min(1).max(500).optional(),
+        }),
+      )
+      .min(1)
+      .max(5),
+    // 0 基建议下标；范围由命令层按实际选项数校验。
+    recommendationIndex: z.number().int().min(0).optional(),
+    blocking: z.boolean(),
+  }),
+  z.object({
+    type: z.literal('answer_inquiry'),
+    inquiryId: z.string().trim().min(1),
+    // 与 text 至少提供一个，由 superRefine 与命令层校验。
+    optionIndex: z.number().int().min(0).optional(),
+    // 与 core 同口径：去空白后 1–2000 字。
+    text: z.string().trim().min(1).max(2000).optional(),
+    reason: z.string().trim().min(1).max(2000),
+  }),
 ]);
 
 const proposalCheckFindingSchema = z.object({
@@ -472,7 +501,7 @@ export const commandSchema = z
         message: '只有 deferred 处置可以设置复核日期（reviewAt）',
       });
     }
-    if (value.type === 'record_conclusion') {
+    if (value.type === 'record_conclusion' || value.type === 'record_inquiry') {
       if (value.scope === 'project' && value.scopeId !== undefined) {
         ctx.addIssue({
           code: 'custom',
@@ -487,6 +516,17 @@ export const commandSchema = z
           message: `${value.scope} 范围必须指定 scopeId`,
         });
       }
+    }
+    if (
+      value.type === 'answer_inquiry' &&
+      value.optionIndex === undefined &&
+      value.text === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['optionIndex'],
+        message: 'optionIndex 与 text 至少提供一个',
+      });
     }
   });
 
