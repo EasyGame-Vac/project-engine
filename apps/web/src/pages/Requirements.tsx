@@ -1185,7 +1185,7 @@ export function RequirementsPage({
             </span>
           </div>
         ) : (
-          <span className="sheet-progress-empty" />
+          <span className="sheet-muted">空</span>
         ),
     },
     ...(includeStatus
