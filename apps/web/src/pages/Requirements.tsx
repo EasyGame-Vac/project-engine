@@ -98,7 +98,7 @@ function ListTableWorkflowView({
   const [addingRow, setAddingRow] = useState(false);
   const [newRowName, setNewRowName] = useState('');
   const [newRowGoal, setNewRowGoal] = useState('');
-  const [qaOpenItemId, setQaOpenItemId] = useState<string | null>(null);
+  const [modalQaOpen, setModalQaOpen] = useState(false);
   const [qaResult, setQaResult] = useState<'passed' | 'failed'>('passed');
   const [qaBy, setQaBy] = useState(meName);
   const [qaNote, setQaNote] = useState('');
@@ -108,11 +108,6 @@ function ListTableWorkflowView({
   const [detailDraft, setDetailDraft] = useState('');
 
   const detailItem = detailItemId ? board.items.find((item) => item.itemId === detailItemId) ?? null : null;
-  useEffect(() => {
-    if (qaOpenItemId && !board.items.some((item) => item.itemId === qaOpenItemId)) {
-      setQaOpenItemId(null);
-    }
-  }, [board.items, qaOpenItemId]);
   useEffect(() => {
     if (detailItemId && !board.items.some((item) => item.itemId === detailItemId)) {
       setDetailItemId(null);
@@ -176,11 +171,17 @@ function ListTableWorkflowView({
   const closeDetail = () => {
     setDetailItemId(null);
     setEditingDetail(false);
+    setModalQaOpen(false);
   };
 
   const openDetail = (itemId: string) => {
     setDetailItemId(itemId);
     setEditingDetail(false);
+    setModalQaOpen(false);
+    setQaBy(meName);
+    setQaResult('passed');
+    setQaNote('');
+    setQaEvidence('');
   };
 
   const saveDetail = async () => {
@@ -205,18 +206,6 @@ function ListTableWorkflowView({
     });
   };
 
-  const openQa = (itemId: string) => {
-    if (qaOpenItemId === itemId) {
-      setQaOpenItemId(null);
-      return;
-    }
-    setQaOpenItemId(itemId);
-    setQaBy(meName);
-    setQaResult('passed');
-    setQaNote('');
-    setQaEvidence('');
-  };
-
   const submitQa = (item: WorkflowItemView) => {
     const by = qaBy.trim();
     const note = qaNote.trim();
@@ -236,7 +225,7 @@ function ListTableWorkflowView({
       note,
       ...(qaEvidence.trim() ? { evidenceUri: qaEvidence.trim() } : {}),
     });
-    setQaOpenItemId(null);
+    setModalQaOpen(false);
     setQaNote('');
     setQaEvidence('');
   };
@@ -348,27 +337,6 @@ function ListTableWorkflowView({
         );
       },
     },
-    {
-      key: 'actions',
-      title: '操作',
-      width: 132,
-      cellClassName: 'sheet-cell-actions',
-      render: (row) => (
-        <>
-          <button
-            type="button"
-            className="sheet-link-btn"
-            disabled={!writable}
-            onClick={() => openQa(row.item.itemId)}
-          >
-            记录验收
-          </button>
-          <button type="button" className="sheet-link-btn" onClick={() => openDetail(row.item.itemId)}>
-            查看详情
-          </button>
-        </>
-      ),
-    },
   ];
 
   const insertRow = addingRow ? (
@@ -382,6 +350,27 @@ function ListTableWorkflowView({
           placeholder="例如：58：手牌【可交易】+ 入阵护盾"
           autoFocus
         />
+        <div className="sheet-inline-actions">
+          <button
+            type="button"
+            className="sheet-primary small"
+            disabled={busy || !newRowName.trim()}
+            onClick={() => void submitAddRow()}
+          >
+            保存
+          </button>
+          <button
+            type="button"
+            className="sheet-link-btn"
+            onClick={() => {
+              setAddingRow(false);
+              setNewRowName('');
+              setNewRowGoal('');
+            }}
+          >
+            取消
+          </button>
+        </div>
       </td>
       <td className="sheet-cell">
         <input
@@ -396,78 +385,8 @@ function ListTableWorkflowView({
       </td>
       <td className="sheet-cell sheet-muted">—</td>
       <td className="sheet-cell sheet-muted">尚未验收</td>
-      <td className="sheet-cell sheet-cell-actions">
-        <button
-          type="button"
-          className="sheet-primary small"
-          disabled={busy || !newRowName.trim()}
-          onClick={() => void submitAddRow()}
-        >
-          保存
-        </button>
-        <button
-          type="button"
-          className="sheet-link-btn"
-          onClick={() => {
-            setAddingRow(false);
-            setNewRowName('');
-            setNewRowGoal('');
-          }}
-        >
-          取消
-        </button>
-      </td>
     </tr>
   ) : null;
-
-  const renderExpandedRow = (row: WorkflowRow) => {
-    if (qaOpenItemId !== row.item.itemId) return null;
-    return (
-      <div className="sheet-qa-form">
-        <div className="sheet-qa-title">记录「{row.item.name}」验收结果</div>
-        <div className="sheet-qa-fields">
-          <label className="sheet-field">
-            <span>结果</span>
-            <select
-              value={qaResult}
-              onChange={(event) => setQaResult(event.target.value as 'passed' | 'failed')}
-            >
-              <option value="passed">通过</option>
-              <option value="failed">不通过</option>
-            </select>
-          </label>
-          <label className="sheet-field">
-            <span>验收人</span>
-            <input value={qaBy} onChange={(event) => setQaBy(event.target.value)} placeholder="测试同学" />
-          </label>
-          <label className="sheet-field sheet-field-wide">
-            <span>验收说明</span>
-            <input
-              value={qaNote}
-              onChange={(event) => setQaNote(event.target.value)}
-              placeholder="例如：技能效果、数值、异常分支人工测试通过"
-            />
-          </label>
-          <label className="sheet-field sheet-field-wide">
-            <span>证据链接（可选）</span>
-            <input
-              value={qaEvidence}
-              onChange={(event) => setQaEvidence(event.target.value)}
-              placeholder="测试报告 / 截图 / 记录链接"
-            />
-          </label>
-        </div>
-        <div className="sheet-qa-actions">
-          <button type="button" className="sheet-primary small" onClick={() => submitQa(row.item)}>
-            提交验收结果
-          </button>
-          <button type="button" className="sheet-ghost small" onClick={() => setQaOpenItemId(null)}>
-            取消
-          </button>
-        </div>
-      </div>
-    );
-  };
 
   return (
     <div className="sheet-work-area">
@@ -500,7 +419,6 @@ function ListTableWorkflowView({
           board.summary.nextItemId === row.item.itemId ? 'is-next' : undefined
         }
         renderInsertRow={insertRow}
-        renderExpandedRow={renderExpandedRow}
         emptyText={
           filterStage !== 'all' || taskQuery.trim()
             ? '没有符合筛选条件的任务。'
@@ -535,7 +453,72 @@ function ListTableWorkflowView({
             {detailItem.note ? (
               <div className="sheet-drawer-note">当前备注：{detailItem.note}</div>
             ) : null}
+            <div className="task-detail-acceptance">
+              <span className="sheet-drawer-kicker">验收记录</span>
+              {detailItem.acceptance ? (
+                <div className="sheet-acceptance">
+                  <span className={detailItem.acceptance.result === 'passed' ? 'workflow-pill workflow-pill-success' : 'workflow-pill workflow-pill-danger'}>
+                    {detailItem.acceptance.result === 'passed' ? '通过' : '不通过'}
+                  </span>
+                  <span className="sheet-acceptance-note">
+                    {detailItem.acceptance.by}：{detailItem.acceptance.note}
+                  </span>
+                  {detailItem.acceptance.evidenceUri ? (
+                    <a href={detailItem.acceptance.evidenceUri} target="_blank" rel="noreferrer" className="sheet-detail-link">
+                      查看证据
+                    </a>
+                  ) : null}
+                </div>
+              ) : (
+                <span className="sheet-muted small">尚未验收</span>
+              )}
+            </div>
             <div className="task-detail-modal-body">
+              {!editingDetail && modalQaOpen ? (
+                <div className="task-detail-qa">
+                  <div className="sheet-qa-title">记录「{detailItem.name}」验收结果</div>
+                  <div className="sheet-qa-fields">
+                    <label className="sheet-field">
+                      <span>结果</span>
+                      <select
+                        value={qaResult}
+                        onChange={(event) => setQaResult(event.target.value as 'passed' | 'failed')}
+                      >
+                        <option value="passed">通过</option>
+                        <option value="failed">不通过</option>
+                      </select>
+                    </label>
+                    <label className="sheet-field">
+                      <span>验收人</span>
+                      <input value={qaBy} onChange={(event) => setQaBy(event.target.value)} placeholder="测试同学" />
+                    </label>
+                    <label className="sheet-field sheet-field-wide">
+                      <span>验收说明</span>
+                      <input
+                        value={qaNote}
+                        onChange={(event) => setQaNote(event.target.value)}
+                        placeholder="例如：技能效果、数值、异常分支人工测试通过"
+                      />
+                    </label>
+                    <label className="sheet-field sheet-field-wide">
+                      <span>证据链接（可选）</span>
+                      <input
+                        value={qaEvidence}
+                        onChange={(event) => setQaEvidence(event.target.value)}
+                        placeholder="测试报告 / 截图 / 记录链接"
+                      />
+                    </label>
+                  </div>
+                  <div className="sheet-qa-actions">
+                    <button type="button" className="sheet-primary small" onClick={() => submitQa(detailItem)}>
+                      提交验收结果
+                    </button>
+                    <button type="button" className="sheet-ghost small" onClick={() => setModalQaOpen(false)}>
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : null}
               <div className="sheet-drawer-section-title">详细描述</div>
               {editingDetail ? (
                 <>
@@ -572,11 +555,21 @@ function ListTableWorkflowView({
                     <MarkdownView text={detailItem.detail} />
                   </div>
                   <div className="sheet-drawer-actions">
+                    {writable ? (
+                      <button
+                        type="button"
+                        className="sheet-primary"
+                        onClick={() => setModalQaOpen((value) => !value)}
+                      >
+                        {modalQaOpen ? '收起验收' : '记录验收'}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
-                      className="sheet-primary"
+                      className="sheet-header-btn"
                       disabled={!writable}
                       onClick={() => {
+                        setModalQaOpen(false);
                         setDetailDraft(detailItem.detail);
                         setEditingDetail(true);
                       }}
@@ -1130,7 +1123,7 @@ export function RequirementsPage({
         {!activeRequirement ? (
           <div className="sheet-titlebar">
             <div className="sheet-title-left">
-              <span className="sheet-page-heading">需求</span>
+              <span className="sheet-page-heading">需求列表</span>
               <span className="sheet-muted small">{tree.length} 个需求</span>
             </div>
             <div className="sheet-title-right">
@@ -1153,7 +1146,9 @@ export function RequirementsPage({
                 ← 需求列表
               </button>
               <span className="sheet-title-sep" />
-              <span className="sheet-detail-title">{activeRequirement.name}</span>
+              <span className="sheet-detail-title">子需求列表</span>
+              <span className="sheet-title-sep" />
+              <span className="sheet-context-name">{activeRequirement.name}</span>
               {selectedVersion ? (
                 <span className="sheet-version-badge">版本：{selectedVersion.name}</span>
               ) : null}
@@ -1173,7 +1168,9 @@ export function RequirementsPage({
                 ← 子需求列表
               </button>
               <span className="sheet-title-sep" />
-              <span className="sheet-detail-title">{activeSubRequirement.name}</span>
+              <span className="sheet-detail-title">任务列表</span>
+              <span className="sheet-title-sep" />
+              <span className="sheet-context-name">{activeSubRequirement.name}</span>
               {activeWorkflow ? (
                 <span className="workflow-pill workflow-pill-active sheet-workflow-pill">
                   {activeWorkflow.name} · {activeWorkflow.viewLabel}
