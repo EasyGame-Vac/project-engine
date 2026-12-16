@@ -8,6 +8,7 @@ import {
   deliveryFindingKey,
   latestDeliveryDecision,
   projectDeliveryDecisions,
+  projectFindings,
   type DeliveryReview,
   type DomainEvent,
   type ProjectState,
@@ -67,6 +68,7 @@ describe('交付审查 delivery/v1', () => {
       'version_status',
       'completed_item_no_independent_approval',
       'completed_item_change_after_review',
+      'completed_item_open_finding',
     ]);
 
     const svc = makeService();
@@ -534,6 +536,79 @@ describe('交付审查 delivery/v1', () => {
       reason: '已知提醒，仍然交付',
     });
     expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('已完成事项的未处置 fail / blocked / counterexample 发现只进 warning，处置后消失', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+
+    const item = addNode(svc, version, '有反例完成', { status: 'in_progress' });
+    const criterionId = addCriterion(svc, item, '反例条件');
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'docs/counterexample.md',
+      criterionIds: [criterionId],
+    });
+    submitForReview(svc, item);
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '存在反例',
+      findings: [
+        {
+          criterionId,
+          status: 'fail',
+          kind: 'counterexample',
+          note: '存在未覆盖反例',
+        },
+      ],
+    });
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+
+    const finding = projectFindings(svc.state).find((entry) => entry.itemId === item)!;
+    const before = delivery(svc.state, version);
+    const entry = before.warning.find(
+      (candidate) =>
+        candidate.code === 'completed_item_open_finding' && candidate.entityId === item,
+    );
+    expect(entry).toBeDefined();
+    expect(entry?.severity).toBe('warning');
+    expect(entry?.message).toContain('1 条');
+    expect(entry?.message).toContain(finding.findingId);
+    // 只提醒，不进入 blocking，也不改变 ship 裁决。
+    expect(before.blocking.some((candidate) => candidate.entityId === item)).toBe(false);
+    const revision = svc.revision;
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '已知反例，仍然交付',
+    });
+    expect(svc.revision).toBe(revision + 1);
+
+    svc.dispatch({
+      type: 'resolve_finding',
+      findingId: finding.findingId,
+      resolution: 'accepted',
+      reason: '接受该反例',
+    });
+    const after = delivery(svc.state, version);
+    expect(
+      after.warning.some(
+        (candidate) =>
+          candidate.code === 'completed_item_open_finding' && candidate.entityId === item,
+      ),
+    ).toBe(false);
+    expect(after.blocking.map((candidate) => candidate.code)).toEqual(
+      before.blocking.map((candidate) => candidate.code),
+    );
   });
 });
 

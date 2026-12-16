@@ -1,6 +1,7 @@
 import type { BriefVersionTarget, BuildWorkBriefOptions } from './brief.js';
 import { changesForItem } from './changes.js';
 import { latestDeliveryDecision } from './delivery.js';
+import { projectFindings, type FindingRecord } from './findings.js';
 import { descendantItemIds } from './graph.js';
 import { buildMissionBoard, type MissionFindingCode } from './mission.js';
 import { projectProposals } from './proposal.js';
@@ -46,7 +47,8 @@ export type DeliveryRuleCode =
   | 'risk_disposed'
   | 'version_status'
   | 'completed_item_no_independent_approval'
-  | 'completed_item_change_after_review';
+  | 'completed_item_change_after_review'
+  | 'completed_item_open_finding';
 
 export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'unfinished_items',
@@ -57,6 +59,7 @@ export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'version_status',
   'completed_item_no_independent_approval',
   'completed_item_change_after_review',
+  'completed_item_open_finding',
 ];
 
 /** 条目编码：任务台发现沿用原 code，交付级规则使用独立命名。 */
@@ -181,6 +184,20 @@ const UNFINISHED_ITEM_NAMES_LIMIT = 5;
 
 function percentText(value: number): string {
   return `${Math.round(value * 100)}%`;
+}
+
+/**
+ * 已完成事项仍需看见的未处置发现：status 为 fail / blocked，或 kind 为 counterexample。
+ *
+ * concern 与 pass 不进入交付提醒，避免把「有保留」当成必须处置的反例。
+ */
+function isCompletedItemOpenFinding(finding: FindingRecord): boolean {
+  return (
+    finding.status === 'open' &&
+    (finding.findingStatus === 'fail' ||
+      finding.findingStatus === 'blocked' ||
+      finding.kind === 'counterexample')
+  );
 }
 
 /** 版本状态规则：只在状态会影响交付判断时产生条目，进行中 / 验收中保持安静。 */
@@ -482,6 +499,13 @@ export function buildDeliveryReview(
         item !== undefined && item.deletedAt === null && item.status === 'completed',
     )
     .sort((a, b) => a.id.localeCompare(b.id));
+  const openFindingsByItem = new Map<string, FindingRecord[]>();
+  for (const finding of projectFindings(state)) {
+    if (finding.itemId === null || !isCompletedItemOpenFinding(finding)) continue;
+    const list = openFindingsByItem.get(finding.itemId);
+    if (list === undefined) openFindingsByItem.set(finding.itemId, [finding]);
+    else list.push(finding);
+  }
   for (const item of completedItems) {
     const reviews = reviewsByItem.get(item.id) ?? [];
     const latest = reviews[0] ?? null;
@@ -523,6 +547,23 @@ export function buildDeliveryReview(
           closeHint: `rdhub review ${item.name} 重新核对；必要时 rdhub reopen ${item.name} 后重新审查`,
         },
         deliveryRank('completed_item_change_after_review'),
+      );
+    }
+    const openFindings = openFindingsByItem.get(item.id) ?? [];
+    if (openFindings.length > 0) {
+      push(
+        {
+          code: 'completed_item_open_finding',
+          severity: 'warning',
+          source: 'delivery',
+          message:
+            `已完成事项「${item.name}」还有 ${openFindings.length} 条未处置发现` +
+            `（fail / blocked / counterexample）：` +
+            openFindings.map((finding) => finding.findingId).join('、'),
+          entityId: item.id,
+          closeHint: `rdhub finding resolve <findingId> --resolution <fixed|accepted|deferred|invalid> --reason <原因>；或 rdhub review ${item.name} 重新审查`,
+        },
+        deliveryRank('completed_item_open_finding'),
       );
     }
   }

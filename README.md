@@ -84,6 +84,8 @@ node packages/cli/bin/rdhub.mjs memory retract <结论 id> --reason "结论已�
 node packages/cli/bin/rdhub.mjs handoff --version <版本> --limit 5
 node packages/cli/bin/rdhub.mjs delivery <版本>
 node packages/cli/bin/rdhub.mjs delivery record <版本> ship --reason "验收通过"
+node packages/cli/bin/rdhub.mjs findings --status open
+node packages/cli/bin/rdhub.mjs finding resolve <findingId> --resolution fixed --reason "已补充反例验证"
 node packages/cli/bin/rdhub.mjs risk dispose <风险> mitigate --reason "准备降级方案" --review-at 2026-12-31
 node packages/cli/bin/rdhub.mjs risk dispositions --risk <风险>
 node packages/cli/bin/rdhub.mjs show <节点>
@@ -192,6 +194,22 @@ node packages/cli/bin/rdhub.mjs review record <事项> --verdict reject --reason
 无审查不阻断；当前有效的 reject 会让 `work close --verdict accept` 返回 `REVIEW_REJECTED`，
 但审查本身不替代验收门禁：`approve` 也不会让未满足的验收条件通过。协议口径见
 [实现决策](docs/实现决策.md) §32、§34。
+
+#### 发现处置：处置是事实，不是完成事项
+
+```bash
+# 1. 读回发现：默认全部，--status open 只看未处置
+node packages/cli/bin/rdhub.mjs findings --status open
+node packages/cli/bin/rdhub.mjs findings --item <事项> --json
+
+# 2. 记录处置：只追加 finding.resolved，不改事项状态或验收条件
+node packages/cli/bin/rdhub.mjs finding resolve <findingId> --resolution fixed --reason "已补充反例验证"
+```
+
+`--resolution` 固定为 `fixed | accepted | deferred | invalid`。处置不等于事项完成：事项仍要按验收门禁
+完成；`delivery/v1` 对已完成事项的未处置 `fail / blocked / counterexample` 发现只给
+`completed_item_open_finding` warning，处置后消失，不改变 blocking 或版本 `ship` 裁决。
+协议口径见 [实现决策](docs/实现决策.md) §35。
 
 ### 改动记录：提交事实，不是验收
 
