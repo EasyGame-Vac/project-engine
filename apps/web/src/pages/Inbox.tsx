@@ -59,6 +59,7 @@ const SEVERITY_NOTE: Record<InboxSeverity, string> = {
 
 const TYPE_LABEL: Record<InboxEntryType, string> = {
   finding: '对齐发现',
+  review_finding: '未处置发现',
   round: '工作回合',
   risk: '开放风险',
   review: '验收审查',

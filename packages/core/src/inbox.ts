@@ -6,6 +6,7 @@ import {
 } from './delivery.js';
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
+import { openActionableFindings, type FindingRecord } from './findings.js';
 import { ancestorItemIds, descendantItemIds } from './graph.js';
 import {
   buildMissionBoard,
@@ -66,6 +67,7 @@ export const INBOX_PROJECT_SCOPE_NAME = '项目级' as const;
  * 条目来源类型；固定顺序即同一严重度下的输出顺序。
  *
  * - finding：版本任务台的对齐发现（原样聚合，不重算规则）；
+ * - review_finding：审查里未处置且需要处理的发现（fail / blocked / concern）；
  * - round：没有最终裁决或回流待处理的回合；
  * - risk：版本范围内的开放风险；
  * - review：处于 review 的事项的验收审查；
@@ -76,6 +78,7 @@ export const INBOX_PROJECT_SCOPE_NAME = '项目级' as const;
  */
 export type InboxEntryType =
   | 'finding'
+  | 'review_finding'
   | 'round'
   | 'risk'
   | 'review'
@@ -86,6 +89,7 @@ export type InboxEntryType =
 /** 固定类型顺序。 */
 export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
   'finding',
+  'review_finding',
   'round',
   'risk',
   'review',
@@ -96,6 +100,14 @@ export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
 
 /** 默认条目上限：跨版本聚合可能很重，默认截断；--limit 可调整。 */
 export const INBOX_ENTRY_LIMIT = 20;
+
+/**
+ * 每个版本最多列出的未处置审查发现条数。
+ *
+ * 未处置发现可能很多；这里先按严重度与年龄排序再截断，避免淹没其它判断事实。
+ * 处置（finding.resolved）后对应条目立即消失。
+ */
+export const INBOX_REVIEW_FINDING_LIMIT = 10;
 
 /**
  * 未确认版本 Q&A 进入判断队列的年龄阈值（天）。
@@ -913,6 +925,39 @@ function reviewVerdictEntry(
 }
 
 /**
+ * 未处置审查发现条目：直接复用 finding/v1 的 open 投影，不重算处置规则。
+ *
+ * - 只收 fail / blocked / concern；pass 表示条件已满足，不进入判断台；
+ * - 严重度映射：fail / blocked → blocking（high），concern → warning（medium）；
+ * - entityId 固定为 findingId：同一发现只出现一条；
+ * - 消息带来源审查与事项，关闭方式指向 finding resolve。
+ */
+function reviewFindingEntry(
+  state: ProjectState,
+  board: MissionBoard,
+  finding: FindingRecord,
+): InboxEntry {
+  const item = finding.itemId === null ? undefined : state.items[finding.itemId];
+  const itemName = item?.name ?? finding.itemId ?? '未知事项';
+  const criterion = item?.criteria.find((entry) => entry.id === finding.criterionId);
+  const criterionText = criterion?.description ?? `未知条件（${finding.criterionId}）`;
+  const reviewLabel = finding.reviewId ?? finding.reviewEventId;
+  const noteText = finding.note.length === 0 ? '' : ` · ${finding.note}`;
+  return {
+    entityId: finding.findingId,
+    type: 'review_finding',
+    severity: finding.findingStatus === 'concern' ? 'warning' : 'blocking',
+    versionId: board.contract.target.id,
+    versionName: board.contract.target.name,
+    sourceId: finding.findingId,
+    message: `事项「${itemName}」的审查发现 ${finding.findingId}（${finding.findingStatus} · 来源审查 ${reviewLabel} · revision ${finding.recordedRevision}）：${criterionText}${noteText}`,
+    closeHint: `rdhub finding resolve ${finding.findingId} --resolution <fixed|accepted|deferred|invalid> --reason <原因>`,
+    since: finding.recordedAt,
+    ageDays: ageDaysOf(finding.recordedAt, board.generatedAt),
+  };
+}
+
+/**
  * 版本交付条目：处于 review 且没有「针对当前 revision」的 ship 裁决。
  *
  * 三种原因用不同文案区分：未裁决 / ship 已过期 / 被 hold。
@@ -992,6 +1037,18 @@ function latestReviewsByItem(state: ProjectState): Map<string, ReviewRecord> {
   return byItem;
 }
 
+/** 按事项归档需要处置的未决发现：同一发现只出现一次。 */
+function openFindingsByItem(state: ProjectState): Map<string, FindingRecord[]> {
+  const byItem = new Map<string, FindingRecord[]>();
+  for (const finding of openActionableFindings(state)) {
+    if (finding.itemId === null) continue;
+    const list = byItem.get(finding.itemId);
+    if (list === undefined) byItem.set(finding.itemId, [finding]);
+    else list.push(finding);
+  }
+  return byItem;
+}
+
 /** 一个版本任务台的待判断事实；全部复用既有投影，不重算 mission / work 规则。 */
 function entriesOfBoard(
   state: ProjectState,
@@ -999,8 +1056,10 @@ function entriesOfBoard(
   board: MissionBoard,
   options: BuildInboxOptions,
   latestReviews: ReadonlyMap<string, ReviewRecord>,
+  findingsByItem: ReadonlyMap<string, FindingRecord[]>,
 ): InboxEntry[] {
   const entries: InboxEntry[] = [];
+  const reviewFindingEntries: InboxEntry[] = [];
 
   for (const finding of board.findings) {
     entries.push(findingEntry(state, board, finding));
@@ -1049,7 +1108,14 @@ function entriesOfBoard(
     if (item.status === 'in_progress' && calculator.blockedBy(itemId).length > 0) {
       entries.push(blockedEntry(state, calculator, board, itemId));
     }
+    for (const finding of findingsByItem.get(itemId) ?? []) {
+      reviewFindingEntries.push(reviewFindingEntry(state, board, finding));
+    }
   }
+
+  // 未处置发现先按严重度与年龄排序，再按版本截断，避免淹没其它判断事实。
+  reviewFindingEntries.sort(compareEntries);
+  entries.push(...reviewFindingEntries.slice(0, INBOX_REVIEW_FINDING_LIMIT));
 
   return entries;
 }
@@ -1066,11 +1132,32 @@ function sourceRank(sourceId: string): number {
   return INBOX_SOURCE_RANK[sourceId] ?? 1;
 }
 
-/** 固定排序：严重度 → 类型 → 实体 → 来源优先级 → 来源 → 说明。 */
+/** 年龄排序：已知时间在前且旧的在先；无法解析的时间排最后，不按 0 天兜底。 */
+function compareSince(a: InboxEntry, b: InboxEntry): number {
+  const at = a.since === null ? null : Date.parse(a.since);
+  const bt = b.since === null ? null : Date.parse(b.since);
+  if (at === null && bt === null) return 0;
+  if (at === null) return 1;
+  if (bt === null) return -1;
+  return at - bt;
+}
+
+/**
+ * 固定排序：严重度 → 类型 → 实体 → 来源优先级 → 来源 → 说明。
+ *
+ * 未处置发现是同类事实：同一严重度下按年龄（旧的先）再按 findingId，
+ * 让长期未处置的发现先被看到；其它类型保持原有排序。
+ */
 function compareEntries(a: InboxEntry, b: InboxEntry): number {
+  const severity = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+  if (severity !== 0) return severity;
+  const type = INBOX_ENTRY_TYPES.indexOf(a.type) - INBOX_ENTRY_TYPES.indexOf(b.type);
+  if (type !== 0) return type;
+  if (a.type === 'review_finding' && b.type === 'review_finding') {
+    const age = compareSince(a, b);
+    if (age !== 0) return age;
+  }
   return (
-    SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] ||
-    INBOX_ENTRY_TYPES.indexOf(a.type) - INBOX_ENTRY_TYPES.indexOf(b.type) ||
     a.entityId.localeCompare(b.entityId) ||
     sourceRank(a.sourceId) - sourceRank(b.sourceId) ||
     a.sourceId.localeCompare(b.sourceId) ||
@@ -1098,6 +1185,7 @@ function countEntries(entries: readonly InboxEntry[]): InboxCounts {
   const bySeverity: Record<InboxSeverity, number> = { blocking: 0, warning: 0, info: 0 };
   const byType: Record<InboxEntryType, number> = {
     finding: 0,
+    review_finding: 0,
     round: 0,
     risk: 0,
     review: 0,
@@ -1117,8 +1205,9 @@ function countEntries(entries: readonly InboxEntry[]): InboxCounts {
  *
  * 纯函数、只读：
  * - 默认遍历全部未取消版本；显式 --version 时只处理该版本，解析错误与 mission 一致；
- * - 聚合全部来自既有投影：任务台发现 / 回合 / 风险、work 验收审查、依赖阻塞，
- *   以及未确认且超龄的版本 Q&A（只保留问题与关联，closeHint 指向 qa confirm）；
+ * - 聚合全部来自既有投影：任务台发现 / 回合 / 风险、work 验收审查、依赖阻塞、
+ *   未处置审查发现（fail / blocked / concern），以及未确认且超龄的版本 Q&A
+ *   （只保留问题与关联，closeHint 指向 qa confirm）；
  * - 固定严重度与类型排序，按实体去重；limit 只截断输出，counts 与 entries 一致；
  * - generatedAt 由调用方注入，年龄无法解析时为 null；
  * - resolved 只回读事件流里的裁决 / 回流 / 完成 / 重开，与 entries / counts 独立；
@@ -1153,9 +1242,12 @@ export function buildInbox(state: ProjectState, options: BuildInboxOptions): Inb
 
   const calculator = new ProjectCalculator(state, options.derived);
   const latestReviews = latestReviewsByItem(state);
+  const findingsByItem = openFindingsByItem(state);
   const entries: InboxEntry[] = [];
   for (const board of boards) {
-    entries.push(...entriesOfBoard(state, calculator, board, options, latestReviews));
+    entries.push(
+      ...entriesOfBoard(state, calculator, board, options, latestReviews, findingsByItem),
+    );
   }
 
   // 提案独立于版本任务台收集一次：同一提案只出现一条，不会按版本重复。

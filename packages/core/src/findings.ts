@@ -41,6 +41,17 @@ export const FINDING_REASON_MAX_LENGTH = 2000;
 /** 发现当前状态：尚未处置 / 已有最新处置。 */
 export type FindingState = 'open' | 'resolved';
 
+/**
+ * 需要处置的未决发现状态：pass 表示条件已满足，不进入判断台或回合提醒。
+ *
+ * 固定顺序即严重度：fail → blocked → concern。
+ */
+export const ACTIONABLE_FINDING_STATUSES: readonly ReviewFindingStatus[] = [
+  'fail',
+  'blocked',
+  'concern',
+];
+
 /** YYYY-MM-DD 且必须是真实日历日期（拒绝 2026-02-30）。 */
 export function isFindingReviewDate(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -258,6 +269,27 @@ export function projectFindings(state: ProjectState): FindingRecord[] {
 /** 按稳定 id 查找当前项目的发现；不存在返回 null。 */
 export function findFinding(state: ProjectState, findingId: string): FindingRecord | null {
   return projectFindings(state).find((entry) => entry.findingId === findingId) ?? null;
+}
+
+/** 发现是否仍需处置：已处置或 pass 不进入判断台 / 回合提醒。 */
+export function isOpenFindingActionable(finding: FindingRecord): boolean {
+  return (
+    finding.status === 'open' &&
+    ACTIONABLE_FINDING_STATUSES.includes(finding.findingStatus)
+  );
+}
+
+/** 全项目需要处置的未决发现；顺序与 projectFindings 一致（最新在前）。 */
+export function openActionableFindings(state: ProjectState): FindingRecord[] {
+  return projectFindings(state).filter(isOpenFindingActionable);
+}
+
+/** 指定事项需要处置的未决发现；没有匹配返回空数组。 */
+export function openActionableFindingsFor(
+  state: ProjectState,
+  itemId: string,
+): FindingRecord[] {
+  return openActionableFindings(state).filter((finding) => finding.itemId === itemId);
 }
 
 /** 全部发现处置事实投影（最新在前）；没有匹配发现或坏 payload 的事件被跳过。 */

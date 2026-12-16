@@ -12,8 +12,12 @@ import { changesForItem, projectChanges, type ChangeRecord } from './changes.js'
 import { projectChecks, type CriterionCheck } from './checks.js';
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
+import {
+  ACTIONABLE_FINDING_STATUSES,
+  openActionableFindingsFor,
+} from './findings.js';
 import { planMetaOfEvent } from './plan.js';
-import { latestReviewFor } from './review.js';
+import { latestReviewFor, type ReviewFindingStatus } from './review.js';
 import {
   buildWorkThread,
   reviewExpiredBy,
@@ -67,17 +71,21 @@ export interface WorkVerdict {
 }
 
 /** 回合裁决的审查提醒码；固定顺序见 WORK_REVIEW_WARNING_CODES。 */
-export type WorkReviewWarningCode = 'self_review' | 'change_after_review';
+export type WorkReviewWarningCode = 'self_review' | 'change_after_review' | 'open_finding';
 
 export const WORK_REVIEW_WARNING_CODES: readonly WorkReviewWarningCode[] = [
   'self_review',
   'change_after_review',
+  'open_finding',
 ];
 
 /** 一条审查提醒：只陈述事实，不评价审查质量。 */
 export interface WorkReviewWarning {
   code: WorkReviewWarningCode;
-  /** 相关审查 id：优先 reviewId，旧事件退回 eventId。 */
+  /**
+   * 相关审查 id：优先 reviewId，旧事件退回 eventId。
+   * open_finding 取最新一条未处置发现的来源审查。
+   */
   reviewId: string;
   message: string;
 }
@@ -340,31 +348,55 @@ function byRecentThenId<T extends { id: string; createdAt: string }>(a: T, b: T)
 }
 
 /**
- * 最新审查的提醒：自审、审查后仍有改动。
+ * 回合提醒：自审、审查后仍有改动、该事项仍有未处置发现。
  *
- * 只读事件事实：独立性来自 review 事件快照；改动窗口以审查事件自身的 revision 为界，
- * 旧审查缺少 reviewedRevision 也能判断。提醒不是门禁。
+ * 只读事实：独立性来自 review 事件快照；改动窗口以审查事件自身的 revision 为界，
+ * 旧审查缺少 reviewedRevision 也能判断。提醒不是门禁，不改变裁决 id。
+ * open_finding 追加在固定顺序末尾，处置（finding.resolved）后立即消失。
  */
 function reviewWarningsOf(state: ProjectState, itemId: string): WorkReviewWarning[] {
-  const latest = latestReviewFor(state, itemId);
-  if (latest === null) return [];
-  const reviewId = latest.reviewId ?? latest.eventId;
   const warnings: WorkReviewWarning[] = [];
-  if (latest.independence === 'self') {
+  const latest = latestReviewFor(state, itemId);
+  if (latest !== null) {
+    const reviewId = latest.reviewId ?? latest.eventId;
+    if (latest.independence === 'self') {
+      warnings.push({
+        code: 'self_review',
+        reviewId,
+        message: `最新审查由同一操作者记录（${latest.actorId}）：自审不冒充独立审查`,
+      });
+    }
+    const latestChange = changesForItem(state, itemId)[0] ?? null;
+    if (latestChange !== null && latestChange.recordedRevision > latest.projectRevision) {
+      warnings.push({
+        code: 'change_after_review',
+        reviewId,
+        message: `最新审查（revision ${latest.projectRevision}）之后仍有改动（最新 revision ${latestChange.recordedRevision}）：结论可能已过期`,
+      });
+    }
+  }
+
+  const openFindings = openActionableFindingsFor(state, itemId);
+  if (openFindings.length > 0) {
+    const counts: Record<ReviewFindingStatus, number> = {
+      pass: 0,
+      fail: 0,
+      blocked: 0,
+      concern: 0,
+    };
+    for (const finding of openFindings) counts[finding.findingStatus] += 1;
+    const summary = ACTIONABLE_FINDING_STATUSES.filter((status) => counts[status] > 0)
+      .map((status) => `${status} ${counts[status]}`)
+      .join(' / ');
+    const ids = openFindings.map((finding) => finding.findingId).join('、');
+    const newest = openFindings[0]!;
     warnings.push({
-      code: 'self_review',
-      reviewId,
-      message: `最新审查由同一操作者记录（${latest.actorId}）：自审不冒充独立审查`,
+      code: 'open_finding',
+      reviewId: newest.reviewId ?? newest.reviewEventId,
+      message: `未处置审查发现 ${openFindings.length} 条（${summary}）：${ids}；处置后提醒立即消失`,
     });
   }
-  const latestChange = changesForItem(state, itemId)[0] ?? null;
-  if (latestChange !== null && latestChange.recordedRevision > latest.projectRevision) {
-    warnings.push({
-      code: 'change_after_review',
-      reviewId,
-      message: `最新审查（revision ${latest.projectRevision}）之后仍有改动（最新 revision ${latestChange.recordedRevision}）：结论可能已过期`,
-    });
-  }
+
   return warnings;
 }
 

@@ -14,6 +14,7 @@ import {
   latestReviewFor,
   missionHandoffPlanId,
   projectChecks,
+  projectFindings,
   reviewExpiredBy,
   simulatePlan,
   summarizeWorkThread,
@@ -816,6 +817,83 @@ describe('工作回合 work/v1', () => {
       reason: '独立审查',
     });
     expect(episode(svc.state, item).verdict.reviewWarnings).toEqual([]);
+  });
+
+  it('未处置发现提醒：列出 fail / blocked / concern 数量与 id，追加在固定顺序末尾', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '发现提醒事项');
+    for (const description of ['失败条件', '无法判断条件', '保留条件']) {
+      svc.dispatch({
+        type: 'add_criterion',
+        nodeId: item,
+        description,
+        required: false,
+      });
+    }
+    const criteria = svc.state.items[item]!.criteria.map((criterion) => criterion.id);
+    submitForReview(svc, item);
+
+    // 裁决由状态与验收决定，与未处置发现无关。
+    const before = episode(svc.state, item);
+    expect(before.verdict.id).toBe('accept');
+    expect(before.verdict.reviewWarnings).toEqual([]);
+
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '发现问题',
+      findings: [
+        { criterionId: criteria[0]!, status: 'fail', note: '没有测试报告' },
+        { criterionId: criteria[1]!, status: 'blocked', note: '无法复现' },
+      ],
+    });
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '保留意见',
+      findings: [{ criterionId: criteria[2]!, status: 'concern', note: '先上线' }],
+    });
+
+    const findings = projectFindings(svc.state).filter((finding) => finding.itemId === item);
+    expect(findings).toHaveLength(3);
+    const ids = findings.map((finding) => finding.findingId);
+
+    const warned = episode(svc.state, item);
+    expect(warned.verdict.id).toBe('accept');
+    expect(warned.verdict.reviewWarnings.map((warning) => warning.code)).toEqual([
+      'self_review',
+      'open_finding',
+    ]);
+    const warning = warned.verdict.reviewWarnings.find(
+      (entry) => entry.code === 'open_finding',
+    );
+    expect(warning?.message).toContain('fail 1');
+    expect(warning?.message).toContain('blocked 1');
+    expect(warning?.message).toContain('concern 1');
+    for (const id of ids) expect(warning?.message).toContain(id);
+    expect(warning?.reviewId).toBe(findings[0]?.reviewId ?? findings[0]?.reviewEventId);
+
+    // 提醒不是门禁：accept 仍然生成 complete_node。
+    expect(
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '提醒不阻止接受' }),
+    ).toEqual([{ type: 'complete_node', nodeId: item, reason: '提醒不阻止接受' }]);
+
+    // 全部处置后提醒立即消失，裁决不变。
+    for (const id of ids) {
+      svc.dispatch({
+        type: 'resolve_finding',
+        findingId: id,
+        resolution: 'accepted',
+        reason: '已处置',
+      });
+    }
+    const cleared = episode(svc.state, item);
+    expect(cleared.verdict.id).toBe('accept');
+    expect(cleared.verdict.reviewWarnings.some((entry) => entry.code === 'open_finding')).toBe(
+      false,
+    );
   });
 
   it('裁决 rework：review 退回进行中，completed 先重开，各写一条推进记录', () => {

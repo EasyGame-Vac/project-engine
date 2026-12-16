@@ -11,6 +11,7 @@ import {
   draftMissionHandoff,
   draftWorkVerdictPlan,
   missionHandoffPlanId,
+  projectFindings,
   simulatePlan,
   type BuildInboxOptions,
   type Inbox,
@@ -77,6 +78,7 @@ function expectConsistent(result: Inbox): void {
   const bySeverity = { blocking: 0, warning: 0, info: 0 };
   const byType = {
     finding: 0,
+    review_finding: 0,
     round: 0,
     risk: 0,
     review: 0,
@@ -109,6 +111,7 @@ describe('判断队列 inbox/v1', () => {
       bySeverity: { blocking: 0, warning: 0, info: 0 },
       byType: {
         finding: 0,
+        review_finding: 0,
         round: 0,
         risk: 0,
         review: 0,
@@ -972,6 +975,115 @@ describe('判断队列：审查结论', () => {
     expect(entries[0]?.sourceId).toBe('review_verdict');
     expect(entries[0]?.severity).toBe('blocking');
     expect(result.counts.byType.review).toBe(1);
+    expectConsistent(result);
+  });
+});
+
+describe('判断队列：未处置发现', () => {
+  function setup() {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '审查事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    const fail = addCriterion(svc, item, '失败条件');
+    const blocked = addCriterion(svc, item, '无法判断条件');
+    const concern = addCriterion(svc, item, '保留条件');
+    const pass = addCriterion(svc, item, '通过条件');
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '发现问题',
+      findings: [
+        { criterionId: fail, status: 'fail', note: '没有测试报告' },
+        { criterionId: blocked, status: 'blocked', note: '无法复现' },
+        { criterionId: concern, status: 'concern', note: '先上线' },
+        { criterionId: pass, status: 'pass', note: '已核对' },
+      ],
+    });
+    return { svc, version, item, findings: projectFindings(svc.state) };
+  }
+
+  it('review_finding：按状态映射严重度，pass 不出现，带来源审查、事项与处置命令', () => {
+    const { svc, version, findings } = setup();
+    const result = inbox(svc.state);
+    const entries = result.entries.filter((entry) => entry.type === 'review_finding');
+    expect(entries).toHaveLength(3);
+    const byId = new Map(entries.map((entry) => [entry.entityId, entry]));
+
+    for (const finding of findings.filter((entry) => entry.findingStatus !== 'pass')) {
+      const entry = byId.get(finding.findingId);
+      expect(entry).toMatchObject({
+        entityId: finding.findingId,
+        sourceId: finding.findingId,
+        versionId: version,
+        versionName: 'V0.1',
+        since: finding.recordedAt,
+      });
+      expect(entry?.severity).toBe(
+        finding.findingStatus === 'concern' ? 'warning' : 'blocking',
+      );
+      expect(entry?.message).toContain('审查事项');
+      expect(entry?.message).toContain('来源审查');
+      expect(entry?.message).toContain(finding.reviewId ?? finding.reviewEventId);
+      expect(entry?.closeHint).toContain(`rdhub finding resolve ${finding.findingId}`);
+      expect(entry?.ageDays).not.toBeNull();
+    }
+
+    const passFinding = findings.find((finding) => finding.findingStatus === 'pass')!;
+    expect(byId.has(passFinding.findingId)).toBe(false);
+    // 同一 findingId 只出现一次。
+    expect(
+      result.entries.filter((entry) => entry.entityId === findings[0]!.findingId),
+    ).toHaveLength(1);
+    expectConsistent(result);
+  });
+
+  it('排序：blocking 发现先于 warning；同一严重度下旧的发现先出现', () => {
+    const { svc, item, findings } = setup();
+    const entries = inbox(svc.state).entries.filter(
+      (entry) => entry.type === 'review_finding',
+    );
+    const failIndex = entries.findIndex((entry) => entry.severity === 'blocking');
+    const concernIndex = entries.findIndex((entry) => entry.severity === 'warning');
+    expect(failIndex).toBeGreaterThanOrEqual(0);
+    expect(concernIndex).toBeGreaterThan(failIndex);
+
+    // 第二次审查产生新的同严重度发现：旧的仍排在前面。
+    const criterion = svc.state.items[item]!.criteria[0]!.id;
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '再次审查',
+      findings: [{ criterionId: criterion, status: 'fail', note: '仍未通过' }],
+    });
+    const all = projectFindings(svc.state);
+    const older = findings.find((finding) => finding.findingStatus === 'fail')!;
+    const newer = all.find(
+      (finding) => finding.findingId !== older.findingId && finding.findingStatus === 'fail',
+    )!;
+    const sorted = inbox(svc.state).entries.filter(
+      (entry) => entry.type === 'review_finding',
+    );
+    expect(sorted.findIndex((entry) => entry.entityId === older.findingId)).toBeLessThan(
+      sorted.findIndex((entry) => entry.entityId === newer.findingId),
+    );
+  });
+
+  it('处置后条目立即消失，其它未处置发现保留', () => {
+    const { svc, findings } = setup();
+    const target = findings.find((finding) => finding.findingStatus === 'fail')!;
+    svc.dispatch({
+      type: 'resolve_finding',
+      findingId: target.findingId,
+      resolution: 'fixed',
+      reason: '已补充测试报告',
+    });
+
+    const result = inbox(svc.state);
+    expect(result.entries.some((entry) => entry.entityId === target.findingId)).toBe(false);
+    expect(result.entries.filter((entry) => entry.type === 'review_finding')).toHaveLength(2);
     expectConsistent(result);
   });
 });
