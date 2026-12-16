@@ -444,6 +444,35 @@ describe('finding/v1 投影', () => {
     });
   });
 
+  it('后续审查同条件 pass 不自动关闭旧发现：只有 finding.resolved 才改变 status', () => {
+    const svc = makeService();
+    const { item, first } = addReviewItem(svc);
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '先驳回',
+      findings: [{ criterionId: first, status: 'fail', note: '缺少报告' }],
+    });
+    const before = projectFindings(svc.state)[0]!;
+
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '后通过',
+      findings: [{ criterionId: first, status: 'pass', note: '已复核' }],
+    });
+
+    const after = findFinding(svc.state, before.findingId)!;
+    expect(after.status).toBe('open');
+    expect(after.latestResolution).toBeNull();
+    expect(after.resolutions).toEqual([]);
+    // 旧发现仍是原样的一条；后续 pass 是新的发现，不会改写历史。
+    expect(after.findingStatus).toBe('fail');
+    expect(projectFindings(svc.state).filter((entry) => entry.findingId === before.findingId)).toHaveLength(1);
+  });
+
   it('旧审查 reviewId 不唯一时不崩溃、保持只读：同一 findingId 只认第一条', () => {
     const svc = makeService();
     const { item, first } = addReviewItem(svc);

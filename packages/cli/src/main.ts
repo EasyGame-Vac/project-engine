@@ -148,7 +148,7 @@ const HELP = `研发中台 CLI（rdhub）
                                        记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
   risk dispositions [--risk <风险>] [--json]
                                        风险处置投影（最新在前，只读；处置 ≠ 关闭，风险状态不变）
-  review <事项> [--json]               审查包：契约 / 条件与证据 / 检查 / 可证伪性 / 未决问题 / 最新结论与历史（只读）
+  review <事项> [--json]               审查包：契约 / 条件与证据 / 检查 / 可证伪性 / 未决问题 / 未处置发现 / 最新结论与历史（只读）
   review record <事项> --verdict approve|reject --reason <原因>
          [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]]...
                                        记录审查结论：只追加 review.recorded 并快照当时条件状态；
@@ -1183,6 +1183,50 @@ function renderReview(packet: ReviewPacket, state: ProjectState): string {
   if (packet.openQuestions.length === 0) lines.push('    （无）');
   for (const question of packet.openQuestions) {
     lines.push(`    - [${question.code}] ${question.message}`);
+  }
+
+  lines.push('  未处置发现（启发式，不是审查结论）：');
+  if (packet.openFindings.length === 0) {
+    lines.push('    （无）');
+  } else {
+    lines.push(
+      `    共 ${packet.openFindingsTotal} 条${
+        packet.openFindingsTruncated ? `，仅显示前 ${packet.openFindings.length} 条` : ''
+      }`,
+    );
+    for (const finding of packet.openFindings) {
+      const criterion =
+        finding.criterionDescription === null
+          ? `未知条件（${finding.criterionId}）`
+          : `${finding.criterionDescription}（${finding.criterionId}）`;
+      const source = `${finding.reviewId ?? finding.reviewEventId} · r${finding.reviewRevision}`;
+      const change =
+        finding.latestChangeRevision === null
+          ? '发现后改动 0'
+          : `发现后改动 ${finding.changesSinceFinding} · 最近 r${finding.latestChangeRevision}`;
+      lines.push(
+        `    - [${finding.status}${finding.kind === 'other' ? '' : `/${finding.kind}`}] ${criterion} · 来源 ${source} · 年龄 ${finding.ageRevisions} · ${change} · 提示 [${finding.hints.join(', ')}]`,
+      );
+      if (finding.note.length > 0) lines.push(`        说明：${finding.note}`);
+      const targets = [
+        ...(finding.evidence === null
+          ? []
+          : [
+              finding.evidence.label === null
+                ? `未知证据（${finding.evidence.id}）`
+                : `证据 ${finding.evidence.label}（${finding.evidence.id}）`,
+            ]),
+        ...(finding.change === null
+          ? []
+          : [
+              finding.change.label === null
+                ? `未知改动（${finding.change.id}）`
+                : `改动 ${finding.change.label.slice(0, 12)}（${finding.change.id}）`,
+            ]),
+      ];
+      if (targets.length > 0) lines.push(`        目标：${targets.join(' · ')}`);
+      lines.push(`        findingId：${finding.findingId}`);
+    }
   }
 
   lines.push('');

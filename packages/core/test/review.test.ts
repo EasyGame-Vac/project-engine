@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
   REVIEW_CHANGE_LIMIT,
   REVIEW_INDEPENDENCE_VALUES,
+  REVIEW_OPEN_FINDING_HINT_CODES,
+  REVIEW_OPEN_FINDING_LIMIT,
+  REVIEW_OPEN_FINDING_STATUS_SEVERITY,
   REVIEW_SCHEMA_VERSION,
   buildReviewPacket,
   latestReviewFor,
+  projectFindings,
   projectReviews,
   reviewIndependenceFor,
   reviewOfEvent,
@@ -325,6 +329,267 @@ describe('可证伪性分节', () => {
     expect(entry.hints).not.toContain('evidence_before_change');
     // 旧审查仍然存在，所以不报 no_review_with_change。
     expect(entry.hints).not.toContain('no_review_with_change');
+  });
+});
+
+describe('未处置发现分节', () => {
+  it('open 发现带来源、目标、年龄与提示；已处置不出现，构建只读且输出稳定', () => {
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'docs/report.md',
+      criterionIds: [requiredId],
+    });
+    const evidenceId = svc.state.items[item]!.evidence[0]!.id;
+    const commit = 'a'.repeat(40);
+    const changeId = svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit,
+      summary: '改动',
+      files: [{ path: 'src/a.ts' }],
+    })[0]!.eventId;
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '缺少覆盖',
+      findings: [
+        {
+          criterionId: requiredId,
+          status: 'fail',
+          kind: 'evidence',
+          evidenceId,
+          changeId,
+          note: '报告没有覆盖边界',
+        },
+      ],
+    });
+
+    const first = packet(svc, item);
+    expect(first.openFindingsTotal).toBe(1);
+    expect(first.openFindingsTruncated).toBe(false);
+    const entry = first.openFindings[0]!;
+    expect(entry).toMatchObject({
+      criterionId: requiredId,
+      criterionDescription: '测试通过',
+      status: 'fail',
+      kind: 'evidence',
+      note: '报告没有覆盖边界',
+      changesSinceFinding: 0,
+      latestChangeRevision: null,
+      ageRevisions: 0,
+      hints: ['no_change_since_finding', 'no_recheck'],
+    });
+    expect(entry.reviewId).not.toBeNull();
+    expect(entry.findingId).toBe(`${entry.reviewId}:${requiredId}`);
+    expect(entry.reviewEventId.length).toBeGreaterThan(0);
+    expect(entry.reviewRevision).toBe(svc.state.project.revision);
+    expect(entry.reviewedRevision).not.toBeNull();
+    expect(entry.reviewedRevision!).toBeLessThan(entry.reviewRevision);
+    expect(entry.evidence).toEqual({ id: evidenceId, label: 'docs/report.md' });
+    expect(entry.change).toEqual({ id: changeId, label: commit });
+
+    // 发现之后有改动：提示切换，改动数与最近改动 revision 一起更新。
+    const revisionBeforeChange = svc.state.project.revision;
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'b'.repeat(40),
+      summary: '发现后改动',
+      files: [{ path: 'src/b.ts' }],
+    });
+    const after = packet(svc, item).openFindings[0]!;
+    expect(after.changesSinceFinding).toBe(1);
+    expect(after.latestChangeRevision).toBe(revisionBeforeChange + 1);
+    expect(after.ageRevisions).toBe(revisionBeforeChange + 1 - entry.reviewRevision);
+    expect(after.hints).toEqual(['change_since_finding', 'no_recheck']);
+
+    // 只读：同一 revision 连续构建完全一致，不产生事件、不推进 revision。
+    const revision = svc.state.project.revision;
+    const eventCount = svc.state.events.length;
+    const stableA = packet(svc, item);
+    const stableB = packet(svc, item);
+    expect(stableA).toEqual(stableB);
+    expect(JSON.stringify(stableA)).toBe(JSON.stringify(stableB));
+    expect(svc.state.project.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+
+    // 已处置：从分节消失，总数同步减少。
+    svc.dispatch({
+      type: 'resolve_finding',
+      findingId: entry.findingId,
+      resolution: 'fixed',
+      reason: '已修复',
+    });
+    const resolved = packet(svc, item);
+    expect(resolved.openFindings.some((finding) => finding.findingId === entry.findingId)).toBe(
+      false,
+    );
+    expect(resolved.openFindingsTotal).toBe(0);
+  });
+
+  it('后续审查同条件 pass 不自动关闭旧发现：旧发现仍在现场并给 reverified_by_later_review', () => {
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '先驳回',
+      findings: [{ criterionId: requiredId, status: 'fail', note: '缺少覆盖' }],
+    });
+    const before = packet(svc, item).openFindings[0]!;
+
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '已复核',
+      findings: [{ criterionId: requiredId, status: 'pass', note: '已覆盖' }],
+    });
+
+    const after = packet(svc, item);
+    const old = after.openFindings.find((finding) => finding.findingId === before.findingId)!;
+    expect(old).toBeDefined();
+    expect(old.status).toBe('fail');
+    expect(old.hints).toContain('reverified_by_later_review');
+    expect(old.hints).not.toContain('no_recheck');
+    // pass 本身是新的 open 发现；finding/v1 只认 finding.resolved，不推断处置。
+    const pass = after.openFindings.find((finding) => finding.findingId !== before.findingId)!;
+    expect(pass.status).toBe('pass');
+    expect(pass.hints).toContain('no_recheck');
+    expect(after.openFindingsTotal).toBe(2);
+  });
+
+  it('固定排序：status 严重度优先，其次来源 revision', () => {
+    expect(REVIEW_OPEN_FINDING_STATUS_SEVERITY).toEqual(['fail', 'blocked', 'concern', 'pass']);
+
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '排序事项', { status: 'in_progress' });
+    for (const description of ['条件一', '条件二', '条件三', '条件四']) {
+      svc.dispatch({ type: 'add_criterion', nodeId: item, description, required: true });
+    }
+    const [first, second, third, fourth] = svc.state.items[item]!.criteria.map(
+      (criterion) => criterion.id,
+    );
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '第一次',
+      findings: [
+        { criterionId: first!, status: 'fail', note: '' },
+        { criterionId: second!, status: 'concern', note: '' },
+      ],
+    });
+    const firstRevision = svc.state.project.revision;
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '第二次',
+      findings: [
+        { criterionId: third!, status: 'fail', note: '' },
+        { criterionId: fourth!, status: 'blocked', note: '' },
+      ],
+    });
+
+    const review = packet(svc, item);
+    expect(review.openFindings.map((entry) => entry.status)).toEqual([
+      'fail',
+      'fail',
+      'blocked',
+      'concern',
+    ]);
+    expect(review.openFindings.map((entry) => entry.criterionId)).toEqual([
+      first,
+      third,
+      fourth,
+      second,
+    ]);
+    // 同一严重度按来源 revision 升序。
+    expect(review.openFindings[0]!.reviewRevision).toBe(firstRevision);
+    expect(review.openFindings[1]!.reviewRevision).toBeGreaterThan(firstRevision);
+    // 提示码固定顺序。
+    for (const entry of review.openFindings) {
+      const indices = entry.hints.map((hint) => REVIEW_OPEN_FINDING_HINT_CODES.indexOf(hint));
+      expect(indices).toEqual([...indices].sort((left, right) => left - right));
+    }
+  });
+
+  it('上限：只展示前 N 条，总数与截断标记覆盖全部，顺序稳定', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '批量事项', { status: 'in_progress' });
+    for (let index = 0; index <= REVIEW_OPEN_FINDING_LIMIT; index += 1) {
+      svc.dispatch({
+        type: 'add_criterion',
+        nodeId: item,
+        description: `条件 ${index}`,
+        required: true,
+      });
+    }
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'reject',
+      reason: '批量发现',
+      findings: svc.state.items[item]!.criteria.map((criterion) => ({
+        criterionId: criterion.id,
+        status: 'fail' as const,
+        note: '',
+      })),
+    });
+
+    const review = packet(svc, item);
+    expect(review.openFindingsTotal).toBe(REVIEW_OPEN_FINDING_LIMIT + 1);
+    expect(review.openFindings).toHaveLength(REVIEW_OPEN_FINDING_LIMIT);
+    expect(review.openFindingsTruncated).toBe(true);
+    const findingIds = review.openFindings.map((entry) => entry.findingId);
+    expect(findingIds).toEqual([...findingIds].sort());
+    expect(packet(svc, item).openFindings.map((entry) => entry.findingId)).toEqual(findingIds);
+  });
+
+  it('悬空条件 / 证据 / 改动读时显示未知，不抛错', () => {
+    const svc = makeService();
+    const { item } = addItemWithCriteria(svc);
+    const legacy: DomainEvent = {
+      eventId: 'event-legacy-open-finding',
+      projectId: svc.state.project.id,
+      nodeId: item,
+      actorId: 'legacy-actor',
+      actorType: 'user',
+      type: 'review.recorded',
+      projectRevision: svc.state.project.revision + 1,
+      occurredAt: '2026-12-01T00:00:00.000Z',
+      payload: {
+        itemId: item,
+        verdict: 'reject',
+        reason: '旧审查',
+        findings: [
+          {
+            criterionId: 'missing-criterion',
+            status: 'fail',
+            kind: 'drift',
+            evidenceId: 'missing-evidence',
+            changeId: 'missing-change',
+            note: '旧发现',
+          },
+        ],
+      },
+      correlationId: null,
+      reason: '旧审查',
+    };
+    const state: ProjectState = { ...svc.state, events: [...svc.state.events, legacy] };
+
+    const review = buildReviewPacket(state, item, { generatedAt: GENERATED_AT });
+    const entry = review.openFindings[0]!;
+    expect(entry.criterionDescription).toBeNull();
+    expect(entry.evidence).toEqual({ id: 'missing-evidence', label: null });
+    expect(entry.change).toEqual({ id: 'missing-change', label: null });
+    expect(entry.hints).toEqual(['no_change_since_finding', 'no_recheck']);
   });
 });
 

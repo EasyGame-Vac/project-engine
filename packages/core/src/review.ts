@@ -6,6 +6,7 @@ import {
 import { projectChecks, type CheckOutcome, type CriterionCheck } from './checks.js';
 import { ProjectCalculator } from './derived.js';
 import { DomainError } from './errors.js';
+import { projectFindings } from './findings.js';
 import { childItemIds, getItem, itemParentId } from './graph.js';
 import type {
   AcceptanceResult,
@@ -399,6 +400,84 @@ export interface ReviewPacketChanges {
   stats: ChangeStats;
 }
 
+/** 审查包里未处置发现的默认上限：只展示最严重的 N 条，总数与截断标记仍然保留。 */
+export const REVIEW_OPEN_FINDING_LIMIT = 10;
+
+/**
+ * 未处置发现的启发式提示码。
+ *
+ * - no_change_since_finding：发现之后该事项没有改动；
+ * - change_since_finding：发现之后该事项有改动；
+ * - reverified_by_later_review：后续审查对同一条件给出 pass，但该发现仍未处置；
+ * - no_recheck：后续审查没有再检查同一条件。
+ *
+ * 提示只是复核线索，不是审查结论，也不替代 finding.resolved。
+ */
+export type ReviewOpenFindingHintCode =
+  | 'no_change_since_finding'
+  | 'change_since_finding'
+  | 'reverified_by_later_review'
+  | 'no_recheck';
+
+/** 提示码的固定顺序；输出始终按此排序。 */
+export const REVIEW_OPEN_FINDING_HINT_CODES: readonly ReviewOpenFindingHintCode[] = [
+  'no_change_since_finding',
+  'change_since_finding',
+  'reverified_by_later_review',
+  'no_recheck',
+];
+
+/** 未处置发现的固定严重度顺序：fail → blocked → concern → pass。 */
+export const REVIEW_OPEN_FINDING_STATUS_SEVERITY: readonly ReviewFindingStatus[] = [
+  'fail',
+  'blocked',
+  'concern',
+  'pass',
+];
+
+/** 发现目标（证据 / 改动）：id 原样保留，label 读时解析，悬空为 null（未知）。 */
+export interface ReviewPacketFindingTarget {
+  id: string;
+  /** 证据为 uri，改动为 commit；目标不存在或无法解析时为 null。 */
+  label: string | null;
+}
+
+/**
+ * 一条未处置发现（finding/v1 的 open 投影 + 复核线索）。
+ *
+ * 只读事实：不推断处置，不改变 finding 状态；已处置的发现不进入本分节。
+ */
+export interface ReviewPacketOpenFinding {
+  findingId: string;
+  /** 来源审查 id；旧事件缺失时为 null。 */
+  reviewId: string | null;
+  /** 来源审查事件 id，始终可读。 */
+  reviewEventId: string;
+  /** 来源审查事件所在 revision。 */
+  reviewRevision: number;
+  /** 来源审查所审的 revision；旧事件缺失时为 null。 */
+  reviewedRevision: number | null;
+  criterionId: string;
+  /** 条件描述（读时解析）；条件已不存在时为 null。 */
+  criterionDescription: string | null;
+  /** 审查当时的发现状态。 */
+  status: ReviewFindingStatus;
+  kind: ReviewFindingKind;
+  note: string;
+  /** 指向的证据；没有引用为 null，悬空时 label 为 null。 */
+  evidence: ReviewPacketFindingTarget | null;
+  /** 指向的改动；没有引用为 null，悬空时 label 为 null。 */
+  change: ReviewPacketFindingTarget | null;
+  /** 年龄：当前 revision 与来源审查 revision 的差。 */
+  ageRevisions: number;
+  /** 发现之后该事项的改动数。 */
+  changesSinceFinding: number;
+  /** 发现之后最近一次改动的 revision；没有改动为 null。 */
+  latestChangeRevision: number | null;
+  /** 复核提示，按 REVIEW_OPEN_FINDING_HINT_CODES 固定顺序。 */
+  hints: ReviewOpenFindingHintCode[];
+}
+
 /**
  * 可证伪性提示码：启发式信号，帮助审查者判断必要条件「是否可能失败」。
  * 不是审查结论，不改变任何字段含义，结论仍由 review.recorded 承担。
@@ -500,6 +579,15 @@ export interface ReviewPacket {
   /** 必要条件的可证伪性摘要；提示是启发式的，不是审查结论。 */
   falsification: ReviewPacketFalsification[];
   openQuestions: ReviewOpenQuestion[];
+  /**
+   * 未处置发现（启发式复核线索，不是审查结论）：按 status 严重度 → 来源 revision 排序，
+   * 最多 REVIEW_OPEN_FINDING_LIMIT 条；已处置的发现不出现。
+   */
+  openFindings: ReviewPacketOpenFinding[];
+  /** 截断前的未处置发现总数。 */
+  openFindingsTotal: number;
+  /** openFindings 是否因上限被截断。 */
+  openFindingsTruncated: boolean;
   /** 该事项最新结论；从未审查为 null。 */
   latest: ReviewRecord | null;
   /** 审查历史（最新在前，包含 latest）；传入 sinceRevision 时只保留其后的事件。 */
@@ -736,6 +824,105 @@ function buildOpenQuestions(
 }
 
 /**
+ * 未处置发现：从 finding/v1 投影里取 open 条目，补上读时解析与复核线索。
+ *
+ * 纯函数、只读：
+ * - 已处置（resolved）的发现不出现；
+ * - 条件描述、证据 uri、改动 commit 一律读时解析，悬空显示未知（null），不抛错；
+ * - 提示只是启发式：改动看「发现之后的 change.recorded」，复核看「来源审查之后的
+ *   review.recorded 是否对同一条件给出 pass」，没有后续检查则给 no_recheck；
+ * - 固定排序：status 严重度（fail → blocked → concern → pass）→ 来源 revision → findingId。
+ */
+function buildOpenFindings(
+  state: ProjectState,
+  item: ItemRecord,
+  changes: readonly ChangeRecord[],
+  reviews: readonly ReviewRecord[],
+): ReviewPacketOpenFinding[] {
+  const evidenceUriById = new Map(item.evidence.map((evidence) => [evidence.id, evidence.uri]));
+  const commitById = new Map(changes.map((change) => [change.changeId, change.commit]));
+  const descriptionById = new Map(
+    item.criteria.map((criterion) => [criterion.id, criterion.description]),
+  );
+  const reviewedRevisionByEvent = new Map(
+    reviews.map((review) => [review.eventId, review.reviewedRevision]),
+  );
+  const currentRevision = state.project.revision;
+
+  const entries = projectFindings(state)
+    .filter((finding) => finding.itemId === item.id && finding.status === 'open')
+    .map((finding): ReviewPacketOpenFinding => {
+      // changes 已按 revision 倒序；只认严格晚于来源审查的改动。
+      const changesAfter = changes.filter(
+        (change) => change.recordedRevision > finding.recordedRevision,
+      );
+      const laterStatuses = reviews
+        .filter((review) => review.projectRevision > finding.recordedRevision)
+        .flatMap((review) =>
+          review.findings
+            .filter((entry) => entry.criterionId === finding.criterionId)
+            .map((entry) => entry.status),
+        );
+
+      const hints: ReviewOpenFindingHintCode[] = [
+        changesAfter.length === 0 ? 'no_change_since_finding' : 'change_since_finding',
+      ];
+      if (laterStatuses.includes('pass')) {
+        hints.push('reverified_by_later_review');
+      } else if (laterStatuses.length === 0) {
+        hints.push('no_recheck');
+      }
+      hints.sort(
+        (left, right) =>
+          REVIEW_OPEN_FINDING_HINT_CODES.indexOf(left) -
+          REVIEW_OPEN_FINDING_HINT_CODES.indexOf(right),
+      );
+
+      const evidence =
+        finding.evidenceId === null
+          ? null
+          : {
+              id: finding.evidenceId,
+              label: evidenceUriById.get(finding.evidenceId) ?? null,
+            };
+      const change =
+        finding.changeId === null
+          ? null
+          : {
+              id: finding.changeId,
+              label: commitById.get(finding.changeId) ?? null,
+            };
+
+      return {
+        findingId: finding.findingId,
+        reviewId: finding.reviewId,
+        reviewEventId: finding.reviewEventId,
+        reviewRevision: finding.recordedRevision,
+        reviewedRevision: reviewedRevisionByEvent.get(finding.reviewEventId) ?? null,
+        criterionId: finding.criterionId,
+        criterionDescription: descriptionById.get(finding.criterionId) ?? null,
+        status: finding.findingStatus,
+        kind: finding.kind,
+        note: finding.note,
+        evidence,
+        change,
+        ageRevisions: Math.max(0, currentRevision - finding.recordedRevision),
+        changesSinceFinding: changesAfter.length,
+        latestChangeRevision: changesAfter[0]?.recordedRevision ?? null,
+        hints,
+      };
+    });
+
+  return entries.sort(
+    (left, right) =>
+      REVIEW_OPEN_FINDING_STATUS_SEVERITY.indexOf(left.status) -
+        REVIEW_OPEN_FINDING_STATUS_SEVERITY.indexOf(right.status) ||
+      left.reviewRevision - right.reviewRevision ||
+      (left.findingId < right.findingId ? -1 : left.findingId > right.findingId ? 1 : 0),
+  );
+}
+
+/**
  * 生成事项审查包。
  *
  * 纯函数、只读：
@@ -745,6 +932,7 @@ function buildOpenQuestions(
  *   名称 / 描述一律读时解析，悬空 id 显示为未知，不抛错；
  * - 改动分节只投影该事项的 change.recorded 事实与合计，不改写任何结论；
  * - 可证伪性分节只给必要条件的启发式提示，不是审查结论；
+ * - 未处置发现分节只投影 open 发现并给复核线索，已处置的不出现，不是审查结论；
  * - generatedAt 由调用方注入，所有列表固定排序，同一 revision 输出完全一致。
  */
 export function buildReviewPacket(
@@ -809,6 +997,9 @@ export function buildReviewPacket(
     stats: aggregateChangeStats(itemChanges),
   };
 
+  // 未处置发现：只读复核线索；先完整排序，再按上限截断，总数与标记覆盖全部。
+  const openFindingEntries = buildOpenFindings(state, item, itemChanges, allReviews);
+
   return {
     schemaVersion: REVIEW_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -847,6 +1038,9 @@ export function buildReviewPacket(
     changes,
     falsification: buildFalsification(item, criteria, itemChanges, latest),
     openQuestions: buildOpenQuestions(state, item, criteria, checks, acceptance),
+    openFindings: openFindingEntries.slice(0, REVIEW_OPEN_FINDING_LIMIT),
+    openFindingsTotal: openFindingEntries.length,
+    openFindingsTruncated: openFindingEntries.length > REVIEW_OPEN_FINDING_LIMIT,
     latest,
     history,
     ...(sinceRevision === undefined ? {} : { sinceRevision }),
