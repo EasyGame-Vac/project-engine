@@ -9668,3 +9668,7 @@ input[type='range'] {
 .sheet-empty-page { padding: 40px; text-align: center; color: #8f959e; }
 .sheet-sub-table tbody tr { cursor: pointer; }
 .sheet-sub-table tbody tr:hover td { background: #f7f9fc; }
+.item-workflow-detail-panel { display: flex; flex-direction: column; gap: 12px; }
+.item-workflow-detail-panel .detail-card-title { margin-bottom: 2px; }
+.item-workflow-detail-panel .sheet-drawer-note { align-self: flex-start; }
+.item-workflow-detail-textarea { min-height: 360px; }

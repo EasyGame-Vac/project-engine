@@ -13,6 +13,7 @@ import {
   type WorkflowStageTone,
   type WorkflowTypeDef,
 } from '@project-engine/core';
+import { MarkdownView } from '../components/MarkdownView';
 import { SheetTable, type SheetColumn } from '../components/SheetTable';
 import { api } from '../lib/api';
 import { canWrite, type PageProps } from './shared';
@@ -35,87 +36,6 @@ const TONE_SELECT_CLASS: Record<WorkflowStageTone, string> = {
 
 function StagePill({ stage }: { stage: WorkflowStageDef }) {
   return <span className={TONE_CLASS[stage.tone]}>{stage.label}</span>;
-}
-
-function inlineNodes(text: string) {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).filter((part) => part.length > 0);
-  return parts.map((part, index) => {
-    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
-      return <strong key={index}>{part.slice(2, -2)}</strong>;
-    }
-    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
-      return <code key={index}>{part.slice(1, -1)}</code>;
-    }
-    return <span key={index}>{part}</span>;
-  });
-}
-
-/** 轻量 Markdown 展示：标题、段落、无序/有序列表、粗体与行内代码。 */
-function MarkdownView({ text }: { text: string }) {
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  const blocks: ReactNode[] = [];
-  let index = 0;
-  while (index < lines.length) {
-    const line = lines[index]!;
-    if (line.trim().length === 0) {
-      index += 1;
-      continue;
-    }
-    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
-    if (heading) {
-      const level = heading[1]!.length;
-      const content = inlineNodes(heading[2]!);
-      if (level <= 2) blocks.push(<h3 key={index}>{content}</h3>);
-      else if (level === 3) blocks.push(<h4 key={index}>{content}</h4>);
-      else blocks.push(<h5 key={index}>{content}</h5>);
-      index += 1;
-      continue;
-    }
-    if (/^-\s+/.test(line)) {
-      const items: string[] = [];
-      while (index < lines.length && /^-\s+/.test(lines[index]!)) {
-        items.push(lines[index]!.replace(/^-\s+/, ''));
-        index += 1;
-      }
-      blocks.push(
-        <ul key={index}>
-          {items.map((item, i) => (
-            <li key={i}>{inlineNodes(item)}</li>
-          ))}
-        </ul>,
-      );
-      continue;
-    }
-    if (/^\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      while (index < lines.length && /^\d+\.\s+/.test(lines[index]!)) {
-        items.push(lines[index]!.replace(/^\d+\.\s+/, ''));
-        index += 1;
-      }
-      blocks.push(
-        <ol key={index}>
-          {items.map((item, i) => (
-            <li key={i}>{inlineNodes(item)}</li>
-          ))}
-        </ol>,
-      );
-      continue;
-    }
-    const paragraph: string[] = [];
-    while (
-      index < lines.length &&
-      lines[index]!.trim().length > 0 &&
-      !/^(#{1,6})\s+/.test(lines[index]!) &&
-      !/^-\s+/.test(lines[index]!) &&
-      !/^\d+\.\s+/.test(lines[index]!)
-    ) {
-      paragraph.push(lines[index]!);
-      index += 1;
-    }
-    blocks.push(<p key={index}>{inlineNodes(paragraph.join(' '))}</p>);
-  }
-  if (blocks.length === 0) return <p className="muted">（暂无详细描述）</p>;
-  return <div className="requirement-markdown">{blocks}</div>;
 }
 
 function requirementBadgeLabel(node: RequirementView): string {
@@ -222,7 +142,7 @@ function ListTableWorkflowView({
   meName,
   onCommand,
   onAddRow,
-  onSaveDetail,
+  onOpenItem,
   onOpenAddSub,
   onOpenInfo,
 }: {
@@ -232,7 +152,7 @@ function ListTableWorkflowView({
   meName: string;
   onCommand: PageProps['onCommand'];
   onAddRow: (input: { name: string; goal: string; detail: string }) => Promise<boolean>;
-  onSaveDetail: (itemId: string, detail: string) => Promise<boolean>;
+  onOpenItem: (itemId: string) => void;
   onOpenAddSub: () => void;
   onOpenInfo: () => void;
 }) {
@@ -241,27 +161,12 @@ function ListTableWorkflowView({
   const [addingRow, setAddingRow] = useState(false);
   const [newRowName, setNewRowName] = useState('');
   const [newRowGoal, setNewRowGoal] = useState('');
-  const [selectedDetailId, setSelectedDetailId] = useState<string | null>(null);
-  const [editingDetail, setEditingDetail] = useState(false);
-  const [detailDraft, setDetailDraft] = useState('');
   const [qaOpenItemId, setQaOpenItemId] = useState<string | null>(null);
   const [qaResult, setQaResult] = useState<'passed' | 'failed'>('passed');
   const [qaBy, setQaBy] = useState(meName);
   const [qaNote, setQaNote] = useState('');
   const [qaEvidence, setQaEvidence] = useState('');
 
-  const selectedRow = board.items.find((item) => item.itemId === selectedDetailId) ?? null;
-  useEffect(() => {
-    if (selectedDetailId && !board.items.some((item) => item.itemId === selectedDetailId)) {
-      setSelectedDetailId(null);
-      setEditingDetail(false);
-    }
-  }, [board.items, selectedDetailId]);
-  useEffect(() => {
-    if (!selectedRow) return;
-    setDetailDraft(selectedRow.detail);
-    setEditingDetail(false);
-  }, [selectedRow?.itemId, selectedRow?.detail]);
   useEffect(() => {
     if (qaOpenItemId && !board.items.some((item) => item.itemId === qaOpenItemId)) {
       setQaOpenItemId(null);
@@ -276,16 +181,6 @@ function ListTableWorkflowView({
   for (const item of board.items) counts.set(item.stage, (counts.get(item.stage) ?? 0) + 1);
   const filterStages = workflow.stages.filter((stage) => (counts.get(stage.id) ?? 0) > 0);
 
-  const closeDetail = () => {
-    setSelectedDetailId(null);
-    setEditingDetail(false);
-  };
-
-  const toggleDetail = (itemId: string) => {
-    if (selectedDetailId === itemId) closeDetail();
-    else setSelectedDetailId(itemId);
-  };
-
   const submitAddRow = async () => {
     const name = newRowName.trim();
     if (!name) return;
@@ -295,12 +190,6 @@ function ListTableWorkflowView({
       setNewRowGoal('');
       setAddingRow(false);
     }
-  };
-
-  const saveDetail = async () => {
-    if (!selectedRow) return;
-    const ok = await onSaveDetail(selectedRow.itemId, detailDraft);
-    if (ok) setEditingDetail(false);
   };
 
   const changeStage = (item: WorkflowItemView, nextStage: string) => {
@@ -383,11 +272,11 @@ function ListTableWorkflowView({
               <span>{title}</span>
             </div>
             {row.item.detail ? (
-              <button type="button" className="sheet-detail-link" onClick={() => toggleDetail(row.item.itemId)}>
+              <button type="button" className="sheet-detail-link" onClick={() => onOpenItem(row.item.itemId)}>
                 详细描述 · {row.item.detail.length} 字
               </button>
             ) : (
-              <button type="button" className="sheet-detail-link muted" onClick={() => toggleDetail(row.item.itemId)}>
+              <button type="button" className="sheet-detail-link muted" onClick={() => onOpenItem(row.item.itemId)}>
                 填写详细描述
               </button>
             )}
@@ -477,17 +366,13 @@ function ListTableWorkflowView({
           >
             记录验收
           </button>
-          <button type="button" className="sheet-link-btn" onClick={() => toggleDetail(row.item.itemId)}>
+          <button type="button" className="sheet-link-btn" onClick={() => onOpenItem(row.item.itemId)}>
             查看详情
           </button>
         </>
       ),
     },
   ];
-
-  const detailStage = selectedRow
-    ? workflow.stages.find((stage) => stage.id === selectedRow.stage) ?? workflow.stages[0]!
-    : null;
 
   const insertRow = addingRow ? (
     <tr className="sheet-row sheet-add-row">
@@ -643,8 +528,7 @@ function ListTableWorkflowView({
         columns={columns}
         rows={filteredRows}
         rowKey={(row) => row.item.itemId}
-        onRowClick={(row) => toggleDetail(row.item.itemId)}
-        selectedRowKey={selectedDetailId}
+        onRowClick={(row) => onOpenItem(row.item.itemId)}
         rowClassName={(row) =>
           board.summary.nextItemId === row.item.itemId ? 'is-next' : undefined
         }
@@ -654,79 +538,6 @@ function ListTableWorkflowView({
           filterStage ? '这个状态下暂时没有任务。' : '还没有任务，点击「＋ 添加任务」创建第一行。'
         }
       />
-
-      {selectedRow && detailStage ? (
-        <div className="sheet-drawer-backdrop" onClick={closeDetail}>
-          <aside className="sheet-drawer" onClick={(event) => event.stopPropagation()}>
-            <div className="sheet-drawer-head">
-              <div>
-                <div className="sheet-drawer-kicker">任务详情</div>
-                <h3>{selectedRow.name}</h3>
-              </div>
-              <button type="button" className="sheet-icon-btn" onClick={closeDetail} aria-label="关闭详情">
-                ✕
-              </button>
-            </div>
-            <div className="sheet-drawer-meta">
-              <StagePill stage={detailStage} />
-              {selectedRow.goal ? <span className="sheet-drawer-goal">{selectedRow.goal}</span> : null}
-            </div>
-            {selectedRow.note ? (
-              <div className="sheet-drawer-note">当前备注：{selectedRow.note}</div>
-            ) : null}
-            <div className="sheet-drawer-section-title">详细描述</div>
-            {editingDetail ? (
-              <>
-                <textarea
-                  className="sheet-detail-textarea"
-                  value={detailDraft}
-                  onChange={(event) => setDetailDraft(event.target.value)}
-                  placeholder="支持 Markdown：## 标题、- 列表、**重点**、`代码`"
-                />
-                <div className="sheet-drawer-actions">
-                  <button
-                    type="button"
-                    className="sheet-primary"
-                    disabled={busy}
-                    onClick={() => void saveDetail()}
-                  >
-                    保存详情
-                  </button>
-                  <button
-                    type="button"
-                    className="sheet-ghost"
-                    onClick={() => {
-                      setDetailDraft(selectedRow.detail);
-                      setEditingDetail(false);
-                    }}
-                  >
-                    取消
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="sheet-drawer-body">
-                  <MarkdownView text={selectedRow.detail} />
-                </div>
-                <div className="sheet-drawer-actions">
-                  <button
-                    type="button"
-                    className="sheet-primary"
-                    disabled={!writable}
-                    onClick={() => {
-                      setDetailDraft(selectedRow.detail);
-                      setEditingDetail(true);
-                    }}
-                  >
-                    编辑详细描述
-                  </button>
-                </div>
-              </>
-            )}
-          </aside>
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -735,6 +546,7 @@ export function RequirementsPage({
   workspace,
   me,
   selectedNodeId,
+  onOpen,
   onCommand,
   onCreateNode,
   onReload,
@@ -917,16 +729,6 @@ export function RequirementsPage({
           detail: input.detail,
         });
       }
-    });
-  };
-
-  const saveDetail = async (itemId: string, detail: string): Promise<boolean> => {
-    return run(async () => {
-      await api.sendCommand(state.project.id, {
-        type: 'set_workflow_item_detail',
-        nodeId: itemId,
-        detail,
-      });
     });
   };
 
@@ -1135,7 +937,7 @@ export function RequirementsPage({
           meName={me.name}
           onCommand={onCommand}
           onAddRow={addRow}
-          onSaveDetail={saveDetail}
+          onOpenItem={onOpen}
           onOpenAddSub={openAddSub}
           onOpenInfo={() => setShowInfo(true)}
         />

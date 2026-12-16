@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import {
   changesForItem,
+  getItemWorkflowState,
+  getRequirementWorkflowType,
   isItemActive,
   listGoals,
   listProgressRecords,
@@ -8,6 +10,7 @@ import {
   type ItemReadModel,
 } from '@project-engine/core';
 import { DetailBar } from '../components/DetailBar';
+import { MarkdownView } from '../components/MarkdownView';
 import { NodeDialog } from '../components/NodeDialog';
 import { Tag } from '../components/Pills';
 import { createGoalProgressResolver } from '../lib/goal-progress';
@@ -66,6 +69,10 @@ export function ItemDetailPage({
   const [itemError, setItemError] = useState<string | null>(null);
   const [itemSaving, setItemSaving] = useState(false);
   const [prerequisite, setPrerequisite] = useState('');
+  const [editingWorkflowDetail, setEditingWorkflowDetail] = useState(false);
+  const [workflowDetailDraft, setWorkflowDetailDraft] = useState('');
+  const [workflowDetailError, setWorkflowDetailError] = useState<string | null>(null);
+  const [workflowDetailSaving, setWorkflowDetailSaving] = useState(false);
 
   const goals = useMemo(
     () => listGoals(state).filter((goal) => goal.status !== 'cancelled' && goal.itemIds.includes(selectedNodeId ?? '')),
@@ -115,6 +122,38 @@ export function ItemDetailPage({
       </div>
     );
   }
+
+  const itemRecord = state.items[node.id];
+  const parentItemRecord = node.parentId ? state.items[node.parentId] : undefined;
+  const requirementWorkflow = parentItemRecord ? getRequirementWorkflowType(parentItemRecord) : null;
+  const itemWorkflowState = itemRecord && requirementWorkflow
+    ? getItemWorkflowState(itemRecord, requirementWorkflow)
+    : null;
+  const workflowDetail = itemWorkflowState?.detail ?? '';
+  const workflowStageLabel = requirementWorkflow && itemWorkflowState
+    ? requirementWorkflow.stages.find((stage) => stage.id === itemWorkflowState.stage)?.label ?? itemWorkflowState.stage
+    : null;
+  const canEditWorkflowDetail = writable && Boolean(itemRecord && requirementWorkflow);
+
+  const submitWorkflowDetail = async () => {
+    if (!itemRecord || !requirementWorkflow) return;
+    setWorkflowDetailSaving(true);
+    setWorkflowDetailError(null);
+    try {
+      await onRunCommands([
+        {
+          type: 'set_workflow_item_detail',
+          nodeId: node.id,
+          detail: workflowDetailDraft,
+        },
+      ]);
+      setEditingWorkflowDetail(false);
+    } catch (caught) {
+      setWorkflowDetailError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setWorkflowDetailSaving(false);
+    }
+  };
 
   const docLinks: { url: string; title?: string }[] = Array.isArray(node.metadata['docLinks'])
     ? (node.metadata['docLinks'] as { url: string; title?: string }[]).filter(
@@ -491,6 +530,75 @@ export function ItemDetailPage({
         <h1>{node.name}</h1>
         <p>{node.goal || '（未填写目标）'}</p>
       </div>
+
+        {requirementWorkflow && itemWorkflowState ? (
+          <div className="panel item-workflow-detail-panel">
+            <div className="between">
+              <div>
+                <div className="detail-card-title">任务详细描述</div>
+                <p className="muted small">
+                  {requirementWorkflow.name} · {requirementWorkflow.viewLabel}
+                  {workflowStageLabel ? ` · ${workflowStageLabel}` : ''}
+                </p>
+              </div>
+              {canEditWorkflowDetail && !editingWorkflowDetail ? (
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => {
+                    setWorkflowDetailDraft(workflowDetail);
+                    setWorkflowDetailError(null);
+                    setEditingWorkflowDetail(true);
+                  }}
+                >
+                  编辑详细描述
+                </button>
+              ) : null}
+            </div>
+            {itemWorkflowState.note ? (
+              <div className="sheet-drawer-note">当前备注：{itemWorkflowState.note}</div>
+            ) : null}
+            {editingWorkflowDetail ? (
+              <>
+                <textarea
+                  className="sheet-detail-textarea item-workflow-detail-textarea"
+                  value={workflowDetailDraft}
+                  disabled={workflowDetailSaving}
+                  onChange={(event) => {
+                    setWorkflowDetailDraft(event.target.value);
+                    setWorkflowDetailError(null);
+                  }}
+                  placeholder="支持 Markdown：## 标题、- 列表、**重点**、`代码`"
+                />
+                {workflowDetailError ? <p className="notice notice-error">{workflowDetailError}</p> : null}
+                <div className="row">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={workflowDetailSaving}
+                    onClick={() => void submitWorkflowDetail()}
+                  >
+                    {workflowDetailSaving ? '保存中…' : '保存详情'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={workflowDetailSaving}
+                    onClick={() => {
+                      setEditingWorkflowDetail(false);
+                      setWorkflowDetailError(null);
+                    }}
+                  >
+                    取消
+                  </button>
+                </div>
+              </>
+            ) : workflowDetail ? (
+              <MarkdownView text={workflowDetail} />
+            ) : (
+              <p className="muted small">暂无详细描述</p>
+            )}
+          </div>
+        ) : null}
 
         <div className="panel item-active-panel">
           <div className="between">
