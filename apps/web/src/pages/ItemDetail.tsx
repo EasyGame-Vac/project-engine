@@ -36,6 +36,15 @@ import {
   type FindingView,
 } from './findings';
 import { reviewErrorText, reviewHistoryView } from './review';
+import {
+  inquiryAgeText,
+  inquiryAnsweredText,
+  inquiryListEmptyText,
+  inquiryOptionsText,
+  inquiryRecommendationText,
+  inquiryScopeText,
+  itemInquiries,
+} from './inquiry';
 import { canWrite, type PageProps } from './shared';
 
 function flatten(node: ItemReadModel): ItemReadModel[] {
@@ -307,6 +316,7 @@ export function ItemDetailPage({
   const [itemSaving, setItemSaving] = useState(false);
   const [prerequisite, setPrerequisite] = useState('');
   const [showAllFindings, setShowAllFindings] = useState(false);
+  const [showAllInquiries, setShowAllInquiries] = useState(false);
 
   const goals = useMemo(
     () => listGoals(state).filter((goal) => goal.status !== 'cancelled' && goal.itemIds.includes(selectedNodeId ?? '')),
@@ -358,6 +368,17 @@ export function ItemDetailPage({
       itemId: selectedNodeId,
     };
   }, [state, selectedNodeId, changes]);
+  // 问询来自 inquiry/v1 投影：只按该事项、所属版本与项目范围收窄，不重算范围或严重度。
+  const inquiries = useMemo(
+    () =>
+      selectedNodeId
+        ? itemInquiries(state, selectedNodeId, {
+            includeAnswered: showAllInquiries,
+            generatedAt: state.project.updatedAt,
+          })
+        : [],
+    [state, selectedNodeId, showAllInquiries],
+  );
   const active = selectedNodeId ? isItemActive(state, selectedNodeId) : false;
   const overrides = selectedNodeId
     ? state.itemActivities.filter((item) => item.nodeId === selectedNodeId && item.systemId !== null)
@@ -800,6 +821,67 @@ export function ItemDetailPage({
       </div>
     );
 
+  const inquiryPanel = (
+    <div className="panel">
+      <div className="between">
+        <h2>问询 ({inquiries.length})</h2>
+        <button
+          type="button"
+          className="ghost"
+          onClick={() => setShowAllInquiries((value) => !value)}
+        >
+          {showAllInquiries ? '只看未答' : '显示全部'}
+        </button>
+      </div>
+      <p className="muted small">
+        来自 inquiry/v1 投影：该事项、所属版本与项目范围；不重算范围或严重度。
+      </p>
+      {inquiries.length === 0 ? (
+        <p className="muted small">{inquiryListEmptyText(showAllInquiries)}</p>
+      ) : (
+        <ul className="inquiry-list">
+          {inquiries.map((entry) => {
+            const recommendation = inquiryRecommendationText(entry);
+            const answered = inquiryAnsweredText(entry);
+            return (
+              <li key={entry.id} className={`inquiry-entry is-${entry.status}`}>
+                <div className="timeline-head">
+                  <Tag
+                    tone={
+                      entry.status === 'answered' ? 'ok' : entry.blocking ? 'danger' : 'warn'
+                    }
+                  >
+                    {entry.status === 'answered'
+                      ? '已回答'
+                      : entry.blocking
+                        ? '阻塞'
+                        : '待回答'}
+                  </Tag>
+                  <Tag tone="muted">{inquiryScopeText(entry)}</Tag>
+                  <span className="muted small">{inquiryAgeText(entry)}</span>
+                  <span className="muted small">提问者：{entry.askedBy}</span>
+                  <span className="muted small">revision {entry.askedRevision}</span>
+                </div>
+                <p>{entry.question}</p>
+                <p className="muted small">选项：{inquiryOptionsText(entry)}</p>
+                {recommendation === null ? null : (
+                  <p className="muted small">{recommendation}</p>
+                )}
+                {answered === null ? null : <p className="muted small">{answered}</p>}
+                {entry.answer === null ? null : (
+                  <p className="muted small">
+                    回答者：{entry.answer.answeredBy} · revision {entry.answer.answeredRevision} ·{' '}
+                    {stamp(entry.answer.answeredAt)}
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+
   const goalPanel = (
     <div className="panel">
       <div className="between">
@@ -1034,6 +1116,7 @@ export function ItemDetailPage({
         {tab !== 'goals' && tab !== 'history' && tab !== 'reviews' ? changeTimeline : null}
         {tab === 'all' || tab === 'reviews' ? reviewFindingsPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewPanel : null}
+        {tab === 'all' ? inquiryPanel : null}
 
         {editingItem ? (
           <NodeDialog

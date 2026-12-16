@@ -18,6 +18,7 @@ import {
   type InboxResolved,
   type InboxResolvedKind,
   type InboxSeverity,
+  type InquiryEntry,
   type ProjectState,
   type WorkReview,
   type WorkVerdictAction,
@@ -27,6 +28,16 @@ import { PageHeader } from '../components/PageHeader';
 import { Tag } from '../components/Pills';
 import { api, type VersionQa } from '../lib/api';
 import { formatDateTime } from '../lib/format';
+import {
+  EMPTY_INQUIRY_ANSWER_FORM,
+  answerInquiryCommand,
+  inquiryAgeText,
+  inquiryAnswerFormError,
+  inquiryRecommendationText,
+  inquiryScopeText,
+  openInquiries,
+  type InquiryAnswerForm,
+} from './inquiry';
 import {
   allVersionViews,
   canWrite,
@@ -380,21 +391,26 @@ function severityTone(severity: InboxSeverity): 'danger' | 'warn' | 'neutral' {
 function InboxEntryRow({
   entry,
   state,
+  inquiry,
   writable,
   onNavigate,
   onOpenSystem,
   onVerdict,
   onCloseRisk,
   onReviewProposal,
+  onRunCommands,
 }: {
   entry: InboxEntry;
   state: ProjectState;
+  /** 问询条目对应的 inquiry/v1 投影；其它条目为 null。 */
+  inquiry: InquiryEntry | null;
   writable: boolean;
   onNavigate: PageProps['onNavigate'];
   onOpenSystem: PageProps['onOpenSystem'];
   onVerdict: (itemId: string) => void;
   onCloseRisk: (riskId: string) => void;
   onReviewProposal: (proposalId: string) => void;
+  onRunCommands: PageProps['onRunCommands'];
 }) {
   const roundItemId = inboxRoundItemId(entry);
   // 只有能落到真实事项的回合 / 验收条目才提供裁决；风险条目提供关闭。
@@ -402,6 +418,43 @@ function InboxEntryRow({
     entry.type === 'review' ? entry.entityId : entry.type === 'round' ? roundItemId : null;
   const canVerdict = verdictItemId !== null && state.items[verdictItemId] !== undefined;
   const canCloseRisk = entry.type === 'risk' && state.items[entry.entityId] !== undefined;
+
+  const [answering, setAnswering] = useState(false);
+  const [answerForm, setAnswerForm] = useState<InquiryAnswerForm>(EMPTY_INQUIRY_ANSWER_FORM);
+  const [answerBusy, setAnswerBusy] = useState(false);
+  const [answerError, setAnswerError] = useState<string | null>(null);
+
+  const patchAnswer = (value: Partial<InquiryAnswerForm>) => {
+    setAnswerForm((current) => ({ ...current, ...value }));
+    setAnswerError(null);
+  };
+
+  const submitAnswer = (event: { preventDefault(): void }) => {
+    event.preventDefault();
+    if (inquiry === null || answerBusy || !writable) return;
+    const invalid = inquiryAnswerFormError(answerForm, inquiry.options);
+    if (invalid !== null) {
+      setAnswerError(invalid);
+      return;
+    }
+    setAnswerBusy(true);
+    setAnswerError(null);
+    void (async () => {
+      try {
+        // 只构造命令；校验、重复回答与下标越界仍由服务端命令层把关。
+        await onRunCommands([answerInquiryCommand(inquiry.id, answerForm)]);
+        setAnswering(false);
+        setAnswerForm(EMPTY_INQUIRY_ANSWER_FORM);
+      } catch (caught) {
+        setAnswerError(inboxErrorText(caught));
+      } finally {
+        setAnswerBusy(false);
+      }
+    })();
+  };
+
+  const recommendation = inquiry === null ? null : inquiryRecommendationText(inquiry);
+
   return (
     <li className={`inbox-entry is-${entry.severity}`}>
       <div className="inbox-entry-head">
@@ -425,6 +478,116 @@ function InboxEntryRow({
       </div>
 
       <p className="inbox-entry-message">{entry.message}</p>
+
+      {inquiry === null ? null : (
+        <div className="inquiry-card">
+          <div className="inbox-entry-head">
+            <Tag tone={inquiry.blocking ? 'danger' : 'warn'}>
+              {inquiry.blocking ? '阻塞问询' : '非阻塞问询'}
+            </Tag>
+            <Tag tone="muted">{inquiryScopeText(inquiry)}</Tag>
+            <span className="muted small">{inquiryAgeText(inquiry)}</span>
+            <span className="muted small">提问者：{inquiry.askedBy}</span>
+            <span className="muted small">revision {inquiry.askedRevision}</span>
+          </div>
+          <p className="inbox-entry-message">{inquiry.question}</p>
+          {inquiry.options.length === 0 ? null : (
+            <ol className="inquiry-options">
+              {inquiry.options.map((option, index) => (
+                <li
+                  key={`${index}:${option.label}`}
+                  className={index === inquiry.recommendationIndex ? 'is-recommended' : undefined}
+                >
+                  <span>
+                    {index}. {option.label}
+                  </span>
+                  {option.tradeoff === null ? null : (
+                    <span className="muted small">（{option.tradeoff}）</span>
+                  )}
+                  {index === inquiry.recommendationIndex ? <Tag tone="accent">建议</Tag> : null}
+                </li>
+              ))}
+            </ol>
+          )}
+          {recommendation === null ? null : <p className="muted small">{recommendation}</p>}
+
+          {writable && inquiry.status === 'open' ? (
+            answering ? (
+              <form className="form-grid" onSubmit={submitAnswer}>
+                {inquiry.options.length === 0 ? null : (
+                  <label className="field field-wide">
+                    <span>选项（可留空改填正文）</span>
+                    <select
+                      value={answerForm.optionIndex === null ? '' : String(answerForm.optionIndex)}
+                      disabled={answerBusy}
+                      onChange={(event) =>
+                        patchAnswer({
+                          optionIndex:
+                            event.target.value === '' ? null : Number(event.target.value),
+                        })
+                      }
+                    >
+                      <option value="">（不选选项）</option>
+                      {inquiry.options.map((option, index) => (
+                        <option key={`${index}:${option.label}`} value={index}>
+                          {index}. {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label className="field field-wide">
+                  <span>自由回答</span>
+                  <textarea
+                    rows={2}
+                    value={answerForm.text}
+                    disabled={answerBusy}
+                    placeholder="选项与正文至少填一个"
+                    onChange={(event) => patchAnswer({ text: event.target.value })}
+                  />
+                </label>
+                <label className="field field-wide">
+                  <span>
+                    原因<em className="required">必填</em>
+                  </span>
+                  <textarea
+                    rows={2}
+                    value={answerForm.reason}
+                    disabled={answerBusy}
+                    placeholder="为什么这样回答…"
+                    onChange={(event) => patchAnswer({ reason: event.target.value })}
+                  />
+                </label>
+                {answerError === null ? null : (
+                  <p className="notice notice-warn">{answerError}</p>
+                )}
+                <div className="inbox-entry-actions">
+                  <button type="submit" className="primary" disabled={answerBusy}>
+                    {answerBusy ? '提交中…' : '提交回答'}
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={answerBusy}
+                    onClick={() => {
+                      setAnswering(false);
+                      setAnswerError(null);
+                    }}
+                  >
+                    取消
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="inbox-entry-actions">
+                <button type="button" className="primary" onClick={() => setAnswering(true)}>
+                  回答问询
+                </button>
+              </div>
+            )
+          ) : null}
+        </div>
+      )}
 
       <div className="inbox-entry-links">
         {entry.type === 'proposal' ? (
@@ -1011,6 +1174,11 @@ export function InboxPage({
   const inbox = result.kind === 'ready' ? result.inbox : null;
   const proposalIntents = result.kind === 'ready' ? result.proposalIntents : null;
   const groups = useMemo(() => (inbox ? groupInboxEntries(inbox.entries) : []), [inbox]);
+  // 问询卡片复用 inquiry/v1 投影补结构化字段；不按入口 message 反解析。
+  const inquiryEntries = useMemo(
+    () => new Map(openInquiries(state, state.project.updatedAt).map((entry) => [entry.id, entry])),
+    [state],
+  );
   const currentVersion = versions.find((version) => version.id === versionId) ?? null;
 
   return (
@@ -1098,6 +1266,7 @@ export function InboxPage({
                           key={entry.entityId}
                           entry={entry}
                           state={state}
+                          inquiry={inquiryEntries.get(entry.entityId) ?? null}
                           writable={writable}
                           onNavigate={onNavigate}
                           onOpenSystem={onOpenSystem}
@@ -1106,6 +1275,7 @@ export function InboxPage({
                           onReviewProposal={(proposalId) =>
                             setDialog({ kind: 'proposal', proposalId })
                           }
+                          onRunCommands={onRunCommands}
                         />
                       ))}
                     </ul>
