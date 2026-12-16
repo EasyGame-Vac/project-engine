@@ -656,40 +656,12 @@ export function RequirementsPage({
       setActiveSubRequirementId(null);
     }
   }, [tree, activeRequirementId]);
-
-  interface WorkflowSubRequirement {
-    id: string;
-    name: string;
-    workflowType: WorkflowTypeDef;
-  }
-
-  const workflowSubRequirements = useMemo(() => {
-    if (!activeTreeNode) return [] as WorkflowSubRequirement[];
-    const out: WorkflowSubRequirement[] = [];
-    const walk = (node: RequirementView) => {
-      if (node.workflowType) {
-        const item = state.items[node.id];
-        const workflowType = item ? getRequirementWorkflowType(item) : null;
-        if (item && workflowType) {
-          out.push({ id: node.id, name: node.name, workflowType });
-        }
-        return;
-      }
-      for (const child of node.children) walk(child);
-    };
-    walk(activeTreeNode);
-    return out;
-  }, [state, activeTreeNode]);
-
   useEffect(() => {
-    if (!activeRequirementId) return;
-    if (activeSubRequirementId && workflowSubRequirements.some((entry) => entry.id === activeSubRequirementId)) return;
-    setActiveSubRequirementId(workflowSubRequirements[0]?.id ?? null);
-  }, [activeRequirementId, activeSubRequirementId, workflowSubRequirements]);
+    if (activeSubRequirementId && !state.items[activeSubRequirementId]) {
+      setActiveSubRequirementId(null);
+    }
+  }, [state.items, activeSubRequirementId]);
 
-  const activeSubRequirementView = activeSubRequirementId
-    ? workflowSubRequirements.find((entry) => entry.id === activeSubRequirementId) ?? null
-    : null;
   const activeSubRequirement = activeSubRequirementId ? state.items[activeSubRequirementId] ?? null : null;
   const activeWorkflow = activeSubRequirement ? getRequirementWorkflowType(activeSubRequirement) : null;
   const board = useMemo(
@@ -720,76 +692,143 @@ export function RequirementsPage({
     statusKey: RequirementStatusKey;
   }
 
-  const requirementRows = useMemo(() => {
-    return tree.map((node) => {
-      const seen = new Set<string>();
-      const usedWorkflows: WorkflowTypeDef[] = [];
-      let total = 0;
-      let passed = 0;
-      let failed = 0;
-      let blocked = 0;
-      const walk = (entry: RequirementView) => {
-        if (entry.workflowType) {
-          const item = state.items[entry.id];
-          const workflowType = item ? getRequirementWorkflowType(item) : null;
-          if (item && workflowType) {
-            if (!seen.has(workflowType.id)) {
-              seen.add(workflowType.id);
-              usedWorkflows.push(workflowType);
-            }
-            const childBoard = buildRequirementBoard(state, entry.id);
-            total += childBoard.summary.total;
-            passed += childBoard.summary.passed;
-            failed += childBoard.summary.failed;
-            blocked += childBoard.summary.blocked;
+  /** 汇总一个需求节点的进度；includeSelf=false 时忽略节点自身的 workflow（用于大需求）。 */
+  const summarizeRequirementNode = (rootNode: RequirementView, includeSelf: boolean): RequirementListRow => {
+    const seen = new Set<string>();
+    const usedWorkflows: WorkflowTypeDef[] = [];
+    let total = 0;
+    let passed = 0;
+    let failed = 0;
+    let blocked = 0;
+    const walk = (entry: RequirementView, isRoot: boolean) => {
+      if (isRoot && !includeSelf) {
+        for (const child of entry.children) walk(child, false);
+        return;
+      }
+      if (entry.workflowType) {
+        const item = state.items[entry.id];
+        const workflowType = item ? getRequirementWorkflowType(item) : null;
+        if (item && workflowType) {
+          if (!seen.has(workflowType.id)) {
+            seen.add(workflowType.id);
+            usedWorkflows.push(workflowType);
           }
-          return;
+          const childBoard = buildRequirementBoard(state, entry.id);
+          total += childBoard.summary.total;
+          passed += childBoard.summary.passed;
+          failed += childBoard.summary.failed;
+          blocked += childBoard.summary.blocked;
         }
-        for (const child of entry.children) walk(child);
-      };
-      walk(node);
-      const finalReady = total > 0 && passed === total;
-      const statusKey: RequirementStatusKey =
-        usedWorkflows.length === 0
-          ? 'no_workflow'
-          : total === 0
-            ? 'not_started'
-            : finalReady
-              ? 'done'
-              : blocked > 0
-                ? 'blocked'
-                : failed > 0
-                  ? 'failed'
-                  : 'progress';
-      const row: RequirementListRow = {
-        node,
-        workflowTypes: usedWorkflows,
-        total,
-        passed,
-        failed,
-        blocked,
-        percent: total === 0 ? 0 : Math.round((passed / total) * 100),
-        finalReady,
-        statusKey,
-      };
-      return row;
-    });
-  }, [state, tree]);
+        return;
+      }
+      for (const child of entry.children) walk(child, false);
+    };
+    walk(rootNode, true);
+    const finalReady = total > 0 && passed === total;
+    const statusKey: RequirementStatusKey =
+      usedWorkflows.length === 0
+        ? 'no_workflow'
+        : total === 0
+          ? 'not_started'
+          : finalReady
+            ? 'done'
+            : blocked > 0
+              ? 'blocked'
+              : failed > 0
+                ? 'failed'
+                : 'progress';
+    return {
+      node: rootNode,
+      workflowTypes: usedWorkflows,
+      total,
+      passed,
+      failed,
+      blocked,
+      percent: total === 0 ? 0 : Math.round((passed / total) * 100),
+      finalReady,
+      statusKey,
+    };
+  };
+
+  const requirementRows = useMemo(
+    () => tree.map((node) => summarizeRequirementNode(node, false)),
+    [state, tree],
+  );
+  const subRequirementRows = useMemo(
+    () =>
+      activeTreeNode
+        ? activeTreeNode.children.map((child) => summarizeRequirementNode(child, true))
+        : [],
+    [state, activeTreeNode],
+  );
+  const activeRequirementSummary = activeRequirementId
+    ? requirementRows.find((row) => row.node.id === activeRequirementId) ?? null
+    : null;
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [listStatusFilter, setListStatusFilter] = useState('all');
   const [listQuery, setListQuery] = useState('');
+  const [subStatusFilter, setSubStatusFilter] = useState('all');
+  const [subQuery, setSubQuery] = useState('');
   const [addTaskSignal, setAddTaskSignal] = useState(0);
   const [showInfo, setShowInfo] = useState(false);
   const [showAddRoot, setShowAddRoot] = useState(false);
   const [showAddSub, setShowAddSub] = useState(false);
   const [newRootName, setNewRootName] = useState('');
   const [newRootGoal, setNewRootGoal] = useState('');
-  const [newRootWorkflow, setNewRootWorkflow] = useState('');
   const [newSubName, setNewSubName] = useState('');
   const [newSubGoal, setNewSubGoal] = useState('');
   const [newSubWorkflow, setNewSubWorkflow] = useState(workflowTypes[0]?.id ?? '');
+
+  const statusLabelMap: Record<RequirementStatusKey, string> = {
+    no_workflow: '未配置工作流',
+    not_started: '未开始',
+    progress: '推进中',
+    blocked: '阻塞',
+    failed: '不通过',
+    done: '全部通过',
+  };
+  const statusOrder: RequirementStatusKey[] = [
+    'progress',
+    'blocked',
+    'failed',
+    'done',
+    'not_started',
+    'no_workflow',
+  ];
+
+  const makeFilterOptions = (rows: RequirementListRow[]): SheetFilterOption[] => {
+    const counts = new Map<RequirementStatusKey, number>();
+    for (const row of rows) counts.set(row.statusKey, (counts.get(row.statusKey) ?? 0) + 1);
+    return [
+      { value: 'all', label: '全部', count: rows.length },
+      ...statusOrder
+        .filter((key) => (counts.get(key) ?? 0) > 0)
+        .map((key) => ({ value: key, label: statusLabelMap[key], count: counts.get(key) ?? 0 })),
+    ];
+  };
+  const listFilterOptions = makeFilterOptions(requirementRows);
+  const subFilterOptions = makeFilterOptions(subRequirementRows);
+
+  const listQueryText = listQuery.trim().toLowerCase();
+  const filteredRequirementRows = requirementRows.filter((row) => {
+    if (listStatusFilter !== 'all' && row.statusKey !== listStatusFilter) return false;
+    if (!listQueryText) return true;
+    return (
+      row.node.name.toLowerCase().includes(listQueryText) ||
+      row.node.goal.toLowerCase().includes(listQueryText)
+    );
+  });
+  const subQueryText = subQuery.trim().toLowerCase();
+  const filteredSubRequirementRows = subRequirementRows.filter((row) => {
+    if (subStatusFilter !== 'all' && row.statusKey !== subStatusFilter) return false;
+    if (!subQueryText) return true;
+    return (
+      row.node.name.toLowerCase().includes(subQueryText) ||
+      row.node.goal.toLowerCase().includes(subQueryText)
+    );
+  });
 
   const run = async (action: () => Promise<void>): Promise<boolean> => {
     setBusy(true);
@@ -810,11 +849,23 @@ export function RequirementsPage({
     setShowInfo(false);
     setActiveSubRequirementId(null);
     setActiveRequirementId(requirementId);
+    setSubStatusFilter('all');
+    setSubQuery('');
+  };
+
+  const enterSubRequirement = (subRequirementId: string) => {
+    setShowInfo(false);
+    setActiveSubRequirementId(subRequirementId);
   };
 
   const backToList = () => {
     setShowInfo(false);
     setActiveRequirementId(null);
+    setActiveSubRequirementId(null);
+  };
+
+  const backToSubRequirements = () => {
+    setShowInfo(false);
     setActiveSubRequirementId(null);
   };
 
@@ -834,13 +885,11 @@ export function RequirementsPage({
         name,
         parentId: selectedVersion.id,
         ...(newRootGoal.trim() ? { goal: newRootGoal.trim() } : {}),
-        ...(newRootWorkflow ? { workflowType: newRootWorkflow } : {}),
       });
     });
     if (ok) {
       setNewRootName('');
       setNewRootGoal('');
-      setNewRootWorkflow('');
       setShowAddRoot(false);
     }
   };
@@ -851,12 +900,11 @@ export function RequirementsPage({
     const name = newSubName.trim();
     if (!name) return;
     if (!newSubWorkflow) {
-      setError('拆分子需求时必须绑定一个工作流类型');
+      setError('子需求必须绑定一个工作流类型');
       return;
     }
-    let createdId: string | null = null;
     const ok = await run(async () => {
-      createdId = await onCreateNode({
+      await onCreateNode({
         type: 'requirement',
         name,
         parentId: activeRequirement.id,
@@ -865,7 +913,6 @@ export function RequirementsPage({
       });
     });
     if (ok) {
-      if (createdId) setActiveSubRequirementId(createdId);
       setNewSubName('');
       setNewSubGoal('');
       setShowAddSub(false);
@@ -912,62 +959,42 @@ export function RequirementsPage({
     });
   };
 
-  const statusLabelMap: Record<RequirementStatusKey, string> = {
-    no_workflow: '未配置工作流',
-    not_started: '未开始',
-    progress: '推进中',
-    blocked: '阻塞',
-    failed: '不通过',
-    done: '全部通过',
-  };
-  const statusCounts = new Map<RequirementStatusKey, number>();
-  for (const row of requirementRows) {
-    statusCounts.set(row.statusKey, (statusCounts.get(row.statusKey) ?? 0) + 1);
-  }
-  const statusOrder: RequirementStatusKey[] = [
-    'progress',
-    'blocked',
-    'failed',
-    'done',
-    'not_started',
-    'no_workflow',
-  ];
-  const listFilterOptions: SheetFilterOption[] = [
-    { value: 'all', label: '全部', count: requirementRows.length },
-    ...statusOrder
-      .filter((key) => (statusCounts.get(key) ?? 0) > 0)
-      .map((key) => ({ value: key, label: statusLabelMap[key], count: statusCounts.get(key) ?? 0 })),
-  ];
-  const listQueryText = listQuery.trim().toLowerCase();
-  const filteredRequirementRows = requirementRows.filter((row) => {
-    if (listStatusFilter !== 'all' && row.statusKey !== listStatusFilter) return false;
-    if (!listQueryText) return true;
-    return (
-      row.node.name.toLowerCase().includes(listQueryText) ||
-      row.node.goal.toLowerCase().includes(listQueryText)
-    );
-  });
-
-  const requirementColumns: SheetColumn<RequirementListRow>[] = [
+  const makeSummaryColumns = (
+    firstTitle: string,
+    actionLabel: string,
+    onOpen: (nodeId: string) => void,
+    includeVersion: boolean,
+  ): SheetColumn<RequirementListRow>[] => {
+    const columns: SheetColumn<RequirementListRow>[] = [
     {
       key: 'name',
-      title: '需求',
-      width: 280,
+      title: firstTitle,
+      width: 260,
       render: (row) => (
         <>
           <div className="sheet-task-title">
             <span>{row.node.name}</span>
           </div>
           <div className="sheet-muted small">
-            {row.node.workflowType
-              ? '直接绑定工作流'
-              : row.node.children.length > 0
-                ? `${row.node.children.length} 个子需求`
-                : '需求容器'}
+            {row.node.children.length > 0
+              ? `${row.node.children.length} 个子需求`
+              : row.workflowTypes.length > 0
+                ? '已绑定工作流'
+                : '暂无子需求'}
           </div>
         </>
       ),
     },
+    ...(includeVersion
+      ? [
+          {
+            key: 'version',
+            title: '所属版本',
+            width: 160,
+            render: () => <span>{selectedVersion?.name ?? '—'}</span>,
+          },
+        ]
+      : []),
     {
       key: 'goal',
       title: '目标 / 说明',
@@ -989,7 +1016,7 @@ export function RequirementsPage({
             ))}
           </div>
         ) : (
-          <span className="workflow-pill workflow-pill-neutral">未配置工作流</span>
+          <span className="sheet-muted">—</span>
         ),
     },
     {
@@ -1036,12 +1063,17 @@ export function RequirementsPage({
       width: 120,
       cellClassName: 'sheet-cell-actions',
       render: (row) => (
-        <button type="button" className="sheet-link-btn" onClick={() => enterRequirement(row.node.id)}>
-          查看任务
+        <button type="button" className="sheet-link-btn" onClick={() => onOpen(row.node.id)}>
+          {actionLabel}
         </button>
       ),
     },
-  ];
+    ];
+    return columns;
+  };
+
+  const requirementColumns = makeSummaryColumns('需求', '查看子需求', enterRequirement, true);
+  const subRequirementColumns = makeSummaryColumns('子需求', '查看任务', enterSubRequirement, false);
 
   const versionPicker =
     versions.length > 0 ? (
@@ -1057,28 +1089,24 @@ export function RequirementsPage({
       </label>
     ) : null;
 
-  const subTabs =
-    workflowSubRequirements.length > 0
-      ? workflowSubRequirements.map((entry) => (
-          <button
-            key={entry.id}
-            type="button"
-            className={`sheet-subtab${activeSubRequirementId === entry.id ? ' active' : ''}`}
-            onClick={() => setActiveSubRequirementId(entry.id)}
-          >
-            <span>{entry.name}</span>
-            <small>
-              {entry.workflowType.name} · {entry.workflowType.viewLabel}
-            </small>
-          </button>
-        ))
-      : null;
+  const progressBlock = (summary: RequirementListRow | null) =>
+    summary && summary.total > 0 ? (
+      <div className="sheet-progress">
+        <span className="sheet-progress-text">
+          已完成 {summary.passed}/{summary.total}
+        </span>
+        <div className="sheet-progress-bar">
+          <span style={{ width: `${summary.percent}%` }} />
+        </div>
+        <b>{summary.percent}%</b>
+      </div>
+    ) : null;
 
   return (
     <div className="sheet-page">
       <div className="sheet-topbars">
         {!activeRequirement ? (
-          <div className="sheet-titlebar sheet-list-topbar">
+          <div className="sheet-titlebar">
             <div className="sheet-title-left">
               <span className="sheet-page-heading">需求</span>
               <span className="sheet-muted small">{tree.length} 个需求</span>
@@ -1096,14 +1124,43 @@ export function RequirementsPage({
               ) : null}
             </div>
           </div>
-        ) : (
-          <div className="sheet-titlebar sheet-detail-topbar">
+        ) : !activeSubRequirement ? (
+          <div className="sheet-titlebar">
             <div className="sheet-title-left">
               <button type="button" className="sheet-back-link" onClick={backToList}>
                 ← 需求列表
               </button>
               <span className="sheet-title-sep" />
               <span className="sheet-detail-title">{activeRequirement.name}</span>
+              {selectedVersion ? (
+                <span className="sheet-version-badge">版本：{selectedVersion.name}</span>
+              ) : null}
+            </div>
+            <div className="sheet-title-right">
+              {progressBlock(activeRequirementSummary)}
+              <button type="button" className="sheet-header-btn" onClick={() => setShowInfo(true)}>
+                需求说明
+              </button>
+              {writable ? (
+                <button type="button" className="sheet-primary" disabled={busy} onClick={openAddSub}>
+                  ＋ 新建子需求
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <div className="sheet-titlebar">
+            <div className="sheet-title-left">
+              <button type="button" className="sheet-back-link" onClick={backToSubRequirements}>
+                ← 子需求列表
+              </button>
+              <span className="sheet-title-sep" />
+              <span className="sheet-detail-title">{activeSubRequirement.name}</span>
+              {activeWorkflow ? (
+                <span className="workflow-pill workflow-pill-active sheet-workflow-pill">
+                  {activeWorkflow.name} · {activeWorkflow.viewLabel}
+                </span>
+              ) : null}
             </div>
             <div className="sheet-title-right">
               {board?.workflow ? (
@@ -1120,12 +1177,7 @@ export function RequirementsPage({
               <button type="button" className="sheet-header-btn" onClick={() => setShowInfo(true)}>
                 需求说明
               </button>
-              {writable ? (
-                <button type="button" className="sheet-header-btn" disabled={busy} onClick={openAddSub}>
-                  ＋ 拆分子需求
-                </button>
-              ) : null}
-              {writable && board?.workflow && activeSubRequirement ? (
+              {writable && board?.workflow ? (
                 <button
                   type="button"
                   className="sheet-primary"
@@ -1173,28 +1225,48 @@ export function RequirementsPage({
             }
           />
         </div>
-      ) : (
-        <>
-          {board && activeWorkflow && activeSubRequirement ? (
-            <ListTableWorkflowView
-              board={board}
-              writable={writable}
-              busy={busy}
-              meName={me.name}
-              onCommand={onCommand}
-              onAddRow={addRow}
-              onSaveDetail={saveDetail}
-              subTabs={subTabs}
-              addTaskSignal={addTaskSignal}
-            />
-          ) : (
-            <div className="sheet-work-area">
-              <div className="sheet-empty-page">
-                该需求下还没有绑定工作流的子需求。点击右上角「＋ 拆分子需求」创建子需求并选择工作流类型。
-              </div>
+      ) : !activeSubRequirement ? (
+        <div className="sheet-work-area">
+          <div className="sheet-toolbar">
+            <div className="sheet-toolbar-left">
+              <SheetFilterChips
+                options={subFilterOptions}
+                value={subStatusFilter}
+                onChange={setSubStatusFilter}
+              />
             </div>
-          )}
-        </>
+            <div className="sheet-toolbar-right">
+              <SheetSearch value={subQuery} onChange={setSubQuery} placeholder="搜索子需求" />
+            </div>
+          </div>
+          <SheetTable<RequirementListRow>
+            columns={subRequirementColumns}
+            rows={filteredSubRequirementRows}
+            rowKey={(row) => row.node.id}
+            onRowClick={(row) => enterSubRequirement(row.node.id)}
+            tableClassName="requirement-list-table"
+            emptyText={
+              subStatusFilter !== 'all' || subQuery.trim()
+                ? '没有符合筛选条件的子需求。'
+                : '这个大需求下还没有子需求，点击右上角「＋ 新建子需求」创建并绑定工作流类型。'
+            }
+          />
+        </div>
+      ) : board && activeWorkflow ? (
+        <ListTableWorkflowView
+          board={board}
+          writable={writable}
+          busy={busy}
+          meName={me.name}
+          onCommand={onCommand}
+          onAddRow={addRow}
+          onSaveDetail={saveDetail}
+          addTaskSignal={addTaskSignal}
+        />
+      ) : (
+        <div className="sheet-work-area">
+          <div className="sheet-empty-page">该子需求尚未绑定工作流类型，请在需求说明中重新选择工作流类型。</div>
+        </div>
       )}
 
       {showInfo && activeRequirement ? (
@@ -1204,8 +1276,8 @@ export function RequirementsPage({
               <div>
                 <div className="sheet-drawer-kicker">需求说明与流程</div>
                 <h3>{activeRequirement.name}</h3>
-                {activeSubRequirementView && activeSubRequirementView.id !== activeRequirement.id ? (
-                  <div className="sheet-muted small">当前子需求：{activeSubRequirementView.name}</div>
+                {activeSubRequirement ? (
+                  <div className="sheet-muted small">当前子需求：{activeSubRequirement.name}</div>
                 ) : null}
               </div>
               <button
@@ -1217,63 +1289,77 @@ export function RequirementsPage({
                 ✕
               </button>
             </div>
-            <div className="sheet-drawer-section-title">需求目标 / 说明</div>
-            <div className="sheet-drawer-body">
-              {activeRequirement.goal ? (
-                <MarkdownView text={activeRequirement.goal} />
-              ) : (
-                <p className="sheet-muted">暂无目标说明</p>
-              )}
-            </div>
-            {activeSubRequirement && activeWorkflow ? (
+            {activeSubRequirement ? (
               <>
-                <div className="sheet-drawer-section-title">当前工作流</div>
-                <div className="sheet-info-block">
-                  <div className="sheet-info-row">
-                    <span className="sheet-info-label">工作流类型</span>
-                    {writable ? (
-                      <select
-                        className="sheet-select"
-                        value={getRequirementWorkflowTypeId(activeSubRequirement) ?? ''}
-                        onChange={(event) => changeWorkflowType(event.target.value)}
-                        disabled={busy}
-                      >
-                        {workflowTypes.map((entry) => (
-                          <option key={entry.id} value={entry.id}>
-                            {entry.name} · {entry.viewLabel}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <span>
-                        {activeWorkflow.name} · {activeWorkflow.viewLabel}
-                      </span>
-                    )}
-                  </div>
-                  <p>{activeWorkflow.description}</p>
-                  <div className="sheet-info-row">
-                    <span className="sheet-info-label">推进方式</span>
-                    <span>{activeWorkflow.advancement.description}</span>
-                  </div>
-                  <div className="sheet-info-row">
-                    <span className="sheet-info-label">单项验收</span>
-                    <span>{activeWorkflow.acceptance.itemRule}</span>
-                  </div>
-                  <div className="sheet-info-row">
-                    <span className="sheet-info-label">最终完成</span>
-                    <span>{activeWorkflow.acceptance.finalRule}</span>
-                  </div>
-                  <div className="sheet-legend">
-                    {activeWorkflow.stages.map((stage) => (
-                      <StagePill key={stage.id} stage={stage} />
-                    ))}
-                  </div>
+                <div className="sheet-drawer-section-title">子需求目标 / 说明</div>
+                <div className="sheet-drawer-body">
+                  {activeSubRequirement.goal ? (
+                    <MarkdownView text={activeSubRequirement.goal} />
+                  ) : (
+                    <p className="sheet-muted">暂无目标说明</p>
+                  )}
                 </div>
+                {activeWorkflow ? (
+                  <>
+                    <div className="sheet-drawer-section-title">当前工作流</div>
+                    <div className="sheet-info-block">
+                      <div className="sheet-info-row">
+                        <span className="sheet-info-label">工作流类型</span>
+                        {writable ? (
+                          <select
+                            className="sheet-select"
+                            value={getRequirementWorkflowTypeId(activeSubRequirement) ?? ''}
+                            onChange={(event) => changeWorkflowType(event.target.value)}
+                            disabled={busy}
+                          >
+                            {workflowTypes.map((entry) => (
+                              <option key={entry.id} value={entry.id}>
+                                {entry.name} · {entry.viewLabel}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span>
+                            {activeWorkflow.name} · {activeWorkflow.viewLabel}
+                          </span>
+                        )}
+                      </div>
+                      <p>{activeWorkflow.description}</p>
+                      <div className="sheet-info-row">
+                        <span className="sheet-info-label">推进方式</span>
+                        <span>{activeWorkflow.advancement.description}</span>
+                      </div>
+                      <div className="sheet-info-row">
+                        <span className="sheet-info-label">单项验收</span>
+                        <span>{activeWorkflow.acceptance.itemRule}</span>
+                      </div>
+                      <div className="sheet-info-row">
+                        <span className="sheet-info-label">最终完成</span>
+                        <span>{activeWorkflow.acceptance.finalRule}</span>
+                      </div>
+                      <div className="sheet-legend">
+                        {activeWorkflow.stages.map((stage) => (
+                          <StagePill key={stage.id} stage={stage} />
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                ) : null}
               </>
             ) : (
-              <p className="sheet-muted sheet-info-container-tip">
-                这是一个需求容器，本身不绑定工作流类型；拆分子需求时必须为每个子需求选择且只选择一个工作流类型。
-              </p>
+              <>
+                <div className="sheet-drawer-section-title">大需求目标 / 说明</div>
+                <div className="sheet-drawer-body">
+                  {activeRequirement.goal ? (
+                    <MarkdownView text={activeRequirement.goal} />
+                  ) : (
+                    <p className="sheet-muted">暂无目标说明</p>
+                  )}
+                </div>
+                <p className="sheet-muted sheet-info-container-tip">
+                  大需求本身不绑定工作流，只负责组织子需求；每个子需求必须绑定一个工作流类型。
+                </p>
+              </>
             )}
           </aside>
         </div>
@@ -1288,6 +1374,7 @@ export function RequirementsPage({
                 ✕
               </button>
             </div>
+            <p className="sheet-modal-tip">大需求本身不绑定工作流，创建后再拆分为绑定工作流的子需求。</p>
             <form className="sheet-modal-form" onSubmit={(event) => void submitAddRoot(event)}>
               <label className="sheet-form-field">
                 <span>需求名称</span>
@@ -1308,21 +1395,6 @@ export function RequirementsPage({
                   placeholder="这个需求要完成什么"
                 />
               </label>
-              <label className="sheet-form-field">
-                <span>工作流类型（仅作为容器可不绑定）</span>
-                <select
-                  className="sheet-select"
-                  value={newRootWorkflow}
-                  onChange={(event) => setNewRootWorkflow(event.target.value)}
-                >
-                  <option value="">仅作为需求容器</option>
-                  {workflowTypes.map((entry) => (
-                    <option key={entry.id} value={entry.id}>
-                      {entry.name} · {entry.viewLabel}
-                    </option>
-                  ))}
-                </select>
-              </label>
               <div className="sheet-modal-actions">
                 <button type="submit" className="sheet-primary" disabled={busy || !newRootName.trim()}>
                   创建需求
@@ -1340,7 +1412,7 @@ export function RequirementsPage({
         <div className="sheet-modal-backdrop" onClick={() => setShowAddSub(false)}>
           <div className="sheet-modal" onClick={(event) => event.stopPropagation()}>
             <div className="sheet-modal-head">
-              <h3>拆分子需求</h3>
+              <h3>新建子需求</h3>
               <button type="button" className="sheet-icon-btn" onClick={() => setShowAddSub(false)} aria-label="关闭">
                 ✕
               </button>

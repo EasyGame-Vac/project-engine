@@ -414,15 +414,23 @@ function assertRequirementWorkflowInput(
   const workflowType = input.workflowType?.trim();
   const parent = parentKind === 'item' ? state.items[parentId] : undefined;
   const parentIsRequirement = Boolean(parent && isRequirementItem(parent));
-  if (parentIsRequirement && !workflowType) {
-    throw new DomainError('INVALID_ARGUMENT', '拆分子需求时必须绑定一个工作流类型', {
-      parentId,
-    });
+  if (parentIsRequirement) {
+    if (!workflowType) {
+      throw new DomainError('INVALID_ARGUMENT', '拆分子需求时必须绑定一个工作流类型', {
+        parentId,
+      });
+    }
+    if (!findWorkflowType(workflowType)) {
+      throw new DomainError('INVALID_ARGUMENT', `未知工作流类型：${workflowType}`, {
+        workflowType,
+        available: listWorkflowTypes().map((entry) => entry.id),
+      });
+    }
+    return;
   }
-  if (workflowType && !findWorkflowType(workflowType)) {
-    throw new DomainError('INVALID_ARGUMENT', `未知工作流类型：${workflowType}`, {
-      workflowType,
-      available: listWorkflowTypes().map((entry) => entry.id),
+  if (workflowType) {
+    throw new DomainError('INVALID_ARGUMENT', '大需求不能绑定工作流类型，只有子需求可以绑定', {
+      parentId,
     });
   }
 }
@@ -2430,6 +2438,14 @@ export function execute(
         throw new DomainError('INVALID_ARGUMENT', '只有需求事项可以绑定工作流类型', {
           nodeId: item.id,
           type: item.type,
+        });
+      }
+      const parentId = itemParentId(state, item.id);
+      const parent = parentId ? state.items[parentId] : undefined;
+      if (!parent || !isRequirementItem(parent)) {
+        throw new DomainError('INVALID_ARGUMENT', '大需求不能绑定工作流类型，只有子需求可以绑定', {
+          nodeId: item.id,
+          parentId,
         });
       }
       const workflow = findWorkflowType(command.workflowType);

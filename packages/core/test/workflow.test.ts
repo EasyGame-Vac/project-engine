@@ -296,12 +296,31 @@ describe('工作流类型与需求/子需求', () => {
     expect(tree[0]?.children.some((child) => child.name === '客户端配置' && child.workflowType === 'list-table')).toBe(true);
   });
 
-  it('需求工作流类型注册表与命令保持一致', () => {
+  it('需求工作流类型注册表与命令保持一致，大需求不能绑定工作流', () => {
     expect(WORKFLOW_TYPES.length).toBeGreaterThan(0);
     const svc = makeService();
     const requirement = addNode(svc, svc.rootId, '需求', { type: 'requirement' });
+    const topCreate = catchDomainError(() =>
+      svc.dispatch({
+        type: 'create_node',
+        parentId: svc.rootId,
+        input: { name: '错误的大需求', type: 'requirement', workflowType: 'list-table' },
+      }),
+    );
+    expect(topCreate.code).toBe('INVALID_ARGUMENT');
+    expect(topCreate.message).toContain('大需求不能绑定工作流类型');
+    const topSet = catchDomainError(() =>
+      svc.dispatch({ type: 'set_requirement_workflow', nodeId: requirement, workflowType: 'list-table' }),
+    );
+    expect(topSet.code).toBe('INVALID_ARGUMENT');
+    expect(topSet.message).toContain('大需求不能绑定工作流类型');
+
+    const sub = addNode(svc, requirement, '子需求', {
+      type: 'requirement',
+      workflowType: 'list-table',
+    });
     const bad = catchDomainError(() =>
-      svc.dispatch({ type: 'set_requirement_workflow', nodeId: requirement, workflowType: 'missing' }),
+      svc.dispatch({ type: 'set_requirement_workflow', nodeId: sub, workflowType: 'missing' }),
     );
     expect(bad).toBeInstanceOf(DomainError);
     expect(bad.details['available']).toEqual(WORKFLOW_TYPES.map((entry) => entry.id));
