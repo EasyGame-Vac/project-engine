@@ -48,6 +48,10 @@ import {
   shortCommit,
 } from './changes';
 import {
+  findingSummaryText,
+  itemFindingListView,
+} from './findings';
+import {
   REVIEW_FINDING_DRAFT_STATUS_LABEL,
   REVIEW_FINDING_KIND_LABEL,
   REVIEW_VERDICT_LABEL,
@@ -1102,6 +1106,73 @@ function ReviewPanel({
   );
 }
 
+/**
+ * 未处置发现：直接复用事项详情同一个 finding/v1 投影，不另算规则。
+ *
+ * 只读展示来源审查、条件、类型、说明、目标与发现后的改动；处置入口在事项详情。
+ */
+function WorkFindingsPanel({ state, itemId }: { state: ProjectState; itemId: string }) {
+  const [showAll, setShowAll] = useState(false);
+  const view = useMemo(
+    () => itemFindingListView(state, itemId, { includeResolved: showAll }),
+    [state, itemId, showAll],
+  );
+  return (
+    <section className="work-section findings-panel">
+      <header className="work-flags">
+        <h2>审查发现</h2>
+        <span className="muted small">
+          {view.openCount} 未处置 / {view.total} · finding/v1
+        </span>
+        <button
+          type="button"
+          className="ghost"
+          onClick={() => setShowAll((value) => !value)}
+        >
+          {showAll ? '只看未处置' : `显示全部（${view.total}）`}
+        </button>
+      </header>
+      {view.entries.length === 0 ? (
+        <p className="thread-empty">
+          {showAll ? '暂无审查发现。' : '没有未处置的审查发现。'}
+        </p>
+      ) : (
+        <ul className="work-check-list">
+          {view.entries.map((entry) => (
+            <li key={entry.findingId} className={`work-check finding-row-${entry.state}`}>
+              <div className="work-check-head">
+                <span
+                  className={`work-check-badge work-check-badge-${
+                    entry.status === 'fail'
+                      ? 'fail'
+                      : entry.status === 'blocked'
+                        ? 'stale'
+                        : 'pass'
+                  }`}
+                >
+                  {entry.statusLabel}
+                </span>
+                <span className="work-check-name">{findingSummaryText(entry)}</span>
+                <code className="work-check-id">{entry.findingId}</code>
+              </div>
+              <p className="muted small">
+                来源审查 {entry.sourceReviewLabel} · revision {entry.reviewRevision} ·{' '}
+                目标 {entry.targetLabels.length === 0 ? '（无）' : entry.targetLabels.join(' · ')}
+                {' · '}发现后的改动{' '}
+                {entry.changesSinceFinding.length === 0
+                  ? '0'
+                  : `${entry.changesSinceFinding.length}（${entry.changesSinceFinding
+                      .map((change) => shortCommit(change.commit))
+                      .join('、')}）`}
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 export function WorkPage({
   workspace,
   me,
@@ -1254,6 +1325,7 @@ export function WorkPage({
                 onSubmit={(command) => onRunCommands([command])}
               />
             ) : null}
+            {packet ? <WorkFindingsPanel state={state} itemId={packet.item.id} /> : null}
             {workSections(episode).map((section) => (
               <section key={section.id} className="work-section">
                 <h2>{section.title}</h2>

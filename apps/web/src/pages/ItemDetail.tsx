@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react';
 import {
+  FINDING_RESOLUTIONS,
   buildReviewPacket,
   changesForItem,
   isItemActive,
   listGoals,
   listProgressRecords,
+  type Command,
   type GoalRecord,
   type ItemReadModel,
 } from '@project-engine/core';
@@ -22,7 +24,18 @@ import {
   shortCommit,
   type ChangeForm,
 } from './changes';
-import { reviewHistoryView } from './review';
+import {
+  FINDING_RESOLUTION_LABEL,
+  emptyFindingResolutionForm,
+  findingResolutionFormError,
+  findingResolutionLabel,
+  itemFindingListView,
+  resolveFindingCommand,
+  type FindingFormContext,
+  type FindingResolutionForm,
+  type FindingView,
+} from './findings';
+import { reviewErrorText, reviewHistoryView } from './review';
 import { canWrite, type PageProps } from './shared';
 
 function flatten(node: ItemReadModel): ItemReadModel[] {
@@ -42,6 +55,231 @@ function stamp(iso: string): string {
 
 function percent(value: number | null): string {
   return value === null ? '未估算' : `${Math.round(value * 100)}%`;
+}
+
+/**
+ * 单条发现的展示与处置表单。
+ *
+ * 发现字段全部来自 core finding/v1 投影；这里只维护输入与提交状态，
+ * 成功后交给工作区刷新重新投影，不做乐观更新。
+ */
+function FindingDispositionRow({
+  entry,
+  writable,
+  context,
+  onRunCommands,
+}: {
+  entry: FindingView;
+  writable: boolean;
+  context: FindingFormContext;
+  onRunCommands: (commands: readonly Command[]) => Promise<void>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState<FindingResolutionForm>(emptyFindingResolutionForm);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const criterion = (context.criteria ?? []).find((item) => item.id === entry.criterionId);
+  const evidenceOptions = (context.evidence ?? []).filter((evidence) =>
+    criterion === undefined ? false : criterion.evidenceIds.includes(evidence.id),
+  );
+  const changeOptions = context.changes ?? [];
+
+  const patch = (value: Partial<FindingResolutionForm>) => {
+    setForm((current) => ({ ...current, ...value }));
+    setError(null);
+    setNotice(null);
+  };
+
+  const submit = (event: { preventDefault(): void }) => {
+    event.preventDefault();
+    if (!writable || busy) return;
+    const invalid = findingResolutionFormError(form, {
+      ...context,
+      criterionId: entry.criterionId,
+    });
+    if (invalid !== null) {
+      setError(invalid);
+      setNotice(null);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    void (async () => {
+      try {
+        await onRunCommands([resolveFindingCommand(entry.findingId, form)]);
+        setEditing(false);
+        setForm(emptyFindingResolutionForm());
+        setNotice('已提交处置；发现与工作区以服务端刷新后的结果为准。');
+      } catch (caught) {
+        setError(reviewErrorText(caught));
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  const targetText =
+    entry.targetLabels.length === 0 ? '（无目标）' : entry.targetLabels.join(' · ');
+  const changesText =
+    entry.changesSinceFinding.length === 0
+      ? '发现后无改动'
+      : `${entry.changesSinceFinding.length} 条：${entry.changesSinceFinding
+          .map((change) => shortCommit(change.commit))
+          .join('、')}`;
+
+  return (
+    <li className={`finding-row finding-row-${entry.state}`}>
+      <div className="finding-head">
+        <Tag
+          tone={
+            entry.status === 'fail'
+              ? 'danger'
+              : entry.status === 'blocked'
+                ? 'warn'
+                : 'neutral'
+          }
+        >
+          {entry.statusLabel}
+        </Tag>
+        <Tag tone={entry.state === 'open' ? 'warn' : 'ok'}>{entry.stateLabel}</Tag>
+        <strong>
+          {entry.criterionDescription ?? `未知条件（${entry.criterionId}）`}
+        </strong>
+        <code className="finding-id">{entry.findingId}</code>
+      </div>
+      <p className="muted small">
+        来源审查 {entry.sourceReviewLabel} · revision {entry.reviewRevision} ·{' '}
+        {stamp(entry.recordedAt)} · 类型 {entry.kindLabel}
+      </p>
+      <p>{entry.note.trim().length === 0 ? '（无说明）' : entry.note}</p>
+      <p className="muted small">
+        目标：{targetText} · 发现后的改动：{changesText}
+      </p>
+      {entry.latestResolution === null ? null : (
+        <p className="muted small">
+          最新处置：{findingResolutionLabel(entry.latestResolution.resolution)} ·{' '}
+          {entry.latestResolution.reason ?? '（未记录原因）'}
+          {entry.latestResolution.reviewAt === null
+            ? ''
+            : ` · 复核日期 ${entry.latestResolution.reviewAt}`}
+          {entry.finding.resolutions.length <= 1
+            ? ''
+            : ` · 历史 ${entry.finding.resolutions.length} 次`}
+        </p>
+      )}
+      {writable ? (
+        <button
+          type="button"
+          className="ghost"
+          disabled={busy}
+          onClick={() => {
+            setEditing((value) => !value);
+            setError(null);
+            setNotice(null);
+          }}
+        >
+          {editing ? '收起处置' : entry.state === 'open' ? '处置发现' : '重新处置'}
+        </button>
+      ) : null}
+      {editing && writable ? (
+        <form className="evo-form finding-form" onSubmit={submit}>
+          <div className="form-row">
+            <label>
+              处置结论
+              <select
+                value={form.resolution}
+                disabled={busy}
+                onChange={(event) =>
+                  patch({ resolution: event.target.value as FindingResolutionForm['resolution'] })
+                }
+              >
+                <option value="">选择处置结论…</option>
+                {FINDING_RESOLUTIONS.map((value) => (
+                  <option key={value} value={value}>
+                    {FINDING_RESOLUTION_LABEL[value]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {form.resolution === 'deferred' ? (
+              <label>
+                复核日期
+                <input
+                  type="date"
+                  value={form.reviewAt}
+                  disabled={busy}
+                  onChange={(event) => patch({ reviewAt: event.target.value })}
+                />
+              </label>
+            ) : null}
+          </div>
+          <label>
+            原因<em className="required">必填</em>
+            <textarea
+              rows={2}
+              value={form.reason}
+              disabled={busy}
+              placeholder="说明处置依据（去空白后 1–2000 字）"
+              onChange={(event) => patch({ reason: event.target.value })}
+            />
+          </label>
+          <div className="form-row">
+            <label>
+              证据目标（可选）
+              <select
+                value={form.evidenceId}
+                disabled={busy || evidenceOptions.length === 0}
+                onChange={(event) => patch({ evidenceId: event.target.value })}
+              >
+                <option value="">（不指定证据）</option>
+                {evidenceOptions.map((evidence) => (
+                  <option key={evidence.id} value={evidence.id}>
+                    证据 {evidence.uri}（{evidence.id}）
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              改动目标（可选）
+              <select
+                value={form.changeId}
+                disabled={busy || changeOptions.length === 0}
+                onChange={(event) => patch({ changeId: event.target.value })}
+              >
+                <option value="">（不指定改动）</option>
+                {changeOptions.map((change) => (
+                  <option key={change.changeId} value={change.changeId}>
+                    改动 {shortCommit(change.commit)}（{change.changeId}）
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="form-row">
+            <button type="submit" disabled={busy}>
+              {busy ? '提交中…' : '提交处置'}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setEditing(false);
+                setError(null);
+                setNotice(null);
+              }}
+            >
+              取消
+            </button>
+          </div>
+        </form>
+      ) : null}
+      {error === null ? null : <p className="notice notice-warn">{error}</p>}
+      {notice === null ? null : <p className="notice notice-ok">{notice}</p>}
+    </li>
+  );
 }
 
 /** 事项详情：事项概览 / 挂载目标 / 推进记录三个页签。 */
@@ -68,6 +306,7 @@ export function ItemDetailPage({
   const [itemError, setItemError] = useState<string | null>(null);
   const [itemSaving, setItemSaving] = useState(false);
   const [prerequisite, setPrerequisite] = useState('');
+  const [showAllFindings, setShowAllFindings] = useState(false);
 
   const goals = useMemo(
     () => listGoals(state).filter((goal) => goal.status !== 'cancelled' && goal.itemIds.includes(selectedNodeId ?? '')),
@@ -97,6 +336,28 @@ export function ItemDetailPage({
       }),
     };
   }, [state, selectedNodeId]);
+  // 审查发现来自 core 的 finding/v1 投影；已处置切换只改筛选，不重算规则。
+  const findings = useMemo(
+    () =>
+      selectedNodeId
+        ? itemFindingListView(state, selectedNodeId, { includeResolved: showAllFindings })
+        : null,
+    [state, selectedNodeId, showAllFindings],
+  );
+  const findingContext = useMemo<FindingFormContext>(() => {
+    if (!selectedNodeId) return {};
+    const item = state.items[selectedNodeId];
+    return {
+      criteria: item?.criteria.map((criterion) => ({
+        id: criterion.id,
+        description: criterion.description,
+        evidenceIds: criterion.evidenceIds,
+      })),
+      evidence: item?.evidence.map((evidence) => ({ id: evidence.id, uri: evidence.uri })),
+      changes,
+      itemId: selectedNodeId,
+    };
+  }, [state, selectedNodeId, changes]);
   const active = selectedNodeId ? isItemActive(state, selectedNodeId) : false;
   const overrides = selectedNodeId
     ? state.itemActivities.filter((item) => item.nodeId === selectedNodeId && item.systemId !== null)
@@ -501,6 +762,44 @@ export function ItemDetailPage({
     </div>
   );
 
+  const reviewFindingsPanel =
+    findings === null ? null : (
+      <div className="panel">
+        <div className="between">
+          <h2>
+            审查发现 ({findings.openCount} 未处置 / {findings.total})
+          </h2>
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => setShowAllFindings((value) => !value)}
+          >
+            {showAllFindings ? '只看未处置' : `显示全部（${findings.total}）`}
+          </button>
+        </div>
+        <p className="muted small">
+          发现来自审查结论的 finding/v1 投影；已处置历史保留，不改事项状态或验收条件。
+        </p>
+        {findings.entries.length === 0 ? (
+          <p className="muted small">
+            {showAllFindings ? '暂无审查发现。' : '没有未处置的审查发现。'}
+          </p>
+        ) : (
+          <ul className="finding-list">
+            {findings.entries.map((entry) => (
+              <FindingDispositionRow
+                key={entry.findingId}
+                entry={entry}
+                writable={writable}
+                context={findingContext}
+                onRunCommands={onRunCommands}
+              />
+            ))}
+          </ul>
+        )}
+      </div>
+    );
+
   const goalPanel = (
     <div className="panel">
       <div className="between">
@@ -733,6 +1032,7 @@ export function ItemDetailPage({
         {tab !== 'history' && tab !== 'changes' && tab !== 'reviews' ? goalPanel : null}
         {tab !== 'goals' && tab !== 'changes' && tab !== 'reviews' ? timeline : null}
         {tab !== 'goals' && tab !== 'history' && tab !== 'reviews' ? changeTimeline : null}
+        {tab === 'all' || tab === 'reviews' ? reviewFindingsPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewPanel : null}
 
         {editingItem ? (
