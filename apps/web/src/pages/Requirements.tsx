@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import {
   buildRequirementBoard,
   buildRequirementTree,
@@ -78,8 +78,7 @@ function ListTableWorkflowView({
   onCommand,
   onAddRow,
   onSaveDetail,
-  onOpenAddSub,
-  onOpenInfo,
+  subTabs,
 }: {
   board: WorkflowBoard;
   writable: boolean;
@@ -88,8 +87,7 @@ function ListTableWorkflowView({
   onCommand: PageProps['onCommand'];
   onAddRow: (input: { name: string; goal: string; detail: string }) => Promise<boolean>;
   onSaveDetail: (itemId: string, detail: string) => Promise<boolean>;
-  onOpenAddSub: () => void;
-  onOpenInfo: () => void;
+  subTabs?: ReactNode;
 }) {
   const workflow = board.workflow!;
   const [filterStage, setFilterStage] = useState<string | null>(null);
@@ -451,6 +449,7 @@ function ListTableWorkflowView({
 
   return (
     <div className="sheet-work-area">
+      {subTabs}
       <div className="sheet-toolbar">
         <div className="sheet-toolbar-left">
           {writable ? (
@@ -463,15 +462,9 @@ function ListTableWorkflowView({
               >
                 ＋ 添加任务
               </button>
-              <button type="button" className="sheet-ghost" disabled={busy} onClick={onOpenAddSub}>
-                拆分子需求
-              </button>
+              <span className="sheet-toolbar-sep" />
             </>
           ) : null}
-          <button type="button" className="sheet-ghost" onClick={onOpenInfo}>
-            需求说明
-          </button>
-          <span className="sheet-toolbar-sep" />
           <div className="sheet-filter-chips">
             <button
               type="button"
@@ -998,25 +991,42 @@ export function RequirementsPage({
           {versions.map((version) => (
             <option key={version.id} value={version.id}>
               {version.name}
-              {buildRequirementTree(state, version.id).length > 0 ? ' · 有需求' : ''}
             </option>
           ))}
         </select>
       </label>
     ) : null;
 
+  const subTabs =
+    workflowSubRequirements.length > 1 ? (
+      <div className="sheet-subtabs">
+        {workflowSubRequirements.map((entry) => (
+          <button
+            key={entry.id}
+            type="button"
+            className={`sheet-subtab${activeSubRequirementId === entry.id ? ' active' : ''}`}
+            onClick={() => setActiveSubRequirementId(entry.id)}
+          >
+            <span>{entry.name}</span>
+            <small>
+              {entry.workflowType.name} · {entry.workflowType.viewLabel}
+            </small>
+          </button>
+        ))}
+      </div>
+    ) : null;
+
   return (
     <div className="sheet-page">
       <div className="sheet-topbars">
         {!activeRequirement ? (
-          <div className="sheet-titlebar">
+          <div className="sheet-titlebar sheet-list-topbar">
             <div className="sheet-title-left">
-              {versionPicker}
-              <span className="sheet-title-sep" />
-              <span className="sheet-page-heading">需求列表</span>
+              <span className="sheet-page-heading">需求</span>
               <span className="sheet-muted small">{tree.length} 个需求</span>
             </div>
             <div className="sheet-title-right">
+              {versionPicker}
               {writable ? (
                 <button
                   type="button"
@@ -1030,30 +1040,22 @@ export function RequirementsPage({
             </div>
           </div>
         ) : (
-          <div className="sheet-titlebar">
-            <div className="sheet-title-left">
-              {versionPicker}
-              <span className="sheet-title-sep" />
-              <button type="button" className="sheet-back-btn" onClick={backToList}>
-                ← 需求列表
+          <div className="sheet-detail-header">
+            <div className="sheet-detail-header-main">
+              <button type="button" className="sheet-back-link" onClick={backToList}>
+                ← 返回需求列表
               </button>
-              <span className="sheet-title-sep" />
-              <div className="sheet-breadcrumb">
-                <span className="sheet-crumb-current">{activeRequirement.name}</span>
-                {activeSubRequirementView && activeSubRequirementView.id !== activeRequirement.id ? (
-                  <>
-                    <span className="sheet-crumb-sep">›</span>
-                    <span className="sheet-crumb-sub">{activeSubRequirementView.name}</span>
-                  </>
+              <div className="sheet-detail-title-row">
+                <h1>{activeRequirement.name}</h1>
+                {workflowSubRequirements.length === 1 && activeSubRequirementView ? (
+                  <span className="workflow-pill workflow-pill-active sheet-workflow-pill">
+                    {activeSubRequirementView.name} · {activeSubRequirementView.workflowType.name} ·{' '}
+                    {activeSubRequirementView.workflowType.viewLabel}
+                  </span>
                 ) : null}
               </div>
-              {activeWorkflow ? (
-                <span className="workflow-pill workflow-pill-active sheet-workflow-pill">
-                  {activeWorkflow.name} · {activeWorkflow.viewLabel}
-                </span>
-              ) : null}
             </div>
-            <div className="sheet-title-right">
+            <div className="sheet-detail-header-right">
               {board?.workflow ? (
                 <div className="sheet-progress">
                   <span className="sheet-progress-text">
@@ -1064,6 +1066,14 @@ export function RequirementsPage({
                   </div>
                   <b>{board.summary.percent}%</b>
                 </div>
+              ) : null}
+              <button type="button" className="sheet-ghost" onClick={() => setShowInfo(true)}>
+                需求说明
+              </button>
+              {writable ? (
+                <button type="button" className="sheet-ghost" disabled={busy} onClick={openAddSub}>
+                  ＋ 拆分子需求
+                </button>
               ) : null}
             </div>
           </div>
@@ -1087,24 +1097,6 @@ export function RequirementsPage({
         </div>
       ) : (
         <>
-          {workflowSubRequirements.length > 1 ? (
-            <div className="sheet-subtabs">
-              {workflowSubRequirements.map((entry) => (
-                <button
-                  key={entry.id}
-                  type="button"
-                  className={`sheet-subtab${activeSubRequirementId === entry.id ? ' active' : ''}`}
-                  onClick={() => setActiveSubRequirementId(entry.id)}
-                >
-                  <span>{entry.name}</span>
-                  <small>
-                    {entry.workflowType.name} · {entry.workflowType.viewLabel}
-                  </small>
-                </button>
-              ))}
-            </div>
-          ) : null}
-
           {board && activeWorkflow && activeSubRequirement ? (
             <ListTableWorkflowView
               board={board}
@@ -1114,25 +1106,12 @@ export function RequirementsPage({
               onCommand={onCommand}
               onAddRow={addRow}
               onSaveDetail={saveDetail}
-              onOpenAddSub={openAddSub}
-              onOpenInfo={() => setShowInfo(true)}
+              subTabs={subTabs}
             />
           ) : (
             <div className="sheet-work-area">
-              <div className="sheet-toolbar">
-                <div className="sheet-toolbar-left">
-                  {writable ? (
-                    <button type="button" className="sheet-primary" disabled={busy} onClick={openAddSub}>
-                      ＋ 拆分子需求
-                    </button>
-                  ) : null}
-                  <button type="button" className="sheet-ghost" onClick={() => setShowInfo(true)}>
-                    需求说明
-                  </button>
-                </div>
-              </div>
               <div className="sheet-empty-page">
-                该需求下还没有绑定工作流的子需求。点击「＋ 拆分子需求」创建子需求并选择工作流类型。
+                该需求下还没有绑定工作流的子需求。点击右上角「＋ 拆分子需求」创建子需求并选择工作流类型。
               </div>
             </div>
           )}
