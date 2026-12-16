@@ -25,6 +25,8 @@ import {
   buildVersionRetro,
   buildWorkEpisode,
   buildWorkThread,
+  buildWorkflowBoard,
+  listWorkflowTemplates,
   changesForItem,
   checkPlan,
   checkVersionDraft,
@@ -196,6 +198,17 @@ const HELP = `研发中台 CLI（rdhub）
    qa add <问题> --answer <答案> [--version <版本id>] [--ref <关联>] [--confirmed]
    qa confirm <id> [--undo]               标记已确认 / 取消确认
    qa rm <id>                             删除一条 Q&A
+
+工作流（按任务选择不同展示/推进/验收方式）
+  workflow templates                    列出内置工作流模板
+  workflow status --version <版本> [--json] 查看版本工作流看板与下一步
+  workflow next --version <版本> [--json]  只输出下一项与建议动作
+  workflow configure <模板id> --version <版本> [--name <名称>] [--reason <原因>]
+                                        为版本启用工作流模板
+  workflow set <事项> <阶段> [--note <说明>] [--reason <原因>]
+                                        更新事项工作流阶段（验收阶段需用 workflow qa）
+  workflow qa <事项> passed|failed --by <验收人> --note <说明> [--evidence <链接>] [--reason <原因>]
+                                        记录验收结果；通过/失败由验收结论进入对应阶段
 
 写入（节点可用 id、名称或路径）
   add <名称> [--parent <节点>] [--type <类型>] [--weight <w>] [--owner <人>] [--due YYYY-MM-DD] [--goal <目标>] [--system <系统>]
@@ -5241,6 +5254,139 @@ const handlers: Record<string, Handler> = {
     print({ ok: true, id });
   },
 
+  async 'workflow templates'() {
+    print(listWorkflowTemplates());
+  },
+
+  async 'workflow status'(ctx, args) {
+    const versionRef = flagString(args.flags, 'version');
+    if (!versionRef) fail('请用 --version 指定版本（id 或名称）');
+    const { state, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, versionRef);
+    if (!state.versions[node.id] || state.versions[node.id]!.deletedAt !== null) {
+      fail(`不是有效版本：${versionRef}`);
+    }
+    const board = buildWorkflowBoard(state, node.id);
+    if (flagBool(args.flags, 'json')) {
+      print(board);
+      return;
+    }
+    const lines = [`工作流：${board.workflow?.name ?? '未配置'}（${board.versionName}，${board.workflow?.templateId ?? '—'}）`];
+    if (!board.workflow) {
+      lines.push('尚未配置工作流；可用 rdhub workflow configure skill-checklist --version <版本> 启用。');
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+    const s = board.summary;
+    lines.push(`进度：${s.percent}%（${s.passed}/${s.total} 通过；失败 ${s.failed}；阻塞 ${s.blocked}；进行中 ${s.inProgress}；未开始 ${s.notStarted}）`);
+    lines.push(`推进方式：${board.workflow.advancement.description}`);
+    lines.push(`验收标准：${board.workflow.acceptance.itemRule}`);
+    lines.push(`最终完成：${s.finalReady ? '已达到（全部通过）' : '未达到'}`);
+    lines.push(`下一项：${s.nextAction ?? '无'}`);
+    lines.push('事项：');
+    if (board.items.length === 0) lines.push('  （暂无事项）');
+    for (const item of board.items) {
+      const icon = item.passed ? '✓' : item.failed ? '✗' : item.blockedBy.length > 0 || item.stage === 'blocked' ? '⛔' : item.ready ? '▶' : '·';
+      const blocked = item.blockedBy.length > 0 ? `；阻塞于：${item.blockedBy.map((x) => x.name).join('、')}` : '';
+      const acceptance = item.acceptance ? `；验收：${item.acceptance.result === 'passed' ? '通过' : '不通过'}（${item.acceptance.by}：${item.acceptance.note}）` : '';
+      lines.push(`  ${icon} ${item.name} [${item.stageLabel}]${blocked}${acceptance}`);
+    }
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  async 'workflow next'(ctx, args) {
+    const versionRef = flagString(args.flags, 'version');
+    if (!versionRef) fail('请用 --version 指定版本（id 或名称）');
+    const { state, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, versionRef);
+    if (!state.versions[node.id] || state.versions[node.id]!.deletedAt !== null) {
+      fail(`不是有效版本：${versionRef}`);
+    }
+    const board = buildWorkflowBoard(state, node.id);
+    if (flagBool(args.flags, 'json')) {
+      print({
+        versionId: board.versionId,
+        versionName: board.versionName,
+        workflow: board.workflow,
+        nextItemId: board.summary.nextItemId,
+        nextAction: board.summary.nextAction,
+        summary: board.summary,
+      });
+      return;
+    }
+    process.stdout.write(
+      `${board.summary.nextAction ?? '没有可推进的事项'}\n进度：${board.summary.percent}%（${board.summary.passed}/${board.summary.total} 通过）\n`,
+    );
+  },
+
+  async 'workflow configure'(ctx, args) {
+    const templateId = args.positionals[0];
+    if (!templateId) fail('用法：rdhub workflow configure <模板id> --version <版本> [--name <名称>] [--reason <原因>]');
+    const versionRef = flagString(args.flags, 'version');
+    if (!versionRef) fail('请用 --version 指定版本（id 或名称）');
+    const { project, state, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, versionRef);
+    if (!state.versions[node.id] || state.versions[node.id]!.deletedAt !== null) {
+      fail(`不是有效版本：${versionRef}`);
+    }
+    const name = flagString(args.flags, 'name');
+    const reason = flagString(args.flags, 'reason');
+    const result = await sendCommand(ctx, project.id, {
+      type: 'configure_workflow',
+      versionId: node.id,
+      templateId,
+      ...(name ? { name } : {}),
+      ...(reason ? { reason } : {}),
+    });
+    print({ ok: true, versionId: node.id, templateId, ...(name ? { name } : {}), revision: result.revision });
+  },
+
+  async 'workflow set'(ctx, args) {
+    const ref = args.positionals[0];
+    const stage = args.positionals[1];
+    if (!ref || !stage) fail('用法：rdhub workflow set <事项> <阶段> [--note <说明>] [--reason <原因>]');
+    const { project, state, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    if (!state.items[node.id] || state.items[node.id]!.deletedAt !== null) fail(`不是有效事项：${ref}`);
+    const note = flagString(args.flags, 'note');
+    const reason = flagString(args.flags, 'reason');
+    const result = await sendCommand(ctx, project.id, {
+      type: 'set_workflow_item_stage',
+      nodeId: node.id,
+      stage,
+      ...(note !== undefined ? { note } : {}),
+      ...(reason ? { reason } : {}),
+    });
+    print({ ok: true, node: node.name, stage, revision: result.revision });
+  },
+
+  async 'workflow qa'(ctx, args) {
+    const ref = args.positionals[0];
+    const resultArg = args.positionals[1];
+    if (!ref || (resultArg !== 'passed' && resultArg !== 'failed')) {
+      fail('用法：rdhub workflow qa <事项> passed|failed --by <验收人> --note <说明> [--evidence <链接>] [--reason <原因>]');
+    }
+    const by = flagString(args.flags, 'by')?.trim();
+    const note = flagString(args.flags, 'note')?.trim();
+    if (!by) fail('请用 --by 指定验收人');
+    if (!note) fail('请用 --note 填写验收说明');
+    const evidenceUri = flagString(args.flags, 'evidence')?.trim();
+    const reason = flagString(args.flags, 'reason');
+    const { project, state, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    if (!state.items[node.id] || state.items[node.id]!.deletedAt !== null) fail(`不是有效事项：${ref}`);
+    const result = await sendCommand(ctx, project.id, {
+      type: 'record_workflow_acceptance',
+      nodeId: node.id,
+      result: resultArg,
+      by,
+      note,
+      ...(evidenceUri ? { evidenceUri } : {}),
+      ...(reason ? { reason } : {}),
+    });
+    print({ ok: true, node: node.name, result: resultArg, by, revision: result.revision });
+  },
+
   async events(ctx, args) {
     const { project } = await loadModel(ctx, args);
     print(await ctx.client.events(project.id, flagNumber(args.flags, 'limit') ?? 50));
@@ -5279,7 +5425,7 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'workflow']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }

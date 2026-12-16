@@ -31,6 +31,7 @@ import { SettingsPage } from './pages/Settings';
 import { SystemDetailPage } from './pages/SystemDetail';
 import { SystemsPage } from './pages/Systems';
 import { VersionsPage } from './pages/Versions';
+import { WorkflowsPage } from './pages/Workflows';
 import { WorkPage } from './pages/Work';
 import { allVersionViews, type PageProps } from './pages/shared';
 import type { CreateNodeSpec, NodePatch, ProjectInfoInput } from './pages/shared';
@@ -745,6 +746,8 @@ export default function App() {
         return <ProjectInfoPage {...pageProps} mode="settings" />;
       case 'versions':
         return <VersionsPage {...pageProps} />;
+      case 'workflow':
+        return <WorkflowsPage {...pageProps} />;
       case 'mission':
         return <MissionPage {...pageProps} />;
       case 'inbox':

@@ -29,6 +29,16 @@ import {
 import { assertProposalDraft, assertProposalResolution } from './proposal.js';
 import { projectMemoryEntries } from './memory.js';
 import {
+  findWorkflowTemplate,
+  getItemWorkflowState,
+  getVersionWorkflow,
+  listWorkflowTemplates,
+  workflowInstanceFromTemplate,
+  workflowStage,
+  type WorkflowAcceptanceRecord,
+  type WorkflowItemState,
+} from './workflow.js';
+import {
   ASSUMPTION_EVIDENCE_MAX_LENGTH,
   ASSUMPTION_REASON_MAX_LENGTH,
   ASSUMPTION_REVIEW_STATUSES,
@@ -62,6 +72,7 @@ import {
   patchEntity,
   patchItem,
   patchSystem,
+  patchVersion,
   validateName,
   validateProgressValue,
   validateWeight,
@@ -317,6 +328,37 @@ export type Command =
       files: ChangeFileInput[];
       /** 可选总计；files 不得小于 files.length，缺省时由文件清单求和。 */
       totals?: ChangeTotals;
+    }
+  | {
+      type: 'configure_workflow';
+      /** 要配置工作流的版本（必须是存在且未删除的版本）。 */
+      versionId: string;
+      /** 工作流模板 id，见 WORKFLOW_TEMPLATES。 */
+      templateId: string;
+      /** 可选自定义显示名；默认使用模板名。 */
+      name?: string;
+      reason?: string;
+    }
+  | {
+      type: 'set_workflow_item_stage';
+      /** 属于已配置工作流版本的事项。 */
+      nodeId: string;
+      /** 目标阶段 id；验收控制阶段只能通过 record_workflow_acceptance 进入。 */
+      stage: string;
+      note?: string;
+      reason?: string;
+    }
+  | {
+      type: 'record_workflow_acceptance';
+      nodeId: string;
+      result: 'passed' | 'failed';
+      /** 验收人（测试同学/角色名）。 */
+      by: string;
+      /** 验收说明，去空白后不能为空。 */
+      note: string;
+      /** 可选证据链接。 */
+      evidenceUri?: string;
+      reason?: string;
     };
 
 function assertPatchKeys(patch: NodePatch): void {
@@ -346,6 +388,43 @@ function requireActiveItem(state: ProjectState, id: string): ItemRecord {
     throw new DomainError('NODE_NOT_FOUND', `事项已删除：${id}`, { nodeId: id });
   }
   return item;
+}
+
+/** 找事项所属版本（直接挂在版本下）以及该版本配置的工作流。 */
+function workflowContextForItem(
+  state: ProjectState,
+  item: ItemRecord,
+): { version: VersionRecord; workflow: NonNullable<ReturnType<typeof getVersionWorkflow>> } {
+  const parentId = itemParentId(state, item.id);
+  const version = parentId ? state.versions[parentId] : undefined;
+  if (!version || version.deletedAt !== null) {
+    throw new DomainError('INVALID_ARGUMENT', '该事项不属于任何有效版本，无法使用工作流', {
+      nodeId: item.id,
+      parentId,
+    });
+  }
+  const workflow = getVersionWorkflow(version);
+  if (!workflow) {
+    throw new DomainError('INVALID_ARGUMENT', '该事项所属版本尚未配置工作流', {
+      nodeId: item.id,
+      versionId: version.id,
+    });
+  }
+  return { version, workflow };
+}
+
+function writeItemWorkflowState(
+  state: ProjectState,
+  item: ItemRecord,
+  workflowState: WorkflowItemState,
+  now: string,
+): ProjectState {
+  return patchItem(
+    state,
+    item.id,
+    { metadata: { ...item.metadata, workflow: workflowState } },
+    now,
+  );
 }
 
 /** 系统是组织维度，不是容器：事项只能挂在项目 / 版本 / 事项下。 */
@@ -2286,6 +2365,169 @@ export function execute(
               filesTruncated: normalized.filesTruncated,
             },
             normalized.summary,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'configure_workflow': {
+      const version = getVersion(state, command.versionId);
+      if (version.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `版本已删除：${command.versionId}`, {
+          versionId: command.versionId,
+        });
+      }
+      const template = findWorkflowTemplate(command.templateId);
+      if (!template) {
+        throw new DomainError('INVALID_ARGUMENT', `未知工作流模板：${command.templateId}`, {
+          templateId: command.templateId,
+          available: listWorkflowTemplates().map((entry) => entry.id),
+        });
+      }
+      const existing = getVersionWorkflow(version);
+      const instance = workflowInstanceFromTemplate(template, existing, now, command.name);
+      const next = patchVersion(
+        state,
+        version.id,
+        { metadata: { ...version.metadata, workflow: instance } },
+        now,
+      );
+      return commit(
+        next,
+        [
+          draftEvent(
+            'workflow.configured',
+            version.id,
+            {
+              versionId: version.id,
+              templateId: instance.templateId,
+              name: instance.name,
+              view: instance.view,
+              stages: instance.stages.map((stage) => stage.id),
+            },
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'set_workflow_item_stage': {
+      const item = requireActiveItem(state, command.nodeId);
+      const { version, workflow } = workflowContextForItem(state, item);
+      const stage = workflowStage(workflow, command.stage);
+      if (!stage) {
+        throw new DomainError('INVALID_ARGUMENT', `未知工作流阶段：${command.stage}`, {
+          nodeId: item.id,
+          stage: command.stage,
+          available: workflow.stages.map((entry) => entry.id),
+        });
+      }
+      if (stage.acceptanceControlled) {
+        throw new DomainError('INVALID_ARGUMENT', '该阶段只能通过验收命令进入', {
+          nodeId: item.id,
+          stage: stage.id,
+          command: 'record_workflow_acceptance',
+        });
+      }
+      const current = getItemWorkflowState(item, workflow);
+      const note = command.note !== undefined ? command.note.trim() : current.note;
+      if (stage.id === 'blocked' && note.length === 0 && !current.blockedReason) {
+        throw new DomainError('INVALID_ARGUMENT', '进入阻塞阶段必须填写说明或原因', {
+          nodeId: item.id,
+          stage: stage.id,
+        });
+      }
+      const nextState: WorkflowItemState = {
+        stage: stage.id,
+        note,
+        blockedReason: stage.id === 'blocked' ? (note || current.blockedReason || '') : null,
+        acceptance: current.acceptance,
+        updatedAt: now,
+      };
+      const next = writeItemWorkflowState(state, item, nextState, now);
+      return commit(
+        next,
+        [
+          draftEvent(
+            'workflow.stage_changed',
+            item.id,
+            {
+              versionId: version.id,
+              templateId: workflow.templateId,
+              from: current.stage,
+              to: stage.id,
+              note,
+            },
+            command.reason ?? null,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_workflow_acceptance': {
+      const item = requireActiveItem(state, command.nodeId);
+      const { version, workflow } = workflowContextForItem(state, item);
+      const by = command.by.trim();
+      if (!by) {
+        throw new DomainError('INVALID_ARGUMENT', '验收人不能为空', { nodeId: item.id });
+      }
+      const note = command.note.trim();
+      if (!note) {
+        throw new DomainError('INVALID_ARGUMENT', '验收说明不能为空', { nodeId: item.id });
+      }
+      const evidenceUri = command.evidenceUri?.trim() || null;
+      if (evidenceUri && evidenceUri.length > 1000) {
+        throw new DomainError('INVALID_ARGUMENT', '验收证据链接不能超过 1000 字符', {
+          nodeId: item.id,
+        });
+      }
+      const passed = command.result === 'passed';
+      const targetStageId = passed
+        ? workflow.acceptance.passedStage
+        : workflow.acceptance.failedStage;
+      const targetStage = workflowStage(workflow, targetStageId);
+      if (!targetStage) {
+        throw new DomainError('INVALID_CONFIG', '工作流验收阶段配置缺失', {
+          versionId: version.id,
+          stageId: targetStageId,
+        });
+      }
+      const current = getItemWorkflowState(item, workflow);
+      const acceptance: WorkflowAcceptanceRecord = {
+        result: command.result,
+        by,
+        note,
+        evidenceUri,
+        recordedAt: now,
+      };
+      const nextState: WorkflowItemState = {
+        stage: targetStage.id,
+        note: current.note,
+        blockedReason: passed ? null : current.blockedReason,
+        acceptance,
+        updatedAt: now,
+      };
+      const next = writeItemWorkflowState(state, item, nextState, now);
+      return commit(
+        next,
+        [
+          draftEvent(
+            'workflow.acceptance_recorded',
+            item.id,
+            {
+              versionId: version.id,
+              templateId: workflow.templateId,
+              itemId: item.id,
+              result: command.result,
+              stage: targetStage.id,
+              by,
+              note,
+              evidenceUri,
+            },
+            command.reason ?? null,
           ),
         ],
         ctx,

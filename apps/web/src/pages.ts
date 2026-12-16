@@ -5,6 +5,7 @@ export type PageKey =
   | 'project'
   | 'projectSettings'
   | 'versions'
+  | 'workflow'
   | 'mission'
   | 'inbox'
   | 'memory'
@@ -66,6 +67,15 @@ export const PAGES: readonly PageMeta[] = [
     title: '版本管理',
     subtitle: '版本交付、目标与验收',
     tint: '#9a7bff',
+    group: 'work',
+  },
+  {
+    key: 'workflow',
+    label: '工作流',
+    icon: 'card',
+    title: '工作流',
+    subtitle: '按版本选择工作流：清单展示、逐项推进与验收记录',
+    tint: '#0ea5e9',
     group: 'work',
   },
   {

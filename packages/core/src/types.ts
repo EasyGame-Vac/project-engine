@@ -272,7 +272,10 @@ export type DomainEventType =
   | 'delivery.recorded'
   | 'risk.disposition_recorded'
   | 'review.recorded'
-  | 'change.recorded';
+  | 'change.recorded'
+  | 'workflow.configured'
+  | 'workflow.stage_changed'
+  | 'workflow.acceptance_recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {

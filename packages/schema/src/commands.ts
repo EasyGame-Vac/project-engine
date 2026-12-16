@@ -382,6 +382,29 @@ const baseCommandSchema = z.discriminatedUnion('type', [
       })
       .optional(),
   }),
+  z.object({
+    type: z.literal('configure_workflow'),
+    versionId: z.string().min(1),
+    templateId: z.string().min(1).max(60),
+    name: z.string().trim().min(1).max(200).optional(),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('set_workflow_item_stage'),
+    nodeId: z.string().min(1),
+    stage: z.string().min(1).max(60),
+    note: z.string().max(2000).optional(),
+    reason: z.string().max(500).optional(),
+  }),
+  z.object({
+    type: z.literal('record_workflow_acceptance'),
+    nodeId: z.string().min(1),
+    result: z.enum(['passed', 'failed']),
+    by: z.string().trim().min(1).max(120),
+    note: z.string().trim().min(1).max(2000),
+    evidenceUri: z.string().trim().min(1).max(1000).optional(),
+    reason: z.string().max(500).optional(),
+  }),
 ]);
 
 const proposalCheckFindingSchema = z.object({
