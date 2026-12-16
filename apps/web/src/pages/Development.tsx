@@ -1,9 +1,18 @@
 import { useEffect, useState } from 'react';
 import type { ItemReadModel } from '@project-engine/core';
+import {
+  FilterChips,
+  FilterSelect,
+  FilterSummary,
+  FilterSummaryChip,
+  FilterToolbar,
+} from '../components/FilterControls';
 import { ItemTable, PRIORITIES, priorityOf } from '../components/ItemTable';
 import { NodeDialog } from '../components/NodeDialog';
 import { PageHeader } from '../components/PageHeader';
 import { Tag } from '../components/Pills';
+import { usePageFilters } from '../hooks/usePageFilters';
+import { filterStorageKey, writeStoredFilterState } from '../lib/filterStorage';
 import { canWrite, matches, versionView, type PageProps } from './shared';
 import { addView, listViews, removeView, type SavedView } from '../lib/views';
 
@@ -46,8 +55,6 @@ function leafGroups(items: readonly ItemReadModel[]) {
 export function DevelopmentPage({
   workspace,
   me,
-  query,
-  onQuery,
   onOpen,
   onCommand,
   onCreateNode,
@@ -56,9 +63,6 @@ export function DevelopmentPage({
   onNavigate,
 }: PageProps) {
   const [selectedSystemId, setSelectedSystemId] = useState<string | null>(devSystemId ?? null);
-  const [statusFilter, setStatusFilter] = useState<'all' | 'done' | 'doing' | 'todo'>('all');
-  const [viewTag, setViewTag] = useState<string | null>(null);
-  const [priorityFilter, setPriorityFilter] = useState<string>('all');
   const [views, setViews] = useState<SavedView[]>([]);
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
   const [dialog, setDialog] = useState<{
@@ -74,6 +78,39 @@ export function DevelopmentPage({
   const version = versionView(workspace);
   const editable = canWrite(me.role);
 
+  const overviewFilters = usePageFilters({
+    scope: 'development:overview',
+    projectId,
+    userId: me.id,
+    defaults: { tag: '', query: '' },
+  });
+  type DevelopmentStatusFilter = 'all' | 'done' | 'doing' | 'todo';
+  const systemFilters = usePageFilters({
+    scope: `development:system:${selectedSystemId ?? 'none'}`,
+    projectId,
+    userId: me.id,
+    defaults: {
+      status: 'all' as DevelopmentStatusFilter,
+      priority: 'all',
+      query: '',
+    },
+    options: {
+      status: ['all', 'done', 'doing', 'todo'],
+      priority: ['all', ...PRIORITIES],
+    },
+  });
+  const statusFilter = systemFilters.filters.status;
+  const priorityFilter = systemFilters.filters.priority;
+  const systemQuery = systemFilters.filters.query;
+  const setStatusFilter = (value: 'all' | 'done' | 'doing' | 'todo') =>
+    systemFilters.setFilter('status', value);
+  const setPriorityFilter = (value: string) => systemFilters.setFilter('priority', value);
+  const setSystemQuery = (value: string) => systemFilters.setFilter('query', value);
+  const viewTag = overviewFilters.filters.tag || null;
+  const overviewQuery = overviewFilters.filters.query;
+  const setOverviewQuery = (value: string) => overviewFilters.setFilter('query', value);
+  const setViewTag = (value: string | null) => overviewFilters.setFilter('tag', value ?? '');
+
   // 从概览等页面点系统进入时，同步选中目标
   useEffect(() => {
     if (devSystemId) setSelectedSystemId(devSystemId);
@@ -86,12 +123,35 @@ export function DevelopmentPage({
 
   const applyView = (view: SavedView) => {
     setActiveViewId(view.id);
-    setSelectedSystemId(view.systemId);
-    onOpenSystem(view.systemId);
-    setStatusFilter(view.status);
-    setPriorityFilter(view.priority ?? 'all');
-    setViewTag(view.tag);
-    onQuery(view.query);
+    if (view.systemId) {
+      const target = {
+        status: view.status,
+        priority: view.priority || 'all',
+        query: view.query,
+      };
+      if (view.systemId === selectedSystemId) {
+        systemFilters.setFilters(target);
+      } else {
+        writeStoredFilterState(
+          filterStorageKey(me.id, projectId, `development:system:${view.systemId}`),
+          target,
+        );
+        setSelectedSystemId(view.systemId);
+        onOpenSystem(view.systemId);
+      }
+      return;
+    }
+    const target = { tag: view.tag ?? '', query: view.query };
+    if (selectedSystemId) {
+      writeStoredFilterState(
+        filterStorageKey(me.id, projectId, 'development:overview'),
+        target,
+      );
+      setSelectedSystemId(null);
+      onOpenSystem(null);
+    } else {
+      overviewFilters.setFilters(target);
+    }
   };
 
   const saveCurrentView = () => {
@@ -104,21 +164,16 @@ export function DevelopmentPage({
       systemId: selectedSystemId,
       status: statusFilter,
       priority: priorityFilter,
-      tag: viewTag,
-      query,
+      tag: selectedSystemId ? null : viewTag,
+      query: selectedSystemId ? systemQuery : overviewQuery,
       savedAt: new Date().toISOString(),
     };
     setViews(addView(view));
     setActiveViewId(view.id);
   };
 
-  const clearFilters = () => {
-    setSelectedSystemId(null);
-    onOpenSystem(null);
-    setStatusFilter('all');
-    setPriorityFilter('all');
-    setViewTag(null);
-    onQuery('');
+  const clearSystemFilters = () => {
+    systemFilters.resetFilters();
     setActiveViewId(null);
   };
 
@@ -129,7 +184,7 @@ export function DevelopmentPage({
   const systems = (viewTag === null
     ? candidates
     : candidates.filter((system) => tagsOf(system).includes(viewTag))
-  ).filter((system) => matches(query, system.name, system.description));
+  ).filter((system) => matches(overviewQuery, system.name, system.description));
   const selected = selectedSystemId
     ? (candidates.find((system) => system.id === selectedSystemId) ?? null)
     : null;
@@ -161,8 +216,12 @@ export function DevelopmentPage({
             : { systemIds: (values['systems'] ?? '').split(',').filter((id) => id.length > 0) }),
         });
         // 新建的事项是 draft；清掉搜索与状态筛选，确保它立刻可见。
-        onQuery('');
-        setStatusFilter('all');
+        if (isSystem) {
+          setOverviewQuery('');
+        } else {
+          setSystemQuery('');
+          setStatusFilter('all');
+        }
         setDialog(null);
       } catch (caught) {
         setError(caught instanceof Error ? caught.message : String(caught));
@@ -223,7 +282,7 @@ export function DevelopmentPage({
             : groups.leaves;
     const filtered = visible.filter(
       (node) =>
-        matches(query, node.name, node.goal) &&
+        matches(systemQuery, node.name, node.goal) &&
         (priorityFilter === 'all' || priorityOf(node) === priorityFilter),
     );
 
@@ -231,8 +290,8 @@ export function DevelopmentPage({
       <>
         <PageHeader
           page="development"
-          query={query}
-          onQuery={onQuery}
+          query={systemQuery}
+          onQuery={setSystemQuery}
           title={selected.name}
           subtitle={`系统 / 模块 · ${version.name}`}
           searchPlaceholder="搜索该系统的事项"
@@ -262,46 +321,47 @@ export function DevelopmentPage({
           <section className="panel">
             <div className="panel-head">
               <h2>事项明细</h2>
-              <div className="dev-view-switch">
-                {filterTabs.map((tab) => (
-                  <button
-                    key={tab.key}
-                    type="button"
-                    className={statusFilter === tab.key ? 'dev-view-active' : ''}
-                    onClick={() => setStatusFilter(tab.key)}
-                  >
-                    {tab.label} <span className="muted small">{tab.count}</span>
-                  </button>
-                ))}
-              </div>
             </div>
-            <div className="saved-view-bar">
-              <select
-                className="view-select"
+            <FilterToolbar
+              variant="embedded"
+              active={
+                statusFilter !== 'all'
+                || priorityFilter !== 'all'
+                || systemQuery.trim().length > 0
+              }
+              onReset={clearSystemFilters}
+              summary={
+                systemQuery.trim() ? (
+                  <FilterSummary label="当前筛选">
+                    <FilterSummaryChip
+                      removeLabel="移除搜索筛选"
+                      onRemove={() => {
+                        setSystemQuery('');
+                        setActiveViewId(null);
+                      }}
+                    >
+                      搜索：{systemQuery}
+                    </FilterSummaryChip>
+                  </FilterSummary>
+                ) : null
+              }
+            >
+              <FilterSelect
+                label="视图"
                 value={activeViewId ?? ''}
-                onChange={(event) => {
-                  const view = views.find((item) => item.id === event.target.value);
+                onChange={(value) => {
+                  if (!value) {
+                    setActiveViewId(null);
+                    return;
+                  }
+                  const view = views.find((item) => item.id === value);
                   if (view) applyView(view);
                 }}
-              >
-                <option value="">默认视图</option>
-                {views.map((view) => (
-                  <option key={view.id} value={view.id}>{view.name}</option>
-                ))}
-              </select>
-              <select
-                className="view-select"
-                value={priorityFilter}
-                onChange={(event) => {
-                  setPriorityFilter(event.target.value);
-                  setActiveViewId(null);
-                }}
-              >
-                <option value="all">全部优先级</option>
-                {PRIORITIES.map((priority) => (
-                  <option key={priority} value={priority}>{priority}</option>
-                ))}
-              </select>
+                options={[
+                  { value: '', label: '默认视图' },
+                  ...views.map((view) => ({ value: view.id, label: view.name })),
+                ]}
+              />
               <button type="button" className="link-button" onClick={saveCurrentView}>保存为视图</button>
               {activeViewId ? (
                 <button
@@ -315,33 +375,33 @@ export function DevelopmentPage({
                   删除视图
                 </button>
               ) : null}
-              <button type="button" className="link-button" onClick={clearFilters}>清空筛选</button>
-            </div>
-            {statusFilter !== 'all' || priorityFilter !== 'all' || viewTag || query ? (
-              <div className="filter-chips">
-                <span className="muted small">当前筛选</span>
-                {statusFilter !== 'all' ? (
-                  <span className="chip-combo">状态：{filterTabs.find((item) => item.key === statusFilter)?.label}
-                    <button type="button" onClick={() => { setStatusFilter('all'); setActiveViewId(null); }} aria-label="移除状态筛选">×</button>
-                  </span>
-                ) : null}
-                {priorityFilter !== 'all' ? (
-                  <span className="chip-combo">优先级：{priorityFilter}
-                    <button type="button" onClick={() => { setPriorityFilter('all'); setActiveViewId(null); }} aria-label="移除优先级筛选">×</button>
-                  </span>
-                ) : null}
-                {viewTag ? (
-                  <span className="chip-combo">标签：{viewTag}
-                    <button type="button" onClick={() => { setViewTag(null); setActiveViewId(null); }} aria-label="移除标签筛选">×</button>
-                  </span>
-                ) : null}
-                {query ? (
-                  <span className="chip-combo">搜索：{query}
-                    <button type="button" onClick={() => { onQuery(''); setActiveViewId(null); }} aria-label="移除搜索筛选">×</button>
-                  </span>
-                ) : null}
-              </div>
-            ) : null}
+              <span className="filter-divider" />
+              <FilterChips
+                options={filterTabs.map((tab) => ({
+                  value: tab.key,
+                  label: tab.label,
+                  count: tab.count,
+                }))}
+                value={statusFilter}
+                onChange={(value) => {
+                  setStatusFilter(value as 'all' | 'done' | 'doing' | 'todo');
+                  setActiveViewId(null);
+                }}
+                ariaLabel="事项状态筛选"
+              />
+              <FilterSelect
+                label="优先级"
+                value={priorityFilter}
+                onChange={(value) => {
+                  setPriorityFilter(value);
+                  setActiveViewId(null);
+                }}
+                options={[
+                  { value: 'all', label: '全部优先级' },
+                  ...PRIORITIES.map((priority) => ({ value: priority, label: priority })),
+                ]}
+              />
+            </FilterToolbar>
             <ItemTable
               nodes={filtered}
               editable={editable}
@@ -360,8 +420,8 @@ export function DevelopmentPage({
     <>
       <PageHeader
         page="development"
-        query={query}
-        onQuery={onQuery}
+        query={overviewQuery}
+        onQuery={setOverviewQuery}
         searchPlaceholder="搜索系统或模块"
         actions={
           <>
@@ -387,26 +447,25 @@ export function DevelopmentPage({
           <section className="panel dev-overview">
             <div className="panel-head">
               <h2>系统进度总览</h2>
-              <div className="dev-view-switch">
-                <button
-                  type="button"
-                  className={viewTag === null ? 'dev-view-active' : ''}
-                  onClick={() => setViewTag(null)}
-                >
-                  全部系统
-                </button>
-                {tagOptions.map((tag) => (
-                  <button
-                    key={tag}
-                    type="button"
-                    className={viewTag === tag ? 'dev-view-active' : ''}
-                    onClick={() => setViewTag(tag)}
-                  >
-                    {tag}
-                  </button>
-                ))}
-              </div>
             </div>
+            <FilterToolbar
+              variant="embedded"
+              active={viewTag !== null || overviewQuery.trim().length > 0}
+              onReset={() => {
+                setViewTag(null);
+                setOverviewQuery('');
+              }}
+            >
+              <FilterChips
+                options={[
+                  { value: '', label: '全部系统' },
+                  ...tagOptions.map((tag) => ({ value: tag, label: tag })),
+                ]}
+                value={viewTag ?? ''}
+                onChange={(value) => setViewTag(value || null)}
+                ariaLabel="系统标签视角"
+              />
+            </FilterToolbar>
             <p className="dev-view-hint muted small">
               {viewTag === null
                 ? '点一个系统进入它的独立界面，查看并操作该系统的事项'
@@ -432,15 +491,13 @@ export function DevelopmentPage({
                     key={system.id}
                     onClick={() => {
                       setSelectedSystemId(system.id);
-                      setStatusFilter('all');
-                      onQuery('');
+                      onOpenSystem(system.id);
                     }}
                     onKeyDown={(event) => {
                       if (event.key === 'Enter' || event.key === ' ') {
                         event.preventDefault();
                         setSelectedSystemId(system.id);
-                        setStatusFilter('all');
-                        onQuery('');
+                        onOpenSystem(system.id);
                       }
                     }}
                   >

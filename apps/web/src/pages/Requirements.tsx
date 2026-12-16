@@ -12,9 +12,15 @@ import {
   type WorkflowStageTone,
   type WorkflowTypeDef,
 } from '@project-engine/core';
+import {
+  FilterChips,
+  FilterSearch,
+  FilterToolbar,
+  type FilterOption,
+} from '../components/FilterControls';
 import { MarkdownView } from '../components/MarkdownView';
-import { SheetFilterChips, SheetSearch, type SheetFilterOption } from '../components/SheetFilters';
 import { SheetTable, type SheetColumn } from '../components/SheetTable';
+import { usePageFilters } from '../hooks/usePageFilters';
 import { api } from '../lib/api';
 import { canWrite, type PageProps } from './shared';
 
@@ -90,6 +96,9 @@ function ListTableWorkflowView({
   onDeleteTask,
   subTabs,
   addTaskSignal = 0,
+  projectId,
+  userId,
+  subRequirementId,
 }: {
   board: WorkflowBoard;
   writable: boolean;
@@ -101,10 +110,22 @@ function ListTableWorkflowView({
   onDeleteTask: (itemId: string) => Promise<string | null>;
   subTabs?: ReactNode;
   addTaskSignal?: number;
+  projectId: string;
+  userId: string;
+  subRequirementId: string;
 }) {
   const workflow = board.workflow!;
-  const [filterStage, setFilterStage] = useState<string>('all');
-  const [taskQuery, setTaskQuery] = useState('');
+  const taskFilters = usePageFilters({
+    scope: `requirements:tasks:${subRequirementId}`,
+    projectId,
+    userId,
+    defaults: { stage: 'all', query: '' },
+    options: { stage: ['all', ...workflow.stages.map((stage) => stage.id)] },
+  });
+  const filterStage = taskFilters.filters.stage;
+  const taskQuery = taskFilters.filters.query;
+  const setFilterStage = (value: string) => taskFilters.setFilter('stage', value);
+  const setTaskQuery = (value: string) => taskFilters.setFilter('query', value);
   const [addingRow, setAddingRow] = useState(false);
   const [newRowName, setNewRowName] = useState('');
   const [newRowGoal, setNewRowGoal] = useState('');
@@ -159,7 +180,7 @@ function ListTableWorkflowView({
   const counts = new Map<string, number>();
   for (const item of board.items) counts.set(item.stage, (counts.get(item.stage) ?? 0) + 1);
   const filterStages = workflow.stages.filter((stage) => (counts.get(stage.id) ?? 0) > 0);
-  const taskFilterOptions: SheetFilterOption[] = [
+  const taskFilterOptions: FilterOption[] = [
     { value: 'all', label: '全部', count: board.items.length },
     ...filterStages.map((stage) => ({
       value: stage.id,
@@ -402,19 +423,22 @@ function ListTableWorkflowView({
 
   return (
     <div className="sheet-work-area">
-      <div className="sheet-toolbar">
-        <div className="sheet-toolbar-left">
-          <SheetSearch value={taskQuery} onChange={setTaskQuery} placeholder="搜索任务" />
-          <span className="sheet-toolbar-sep" />
-          {subTabs ? <div className="sheet-toolbar-tabs">{subTabs}</div> : null}
-          {subTabs ? <span className="sheet-toolbar-sep" /> : null}
-          <SheetFilterChips
-            options={taskFilterOptions}
-            value={filterStage}
-            onChange={setFilterStage}
-          />
-        </div>
-      </div>
+      <FilterToolbar
+        variant="flush"
+        active={filterStage !== 'all' || taskQuery.trim().length > 0}
+        onReset={() => taskFilters.resetFilters()}
+      >
+        <FilterSearch value={taskQuery} onChange={setTaskQuery} placeholder="搜索任务" />
+        <span className="sheet-toolbar-sep" />
+        {subTabs ? <div className="sheet-toolbar-tabs">{subTabs}</div> : null}
+        {subTabs ? <span className="sheet-toolbar-sep" /> : null}
+        <FilterChips
+          options={taskFilterOptions}
+          value={filterStage}
+          onChange={setFilterStage}
+          ariaLabel="任务状态筛选"
+        />
+      </FilterToolbar>
 
       <SheetTable<WorkflowRow>
         columns={columns}
@@ -838,10 +862,29 @@ export function RequirementsPage({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [listStatusFilter, setListStatusFilter] = useState('all');
-  const [listQuery, setListQuery] = useState('');
-  const [subStatusFilter, setSubStatusFilter] = useState('all');
-  const [subQuery, setSubQuery] = useState('');
+  const requirementStatusValues = ['all', 'no_workflow', 'not_started', 'progress', 'blocked', 'failed', 'done'];
+  const rootFilters = usePageFilters({
+    scope: `requirements:list:${selectedVersion?.id ?? 'none'}`,
+    projectId: state.project.id,
+    userId: me.id,
+    defaults: { status: 'all', query: '' },
+    options: { status: requirementStatusValues },
+  });
+  const subFilters = usePageFilters({
+    scope: `requirements:sub:${activeRequirementId ?? 'none'}`,
+    projectId: state.project.id,
+    userId: me.id,
+    defaults: { status: 'all', query: '' },
+    options: { status: requirementStatusValues },
+  });
+  const listStatusFilter = rootFilters.filters.status;
+  const listQuery = rootFilters.filters.query;
+  const setListStatusFilter = (value: string) => rootFilters.setFilter('status', value);
+  const setListQuery = (value: string) => rootFilters.setFilter('query', value);
+  const subStatusFilter = subFilters.filters.status;
+  const subQuery = subFilters.filters.query;
+  const setSubStatusFilter = (value: string) => subFilters.setFilter('status', value);
+  const setSubQuery = (value: string) => subFilters.setFilter('query', value);
   const [addTaskSignal, setAddTaskSignal] = useState(0);
   const [showAddRoot, setShowAddRoot] = useState(false);
   const [showAddSub, setShowAddSub] = useState(false);
@@ -878,7 +921,7 @@ export function RequirementsPage({
   const makeFilterOptions = (
     rows: RequirementListRow[],
     labels: Record<RequirementStatusKey, string> = statusLabelMap,
-  ): SheetFilterOption[] => {
+  ): FilterOption[] => {
     const counts = new Map<RequirementStatusKey, number>();
     for (const row of rows) counts.set(row.statusKey, (counts.get(row.statusKey) ?? 0) + 1);
     return [
@@ -930,8 +973,6 @@ export function RequirementsPage({
 
   const enterRequirement = (requirementId: string) => {
     onUpdateRouteParams({ requirement: requirementId, sub: null });
-    setSubStatusFilter('all');
-    setSubQuery('');
   };
 
   const enterSubRequirement = (subRequirementId: string) => {
@@ -1347,19 +1388,22 @@ export function RequirementsPage({
         <div className="sheet-empty-page">当前项目还没有版本，先在「版本」页创建版本。</div>
       ) : !activeRequirement ? (
         <div className="sheet-work-area">
-          <div className="sheet-toolbar">
-            <div className="sheet-toolbar-left">
-              <SheetSearch value={listQuery} onChange={setListQuery} placeholder="搜索需求" />
-              <span className="sheet-toolbar-sep" />
-              {versionPicker}
-              <span className="sheet-toolbar-sep" />
-              <SheetFilterChips
-                options={listFilterOptions}
-                value={listStatusFilter}
-                onChange={setListStatusFilter}
-              />
-            </div>
-          </div>
+          <FilterToolbar
+            variant="flush"
+            active={listStatusFilter !== 'all' || listQuery.trim().length > 0}
+            onReset={() => rootFilters.resetFilters()}
+          >
+            <FilterSearch value={listQuery} onChange={setListQuery} placeholder="搜索需求" />
+            <span className="sheet-toolbar-sep" />
+            {versionPicker}
+            <span className="sheet-toolbar-sep" />
+            <FilterChips
+              options={listFilterOptions}
+              value={listStatusFilter}
+              onChange={setListStatusFilter}
+              ariaLabel="需求状态筛选"
+            />
+          </FilterToolbar>
           <SheetTable<RequirementListRow>
             columns={requirementColumns}
             rows={filteredRequirementRows}
@@ -1375,17 +1419,20 @@ export function RequirementsPage({
         </div>
       ) : !activeSubRequirement ? (
         <div className="sheet-work-area">
-          <div className="sheet-toolbar">
-            <div className="sheet-toolbar-left">
-              <SheetSearch value={subQuery} onChange={setSubQuery} placeholder="搜索子需求" />
-              <span className="sheet-toolbar-sep" />
-              <SheetFilterChips
-                options={subFilterOptions}
-                value={subStatusFilter}
-                onChange={setSubStatusFilter}
-              />
-            </div>
-          </div>
+          <FilterToolbar
+            variant="flush"
+            active={subStatusFilter !== 'all' || subQuery.trim().length > 0}
+            onReset={() => subFilters.resetFilters()}
+          >
+            <FilterSearch value={subQuery} onChange={setSubQuery} placeholder="搜索子需求" />
+            <span className="sheet-toolbar-sep" />
+            <FilterChips
+              options={subFilterOptions}
+              value={subStatusFilter}
+              onChange={setSubStatusFilter}
+              ariaLabel="子需求状态筛选"
+            />
+          </FilterToolbar>
           <SheetTable<RequirementListRow>
             columns={subRequirementColumns}
             rows={filteredSubRequirementRows}
@@ -1410,6 +1457,9 @@ export function RequirementsPage({
           onSaveDetail={saveDetail}
           onDeleteTask={deleteTask}
           addTaskSignal={addTaskSignal}
+          projectId={state.project.id}
+          userId={me.id}
+          subRequirementId={activeSubRequirement.id}
         />
       ) : (
         <div className="sheet-work-area">

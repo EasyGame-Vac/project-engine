@@ -55,39 +55,3 @@ export function removeView(projectId: string, id: string): SavedView[] {
   writeAll(readAll().filter((view) => !(view.projectId === projectId && view.id === id)));
   return listViews(projectId);
 }
-
-/** 开发事项页上次的筛选状态：刷新后自动恢复，不必手动切回保存的视图。 */
-export interface LastFilters {
-  status: StatusFilter;
-  systemId: string;
-  priority: string;
-  query: string;
-  activeViewId: string | null;
-  conditions?: FilterCondition[];
-  logic?: FilterLogic;
-}
-
-const LAST_KEY = 'rdhub-items-last-filters';
-
-export function loadLastFilters(projectId: string): LastFilters | null {
-  try {
-    const raw = localStorage.getItem(LAST_KEY);
-    if (!raw) return null;
-    const all = JSON.parse(raw) as Record<string, LastFilters>;
-    return all[projectId] ?? null;
-  } catch {
-    return null;
-  }
-}
-
-export function saveLastFilters(projectId: string, filters: LastFilters): void {
-  let all: Record<string, LastFilters> = {};
-  try {
-    const raw = localStorage.getItem(LAST_KEY);
-    if (raw) all = JSON.parse(raw) as Record<string, LastFilters>;
-  } catch {
-    all = {};
-  }
-  all[projectId] = filters;
-  localStorage.setItem(LAST_KEY, JSON.stringify(all));
-}

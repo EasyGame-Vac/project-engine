@@ -100,7 +100,7 @@ export function SettingsPage({
             ) : section === 'members' ? (
               <MembersPanel me={me} members={members} query={query} onReload={onReload} />
             ) : section === 'logs' ? (
-              <LogsPanel workspace={workspace} query={query} onOpen={onOpen} />
+              <LogsPanel workspace={workspace} me={me} query={query} onQuery={onQuery} onOpen={onOpen} />
             ) : (
               <ManualPanel workspace={workspace} onImport={onImport} />
             )}

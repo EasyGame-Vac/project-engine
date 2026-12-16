@@ -2,9 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { listGoals, type LifecycleStatus } from '@project-engine/core';
 import { EntityLink, openEntity } from '../components/EntityLink';
 import { DetailBar } from '../components/DetailBar';
+import { FilterChips, FilterToolbar } from '../components/FilterControls';
 import { Icon } from '../components/Icon';
 import { NodeDialog, type DialogField } from '../components/NodeDialog';
 import { StatusPill, Tag } from '../components/Pills';
+import { usePageFilters } from '../hooks/usePageFilters';
 import { STATUS_LABEL, formatDate, formatDateTime, typeLabel } from '../lib/format';
 import { createGoalProgressResolver } from '../lib/goal-progress';
 import { canWrite, entityName, isDefectEntity, type PageProps } from './shared';
@@ -44,16 +46,22 @@ export function GoalDetailPage({
   const goal = goals.find((item) => item.id === selectedNodeId);
   const writable = canWrite(me.role);
   const [editing, setEditing] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<'all' | LifecycleStatus>('all');
   const [detailTab, setDetailTab] = useState<'items' | 'defects'>('items');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [followBusy, setFollowBusy] = useState(false);
   const followed = goal ? followedGoalIds.includes(goal.id) : false;
+  const goalFilters = usePageFilters({
+    scope: `goal:${selectedNodeId ?? 'none'}`,
+    projectId: state.project.id,
+    userId: me.id,
+    defaults: { status: 'all' as 'all' | LifecycleStatus },
+    options: { status: ['all', ...STATUS_ORDER] },
+  });
+  const statusFilter = goalFilters.filters.status;
+  const setStatusFilter = (value: 'all' | LifecycleStatus) => goalFilters.setFilter('status', value);
 
-  // 切换到另一个目标时回到「全部」，避免沿用上一个目标看不存在的状态。
   useEffect(() => {
-    setStatusFilter('all');
     setDetailTab('items');
   }, [selectedNodeId]);
 
@@ -295,20 +303,23 @@ export function GoalDetailPage({
             <p className="muted small">按推进状态优先展示，点击行进入事项详情</p>
           </div>
           {items.length > 0 ? (
-            <div className="goal-status-filters" role="group" aria-label="按状态筛选挂载事项">
-              {filterOptions.map((option) => (
-                <button
-                  key={option.key}
-                  type="button"
-                  className={`goal-filter${statusFilter === option.key ? ' active' : ''}`}
-                  onClick={() => setStatusFilter(option.key)}
-                  aria-pressed={statusFilter === option.key}
-                >
-                  {option.label}
-                  <span className="goal-filter-count">{option.count}</span>
-                </button>
-              ))}
-            </div>
+            <FilterToolbar
+              variant="embedded"
+              active={statusFilter !== 'all'}
+              onReset={() => setStatusFilter('all')}
+              className="goal-items-filter"
+            >
+              <FilterChips
+                options={filterOptions.map((option) => ({
+                  value: option.key,
+                  label: option.label,
+                  count: option.count,
+                }))}
+                value={statusFilter}
+                onChange={(value) => setStatusFilter(value as 'all' | LifecycleStatus)}
+                ariaLabel="按状态筛选挂载事项"
+              />
+            </FilterToolbar>
           ) : null}
         </div>
 

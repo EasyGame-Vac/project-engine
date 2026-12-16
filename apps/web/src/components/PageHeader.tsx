@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { pageMeta, type PageKey } from '../pages';
+import { FilterSearch } from './FilterControls';
 import { Icon } from './Icon';
 
 export function PageHeader({
@@ -45,14 +46,11 @@ export function PageHeader({
 
       <div className="page-tools">
         {searchable ? (
-          <label className="search">
-            <Icon name="search" size={15} />
-            <input
-              value={query}
-              onChange={(event) => onQuery(event.target.value)}
-              placeholder={searchPlaceholder ?? '搜索标题、编号或负责人'}
-            />
-          </label>
+          <FilterSearch
+            value={query}
+            onChange={onQuery}
+            placeholder={searchPlaceholder ?? '搜索标题、编号或负责人'}
+          />
         ) : null}
         {actions}
         {note ? <span className="muted small">{note}</span> : null}

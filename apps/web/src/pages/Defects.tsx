@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import type { NodeStatus, ItemReadModel } from '@project-engine/core';
 import { DataTable, type Column } from '../components/DataTable';
-import { FilterBar } from '../components/FilterBar';
+import { FilterChips, FilterToolbar } from '../components/FilterControls';
 import { NodeDialog } from '../components/NodeDialog';
 import { PageHeader } from '../components/PageHeader';
 import { Person, StatusPill, Tag } from '../components/Pills';
+import { usePageFilters } from '../hooks/usePageFilters';
 import { formatDateTime } from '../lib/format';
 import { canWrite, matches, nodeOptions, type PageProps } from './shared';
 
@@ -25,10 +26,18 @@ export function DefectsPage({
   onOpen,
   onCreateNode,
 }: PageProps) {
-  const [selected, setSelected] = useState<string[]>([]);
   const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const filters = usePageFilters({
+    scope: 'defects',
+    projectId: workspace.service.state.project.id,
+    userId: me.id,
+    defaults: { statuses: [] as string[] },
+    options: { statuses: STATUS_OPTIONS.map((option) => option.value) },
+  });
+  const selected = filters.filters.statuses;
+  const setSelected = (values: string[]) => filters.setFilter('statuses', values);
 
   const root = workspace.service.itemTree();
   // 没有缺陷库时不能拿项目根当成缺陷列表，否则所有事项都会被当成缺陷展示。
@@ -53,10 +62,12 @@ export function DefectsPage({
   }, 0);
   const bugId = `BUG-${String(maxBugNumber + 1).padStart(3, '0')}`;
 
-  const rows = nodes
+  const searched = nodes
     .filter((node) => matches(query, node.name, String(node.metadata['bugId'] ?? ''), String(node.metadata['priority'] ?? '')))
-    .filter((node) => selected.length === 0 || selected.includes(node.status))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const statusCounts = new Map<string, number>();
+  for (const node of searched) statusCounts.set(node.status, (statusCounts.get(node.status) ?? 0) + 1);
+  const rows = searched.filter((node) => selected.length === 0 || selected.includes(node.status));
 
   const columns: Column<ItemReadModel>[] = [
     {
@@ -243,19 +254,28 @@ export function DefectsPage({
         }
         note={`下一个编号 ${bugId}`}
       />
-      <div className="page-body">
-        <FilterBar
-          total={rows.length}
-          description={`当前条件下共 ${rows.length} 条，点击记录查看详情`}
-          filterOptions={STATUS_OPTIONS}
-          selected={selected}
-          onToggle={(value) =>
-            setSelected((current) =>
-              current.includes(value) ? current.filter((item) => item !== value) : [...current, value],
-            )
-          }
-          onClear={() => setSelected([])}
+      <FilterToolbar
+        variant="flush"
+        active={selected.length > 0 || query.trim().length > 0}
+        onReset={() => {
+          filters.resetFilters();
+          onQuery('');
+        }}
+      >
+        <FilterChips
+          multiple
+          values={selected}
+          onChange={setSelected}
+          allLabel="全部"
+          options={STATUS_OPTIONS.map((option) => ({
+            ...option,
+            count: statusCounts.get(option.value) ?? 0,
+          }))}
+          ariaLabel="缺陷状态筛选"
         />
+        <span className="filter-hint-text">当前条件下共 {rows.length} 条，点击记录查看详情</span>
+      </FilterToolbar>
+      <div className="page-body">
         <DataTable
           columns={columns}
           rows={rows}

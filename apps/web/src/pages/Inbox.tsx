@@ -23,8 +23,10 @@ import {
   type WorkVerdictAction,
 } from '@project-engine/core';
 import { EntityLink } from '../components/EntityLink';
+import { FilterSelect, FilterToolbar } from '../components/FilterControls';
 import { PageHeader } from '../components/PageHeader';
 import { Tag } from '../components/Pills';
+import { usePageFilters } from '../hooks/usePageFilters';
 import { api, type VersionQa } from '../lib/api';
 import { formatDateTime } from '../lib/format';
 import {
@@ -962,12 +964,20 @@ export function InboxPage({
     () => allVersionViews(workspace).filter((version) => version.id !== state.project.rootId),
     [workspace, state.project.rootId],
   );
-  const [versionId, setVersionId] = useState('');
   const [dialog, setDialog] = useState<InboxDialog | null>(null);
   const writable = canWrite(me.role);
 
   // 版本 Q&A 是独立于项目状态的数据：一次取全量，由核心按版本与年龄过滤。
   const projectId = state.project.id;
+  const inboxFilters = usePageFilters({
+    scope: 'inbox',
+    projectId,
+    userId: me.id,
+    defaults: { versionId: '' },
+    options: { versionId: ['', ...versions.map((version) => version.id)] },
+  });
+  const versionId = inboxFilters.filters.versionId;
+  const setVersionId = (value: string) => inboxFilters.setFilter('versionId', value);
   const [versionQa, setVersionQa] = useState<VersionQa[]>([]);
   const [qaError, setQaError] = useState<string | null>(null);
   useEffect(() => {
@@ -1018,25 +1028,27 @@ export function InboxPage({
         query={query}
         onQuery={onQuery}
         searchable={false}
-        actions={
-          <label className="brief-picker">
-            <span>版本</span>
-            <select
-              value={versionId}
-              disabled={versions.length === 0}
-              onChange={(event) => setVersionId(event.target.value)}
-            >
-              <option value="">全部版本</option>
-              {versions.map((version) => (
-                <option key={version.id} value={version.id}>
-                  {version.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        }
         note={inbox ? `revision ${inbox.revision}` : undefined}
       />
+      <FilterToolbar
+        variant="flush"
+        active={versionId !== ''}
+        onReset={() => inboxFilters.resetFilters()}
+      >
+        <FilterSelect
+          label="版本"
+          value={versionId}
+          disabled={versions.length === 0}
+          onChange={setVersionId}
+          options={[
+            { value: '', label: '全部版本' },
+            ...versions.map((version) => ({ value: version.id, label: version.name })),
+          ]}
+        />
+        <span className="filter-hint-text">
+          {currentVersion ? `只看版本「${currentVersion.name}」的待判断事实` : '查看全部版本'}
+        </span>
+      </FilterToolbar>
 
       <div className="page-body inbox-page">
         {qaError ? <p className="notice notice-warn">版本 Q&A 读取失败：{qaError}</p> : null}

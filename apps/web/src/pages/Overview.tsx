@@ -8,9 +8,11 @@ import {
   type RiskView,
 } from '@project-engine/core';
 import { openEntity } from '../components/EntityLink';
+import { FilterChips, FilterToolbar } from '../components/FilterControls';
 import { NodeDialog } from '../components/NodeDialog';
 import { PageHeader } from '../components/PageHeader';
 import { Person, StatusPill, Tag } from '../components/Pills';
+import { usePageFilters } from '../hooks/usePageFilters';
 import { eventLabel, actorName, eventNodeName } from '../lib/events';
 import { formatDateTime, percent } from '../lib/format';
 import {
@@ -80,8 +82,6 @@ export function OverviewPage({
   onRunCommands,
 }: PageProps) {
   const [tab, setTab] = useState<'global' | 'time'>('global');
-  const [rangeDays, setRangeDays] = useState(7);
-  const [selectedSystem, setSelectedSystem] = useState<string>('all');
   const [riskDialog, setRiskDialog] = useState<
     { kind: 'create' } | { kind: 'close'; risk: RiskView } | null
   >(null);
@@ -109,6 +109,20 @@ export function OverviewPage({
   const allSystems = Object.values(state.systems).filter(
     (system) => system.deletedAt === null && system.status !== 'cancelled',
   );
+  const overviewFilters = usePageFilters({
+    scope: 'overview',
+    projectId: state.project.id,
+    userId: me.id,
+    defaults: { rangeDays: 7, selectedSystem: 'all' },
+    options: {
+      rangeDays: [1, 7, 30],
+      selectedSystem: ['all', ...allSystems.map((system) => system.id)],
+    },
+  });
+  const rangeDays = overviewFilters.filters.rangeDays;
+  const setRangeDays = (value: number) => overviewFilters.setFilter('rangeDays', value);
+  const selectedSystem = overviewFilters.filters.selectedSystem;
+  const setSelectedSystem = (value: string) => overviewFilters.setFilter('selectedSystem', value);
   const deliverableLeaves = all.filter(
     (node) =>
       node.children.length === 0 &&
@@ -981,37 +995,37 @@ export function OverviewPage({
           </>
         ) : (
           <div className="time-panel">
-            <div className="time-range">
-              {[1, 7, 30].map((days) => (
-                <button
-                  key={days}
-                  type="button"
-                  className={`overview-tab ${rangeDays === days ? 'overview-tab-active' : ''}`}
-                  onClick={() => setRangeDays(days)}
-                >
-                  {days === 1 ? '今日' : days === 7 ? '近 7 天' : '近 30 天'}
-                </button>
-              ))}
-            </div>
-            <div className="time-systems">
-              <button
-                type="button"
-                className={`overview-tab ${selectedSystem === 'all' ? 'overview-tab-active' : ''}`}
-                onClick={() => setSelectedSystem('all')}
-              >
-                全部系统
-              </button>
-              {systems.map((system) => (
-                <button
-                  key={system.id}
-                  type="button"
-                  className={`overview-tab ${selectedSystem === system.id ? 'overview-tab-active' : ''}`}
-                  onClick={() => setSelectedSystem(system.id)}
-                >
-                  {system.name}
-                </button>
-              ))}
-            </div>
+            <FilterToolbar
+              variant="panel"
+              active={rangeDays !== 7 || selectedSystem !== 'all'}
+              onReset={() => overviewFilters.resetFilters()}
+            >
+              <div className="filter-group">
+                <span className="filter-group-label">时间范围</span>
+                <FilterChips
+                  options={[
+                    { value: '1', label: '今日' },
+                    { value: '7', label: '近 7 天' },
+                    { value: '30', label: '近 30 天' },
+                  ]}
+                  value={String(rangeDays)}
+                  onChange={(value) => setRangeDays(Number(value))}
+                  ariaLabel="时间范围筛选"
+                />
+              </div>
+              <div className="filter-group">
+                <span className="filter-group-label">系统</span>
+                <FilterChips
+                  options={[
+                    { value: 'all', label: '全部系统' },
+                    ...systems.map((system) => ({ value: system.id, label: system.name })),
+                  ]}
+                  value={selectedSystem}
+                  onChange={setSelectedSystem}
+                  ariaLabel="系统筛选"
+                />
+              </div>
+            </FilterToolbar>
             <div className="time-summary">
               <strong>{selectedSystemName}</strong>
               <span className="muted small">完成 {scopedDone.length} / 全部 {scopedAll.length}</span>

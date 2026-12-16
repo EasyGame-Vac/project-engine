@@ -1,8 +1,8 @@
-import { useState } from 'react';
 import type { DomainEvent } from '@project-engine/core';
 import { DataTable, type Column } from './DataTable';
-import { FilterBar } from './FilterBar';
+import { FilterChips, FilterToolbar } from './FilterControls';
 import { Person, Tag } from './Pills';
+import { usePageFilters } from '../hooks/usePageFilters';
 import { actorName, eventLabel, eventSummary } from '../lib/events';
 import { formatDateTime } from '../lib/format';
 import { entityName, matches, type PageProps } from '../pages/shared';
@@ -18,17 +18,33 @@ const TYPE_OPTIONS = [
 ];
 
 /** 设置页「日志中心」分区：只追加的操作历史。 */
-export function LogsPanel({ workspace, query, onOpen }: Pick<PageProps, 'workspace' | 'query' | 'onOpen'>) {
-  const [selected, setSelected] = useState<string[]>([]);
+export function LogsPanel({
+  workspace,
+  me,
+  query,
+  onQuery,
+  onOpen,
+}: Pick<PageProps, 'workspace' | 'me' | 'query' | 'onQuery' | 'onOpen'>) {
   const { service } = workspace;
+  const filters = usePageFilters({
+    scope: 'logs',
+    projectId: service.state.project.id,
+    userId: me.id,
+    defaults: { types: [] as string[] },
+    options: { types: TYPE_OPTIONS.map((option) => option.value) },
+  });
+  const selected = filters.filters.types;
+  const setSelected = (values: string[]) => filters.setFilter('types', values);
 
-  const rows = [...service.state.events]
+  const searched = [...service.state.events]
     .reverse()
-    .filter((event) => selected.length === 0 || selected.includes(event.type))
     .filter((event) => {
       const nodeName = event.nodeId ? entityName(service.state, event.nodeId) : '';
       return matches(query, nodeName, event.type, actorName(event), event.reason ?? '');
     });
+  const typeCounts = new Map<string, number>();
+  for (const event of searched) typeCounts.set(event.type, (typeCounts.get(event.type) ?? 0) + 1);
+  const rows = searched.filter((event) => selected.length === 0 || selected.includes(event.type));
 
   const columns: Column<DomainEvent>[] = [
     {
@@ -89,19 +105,27 @@ export function LogsPanel({ workspace, query, onOpen }: Pick<PageProps, 'workspa
 
   return (
     <>
-      <FilterBar
-        total={rows.length}
-        pageSize={200}
-        description={`当前条件下共 ${rows.length} 条操作记录`}
-        filterOptions={TYPE_OPTIONS}
-        selected={selected}
-        onToggle={(value) =>
-          setSelected((current) =>
-            current.includes(value) ? current.filter((item) => item !== value) : [...current, value],
-          )
-        }
-        onClear={() => setSelected([])}
-      />
+      <FilterToolbar
+        variant="panel"
+        active={selected.length > 0 || query.trim().length > 0}
+        onReset={() => {
+          filters.resetFilters();
+          onQuery('');
+        }}
+        actions={<span className="muted small">当前条件下共 {rows.length} 条操作记录</span>}
+      >
+        <FilterChips
+          multiple
+          values={selected}
+          onChange={setSelected}
+          allLabel="全部"
+          options={TYPE_OPTIONS.map((option) => ({
+            ...option,
+            count: typeCounts.get(option.value) ?? 0,
+          }))}
+          ariaLabel="日志类型筛选"
+        />
+      </FilterToolbar>
       <DataTable
         columns={columns}
         rows={rows}

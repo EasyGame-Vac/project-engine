@@ -7,8 +7,10 @@ import {
   type ProjectState,
 } from '@project-engine/core';
 import { EntityLink } from '../components/EntityLink';
+import { FilterSelect, FilterToolbar } from '../components/FilterControls';
 import { PageHeader } from '../components/PageHeader';
 import { Tag } from '../components/Pills';
+import { usePageFilters } from '../hooks/usePageFilters';
 import { formatDateTime } from '../lib/format';
 import {
   DEFAULT_MEMORY_FILTER,
@@ -175,13 +177,13 @@ function MemoryDetail({
  */
 export function MemoryPage({
   workspace,
+  me,
   query,
   onQuery,
   onNavigate,
   onOpenSystem,
 }: PageProps) {
   const state = workspace.service.state;
-  const [filter, setFilter] = useState<MemoryFilterState>(DEFAULT_MEMORY_FILTER);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   // 与判断台一致：项目根锚点只是历史容器，不作为可选交付版本。
@@ -192,6 +194,28 @@ export function MemoryPage({
         .sort((left, right) => left.sortOrder - right.sortOrder || left.id.localeCompare(right.id)),
     [state.versions, state.project.rootId],
   );
+
+  const memoryFilters = usePageFilters({
+    scope: 'memory',
+    projectId: state.project.id,
+    userId: me.id,
+    defaults: {
+      versionId: '',
+      status: DEFAULT_MEMORY_FILTER.status,
+      kind: DEFAULT_MEMORY_FILTER.kind,
+      query: '',
+    },
+    options: {
+      versionId: ['', ...versions.map((version) => version.id)],
+      status: ['all', ...MEMORY_STATUS_ORDER],
+      kind: ['all', ...MEMORY_KIND_ORDER],
+    },
+    normalize: (values) => ({
+      ...values,
+      query: typeof values.query === 'string' ? values.query : '',
+    }),
+  });
+  const filter = memoryFilters.filters;
 
   const filterState: MemoryFilterState = { ...filter, query };
 
@@ -223,66 +247,55 @@ export function MemoryPage({
         query={query}
         onQuery={onQuery}
         searchPlaceholder="搜索结论文本、类型或来源"
-        actions={
-          <>
-            <label className="brief-picker">
-              <span>版本</span>
-              <select
-                value={filter.versionId}
-                onChange={(event) =>
-                  setFilter((prev) => ({ ...prev, versionId: event.target.value }))
-                }
-              >
-                <option value="">全部版本</option>
-                {versions.map((version) => (
-                  <option key={version.id} value={version.id}>
-                    {version.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="brief-picker">
-              <span>状态</span>
-              <select
-                value={filter.status}
-                onChange={(event) =>
-                  setFilter((prev) => ({
-                    ...prev,
-                    status: event.target.value as MemoryStatus | 'all',
-                  }))
-                }
-              >
-                <option value="all">全部</option>
-                {MEMORY_STATUS_ORDER.map((status) => (
-                  <option key={status} value={status}>
-                    {MEMORY_STATUS_LABEL[status]}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="brief-picker">
-              <span>类型</span>
-              <select
-                value={filter.kind}
-                onChange={(event) =>
-                  setFilter((prev) => ({
-                    ...prev,
-                    kind: event.target.value as MemoryKind | 'all',
-                  }))
-                }
-              >
-                <option value="all">全部</option>
-                {MEMORY_KIND_ORDER.map((kind) => (
-                  <option key={kind} value={kind}>
-                    {MEMORY_KIND_LABEL[kind]}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </>
-        }
         note={result.kind === 'ready' ? `revision ${result.memory.revision}` : undefined}
       />
+      <FilterToolbar
+        variant="flush"
+        active={
+          filter.versionId !== ''
+          || filter.status !== DEFAULT_MEMORY_FILTER.status
+          || filter.kind !== DEFAULT_MEMORY_FILTER.kind
+          || query.trim().length > 0
+        }
+        onReset={() => {
+          memoryFilters.resetFilters();
+          onQuery('');
+        }}
+      >
+        <FilterSelect
+          label="版本"
+          value={filter.versionId}
+          onChange={(value) => memoryFilters.setFilter('versionId', value)}
+          options={[
+            { value: '', label: '全部版本' },
+            ...versions.map((version) => ({ value: version.id, label: version.name })),
+          ]}
+        />
+        <FilterSelect
+          label="状态"
+          value={filter.status}
+          onChange={(value) => memoryFilters.setFilter('status', value as MemoryStatus | 'all')}
+          options={[
+            { value: 'all', label: '全部' },
+            ...MEMORY_STATUS_ORDER.map((status) => ({
+              value: status,
+              label: MEMORY_STATUS_LABEL[status],
+            })),
+          ]}
+        />
+        <FilterSelect
+          label="类型"
+          value={filter.kind}
+          onChange={(value) => memoryFilters.setFilter('kind', value as MemoryKind | 'all')}
+          options={[
+            { value: 'all', label: '全部' },
+            ...MEMORY_KIND_ORDER.map((kind) => ({
+              value: kind,
+              label: MEMORY_KIND_LABEL[kind],
+            })),
+          ]}
+        />
+      </FilterToolbar>
 
       <div className="page-body">
         {result.kind === 'error' ? (

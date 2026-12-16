@@ -6,6 +6,7 @@ import { LoginPage } from './components/LoginPage';
 import { ProjectDialog } from './components/ProjectDialog';
 import { Sidebar } from './components/Sidebar';
 import { toWorkspace, type Workspace } from './data/workspace';
+import { usePageFilters } from './hooks/usePageFilters';
 import { api, apiBaseLabel, ApiError, type ProjectListItem, type SessionUser, type UserListItem } from './lib/api';
 import { collect } from './lib/format';
 import { createGoalProgressResolver } from './lib/goal-progress';
@@ -235,7 +236,14 @@ export default function App() {
   const [pageResetKey, setPageResetKey] = useState(0);
   const [devSystemId, setDevSystemId] = useState<string | null>(initial.systemId);
   const [navStack, setNavStack] = useState<NavEntry[]>([]);
-  const [query, setQuery] = useState('');
+  const pageSearch = usePageFilters({
+    scope: `search:${page}`,
+    projectId: projectId ?? '',
+    userId: session?.id ?? '',
+    defaults: { query: '' },
+  });
+  const query = pageSearch.filters.query;
+  const setQuery = (value: string) => pageSearch.setFilter('query', value);
   const [selectedId, setSelectedId] = useState<string | null>(initial.nodeId);
   const [error, setError] = useState<string | null>(null);
 
@@ -259,7 +267,6 @@ export default function App() {
       setSelectedId(loc.nodeId);
       setRouteParams(loc.routeParams);
       setNavStack([]);
-      setQuery('');
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
@@ -582,7 +589,6 @@ export default function App() {
     setNavStack((prev) => [...prev, { page, nodeId: selectedId, systemId: devSystemId }]);
     setPage('goalDetail');
     setRouteParams({});
-    setQuery('');
     setDevSystemId(null);
     setSelectedId(goalId);
   };
@@ -654,7 +660,6 @@ export default function App() {
         setWorkspace(toWorkspace(fresh));
         setSelectedId(null);
         setPage('overview');
-        setQuery('');
         setError(null);
         bump();
         void state;
@@ -687,7 +692,6 @@ export default function App() {
     else setNavStack((prev) => [...prev, { page, nodeId: selectedId, systemId: devSystemId }]);
     setPage(key);
     setRouteParams({});
-    setQuery('');
     setDevSystemId(null);
     setSelectedId(nodeId ?? null);
   };
@@ -723,7 +727,6 @@ export default function App() {
     routeParams,
     onUpdateRouteParams: updateRouteParams,
     onBack: () => {
-      setQuery('');
       if (navStack.length === 0) {
         setPage('overview');
         setSelectedId(null);
@@ -747,7 +750,6 @@ export default function App() {
     onSaveProjectInfo,
     onDeleteProject,
     onOpenSystem: (id) => {
-      setQuery('');
       if (id) {
         setNavStack((prev) => [...prev, { page, nodeId: selectedId, systemId: devSystemId }]);
         setPage('development');
@@ -846,7 +848,6 @@ export default function App() {
         onSelect={(key) => {
           setPage(key);
           setRouteParams({});
-          setQuery('');
           setSelectedId(null);
           setNavStack([]);
           setDevSystemId(null);
@@ -876,7 +877,6 @@ export default function App() {
         onOpenProjectInfo={() => {
           setMenuOpen(false);
           setRouteParams({});
-          setQuery('');
           setNavStack([]);
           setPage('project');
           setSelectedId(null);
@@ -885,7 +885,6 @@ export default function App() {
         onOpenProjectSettings={() => {
           setMenuOpen(false);
           setRouteParams({});
-          setQuery('');
           setNavStack([]);
           setPage('projectSettings');
           setSelectedId(null);
@@ -894,7 +893,6 @@ export default function App() {
         onOpenSettings={() => {
           setMenuOpen(false);
           setRouteParams({});
-          setQuery('');
           setNavStack([]);
           setPage('settings');
           setSelectedId(null);

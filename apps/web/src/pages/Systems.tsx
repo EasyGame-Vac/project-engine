@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import type { ItemReadModel, NodeStatus } from '@project-engine/core';
 import { openEntity } from '../components/EntityLink';
+import { FilterChips, FilterToolbar } from '../components/FilterControls';
 import { PRIORITIES } from '../components/ItemTable';
 import { NodeDialog } from '../components/NodeDialog';
 import { PageHeader } from '../components/PageHeader';
 import { Tag } from '../components/Pills';
+import { usePageFilters } from '../hooks/usePageFilters';
 import { canWrite, matches, versionView, type PageProps } from './shared';
 
 type StatusFilter = 'all' | 'doing' | 'todo' | 'done';
@@ -84,7 +86,6 @@ export function SystemsPage({
   onNavigate,
   onOpenSystem,
 }: PageProps) {
-  const [status, setStatus] = useState<StatusFilter>('all');
   const [dialogOpen, setDialogOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -96,6 +97,15 @@ export function SystemsPage({
   // 系统是独立实体，通过 SystemLink 关联事项，不再从版本/事项树里找。
   const systems = service.readModel().systems;
   const editable = canWrite(me.role);
+  const filters = usePageFilters({
+    scope: 'systems',
+    projectId: state.project.id,
+    userId: me.id,
+    defaults: { status: 'all' as StatusFilter },
+    options: { status: ['all', 'doing', 'todo', 'done'] },
+  });
+  const status = filters.filters.status;
+  const setStatus = (value: StatusFilter) => filters.setFilter('status', value);
 
   const itemCounts = new Map(
     systems.map((system) => [
@@ -138,6 +148,7 @@ export function SystemsPage({
           },
         });
         setDialogOpen(false);
+        filters.resetFilters();
         onQuery('');
       } catch (caught) {
         setError(caught instanceof Error ? caught.message : String(caught));
@@ -169,22 +180,29 @@ export function SystemsPage({
           </>
         }
       />
+      <FilterToolbar
+        variant="flush"
+        active={status !== 'all' || query.trim().length > 0}
+        onReset={() => {
+          filters.resetFilters();
+          onQuery('');
+        }}
+      >
+        <FilterChips
+          options={STATUS_TABS.map((tab) => ({
+            value: tab.key,
+            label: tab.label,
+            count: counts[tab.key],
+          }))}
+          value={status}
+          onChange={(value) => setStatus(value as StatusFilter)}
+          ariaLabel="系统状态筛选"
+        />
+      </FilterToolbar>
       <div className="page-body">
         <section className="panel">
           <div className="panel-head">
             <h2>系统</h2>
-            <div className="dev-view-switch">
-              {STATUS_TABS.map((tab) => (
-                <button
-                  key={tab.key}
-                  type="button"
-                  className={status === tab.key ? 'dev-view-active' : ''}
-                  onClick={() => setStatus(tab.key)}
-                >
-                  {tab.label} <span className="muted small">{counts[tab.key]}</span>
-                </button>
-              ))}
-            </div>
           </div>
           <div className="system-grid">
             {rows.map((node) => {
