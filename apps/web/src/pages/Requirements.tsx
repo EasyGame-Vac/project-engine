@@ -13,6 +13,7 @@ import {
   type WorkflowTypeDef,
 } from '@project-engine/core';
 import { MarkdownView } from '../components/MarkdownView';
+import { SheetFilterChips, SheetSearch, type SheetFilterOption } from '../components/SheetFilters';
 import { SheetTable, type SheetColumn } from '../components/SheetTable';
 import { api } from '../lib/api';
 import { canWrite, type PageProps } from './shared';
@@ -79,6 +80,7 @@ function ListTableWorkflowView({
   onAddRow,
   onSaveDetail,
   subTabs,
+  addTaskSignal = 0,
 }: {
   board: WorkflowBoard;
   writable: boolean;
@@ -88,9 +90,11 @@ function ListTableWorkflowView({
   onAddRow: (input: { name: string; goal: string; detail: string }) => Promise<boolean>;
   onSaveDetail: (itemId: string, detail: string) => Promise<boolean>;
   subTabs?: ReactNode;
+  addTaskSignal?: number;
 }) {
   const workflow = board.workflow!;
-  const [filterStage, setFilterStage] = useState<string | null>(null);
+  const [filterStage, setFilterStage] = useState<string>('all');
+  const [taskQuery, setTaskQuery] = useState('');
   const [addingRow, setAddingRow] = useState(false);
   const [newRowName, setNewRowName] = useState('');
   const [newRowGoal, setNewRowGoal] = useState('');
@@ -121,6 +125,9 @@ function ListTableWorkflowView({
     setEditingDetail(false);
   }, [detailItem?.itemId, detailItem?.detail]);
   useEffect(() => {
+    if (addTaskSignal > 0) setAddingRow(true);
+  }, [addTaskSignal]);
+  useEffect(() => {
     if (!detailItemId) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -133,12 +140,27 @@ function ListTableWorkflowView({
   }, [detailItemId]);
 
   const allRows: WorkflowRow[] = board.items.map((item, index) => ({ item, index }));
-  const filteredRows = filterStage
-    ? allRows.filter((row) => row.item.stage === filterStage)
-    : allRows;
+  const taskQueryText = taskQuery.trim().toLowerCase();
+  const filteredRows = allRows.filter((row) => {
+    if (filterStage !== 'all' && row.item.stage !== filterStage) return false;
+    if (!taskQueryText) return true;
+    return (
+      row.item.name.toLowerCase().includes(taskQueryText) ||
+      row.item.goal.toLowerCase().includes(taskQueryText) ||
+      row.item.detail.toLowerCase().includes(taskQueryText)
+    );
+  });
   const counts = new Map<string, number>();
   for (const item of board.items) counts.set(item.stage, (counts.get(item.stage) ?? 0) + 1);
   const filterStages = workflow.stages.filter((stage) => (counts.get(stage.id) ?? 0) > 0);
+  const taskFilterOptions: SheetFilterOption[] = [
+    { value: 'all', label: '全部', count: board.items.length },
+    ...filterStages.map((stage) => ({
+      value: stage.id,
+      label: stage.label,
+      count: counts.get(stage.id) ?? 0,
+    })),
+  ];
 
   const submitAddRow = async () => {
     const name = newRowName.trim();
@@ -453,38 +475,12 @@ function ListTableWorkflowView({
         <div className="sheet-toolbar-left">
           {subTabs ? <div className="sheet-toolbar-tabs">{subTabs}</div> : null}
           {subTabs ? <span className="sheet-toolbar-sep" /> : null}
-          {writable ? (
-            <>
-              <button
-                type="button"
-                className="sheet-primary"
-                disabled={busy}
-                onClick={() => setAddingRow(true)}
-              >
-                ＋ 添加任务
-              </button>
-              <span className="sheet-toolbar-sep" />
-            </>
-          ) : null}
-          <div className="sheet-filter-chips">
-            <button
-              type="button"
-              className={`sheet-chip${filterStage === null ? ' active' : ''}`}
-              onClick={() => setFilterStage(null)}
-            >
-              全部 <b>{board.items.length}</b>
-            </button>
-            {filterStages.map((stage) => (
-              <button
-                key={stage.id}
-                type="button"
-                className={`sheet-chip${filterStage === stage.id ? ' active' : ''}`}
-                onClick={() => setFilterStage(stage.id)}
-              >
-                {stage.label} <b>{counts.get(stage.id) ?? 0}</b>
-              </button>
-            ))}
-          </div>
+          <SheetFilterChips
+            options={taskFilterOptions}
+            value={filterStage}
+            onChange={setFilterStage}
+          />
+          <SheetSearch value={taskQuery} onChange={setTaskQuery} placeholder="搜索任务" />
         </div>
         <div className="sheet-toolbar-right">
           {board.summary.nextAction ? (
@@ -506,7 +502,9 @@ function ListTableWorkflowView({
         renderInsertRow={insertRow}
         renderExpandedRow={renderExpandedRow}
         emptyText={
-          filterStage ? '这个状态下暂时没有任务。' : '还没有任务，点击「＋ 添加任务」创建第一行。'
+          filterStage !== 'all' || taskQuery.trim()
+            ? '没有符合筛选条件的任务。'
+            : '还没有任务，点击右上角「＋ 新建任务」创建第一行。'
         }
       />
 
@@ -702,6 +700,14 @@ export function RequirementsPage({
     [state, activeSubRequirement, activeWorkflow],
   );
 
+  type RequirementStatusKey =
+    | 'no_workflow'
+    | 'not_started'
+    | 'progress'
+    | 'blocked'
+    | 'failed'
+    | 'done';
+
   interface RequirementListRow {
     node: RequirementView;
     workflowTypes: WorkflowTypeDef[];
@@ -711,6 +717,7 @@ export function RequirementsPage({
     blocked: number;
     percent: number;
     finalReady: boolean;
+    statusKey: RequirementStatusKey;
   }
 
   const requirementRows = useMemo(() => {
@@ -741,6 +748,19 @@ export function RequirementsPage({
         for (const child of entry.children) walk(child);
       };
       walk(node);
+      const finalReady = total > 0 && passed === total;
+      const statusKey: RequirementStatusKey =
+        usedWorkflows.length === 0
+          ? 'no_workflow'
+          : total === 0
+            ? 'not_started'
+            : finalReady
+              ? 'done'
+              : blocked > 0
+                ? 'blocked'
+                : failed > 0
+                  ? 'failed'
+                  : 'progress';
       const row: RequirementListRow = {
         node,
         workflowTypes: usedWorkflows,
@@ -749,7 +769,8 @@ export function RequirementsPage({
         failed,
         blocked,
         percent: total === 0 ? 0 : Math.round((passed / total) * 100),
-        finalReady: total > 0 && passed === total,
+        finalReady,
+        statusKey,
       };
       return row;
     });
@@ -757,6 +778,9 @@ export function RequirementsPage({
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [listStatusFilter, setListStatusFilter] = useState('all');
+  const [listQuery, setListQuery] = useState('');
+  const [addTaskSignal, setAddTaskSignal] = useState(0);
   const [showInfo, setShowInfo] = useState(false);
   const [showAddRoot, setShowAddRoot] = useState(false);
   const [showAddSub, setShowAddSub] = useState(false);
@@ -888,6 +912,42 @@ export function RequirementsPage({
     });
   };
 
+  const statusLabelMap: Record<RequirementStatusKey, string> = {
+    no_workflow: '未配置工作流',
+    not_started: '未开始',
+    progress: '推进中',
+    blocked: '阻塞',
+    failed: '不通过',
+    done: '全部通过',
+  };
+  const statusCounts = new Map<RequirementStatusKey, number>();
+  for (const row of requirementRows) {
+    statusCounts.set(row.statusKey, (statusCounts.get(row.statusKey) ?? 0) + 1);
+  }
+  const statusOrder: RequirementStatusKey[] = [
+    'progress',
+    'blocked',
+    'failed',
+    'done',
+    'not_started',
+    'no_workflow',
+  ];
+  const listFilterOptions: SheetFilterOption[] = [
+    { value: 'all', label: '全部', count: requirementRows.length },
+    ...statusOrder
+      .filter((key) => (statusCounts.get(key) ?? 0) > 0)
+      .map((key) => ({ value: key, label: statusLabelMap[key], count: statusCounts.get(key) ?? 0 })),
+  ];
+  const listQueryText = listQuery.trim().toLowerCase();
+  const filteredRequirementRows = requirementRows.filter((row) => {
+    if (listStatusFilter !== 'all' && row.statusKey !== listStatusFilter) return false;
+    if (!listQueryText) return true;
+    return (
+      row.node.name.toLowerCase().includes(listQueryText) ||
+      row.node.goal.toLowerCase().includes(listQueryText)
+    );
+  });
+
   const requirementColumns: SheetColumn<RequirementListRow>[] = [
     {
       key: 'name',
@@ -955,20 +1015,19 @@ export function RequirementsPage({
       title: '当前状态',
       width: 140,
       render: (row) => {
-        if (row.workflowTypes.length === 0) {
-          return <span className="workflow-pill workflow-pill-neutral">未配置工作流</span>;
+        if (row.statusKey === 'no_workflow' || row.statusKey === 'not_started') {
+          return <span className="workflow-pill workflow-pill-neutral">{statusLabelMap[row.statusKey]}</span>;
         }
-        if (row.total === 0) {
-          return <span className="workflow-pill workflow-pill-neutral">未开始</span>;
+        if (row.statusKey === 'done') {
+          return <span className="workflow-pill workflow-pill-success">{statusLabelMap.done}</span>;
         }
-        if (row.finalReady) return <span className="workflow-pill workflow-pill-success">全部通过</span>;
-        if (row.blocked > 0) {
+        if (row.statusKey === 'blocked') {
           return <span className="workflow-pill workflow-pill-danger">阻塞 {row.blocked}</span>;
         }
-        if (row.failed > 0) {
+        if (row.statusKey === 'failed') {
           return <span className="workflow-pill workflow-pill-danger">不通过 {row.failed}</span>;
         }
-        return <span className="workflow-pill workflow-pill-warning">推进中</span>;
+        return <span className="workflow-pill workflow-pill-warning">{statusLabelMap.progress}</span>;
       },
     },
     {
@@ -1025,11 +1084,10 @@ export function RequirementsPage({
               <span className="sheet-muted small">{tree.length} 个需求</span>
             </div>
             <div className="sheet-title-right">
-              {versionPicker}
               {writable ? (
                 <button
                   type="button"
-                  className="sheet-primary small"
+                  className="sheet-primary"
                   disabled={!selectedVersion || busy}
                   onClick={() => setShowAddRoot(true)}
                 >
@@ -1067,6 +1125,16 @@ export function RequirementsPage({
                   ＋ 拆分子需求
                 </button>
               ) : null}
+              {writable && board?.workflow && activeSubRequirement ? (
+                <button
+                  type="button"
+                  className="sheet-primary"
+                  disabled={busy}
+                  onClick={() => setAddTaskSignal((value) => value + 1)}
+                >
+                  ＋ 新建任务
+                </button>
+              ) : null}
             </div>
           </div>
         )}
@@ -1078,13 +1146,31 @@ export function RequirementsPage({
         <div className="sheet-empty-page">当前项目还没有版本，先在「版本」页创建版本。</div>
       ) : !activeRequirement ? (
         <div className="sheet-work-area">
+          <div className="sheet-toolbar">
+            <div className="sheet-toolbar-left">
+              {versionPicker}
+              <span className="sheet-toolbar-sep" />
+              <SheetFilterChips
+                options={listFilterOptions}
+                value={listStatusFilter}
+                onChange={setListStatusFilter}
+              />
+            </div>
+            <div className="sheet-toolbar-right">
+              <SheetSearch value={listQuery} onChange={setListQuery} placeholder="搜索需求" />
+            </div>
+          </div>
           <SheetTable<RequirementListRow>
             columns={requirementColumns}
-            rows={requirementRows}
+            rows={filteredRequirementRows}
             rowKey={(row) => row.node.id}
             onRowClick={(row) => enterRequirement(row.node.id)}
             tableClassName="requirement-list-table"
-            emptyText="当前版本还没有需求，点击「＋ 新建需求」创建，例如「牌店挑战2.0」。"
+            emptyText={
+              listStatusFilter !== 'all' || listQuery.trim()
+                ? '没有符合筛选条件的需求。'
+                : '当前版本还没有需求，点击右上角「＋ 新建需求」创建，例如「牌店挑战2.0」。'
+            }
           />
         </div>
       ) : (
@@ -1099,6 +1185,7 @@ export function RequirementsPage({
               onAddRow={addRow}
               onSaveDetail={saveDetail}
               subTabs={subTabs}
+              addTaskSignal={addTaskSignal}
             />
           ) : (
             <div className="sheet-work-area">
