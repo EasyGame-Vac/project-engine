@@ -86,6 +86,7 @@ import {
   type BriefChanges,
   type BriefContext,
   type BriefGap,
+  type BriefInquiries,
   type BriefMemory,
   type BriefVersionQa,
   type DeliveryReview,
@@ -473,6 +474,7 @@ function renderWorkBrief(brief: WorkBrief): string {
 
   lines.push(...renderBriefContext(brief.context));
   lines.push(...renderBriefMemory(brief.memory));
+  lines.push(...renderBriefInquiries(brief.inquiries));
   if (brief.changes) lines.push(...renderBriefChanges(brief.changes));
 
   lines.push('下一步：');
@@ -581,6 +583,46 @@ function renderBriefMemory(memory: BriefMemory): string[] {
       `      状态：${entry.status} · 范围：${entry.scope ?? '（未知）'}` +
         (entry.scopeId === null ? '' : `/${entry.scopeId}`),
     );
+  }
+  lines.push('');
+  return lines;
+}
+
+/** 未答问询分节：只列 open，blocking 在前；空态显式说明。 */
+function renderBriefInquiries(inquiries: BriefInquiries): string[] {
+  const lines: string[] = [
+    `未答问询：${inquiries.entries.length} 条（共 ${inquiries.total} 条${
+      inquiries.truncated ? '，已截断' : ''
+    }）`,
+  ];
+  if (inquiries.entries.length === 0) {
+    lines.push('  （无）');
+  }
+  for (const entry of inquiries.entries) {
+    const marks = [
+      entry.blocking ? 'blocking' : null,
+      entry.staleScope ? '范围已失效' : null,
+    ].filter((mark): mark is string => mark !== null);
+    const scope =
+      entry.scope === 'project'
+        ? `项目 ${entry.scopeName ?? '（无法解析）'}`
+        : `${entry.scope} ${entry.scopeName ?? '（无法解析）'}（${entry.scopeId ?? '?'}）`;
+    lines.push(
+      `  - ${entry.id}${marks.length === 0 ? '' : ` [${marks.join(' · ')}]`} ${entry.question}`,
+    );
+    lines.push(
+      `      范围：${scope} · 提出：${entry.askedBy} · revision ${entry.askedRevision} · ${entry.askedAt}`,
+    );
+    if (entry.options.length > 0) {
+      lines.push(
+        `      选项：${entry.options
+          .map(
+            (option, index) =>
+              `${index}) ${option.label}${entry.recommendationIndex === index ? '（建议）' : ''}`,
+          )
+          .join('；')}`,
+      );
+    }
   }
   lines.push('');
   return lines;
@@ -972,6 +1014,7 @@ function renderVersionBrief(brief: VersionBrief): string {
 
   lines.push(...renderBriefContext(brief.context));
   lines.push(...renderBriefMemory(brief.memory));
+  lines.push(...renderBriefInquiries(brief.inquiries));
   if (brief.changes) lines.push(...renderBriefChanges(brief.changes));
 
   lines.push('下一步建议：');
@@ -1760,6 +1803,7 @@ const MEMORY_KIND_LABEL: Record<MemoryEntry['kind'], string> = {
   proposal_intent: '提案意图',
   proposal_rejection: '提案驳回',
   goal_removal: '目标移除',
+  inquiry_answer: '问询回答',
   conclusion: '显式结论',
 };
 

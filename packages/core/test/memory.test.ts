@@ -555,4 +555,237 @@ describe('项目记忆 memory/v1', () => {
       buildProjectMemory(svc.state, options),
     );
   });
+
+  it('已回答问询派生为 inquiry_answer 决策结论；未回答不进入记忆', () => {
+    const svc = makeService();
+    const versionId = addNode(svc, svc.state.project.rootId, 'V1.0', { type: 'version' });
+    const itemId = addNode(svc, versionId, '登录');
+    const answeredId = String(
+      svc.dispatch({
+        type: 'record_inquiry',
+        scope: 'item',
+        scopeId: itemId,
+        question: '登录方案？',
+        options: [{ label: 'A' }, { label: 'B' }],
+        blocking: false,
+      })[0]!.payload['inquiryId'],
+    );
+    const unansweredId = String(
+      svc.dispatch({
+        type: 'record_inquiry',
+        scope: 'project',
+        question: '还没决定？',
+        options: [{ label: '做' }],
+        blocking: false,
+      })[0]!.payload['inquiryId'],
+    );
+    const answerEvent = svc.dispatch({
+      type: 'answer_inquiry',
+      inquiryId: answeredId,
+      optionIndex: 0,
+      text: '按 A 实现',
+      reason: '更快',
+    })[0]!;
+
+    const memory = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const entries = memory.entries.filter((entry) => entry.kind === 'inquiry_answer');
+    expect(entries).toHaveLength(1);
+    const entry = entries[0]!;
+    expect(entry.id).toBe(`inquiry_answer:${answeredId}:${answerEvent.projectRevision}`);
+    expect(entry.text).toBe('A 按 A 实现');
+    expect(entry.conclusionKind).toBe('decision');
+    expect(entry.scope).toBe('item');
+    expect(entry.scopeId).toBe(itemId);
+    expect(entry.reason).toBe('更快');
+    expect(entry.source).toEqual({
+      type: 'inquiry_answer',
+      id: answeredId,
+      revision: answerEvent.projectRevision,
+      time: answerEvent.occurredAt,
+    });
+    expect(entries.some((candidate) => candidate.source.id === unansweredId)).toBe(false);
+
+    // --version 过滤：事项问询归属事项所在版本。
+    const scoped = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      version: versionId,
+      status: 'all',
+    });
+    expect(scoped.entries.map((candidate) => candidate.id)).toContain(entry.id);
+  });
+
+  it('问询回答文本：有选项带标签，没有选项只用正文；纯选项也保留标签', () => {
+    const svc = makeService();
+    const textOnly = String(
+      svc.dispatch({
+        type: 'record_inquiry',
+        scope: 'project',
+        question: '纯文本？',
+        options: [{ label: '忽略' }],
+        blocking: false,
+      })[0]!.payload['inquiryId'],
+    );
+    svc.dispatch({
+      type: 'answer_inquiry',
+      inquiryId: textOnly,
+      text: '就这样',
+      reason: '补充说明',
+    });
+    const optionOnly = String(
+      svc.dispatch({
+        type: 'record_inquiry',
+        scope: 'project',
+        question: '纯选项？',
+        options: [{ label: '选它' }],
+        blocking: false,
+      })[0]!.payload['inquiryId'],
+    );
+    svc.dispatch({
+      type: 'answer_inquiry',
+      inquiryId: optionOnly,
+      optionIndex: 0,
+      reason: '没有正文',
+    });
+
+    const memory = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const entries = memory.entries.filter((entry) => entry.kind === 'inquiry_answer');
+    expect(entries.map((entry) => entry.text).sort()).toEqual(['就这样', '选它']);
+  });
+
+  it('问询回答按范围过滤：--version 只保留该版本与项目级回答', () => {
+    const svc = makeService();
+    const versionA = addNode(svc, svc.state.project.rootId, 'V1.0', { type: 'version' });
+    const versionB = addNode(svc, svc.state.project.rootId, 'V2.0', { type: 'version' });
+    const itemA = addNode(svc, versionA, '事项 A');
+    const itemB = addNode(svc, versionB, '事项 B');
+
+    const ask = (scope: 'project' | 'item' | 'version', scopeId?: string): string =>
+      String(
+        svc.dispatch({
+          type: 'record_inquiry',
+          scope,
+          ...(scopeId === undefined ? {} : { scopeId }),
+          question: `${scope} 问询？`,
+          options: [{ label: '好' }],
+          blocking: false,
+        })[0]!.payload['inquiryId'],
+      );
+    const projectInquiry = ask('project');
+    const versionAInquiry = ask('version', versionA);
+    const itemAInquiry = ask('item', itemA);
+    const versionBInquiry = ask('version', versionB);
+    const itemBInquiry = ask('item', itemB);
+    for (const inquiryId of [
+      projectInquiry,
+      versionAInquiry,
+      itemAInquiry,
+      versionBInquiry,
+      itemBInquiry,
+    ]) {
+      svc.dispatch({
+        type: 'answer_inquiry',
+        inquiryId,
+        optionIndex: 0,
+        reason: '决定',
+      });
+    }
+
+    const memory = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      version: versionA,
+      status: 'all',
+    });
+    const sourceIds = memory.entries
+      .filter((entry) => entry.kind === 'inquiry_answer')
+      .map((entry) => entry.source.id);
+    expect(sourceIds).toContain(projectInquiry);
+    expect(sourceIds).toContain(versionAInquiry);
+    expect(sourceIds).toContain(itemAInquiry);
+    expect(sourceIds).not.toContain(versionBInquiry);
+    expect(sourceIds).not.toContain(itemBInquiry);
+  });
+
+  it('固定语义顺序：问询回答在目标移除之后、显式结论之前', () => {
+    const svc = makeService();
+    svc.dispatch({
+      type: 'create_goal',
+      name: '临时目标',
+      content: '内容',
+      scope: 'longterm',
+    });
+    const goalId = listGoals(svc.state)[0]!.id;
+    svc.dispatch({
+      type: 'delete_goal',
+      goalId,
+      reason: '目标转向',
+      removalKind: 'redirected',
+    });
+    const inquiryId = String(
+      svc.dispatch({
+        type: 'record_inquiry',
+        scope: 'project',
+        question: '问询？',
+        options: [{ label: '答' }],
+        blocking: false,
+      })[0]!.payload['inquiryId'],
+    );
+    svc.dispatch({ type: 'answer_inquiry', inquiryId, optionIndex: 0, reason: '原因' });
+    svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'note',
+      text: '显式结论',
+      scope: 'project',
+    });
+
+    const memory = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const kinds = memory.entries.map((entry) => entry.kind);
+    expect(kinds.indexOf('goal_removal')).toBeLessThan(kinds.indexOf('inquiry_answer'));
+    expect(kinds.indexOf('inquiry_answer')).toBeLessThan(kinds.indexOf('conclusion'));
+  });
+
+  it('后续显式结论可以 supersede 问询回答', () => {
+    const svc = makeService();
+    const inquiryId = String(
+      svc.dispatch({
+        type: 'record_inquiry',
+        scope: 'project',
+        question: '问询？',
+        options: [{ label: '答' }],
+        blocking: false,
+      })[0]!.payload['inquiryId'],
+    );
+    svc.dispatch({ type: 'answer_inquiry', inquiryId, optionIndex: 0, reason: '原因' });
+    const derived = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'active',
+    }).entries.find((entry) => entry.kind === 'inquiry_answer')!;
+
+    const conclusionId = String(
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'decision',
+        text: '新的决定',
+        scope: 'project',
+        supersedes: [derived.id],
+        reason: '重新评估',
+      })[0]!.payload['conclusionId'],
+    );
+
+    const all = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const replaced = all.entries.find((entry) => entry.id === derived.id)!;
+    expect(replaced.status).toBe('superseded');
+    expect(replaced.supersededBy).toBe(conclusionId);
+  });
 });

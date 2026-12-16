@@ -10,6 +10,7 @@
 import { containingVersionId } from './brief.js';
 import { DomainError } from './errors.js';
 import { listProgressRecords } from './evolution.js';
+import { buildInquiries } from './inquiry.js';
 import { planMetaOfEvent } from './plan.js';
 import { projectProposals } from './proposal.js';
 import type {
@@ -44,6 +45,7 @@ export type MemoryKind =
   | 'proposal_intent'
   | 'proposal_rejection'
   | 'goal_removal'
+  | 'inquiry_answer'
   | 'conclusion';
 
 /** 来源元信息：类型、来源 id、来源自身 revision 与事实时间。 */
@@ -55,6 +57,7 @@ export interface MemorySource {
   /**
    * 来源自身的修订序号：
    * - 方向 / 预期：历史条目从 1 开始，当前值为 history.length + 1；
+   * - 问询回答：回答事件的项目 revision；
    * - 其它来源：事实落库时的项目 revision；旧数据缺事件时为 0。
    */
   revision: number;
@@ -74,9 +77,9 @@ export interface MemoryEntry {
   source: MemorySource;
   /** 被哪条结论取代；active / retracted 条目为 null。 */
   supersededBy: string | null;
-  /** 显式结论的语义类型；派生条目或旧事件缺失时为 null。 */
+  /** 结论的语义类型；问询回答固定为 decision，其它派生条目或旧事件缺失时为 null。 */
   conclusionKind: ConclusionKind | null;
-  /** 显式结论指向的实体 id；project 范围或旧事件缺失时为 null。 */
+  /** 结论指向的实体 id；project 范围或旧事件缺失时为 null。 */
   scopeId: string | null;
   /** 显式结论声明的取代目标；旧事件缺失时为 null（新事件无取代时为 []）。 */
   supersedes: string[] | null;
@@ -139,7 +142,7 @@ interface MemoryCandidate {
   versionId: string | null;
 }
 
-/** 固定语义顺序：方向 / 预期最通用，其次回合、推进、提案、目标移除、显式结论。 */
+/** 固定语义顺序：方向 / 预期最通用，其次回合、推进、提案、目标移除、问询回答、显式结论。 */
 const KIND_RANK: Record<MemoryKind, number> = {
   project_direction: 0,
   version_expectation: 1,
@@ -149,7 +152,8 @@ const KIND_RANK: Record<MemoryKind, number> = {
   proposal_intent: 5,
   proposal_rejection: 6,
   goal_removal: 7,
-  conclusion: 8,
+  inquiry_answer: 8,
+  conclusion: 9,
 };
 
 /** 版本解析：先按 id，再按唯一名称；不存在 / 重名都 fail fast。 */
@@ -438,6 +442,64 @@ function goalRemovalCandidates(state: ProjectState): MemoryCandidate[] {
   return out;
 }
 
+/** 范围实体所属版本；project / system / 无法确定时返回 null，不猜测。 */
+function scopeVersionId(
+  state: ProjectState,
+  scope: MemoryScope | null,
+  scopeId: string | null,
+): string | null {
+  if (scopeId === null) return null;
+  if (scope === 'version') return scopeId;
+  if (scope === 'goal') {
+    const goal = state.goals?.[scopeId];
+    return goal !== undefined && goal.scope === 'version' ? goal.versionId : null;
+  }
+  if (scope === 'item') {
+    return state.items[scopeId] === undefined
+      ? null
+      : containingVersionId(state, scopeId);
+  }
+  return null;
+}
+
+/**
+ * 已回答问询：每条有效回答派生为一条 decision 结论。
+ *
+ * 文本原样拼接选项标签与回答正文，不做改写；未回答的问询没有回答事实，不进入记忆。
+ * 来源 revision 是回答事件的项目 revision，因此 id 稳定为 inquiry_answer:<问询>:<回答 revision>。
+ */
+function inquiryAnswerCandidates(state: ProjectState): MemoryCandidate[] {
+  const out: MemoryCandidate[] = [];
+  // 每条问询至少一条 recorded 事件，因此事件数 + 1 足够枚举全部问询而不截断。
+  const eventCount = Array.isArray(state.events) ? state.events.length : 0;
+  const answered = buildInquiries(state, {
+    status: 'answered',
+    limit: eventCount + 1,
+  });
+  for (const inquiry of answered.entries) {
+    const answer = inquiry.answer;
+    if (answer === null) continue;
+    const text = [answer.optionLabel, answer.text]
+      .filter((part): part is string => part !== null && part.length > 0)
+      .join(' ');
+    if (text.length === 0) continue;
+    const entry = entryOf(
+      'inquiry_answer',
+      text,
+      inquiry.scope,
+      sourceOf('inquiry_answer', inquiry.id, answer.answeredRevision, answer.answeredAt),
+    );
+    entry.conclusionKind = 'decision';
+    entry.scopeId = inquiry.scopeId;
+    entry.reason = answer.reason;
+    out.push({
+      entry,
+      versionId: scopeVersionId(state, inquiry.scope, inquiry.scopeId),
+    });
+  }
+  return out;
+}
+
 const CONCLUSION_KINDS: readonly ConclusionKind[] = ['decision', 'note', 'assumption'];
 const CONCLUSION_SCOPES: readonly MemoryScope[] = ['project', 'version', 'goal', 'item', 'system'];
 
@@ -519,18 +581,7 @@ function explicitConclusions(state: ProjectState): ExplicitConclusion[] {
 
 /** 显式结论的版本归属：无法确定时按项目级处理。 */
 function conclusionVersionId(state: ProjectState, conclusion: ExplicitConclusion): string | null {
-  if (conclusion.scopeId === null) return null;
-  if (conclusion.scope === 'version') return conclusion.scopeId;
-  if (conclusion.scope === 'goal') {
-    const goal = state.goals?.[conclusion.scopeId];
-    return goal !== undefined && goal.scope === 'version' ? goal.versionId : null;
-  }
-  if (conclusion.scope === 'item') {
-    return state.items[conclusion.scopeId] === undefined
-      ? null
-      : containingVersionId(state, conclusion.scopeId);
-  }
-  return null;
+  return scopeVersionId(state, conclusion.scope, conclusion.scopeId);
 }
 
 function explicitEntry(conclusion: ExplicitConclusion): MemoryEntry {
@@ -619,6 +670,7 @@ function memoryCandidates(state: ProjectState): MemoryCandidate[] {
   candidates.push(...progressCandidates(state));
   candidates.push(...proposalCandidates(state));
   candidates.push(...goalRemovalCandidates(state));
+  candidates.push(...inquiryAnswerCandidates(state));
 
   const explicit = explicitConclusions(state);
   for (const conclusion of explicit) {
@@ -676,7 +728,7 @@ function compareMemoryEntries(left: MemoryEntry, right: MemoryEntry): number {
  *
  * 纯函数、只读：
  * - 来源固定：项目方向、版本预期、推进记录 decisions / cognition、提案 intent / 驳回原因、
- *   工作回合裁决 reason、目标 removalReason、显式结论事件；
+ *   工作回合裁决 reason、目标 removalReason、已回答问询、显式结论事件；
  * - 方向 / 预期的历史链与显式 supersedes 在统一图上推导状态，不猜测其它语义取代；
  * - 所有列表固定排序，不写回 state、不产生事件、不改 revision。
  */

@@ -36,6 +36,7 @@ export const MEMORY_KIND_ORDER: readonly MemoryKind[] = [
   'proposal_intent',
   'proposal_rejection',
   'goal_removal',
+  'inquiry_answer',
   'conclusion',
 ];
 
@@ -48,6 +49,7 @@ export const MEMORY_KIND_LABEL: Record<MemoryKind, string> = {
   proposal_intent: '提案意图',
   proposal_rejection: '提案驳回',
   goal_removal: '目标移除',
+  inquiry_answer: '问询回答',
   conclusion: '显式结论',
 };
 

@@ -1297,3 +1297,142 @@ describe('开工包记忆 memory（只增不改）', () => {
     expect(limited.gaps).toEqual(full.gaps);
   });
 });
+
+describe('开工包问询 inquiries（只读提示）', () => {
+  type RecordInquiry = Extract<Command, { type: 'record_inquiry' }>;
+
+  function ask(
+    svc: ReturnType<typeof makeService>,
+    overrides: Partial<RecordInquiry> = {},
+  ): string {
+    const event = svc.dispatch({
+      type: 'record_inquiry',
+      scope: 'project',
+      question: '要不要做？',
+      options: [{ label: '做' }, { label: '不做' }],
+      blocking: false,
+      ...overrides,
+    })[0]!;
+    return String(event.payload['inquiryId']);
+  }
+
+  it('事项包：只含该事项、所属版本与项目范围的 open 问询；已回答不出现', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V1');
+    const v2 = addVersion(svc, 'V2');
+    const item1 = addNode(svc, v1, '事项一');
+    const item2 = addNode(svc, v2, '事项二');
+    const projectInquiry = ask(svc);
+    const versionInquiry = ask(svc, { scope: 'version', scopeId: v1 });
+    const itemInquiry = ask(svc, { scope: 'item', scopeId: item1 });
+    const answered = ask(svc, { scope: 'item', scopeId: item1 });
+    const otherItem = ask(svc, { scope: 'item', scopeId: item2 });
+    const otherVersion = ask(svc, { scope: 'version', scopeId: v2 });
+    svc.dispatch({
+      type: 'answer_inquiry',
+      inquiryId: answered,
+      optionIndex: 0,
+      reason: '已回答',
+    });
+
+    const result = brief(svc.state, item1);
+    const ids = result.inquiries.entries.map((entry) => entry.id);
+    expect(ids).toContain(projectInquiry);
+    expect(ids).toContain(versionInquiry);
+    expect(ids).toContain(itemInquiry);
+    expect(ids).not.toContain(answered);
+    expect(ids).not.toContain(otherItem);
+    expect(ids).not.toContain(otherVersion);
+    expect(result.inquiries.total).toBe(3);
+    expect(result.inquiries.truncated).toBe(false);
+  });
+
+  it('版本包：收集该版本、子树内目标 / 事项 / 系统与项目范围的 open 问询', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const otherVersion = addVersion(svc, 'V2');
+    const item = addNode(svc, version, '事项');
+    const otherItem = addNode(svc, otherVersion, '别处事项');
+    const system = addNode(svc, version, '战斗系统', { type: 'system' });
+    svc.dispatch({ type: 'link_system', nodeId: item, systemId: system });
+    const goal = String(
+      svc.dispatch({
+        type: 'create_goal',
+        name: '版本目标',
+        content: '交付',
+        scope: 'version',
+        versionId: version,
+      })[0]!.nodeId,
+    );
+
+    const projectInquiry = ask(svc);
+    const versionInquiry = ask(svc, { scope: 'version', scopeId: version });
+    const itemInquiry = ask(svc, { scope: 'item', scopeId: item });
+    const systemInquiry = ask(svc, { scope: 'system', scopeId: system });
+    const goalInquiry = ask(svc, { scope: 'goal', scopeId: goal });
+    const otherItemInquiry = ask(svc, { scope: 'item', scopeId: otherItem });
+    const otherVersionInquiry = ask(svc, { scope: 'version', scopeId: otherVersion });
+
+    const result = versionBrief(svc.state, version);
+    const ids = result.inquiries.entries.map((entry) => entry.id);
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        projectInquiry,
+        versionInquiry,
+        itemInquiry,
+        systemInquiry,
+        goalInquiry,
+      ]),
+    );
+    expect(ids).not.toContain(otherItemInquiry);
+    expect(ids).not.toContain(otherVersionInquiry);
+    expect(result.inquiries.total).toBe(5);
+  });
+
+  it('上限 5 条：total 统计截断前数量，blocking 在前且输出稳定', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+    for (let index = 0; index < 7; index += 1) {
+      ask(svc, {
+        question: `问询 ${index}？`,
+        blocking: index === 2,
+      });
+    }
+
+    const first = brief(svc.state, item);
+    const second = brief(svc.state, item);
+    expect(first.inquiries.entries).toHaveLength(5);
+    expect(first.inquiries.total).toBe(7);
+    expect(first.inquiries.truncated).toBe(true);
+    expect(first.inquiries.entries[0]!.blocking).toBe(true);
+    expect(second.inquiries).toEqual(first.inquiries);
+  });
+
+  it('问询不改变缺口、下一步或 ready；构建保持只读', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '事项');
+    const before = brief(svc.state, item);
+    const versionBefore = versionBrief(svc.state, version);
+
+    ask(svc, { scope: 'item', scopeId: item, blocking: true });
+    const answered = ask(svc, { scope: 'version', scopeId: version });
+    svc.dispatch({
+      type: 'answer_inquiry',
+      inquiryId: answered,
+      optionIndex: 0,
+      reason: '回答',
+    });
+
+    const snapshot = JSON.stringify(svc.state);
+    const after = brief(svc.state, item);
+    const versionAfter = versionBrief(svc.state, version);
+    expect(JSON.stringify(svc.state)).toBe(snapshot);
+    expect(after.gaps).toEqual(before.gaps);
+    expect(after.next).toEqual(before.next);
+    expect(after.ready).toBe(before.ready);
+    expect(versionAfter.gaps).toEqual(versionBefore.gaps);
+    expect(versionAfter.nextAdvances).toEqual(versionBefore.nextAdvances);
+    expect(after.inquiries.entries).toHaveLength(1);
+  });
+});

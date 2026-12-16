@@ -1,5 +1,6 @@
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
+import { buildInquiries, type InquiryEntry } from './inquiry.js';
 import { buildProjectMemory, type MemoryEntry } from './memory.js';
 import { planMetaOfEvent } from './plan.js';
 import {
@@ -303,6 +304,22 @@ export interface BriefMemory {
   truncated: boolean;
 }
 
+/** 开工包问询默认上限：只带最相关的未回答问题。 */
+export const BRIEF_INQUIRY_LIMIT = 5;
+
+/**
+ * 开工包里的未回答问询：只含 open，blocking 在前，固定排序并截断。
+ *
+ * 问询只是提示：不改变缺口、下一步或任何命令合法性。
+ */
+export interface BriefInquiries {
+  /** 当前范围内的未回答问询，最多 BRIEF_INQUIRY_LIMIT 条。 */
+  entries: InquiryEntry[];
+  /** 截断前的未回答问询总数。 */
+  total: number;
+  truncated: boolean;
+}
+
 /** 单个变更集在开工包范围内的相关事件聚合。 */
 export interface BriefChangePlan {
   planId: string;
@@ -356,6 +373,8 @@ export interface WorkBrief {
   context: BriefContext;
   /** 当前节点所属版本范围内的有效记忆；只读提示，不改变任何门禁。 */
   memory: BriefMemory;
+  /** 当前节点、所属版本与项目范围内的未回答问询；只读提示，不改变任何门禁。 */
+  inquiries: BriefInquiries;
   /** 自 sinceRevision 以来的相关变更；仅在调用方传入 sinceRevision 时出现。 */
   changes?: BriefChanges;
 }
@@ -546,6 +565,71 @@ function buildBriefMemory(
     total: memory.counts.total,
     truncated: memory.truncated,
   };
+}
+
+/**
+ * 构建开工包问询：只取范围内未回答的问询，blocking 在前，最多 BRIEF_INQUIRY_LIMIT 条。
+ *
+ * 顺序直接复用 inquiry/v1 的固定排序；这里只做范围过滤与截断，
+ * 不修改任何事实，也不参与缺口 / 下一步 / 命令合法性判定。
+ */
+function buildBriefInquiries(
+  state: ProjectState,
+  inScope: (entry: InquiryEntry) => boolean,
+): BriefInquiries {
+  // 每条问询至少一条 recorded 事件，因此事件数 + 1 足够枚举全部问询而不截断。
+  const eventCount = Array.isArray(state.events) ? state.events.length : 0;
+  const open = buildInquiries(state, {
+    status: 'open',
+    limit: eventCount + 1,
+  });
+  const matched = open.entries.filter(inScope);
+  const entries = matched.slice(0, BRIEF_INQUIRY_LIMIT);
+  return {
+    entries,
+    total: matched.length,
+    truncated: matched.length > entries.length,
+  };
+}
+
+/** 事项问询范围：该事项、所属版本与项目；不扩散到子树或其它实体。 */
+function itemInquiryScope(
+  state: ProjectState,
+  itemId: string,
+): (entry: InquiryEntry) => boolean {
+  const versionId = containingVersionId(state, itemId);
+  return (entry) =>
+    entry.scope === 'project' ||
+    (entry.scope === 'item' && entry.scopeId === itemId) ||
+    (entry.scope === 'version' && versionId !== null && entry.scopeId === versionId);
+}
+
+/** 版本问询范围：该版本、子树内目标 / 事项 / 系统与项目。 */
+function versionInquiryScope(
+  state: ProjectState,
+  versionId: string,
+): (entry: InquiryEntry) => boolean {
+  const itemIds = new Set(descendantItemIds(state, versionId));
+  const systemIds = new Set<string>();
+  for (const id of [versionId, ...itemIds]) {
+    for (const systemId of systemIdsOf(state, id)) systemIds.add(systemId);
+  }
+  const goalIds = new Set(
+    Object.values(state.goals ?? {})
+      .filter(
+        (goal) =>
+          (goal.scope === 'version' && goal.versionId === versionId) ||
+          goal.itemIds.some((id) => itemIds.has(id)) ||
+          (goal.systemId !== null && systemIds.has(goal.systemId)),
+      )
+      .map((goal) => goal.id),
+  );
+  return (entry) =>
+    entry.scope === 'project' ||
+    (entry.scope === 'version' && entry.scopeId === versionId) ||
+    (entry.scope === 'item' && entry.scopeId !== null && itemIds.has(entry.scopeId)) ||
+    (entry.scope === 'goal' && entry.scopeId !== null && goalIds.has(entry.scopeId)) ||
+    (entry.scope === 'system' && entry.scopeId !== null && systemIds.has(entry.scopeId));
 }
 
 /** 空线程：没有回合时显式 null / 空数组，不猜测内容。 */
@@ -1253,6 +1337,7 @@ export function buildWorkBrief(
     options.generatedAt,
     options.memoryLimit,
   );
+  const inquiries = buildBriefInquiries(state, itemInquiryScope(state, item.id));
 
   const brief: WorkBrief = {
     schemaVersion: BRIEF_SCHEMA_VERSION,
@@ -1290,6 +1375,7 @@ export function buildWorkBrief(
     gaps,
     context,
     memory,
+    inquiries,
     ...(changes === undefined ? {} : { changes }),
   };
   // 未决清单依赖已构建的合同（验收条件 / 依赖 / 风险范围），最后再回填线程摘要。
@@ -1394,6 +1480,8 @@ export interface VersionBrief {
   context: BriefContext;
   /** 版本范围内的有效记忆；只读提示，不改变任何门禁。 */
   memory: BriefMemory;
+  /** 版本、子树内目标 / 事项 / 系统与项目范围内的未回答问询；只读提示，不改变任何门禁。 */
+  inquiries: BriefInquiries;
   /** 自 sinceRevision 以来的相关变更；仅在调用方传入 sinceRevision 时出现。 */
   changes?: BriefChanges;
 }
@@ -1587,6 +1675,7 @@ export function buildVersionBrief(
     options.generatedAt,
     options.memoryLimit,
   );
+  const inquiries = buildBriefInquiries(state, versionInquiryScope(state, version.id));
 
   return {
     schemaVersion: BRIEF_SCHEMA_VERSION,
@@ -1633,6 +1722,7 @@ export function buildVersionBrief(
     gaps,
     context,
     memory,
+    inquiries,
     ...(changes === undefined ? {} : { changes }),
   };
 }
