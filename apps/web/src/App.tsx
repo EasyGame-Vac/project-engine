@@ -220,6 +220,7 @@ export default function App() {
 
   const [initial] = useState(readLocation);
   const [page, setPage] = useState<PageKey>(initial.page);
+  const [pageResetKey, setPageResetKey] = useState(0);
   const [devSystemId, setDevSystemId] = useState<string | null>(initial.systemId);
   const [navStack, setNavStack] = useState<NavEntry[]>([]);
   const [query, setQuery] = useState('');
@@ -815,6 +816,9 @@ export default function App() {
           setPage(key);
           setQuery('');
           setSelectedId(null);
+          setNavStack([]);
+          setDevSystemId(null);
+          setPageResetKey((value) => value + 1);
         }}
         badges={openDefects > 0 ? { defects: openDefects } : undefined}
         projects={projects}
@@ -842,6 +846,7 @@ export default function App() {
           setNavStack([]);
           setPage('project');
           setSelectedId(null);
+          setPageResetKey((value) => value + 1);
         }}
         onOpenProjectSettings={() => {
           setMenuOpen(false);
@@ -849,12 +854,15 @@ export default function App() {
           setNavStack([]);
           setPage('projectSettings');
           setSelectedId(null);
+          setPageResetKey((value) => value + 1);
         }}
         onOpenSettings={() => {
           setMenuOpen(false);
           setQuery('');
+          setNavStack([]);
           setPage('settings');
           setSelectedId(null);
+          setPageResetKey((value) => value + 1);
         }}
         user={{ name: session.displayName, role: ROLE_LABEL[session.role] }}
         onLogout={onLogout}
@@ -870,7 +878,7 @@ export default function App() {
           </div>
         ) : null}
 
-        <div className="content">
+        <div className="content" key={`${page}:${pageResetKey}`}>
           {selected && !DETAIL_PAGES.has(page) ? (
             <Drawer
               key={selected.id}
