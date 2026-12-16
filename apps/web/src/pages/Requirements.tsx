@@ -383,6 +383,8 @@ function ListTableWorkflowView({
     <div className="sheet-work-area">
       <div className="sheet-toolbar">
         <div className="sheet-toolbar-left">
+          <SheetSearch value={taskQuery} onChange={setTaskQuery} placeholder="搜索任务" />
+          <span className="sheet-toolbar-sep" />
           {subTabs ? <div className="sheet-toolbar-tabs">{subTabs}</div> : null}
           {subTabs ? <span className="sheet-toolbar-sep" /> : null}
           <SheetFilterChips
@@ -397,7 +399,6 @@ function ListTableWorkflowView({
               下一项：{board.summary.nextAction}
             </span>
           ) : null}
-          <SheetSearch value={taskQuery} onChange={setTaskQuery} placeholder="搜索任务" />
         </div>
       </div>
 
@@ -1192,6 +1193,8 @@ export function RequirementsPage({
         <div className="sheet-work-area">
           <div className="sheet-toolbar">
             <div className="sheet-toolbar-left">
+              <SheetSearch value={listQuery} onChange={setListQuery} placeholder="搜索需求" />
+              <span className="sheet-toolbar-sep" />
               {versionPicker}
               <span className="sheet-toolbar-sep" />
               <SheetFilterChips
@@ -1199,9 +1202,6 @@ export function RequirementsPage({
                 value={listStatusFilter}
                 onChange={setListStatusFilter}
               />
-            </div>
-            <div className="sheet-toolbar-right">
-              <SheetSearch value={listQuery} onChange={setListQuery} placeholder="搜索需求" />
             </div>
           </div>
           <SheetTable<RequirementListRow>
@@ -1221,14 +1221,13 @@ export function RequirementsPage({
         <div className="sheet-work-area">
           <div className="sheet-toolbar">
             <div className="sheet-toolbar-left">
+              <SheetSearch value={subQuery} onChange={setSubQuery} placeholder="搜索子需求" />
+              <span className="sheet-toolbar-sep" />
               <SheetFilterChips
                 options={subFilterOptions}
                 value={subStatusFilter}
                 onChange={setSubStatusFilter}
               />
-            </div>
-            <div className="sheet-toolbar-right">
-              <SheetSearch value={subQuery} onChange={setSubQuery} placeholder="搜索子需求" />
             </div>
           </div>
           <SheetTable<RequirementListRow>
