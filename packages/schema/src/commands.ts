@@ -426,6 +426,39 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     text: z.string().trim().min(1).max(2000).optional(),
     reason: z.string().trim().min(1).max(2000),
   }),
+  z.object({
+    type: z.literal('record_alignment'),
+    versionId: z.string().min(1),
+    // 与 core 同口径：去空白后必须等于当前版本交付，由命令层比较。
+    promise: z.string(),
+    // 与 core 同口径：1–12 条；key 唯一 / 目标归属 / 跨子句重复由命令层校验。
+    clauses: z
+      .array(
+        z.object({
+          key: z
+            .string()
+            .trim()
+            .min(1)
+            .max(64)
+            .regex(/^[A-Za-z0-9._-]+$/, 'key 只能包含字母、数字、点、下划线、连字符'),
+          text: z.string().trim().min(1).max(500),
+          goalIds: z.array(z.string().trim().min(1)).max(20),
+          note: z.string().optional(),
+        }),
+      )
+      .min(1)
+      .max(12),
+    // 可选支撑目标；与子句重复 / 目标归属由命令层校验。
+    supportGoals: z
+      .array(
+        z.object({
+          goalId: z.string().trim().min(1),
+          reason: z.string().trim().min(1).max(500),
+        }),
+      )
+      .optional(),
+    reason: z.string().trim().min(1).max(2000),
+  }),
 ]);
 
 const proposalCheckFindingSchema = z.object({

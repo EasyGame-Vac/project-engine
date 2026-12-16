@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
+  ALIGNMENT_MAP_SCHEMA_VERSION,
   ASSUMPTION_SCHEMA_VERSION,
   CHANGE_FILE_LIMIT,
   CHANGE_SUMMARY_LIMIT,
@@ -22,6 +23,8 @@ import {
   REVIEW_FINDING_STATUSES,
   ProjectCalculator,
   assertProposalApplicable,
+  buildAlignment,
+  buildAlignmentPacket,
   buildBrief,
   buildDeliveryReview,
   buildHandoff,
@@ -73,6 +76,11 @@ import {
   simulatePlan,
   versionDraftPlanId,
   versionDraftUpdatePlanId,
+  type Alignment,
+  type AlignmentMap,
+  type AlignmentMapClauseInput,
+  type AlignmentMapSupportGoalInput,
+  type AlignmentPacket,
   type Command,
   type NodeStatus,
   type PlanCheckFinding,
@@ -156,6 +164,9 @@ const HELP = `研发中台 CLI（rdhub）
   delivery <版本> [--json]              交付审查：任务台发现 + 交付级规则，给出 ready / blocking / warning 与结论（只读）
   delivery record <版本> ship|hold --reason <原因> [--json]
                                        记录交付裁决：只追加 delivery.recorded 事件并快照当时审查
+  align <版本> [--json]                对账上下文包 + alignment/v1 当前对账（只读）
+  align record <文件> [--dry-run] [--json]
+                                       记录对账映射：只追加 alignment.recorded；--dry-run 只预演不落库
   risk dispose <风险> accept|mitigate|watch --reason <原因> [--review-at YYYY-MM-DD] [--json]
                                        记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
   risk dispositions [--risk <风险>] [--json]
@@ -1659,6 +1670,145 @@ function renderInquiryList(board: InquiryBoard): string {
   return lines.join('\n');
 }
 
+/** 对账上下文包的人读输出：字段与排序都由核心给出，这里只排版。 */
+function renderAlignmentPacket(packet: AlignmentPacket): string {
+  const lines = [
+    `对账上下文包（${packet.schemaVersion}）：${packet.version.name}（${packet.version.id}） · revision ${packet.revision}`,
+    `交付：${packet.version.delivery || '（未填写）'}`,
+    `预期：${packet.version.expectation ?? '（未设置）'}`,
+  ];
+  lines.push(`目标（${packet.goals.length}，未取消）：`);
+  if (packet.goals.length === 0) lines.push('  （无）');
+  for (const goal of packet.goals) {
+    lines.push(
+      `  - ${goal.id} ${goal.name} [${goal.kind}/${goal.status}] 事项 ${goal.itemIds.length}`,
+    );
+  }
+  lines.push(`事项（${packet.items.length}，版本子树内未取消，上限 200）：`);
+  if (packet.items.length === 0) lines.push('  （无）');
+  for (const item of packet.items) {
+    const systems = item.systemIds.length === 0 ? '' : ` · 系统 ${item.systemIds.join('、')}`;
+    lines.push(`  - ${item.id} ${item.name} [${item.status}]${systems}`);
+  }
+  lines.push(`记忆（${packet.memory.length}，版本 / 项目范围，上限 20）：`);
+  if (packet.memory.length === 0) lines.push('  （无）');
+  for (const entry of packet.memory) {
+    lines.push(`  - ${entry.id} [${entry.kind}/${entry.status}] ${entry.text}`);
+  }
+  lines.push(`未回答问询（${packet.inquiries.length}，上限 20）：`);
+  if (packet.inquiries.length === 0) lines.push('  （无）');
+  for (const inquiry of packet.inquiries) {
+    const options = inquiry.options.map((option, index) => `${index}) ${option.label}`);
+    lines.push(
+      `  - ${inquiry.id}${inquiry.blocking ? ' [blocking]' : ''} ${inquiry.question}` +
+        (options.length === 0 ? '' : `\n      选项：${options.join('；')}`),
+    );
+  }
+  const contract = packet.outputContract;
+  lines.push(
+    `写出规范（${contract.schemaVersion}）：子句 ${contract.clauses.min}–${contract.clauses.max} 条 · ` +
+      `key ${contract.key.minLength}–${contract.key.maxLength}（${contract.key.pattern}） · ` +
+      `引用来自 ${contract.referenceSource}`,
+  );
+  return lines.join('\n');
+}
+
+/** 对账投影的人读输出：covered 只是提醒，不代表语义正确。 */
+function renderAlignment(alignment: Alignment): string {
+  const marks =
+    alignment.status === 'stale'
+      ? ` · ${alignment.staleReasons.join(' / ')}`
+      : '';
+  const lines = [
+    `对账（${alignment.schemaVersion}）：${alignment.status}${marks} · revision ${alignment.revision}`,
+    `计数：子句 ${alignment.counts.clauses}（covered ${alignment.counts.covered} / uncovered ${alignment.counts.uncovered}） · ` +
+      `目标 mapped ${alignment.counts.mappedGoals} / unmapped ${alignment.counts.unmappedGoals} · ` +
+      `support ${alignment.counts.supportGoals}`,
+  ];
+  if (alignment.latest === null) {
+    lines.push('  （尚无对账记录，可运行 rdhub align record <文件>）');
+    return lines.join('\n');
+  }
+  lines.push(
+    `最新：${alignment.latest.alignmentId} · revision ${alignment.latest.projectRevision} · ${alignment.latest.recordedAt} · ${alignment.latest.actorId}`,
+  );
+  if (alignment.latest.promise !== null) {
+    lines.push(`记录时承诺：${alignment.latest.promise}`);
+  }
+  for (const clause of alignment.clauses) {
+    lines.push(
+      `  - ${clause.key} [${clause.covered ? 'covered' : 'uncovered'}] ${clause.text}`,
+    );
+    if (clause.goalIds.length > 0) {
+      const goals = clause.goals.map((goal) => {
+        const state =
+          goal.status === null ? '不存在' : goal.cancelled ? '已取消' : goal.status;
+        return `${goal.id} ${goal.name ?? '（未知）'}（${state}）`;
+      });
+      lines.push(`      目标：${goals.join('；')}`);
+    }
+  }
+  if (alignment.unmappedGoals.length > 0) {
+    lines.push(
+      `未映射目标：${alignment.unmappedGoals
+        .map((goal) => `${goal.id} ${goal.name}（${goal.status}）`)
+        .join('；')}`,
+    );
+  }
+  if (alignment.supportGoals.length > 0) {
+    lines.push(
+      `支撑目标：${alignment.supportGoals
+        .map(
+          (support) =>
+            `${support.goalId}（${support.status ?? '不存在'}）：${support.reason}`,
+        )
+        .join('；')}`,
+    );
+  }
+  lines.push('提示：covered 只表示有目标引用，不证明映射真的服务于承诺；请人工复核。');
+  return lines.join('\n');
+}
+
+/** 解析映射文件的结构；长度 / 唯一性 / 目标归属等语义由命令层校验。 */
+function parseAlignmentMapFile(file: string): AlignmentMap {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+  } catch (error) {
+    fail(`无法读取映射文件 ${file}：${String(error)}`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    fail('映射文件必须是 JSON 对象');
+  }
+  const record = parsed as Record<string, unknown>;
+  const schemaVersion = record['schemaVersion'];
+  if (schemaVersion !== undefined && schemaVersion !== ALIGNMENT_MAP_SCHEMA_VERSION) {
+    fail(`映射文件 schemaVersion 必须是 ${ALIGNMENT_MAP_SCHEMA_VERSION}：${String(schemaVersion)}`);
+  }
+  const versionId = typeof record['versionId'] === 'string' ? record['versionId'].trim() : '';
+  if (versionId.length === 0) fail('映射文件必须包含非空 versionId');
+  const promise = record['promise'];
+  if (typeof promise !== 'string') fail('映射文件必须包含 promise 字符串');
+  const clauses = record['clauses'];
+  if (!Array.isArray(clauses)) fail('映射文件 clauses 必须是数组');
+  const supportGoalsRaw = record['supportGoals'];
+  if (supportGoalsRaw !== undefined && !Array.isArray(supportGoalsRaw)) {
+    fail('映射文件 supportGoals 必须是数组');
+  }
+  const reason = record['reason'];
+  if (typeof reason !== 'string') fail('映射文件必须包含 reason 字符串');
+  return {
+    ...(schemaVersion === undefined ? {} : { schemaVersion: ALIGNMENT_MAP_SCHEMA_VERSION }),
+    versionId,
+    promise,
+    clauses: clauses as AlignmentMapClauseInput[],
+    ...(supportGoalsRaw === undefined
+      ? {}
+      : { supportGoals: supportGoalsRaw as AlignmentMapSupportGoalInput[] }),
+    reason,
+  };
+}
+
 const INBOX_SEVERITY_LABEL: Record<(typeof INBOX_SEVERITIES)[number], string> = {
   blocking: '阻塞（blocking）',
   warning: '警告（warning）',
@@ -2404,6 +2554,86 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderDelivery(review)}\n`);
+  },
+
+  /**
+   * 对账：只读上下文包 + alignment/v1 当前投影。
+   * generatedAt 注入 project.updatedAt，同一 revision 连续执行输出一致。
+   */
+  async align(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub align <版本> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    const generatedAt = state.project.updatedAt;
+    const packet = buildAlignmentPacket(state, version.id, { generatedAt });
+    const alignment = buildAlignment(state, version.id, { generatedAt });
+    if (flagBool(args.flags, 'json')) {
+      print({ packet, alignment });
+      return;
+    }
+    process.stdout.write(
+      `${renderAlignmentPacket(packet)}\n\n${renderAlignment(alignment)}\n`,
+    );
+  },
+
+  /**
+   * 记录对账映射：只追加一条 alignment.recorded。
+   * --dry-run 在本地走同一命令层校验，只输出预演结果，不落库。
+   */
+  async 'align record'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) fail('用法：rdhub align record <文件> [--dry-run] [--json]');
+    const map = parseAlignmentMapFile(file);
+    const { project, state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, map.versionId);
+    const command: Command = {
+      type: 'record_alignment',
+      versionId: version.id,
+      promise: map.promise,
+      clauses: map.clauses,
+      ...(map.supportGoals === undefined ? {} : { supportGoals: map.supportGoals }),
+      reason: map.reason,
+    };
+    if (flagBool(args.flags, 'dry-run')) {
+      const simulation = simulatePlan(
+        state,
+        [command],
+        createSystemContext({ actor: { id: 'align-record', type: 'agent' } }),
+      );
+      if (!simulation.ok) {
+        const failure = simulation.failure!;
+        fail(`对账预演失败：${failure.code} ${failure.message}`);
+      }
+      const event = [...simulation.state.events]
+        .reverse()
+        .find((entry) => entry.type === 'alignment.recorded');
+      const alignment = event?.payload ?? {};
+      if (flagBool(args.flags, 'json')) {
+        print({ ok: true, dryRun: true, revision: simulation.finalRevision, alignment });
+        return;
+      }
+      process.stdout.write(
+        `对账预演通过（不落库）：${version.name}（${version.id}）\n` +
+          `子句：${map.clauses.length} 条 · 支撑目标：${map.supportGoals?.length ?? 0} 条\n` +
+          `revision：${simulation.finalRevision}（未写入）\n`,
+      );
+      return;
+    }
+    const result = await sendCommand(ctx, project.id, command);
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'alignment.recorded');
+    const alignment = event?.payload ?? {};
+    if (flagBool(args.flags, 'json')) {
+      print({ ok: true, revision: result.revision, alignment });
+      return;
+    }
+    process.stdout.write(
+      `已记录对账：${version.name}（${version.id}） · revision ${result.revision}\n` +
+        `子句：${map.clauses.length} 条 · 支撑目标：${map.supportGoals?.length ?? 0} 条\n` +
+        '提示：covered 只表示有目标引用，不证明映射服务于承诺；请人工复核。\n',
+    );
   },
 
   /**
@@ -5802,10 +6032,12 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'inquiry']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'inquiry', 'align']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }
+  // align 默认是单段命令（align <版本>）；只有 align record 才是两段写入子命令。
+  if (first === 'align' && second !== undefined && second !== 'record') key = 'align';
   // work 默认是单段命令（work <事项>）；只有 work close 才是裁决子命令。
   if (first === 'work' && second === 'close') key = 'work close';
   // memory 默认是单段只读命令；memory add / memory retract 才是写入子命令。

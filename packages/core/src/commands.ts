@@ -1,3 +1,15 @@
+import {
+  ALIGNMENT_CLAUSE_GOAL_LIMIT,
+  ALIGNMENT_CLAUSE_LIMIT,
+  ALIGNMENT_KEY_MAX_LENGTH,
+  ALIGNMENT_REASON_MAX_LENGTH,
+  ALIGNMENT_SUPPORT_REASON_MAX_LENGTH,
+  ALIGNMENT_TEXT_MAX_LENGTH,
+  alignmentVersionGoals,
+  isAlignmentKey,
+  type AlignmentMapClauseInput,
+  type AlignmentMapSupportGoalInput,
+} from './alignment.js';
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
 import { CHECK_OUTPUT_LIMIT } from './checks.js';
 import {
@@ -84,6 +96,8 @@ import {
 import type { CommandResult, DraftEvent } from './transaction.js';
 import { RISK_ITEM_TYPE } from './types.js';
 import type {
+  AlignmentClauseRecord,
+  AlignmentSupportGoalRecord,
   ConclusionKind,
   ConclusionScope,
   CriterionStatus,
@@ -371,6 +385,19 @@ export type Command =
       optionIndex?: number;
       /** 去空白后 1–2000 字。 */
       text?: string;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+    }
+  | {
+      type: 'record_alignment';
+      /** 必须存在、未删除且未取消的版本。 */
+      versionId: string;
+      /** 去空白后必须等于当前版本交付；不一致时回显当前值。 */
+      promise: string;
+      /** 1–12 条；key 全表唯一，goalIds 跨子句不重复。 */
+      clauses: AlignmentMapClauseInput[];
+      /** 可选支撑目标；goalId 不得与子句引用重复。 */
+      supportGoals?: AlignmentMapSupportGoalInput[];
       /** 去空白后 1–2000 字。 */
       reason: string;
     };
@@ -2646,6 +2673,232 @@ export function execute(
               optionIndex: optionIndex ?? null,
               text,
               reason,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_alignment': {
+      // 对账是快照事实：只追加一条 alignment.recorded，不改目标、事项或版本字段。
+      const version = state.versions[command.versionId];
+      if (version === undefined || version.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `版本不存在或已删除：${command.versionId}`, {
+          versionId: command.versionId,
+        });
+      }
+      if (version.status === 'cancelled') {
+        throw new DomainError('INVALID_ARGUMENT', '已取消版本不能记录对账', {
+          versionId: version.id,
+          status: version.status,
+        });
+      }
+
+      const delivery = version.description.trim();
+      const promise =
+        typeof command.promise === 'string' ? command.promise.trim() : null;
+      if (promise === null || promise !== delivery) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `承诺与当前版本交付不一致：当前交付为「${delivery}」`,
+          {
+            versionId: version.id,
+            promise: promise ?? command.promise,
+            current: delivery,
+          },
+        );
+      }
+
+      if (
+        !Array.isArray(command.clauses) ||
+        command.clauses.length < 1 ||
+        command.clauses.length > ALIGNMENT_CLAUSE_LIMIT
+      ) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `子句必须是 1–${ALIGNMENT_CLAUSE_LIMIT} 条：${
+            Array.isArray(command.clauses) ? command.clauses.length : '非数组'
+          }`,
+          { count: Array.isArray(command.clauses) ? command.clauses.length : null },
+        );
+      }
+
+      const versionGoalIds = new Set(
+        alignmentVersionGoals(state, version.id).map((goal) => goal.id),
+      );
+      const clauses: AlignmentClauseRecord[] = [];
+      const keys = new Set<string>();
+      const referencedGoalIds = new Set<string>();
+
+      for (const [index, raw] of command.clauses.entries()) {
+        const key = typeof raw?.key === 'string' ? raw.key.trim() : '';
+        if (!isAlignmentKey(key)) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `第 ${index} 条子句 key 必须是去空白后 1–${ALIGNMENT_KEY_MAX_LENGTH} 位字母、数字、点、下划线或连字符：${key}`,
+            { index, key },
+          );
+        }
+        if (keys.has(key)) {
+          throw new DomainError('DUPLICATE', `子句 key 重复：${key}`, { index, key });
+        }
+        keys.add(key);
+
+        const text = typeof raw?.text === 'string' ? raw.text.trim() : '';
+        if (text.length === 0 || text.length > ALIGNMENT_TEXT_MAX_LENGTH) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `第 ${index} 条子句文本去空白后必须是 1–${ALIGNMENT_TEXT_MAX_LENGTH} 字：${text.length}`,
+            { index, length: text.length, limit: ALIGNMENT_TEXT_MAX_LENGTH },
+          );
+        }
+
+        if (!Array.isArray(raw?.goalIds)) {
+          throw new DomainError('INVALID_ARGUMENT', `第 ${index} 条子句 goalIds 必须是数组`, {
+            index,
+          });
+        }
+        if (raw.goalIds.length > ALIGNMENT_CLAUSE_GOAL_LIMIT) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `第 ${index} 条子句最多引用 ${ALIGNMENT_CLAUSE_GOAL_LIMIT} 个目标：${raw.goalIds.length}`,
+            { index, count: raw.goalIds.length, limit: ALIGNMENT_CLAUSE_GOAL_LIMIT },
+          );
+        }
+
+        const goalIds: string[] = [];
+        for (const rawGoalId of raw.goalIds) {
+          const goalId = typeof rawGoalId === 'string' ? rawGoalId.trim() : '';
+          if (goalId.length === 0) {
+            throw new DomainError('INVALID_ARGUMENT', `第 ${index} 条子句包含空目标引用`, {
+              index,
+            });
+          }
+          if (referencedGoalIds.has(goalId)) {
+            throw new DomainError('DUPLICATE', `目标被重复引用：${goalId}`, {
+              index,
+              goalId,
+            });
+          }
+          const goal = state.goals?.[goalId];
+          if (goal === undefined) {
+            throw new DomainError('NODE_NOT_FOUND', `目标不存在：${goalId}`, {
+              index,
+              goalId,
+            });
+          }
+          if (goal.status === 'cancelled') {
+            throw new DomainError('INVALID_ARGUMENT', `目标已取消：${goalId}`, {
+              index,
+              goalId,
+              status: goal.status,
+            });
+          }
+          if (!versionGoalIds.has(goal.id)) {
+            throw new DomainError(
+              'INVALID_ARGUMENT',
+              `目标不属于该版本：${goalId}（版本 ${version.id}）`,
+              { index, goalId, versionId: version.id, goalVersionId: goal.versionId },
+            );
+          }
+          referencedGoalIds.add(goal.id);
+          goalIds.push(goal.id);
+        }
+
+        const rawNote = raw?.note;
+        if (rawNote !== undefined && rawNote !== null && typeof rawNote !== 'string') {
+          throw new DomainError('INVALID_ARGUMENT', `第 ${index} 条子句 note 必须是字符串`, {
+            index,
+          });
+        }
+        const note =
+          typeof rawNote === 'string' && rawNote.trim().length > 0
+            ? rawNote.trim()
+            : null;
+
+        clauses.push({ key, text, goalIds, note });
+      }
+
+      const rawSupportGoals = command.supportGoals ?? [];
+      if (!Array.isArray(rawSupportGoals)) {
+        throw new DomainError('INVALID_ARGUMENT', 'supportGoals 必须是数组', {});
+      }
+      const supportGoals: AlignmentSupportGoalRecord[] = [];
+      for (const [index, raw] of rawSupportGoals.entries()) {
+        const goalId = typeof raw?.goalId === 'string' ? raw.goalId.trim() : '';
+        if (goalId.length === 0) {
+          throw new DomainError('INVALID_ARGUMENT', `第 ${index} 条支撑目标缺少 goalId`, {
+            index,
+          });
+        }
+        if (referencedGoalIds.has(goalId)) {
+          throw new DomainError('DUPLICATE', `支撑目标已在子句或前文引用：${goalId}`, {
+            index,
+            goalId,
+          });
+        }
+        const goal = state.goals?.[goalId];
+        if (goal === undefined) {
+          throw new DomainError('NODE_NOT_FOUND', `目标不存在：${goalId}`, {
+            index,
+            goalId,
+          });
+        }
+        if (goal.status === 'cancelled') {
+          throw new DomainError('INVALID_ARGUMENT', `目标已取消：${goalId}`, {
+            index,
+            goalId,
+            status: goal.status,
+          });
+        }
+        if (!versionGoalIds.has(goal.id)) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `目标不属于该版本：${goalId}（版本 ${version.id}）`,
+            { index, goalId, versionId: version.id, goalVersionId: goal.versionId },
+          );
+        }
+        const supportReason =
+          typeof raw?.reason === 'string' ? raw.reason.trim() : '';
+        if (
+          supportReason.length === 0 ||
+          supportReason.length > ALIGNMENT_SUPPORT_REASON_MAX_LENGTH
+        ) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `第 ${index} 条支撑理由去空白后必须是 1–${ALIGNMENT_SUPPORT_REASON_MAX_LENGTH} 字：${supportReason.length}`,
+            { index, length: supportReason.length, limit: ALIGNMENT_SUPPORT_REASON_MAX_LENGTH },
+          );
+        }
+        referencedGoalIds.add(goal.id);
+        supportGoals.push({ goalId: goal.id, reason: supportReason });
+      }
+
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > ALIGNMENT_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `对账原因去空白后必须是 1–${ALIGNMENT_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: ALIGNMENT_REASON_MAX_LENGTH },
+        );
+      }
+
+      return commit(
+        state,
+        [
+          draftEvent(
+            'alignment.recorded',
+            version.id,
+            {
+              alignmentId: ctx.ids.next('alignment'),
+              versionId: version.id,
+              promise,
+              clauses,
+              supportGoals,
+              reason,
+              reviewedRevision: state.project.revision,
             },
             reason,
           ),

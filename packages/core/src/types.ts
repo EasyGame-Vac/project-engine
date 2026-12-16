@@ -275,7 +275,8 @@ export type DomainEventType =
   | 'finding.resolved'
   | 'change.recorded'
   | 'inquiry.recorded'
-  | 'inquiry.answered';
+  | 'inquiry.answered'
+  | 'alignment.recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -451,6 +452,44 @@ export interface InquiryAnsweredPayload {
   /** 自由回答文本；未填写时为 null。 */
   text: string | null;
   reason: string;
+}
+
+// ---------------------------------------------------------------------------
+// 对账：alignment.recorded 事件的 payload 与只读投影
+// ---------------------------------------------------------------------------
+
+/**
+ * 一条对账子句：key 是稳定标识，goalIds 引用该版本的目标。
+ * note 可选；未提供时为 null。
+ */
+export interface AlignmentClauseRecord {
+  key: string;
+  text: string;
+  goalIds: string[];
+  note: string | null;
+}
+
+/** 一条支撑目标：不与任何子句引用重复，reason 说明为什么支撑。 */
+export interface AlignmentSupportGoalRecord {
+  goalId: string;
+  reason: string;
+}
+
+/**
+ * alignment.recorded 事件 payload。
+ *
+ * 只记录映射事实：不修改目标、事项或版本字段。
+ * promise 是记录时的版本交付（已去空白），用于检测承诺是否已变化。
+ */
+export interface AlignmentRecordedPayload {
+  alignmentId: string;
+  versionId: string;
+  promise: string;
+  clauses: AlignmentClauseRecord[];
+  supportGoals: AlignmentSupportGoalRecord[];
+  reason: string;
+  /** 记录时被对账的 revision；事件自身提交后项目 revision 为 +1。 */
+  reviewedRevision: number;
 }
 
 // ---------------------------------------------------------------------------
