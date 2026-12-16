@@ -399,7 +399,6 @@ function ListTableWorkflowView({
             value={filterStage}
             onChange={setFilterStage}
           />
-          <SheetSearch value={taskQuery} onChange={setTaskQuery} placeholder="搜索任务" />
         </div>
         <div className="sheet-toolbar-right">
           {board.summary.nextAction ? (
@@ -407,6 +406,7 @@ function ListTableWorkflowView({
               下一项：{board.summary.nextAction}
             </span>
           ) : null}
+          <SheetSearch value={taskQuery} onChange={setTaskQuery} placeholder="搜索任务" />
         </div>
       </div>
 
