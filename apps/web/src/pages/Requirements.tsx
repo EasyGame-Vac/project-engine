@@ -1174,16 +1174,17 @@ export function RequirementsPage({
       key: 'progress',
       title: '进度',
       width: includeTimestamps ? 130 : 145,
-      render: (row) => (
-        <div className="requirement-list-progress">
-          <div className="sheet-progress-bar">
-            <span style={{ width: `${row.percent}%` }} />
+      render: (row) =>
+        row.total > 0 ? (
+          <div className="requirement-list-progress">
+            <div className="sheet-progress-bar">
+              <span style={{ width: `${row.percent}%` }} />
+            </div>
+            <span>
+              {row.passed}/{row.total}（{row.percent}%）
+            </span>
           </div>
-          <span>
-            {row.passed}/{row.total}（{row.percent}%）
-          </span>
-        </div>
-      ),
+        ) : null,
     },
     ...(includeStatus
       ? [
