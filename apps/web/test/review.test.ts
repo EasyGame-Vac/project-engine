@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  REVIEW_FALSIFICATION_HINT_CODES,
+  REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
+  REVIEW_INDEPENDENCE_VALUES,
   REVIEW_REASON_MAX_LENGTH,
   REVIEW_SCHEMA_VERSION,
   REVIEW_VERDICTS,
@@ -11,16 +14,22 @@ import {
 } from '@project-engine/core';
 import { commandBatchRequestSchema } from '@project-engine/schema';
 import {
+  REVIEW_FALSIFICATION_HINT_LABEL,
+  REVIEW_FINDING_KIND_LABEL,
   REVIEW_FINDING_STATUS_LABEL,
+  REVIEW_INDEPENDENCE_LABEL,
   REVIEW_NOTE_MAX_LENGTH,
   REVIEW_VERDICT_LABEL,
   createReviewSubmitLock,
   reconcileReviewDrafts,
   reviewErrorText,
   reviewExpiryView,
+  reviewFalsificationHintLabel,
   reviewFindingDrafts,
+  reviewFindingKindLabel,
   reviewFormError,
   reviewHistoryView,
+  reviewIndependenceLabel,
   reviewPacketSections,
   reviewRecordCommand,
   reviewVerdictLabel,
@@ -50,6 +59,9 @@ function record(overrides: Partial<ReviewRecord> = {}): ReviewRecord {
     reviewedRevision: 7,
     findings: [],
     criteria: [],
+    independence: 'unknown',
+    basisEventId: null,
+    basisActorId: null,
     projectId: 'proj_1',
     eventId: 'evt_1',
     projectRevision: 8,
@@ -135,6 +147,23 @@ function packet(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
         occurredAt: GENERATED_AT,
       },
     ],
+    changes: {
+      records: [],
+      count: 0,
+      truncated: false,
+      stats: { files: 0, additions: 0, deletions: 0 },
+    },
+    falsification: [
+      {
+        criterionId: 'crit_1',
+        claim: '必须能登录',
+        evidence: { count: 1, summary: 'file:///tmp/log.txt' },
+        check: 'fail',
+        latestChangeRevision: 8,
+        latestReviewRevision: null,
+        hints: ['check_failed'],
+      },
+    ],
     openQuestions: [
       { code: 'check_failed', criterionId: 'crit_1', message: '检查未通过：必须能登录' },
     ],
@@ -158,6 +187,7 @@ describe('审查包分节', () => {
       'criteria',
       'evidence',
       'checks',
+      'falsification',
       'questions',
     ]);
     const text = Object.fromEntries(
@@ -175,6 +205,10 @@ describe('审查包分节', () => {
     expect(text.evidence).toContain('file:///tmp/log.txt（ev_1）');
     expect(text.checks).toContain('pnpm test');
     expect(text.checks).toContain('退出码 1');
+    expect(text.falsification).toContain('必须能登录（crit_1）');
+    expect(text.falsification).toContain('file:///tmp/log.txt');
+    expect(text.falsification).toContain('检查 未通过');
+    expect(text.falsification).toContain('检查未通过（check_failed）');
     expect(text.questions).toContain('[check_failed] 检查未通过：必须能登录');
   });
 
@@ -183,6 +217,7 @@ describe('审查包分节', () => {
       criteria: [],
       evidence: [],
       checks: [],
+      falsification: [],
       openQuestions: [],
       contract: {
         ...packet().contract,
@@ -201,6 +236,7 @@ describe('审查包分节', () => {
     expect(text).toContain('（无验收条件）');
     expect(text).toContain('（无证据）');
     expect(text).toContain('（还没有检查结论）');
+    expect(text).toContain('（无必要条件）');
     expect(text).toContain('（无未决问题）');
     expect(text).toContain('未满足的必要条件：（无）');
     expect(text).toContain('依赖阻塞：（无）');
@@ -218,8 +254,22 @@ describe('逐条条件发现草稿', () => {
   it('每条条件一行，默认不记录，不替用户预判 pass', () => {
     const drafts = reviewFindingDrafts(packet({ criteria: CRITERIA }));
     expect(drafts).toEqual([
-      { criterionId: 'crit_1', status: 'none', note: '' },
-      { criterionId: 'crit_2', status: 'none', note: '' },
+      {
+        criterionId: 'crit_1',
+        status: 'none',
+        kind: 'other',
+        evidenceId: '',
+        changeId: '',
+        note: '',
+      },
+      {
+        criterionId: 'crit_2',
+        status: 'none',
+        kind: 'other',
+        evidenceId: '',
+        changeId: '',
+        note: '',
+      },
     ]);
   });
 
@@ -232,9 +282,46 @@ describe('逐条条件发现草稿', () => {
       CRITERIA,
     );
     expect(reconciled).toEqual([
-      { criterionId: 'crit_1', status: 'none', note: '' },
-      { criterionId: 'crit_2', status: 'concern', note: '保留' },
+      {
+        criterionId: 'crit_1',
+        status: 'none',
+        kind: 'other',
+        evidenceId: '',
+        changeId: '',
+        note: '',
+      },
+      {
+        criterionId: 'crit_2',
+        status: 'concern',
+        kind: 'other',
+        evidenceId: '',
+        changeId: '',
+        note: '保留',
+      },
     ]);
+  });
+
+  it('保留已有 kind 与目标草稿', () => {
+    const reconciled = reconcileReviewDrafts(
+      [
+        {
+          criterionId: 'crit_1',
+          status: 'fail',
+          kind: 'evidence',
+          evidenceId: 'ev_1',
+          changeId: 'chg_1',
+          note: '',
+        },
+      ],
+      CRITERIA,
+    );
+    expect(reconciled[0]).toMatchObject({
+      criterionId: 'crit_1',
+      status: 'fail',
+      kind: 'evidence',
+      evidenceId: 'ev_1',
+      changeId: 'chg_1',
+    });
   });
 });
 
@@ -307,6 +394,60 @@ describe('审查表单校验', () => {
     ).toContain('审查结论非法');
   });
 
+  it('校验 kind、证据与改动目标：存在且归属正确才通过', () => {
+    const base = packet({
+      criteria: CRITERIA.map((entry) =>
+        entry.id === 'crit_1' ? { ...entry, evidenceIds: ['ev_1'] } : entry,
+      ),
+    });
+    const context = {
+      criteria: base.criteria,
+      evidence: base.evidence,
+      changes: [
+        { changeId: 'chg_1', itemId: 'item_1' },
+        { changeId: 'chg_other', itemId: 'item_2' },
+      ],
+      itemId: 'item_1',
+    };
+    const fail = (overrides: Record<string, unknown>) =>
+      reviewFormError(
+        form({
+          verdict: 'reject',
+          findings: [{ criterionId: 'crit_1', status: 'fail', note: '', ...overrides }],
+        }),
+        context,
+      );
+    expect(fail({ kind: 'bogus' })).toContain('审查发现类型非法');
+    expect(fail({ evidenceId: 'missing' })).toContain('NODE_NOT_FOUND');
+    expect(fail({ evidenceId: 'missing' })).toContain('证据不存在');
+    expect(
+      reviewFormError(
+        form({
+          verdict: 'reject',
+          findings: [
+            {
+              criterionId: 'crit_2',
+              status: 'fail',
+              kind: 'evidence',
+              evidenceId: 'ev_1',
+              note: '',
+            },
+          ],
+        }),
+        context,
+      ),
+    ).toContain('证据不属于该条件');
+    expect(fail({ changeId: 'missing' })).toContain('改动不存在');
+    expect(fail({ changeId: 'chg_other' })).toContain('改动不属于该事项');
+    expect(
+      fail({
+        kind: 'evidence',
+        evidenceId: 'ev_1',
+        changeId: 'chg_1',
+      }),
+    ).toBeNull();
+  });
+
   it('none 不参与条件存在性 / 重复校验', () => {
     expect(
       reviewFormError(
@@ -339,7 +480,9 @@ describe('record_review 命令构造', () => {
       itemId: 'item_1',
       verdict: 'approve',
       reason: '验收通过',
-      findings: [{ criterionId: 'crit_1', status: 'pass', note: '已核对' }],
+      findings: [
+        { criterionId: 'crit_1', status: 'pass', kind: 'other', note: '已核对' },
+      ],
     });
 
     expect(
@@ -349,6 +492,54 @@ describe('record_review 命令构造', () => {
       itemId: 'item_1',
       verdict: 'approve',
       reason: '验收通过',
+    });
+  });
+
+  it('保留 kind 与非空目标 id，去掉空白与空目标', () => {
+    expect(
+      reviewRecordCommand('item_1', {
+        verdict: 'reject',
+        reason: '缺证据',
+        findings: [
+          {
+            criterionId: 'crit_1',
+            status: 'fail',
+            kind: 'evidence',
+            evidenceId: '  ev_1  ',
+            changeId: '  chg_1 ',
+            note: '  说明  ',
+          },
+          {
+            criterionId: 'crit_2',
+            status: 'concern',
+            kind: 'drift',
+            evidenceId: '   ',
+            changeId: '',
+            note: '',
+          },
+        ],
+      }),
+    ).toEqual({
+      type: 'record_review',
+      itemId: 'item_1',
+      verdict: 'reject',
+      reason: '缺证据',
+      findings: [
+        {
+          criterionId: 'crit_1',
+          status: 'fail',
+          kind: 'evidence',
+          evidenceId: 'ev_1',
+          changeId: 'chg_1',
+          note: '说明',
+        },
+        {
+          criterionId: 'crit_2',
+          status: 'concern',
+          kind: 'drift',
+          note: '',
+        },
+      ],
     });
   });
 
@@ -386,6 +577,20 @@ describe('record_review 命令构造', () => {
     expect(reviewVerdictLabel(null)).toBe('未知结论');
     for (const status of REVIEW_FINDING_STATUSES) {
       expect(REVIEW_FINDING_STATUS_LABEL[status]).toBeTruthy();
+    }
+    for (const kind of REVIEW_FINDING_KINDS) {
+      expect(REVIEW_FINDING_KIND_LABEL[kind]).toContain(kind);
+      expect(reviewFindingKindLabel(kind)).toBe(REVIEW_FINDING_KIND_LABEL[kind]);
+    }
+    expect(reviewFindingKindLabel('bogus')).toContain('bogus');
+    for (const code of REVIEW_FALSIFICATION_HINT_CODES) {
+      expect(REVIEW_FALSIFICATION_HINT_LABEL[code]).toContain(code);
+      expect(reviewFalsificationHintLabel(code)).toBe(REVIEW_FALSIFICATION_HINT_LABEL[code]);
+    }
+    expect(reviewFalsificationHintLabel('bogus')).toContain('bogus');
+    for (const value of REVIEW_INDEPENDENCE_VALUES) {
+      expect(REVIEW_INDEPENDENCE_LABEL[value]).toContain(value);
+      expect(reviewIndependenceLabel(value)).toBe(REVIEW_INDEPENDENCE_LABEL[value]);
     }
   });
 });
@@ -461,6 +666,80 @@ describe('审查历史视图', () => {
     });
     expect(latest.findings[1]).toMatchObject({ criterionId: 'gone', description: null });
     expect(latest.criteria[0]).toMatchObject({ criterionId: 'gone', description: null });
+  });
+
+  it('显示 kind、目标解析与独立性；未知目标显式标注', () => {
+    const history = reviewHistoryView(
+      [
+        record({
+          eventId: 'evt_2',
+          verdict: 'reject',
+          independence: 'independent',
+          basisEventId: 'evt_0',
+          basisActorId: 'bob',
+          actorId: 'alice',
+          findings: [
+            {
+              criterionId: 'crit_1',
+              status: 'fail',
+              kind: 'evidence',
+              evidenceId: 'ev_1',
+              changeId: 'chg_1',
+              note: '',
+            },
+            {
+              criterionId: 'crit_2',
+              status: 'blocked',
+              kind: 'drift',
+              evidenceId: 'ev_missing',
+              changeId: 'chg_missing',
+              note: '',
+            },
+          ],
+        }),
+      ],
+      CRITERIA,
+      {
+        evidence: [{ id: 'ev_1', uri: 'file:///tmp/log.txt' }],
+        changes: [{ changeId: 'chg_1', commit: 'abcdef1234567890' }],
+      },
+    );
+    const entry = history.entries[0]!;
+    expect(entry.independence).toBe('independent');
+    expect(entry.independenceLabel).toContain('independent');
+    expect(entry.independenceDetail).toContain('bob');
+    expect(entry.findings[0]).toMatchObject({
+      kind: 'evidence',
+      kindLabel: REVIEW_FINDING_KIND_LABEL.evidence,
+      targets: ['证据 file:///tmp/log.txt（ev_1）', '改动 abcdef123456（chg_1）'],
+    });
+    expect(entry.findings[1]).toMatchObject({
+      kind: 'drift',
+      targets: ['未知证据（ev_missing）', '未知改动（chg_missing）'],
+    });
+    expect(entry.findings[1]!.kindLabel).toContain('drift');
+  });
+
+  it('旧记录缺 kind 或非法独立性时按未知口径展示', () => {
+    const history = reviewHistoryView(
+      [
+        record({
+          findings: [
+            {
+              criterionId: 'crit_1',
+              status: 'pass',
+              kind: undefined,
+              note: '',
+            },
+          ],
+          independence: 'bogus' as never,
+        }),
+      ],
+      CRITERIA,
+    );
+    expect(history.entries[0]!.findings[0]!.kind).toBe('other');
+    expect(history.entries[0]!.findings[0]!.targets).toEqual([]);
+    expect(history.entries[0]!.independenceLabel).toContain('unknown');
   });
 });
 

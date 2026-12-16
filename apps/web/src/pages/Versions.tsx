@@ -1,6 +1,7 @@
 import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
+  buildDeliveryReview,
   buildVersionRetro,
   evaluateVersion,
   findExpectation,
@@ -244,6 +245,14 @@ export function VersionsPage({
             buildVersionRetro(state, selected.id, { generatedAt: state.project.updatedAt }),
           )
         : null,
+    [state, selected?.id],
+  );
+  // 交付审查 warning 直接消费 core delivery/v1 投影，页面只列展示，不重算规则。
+  const deliveryWarnings = useMemo(
+    () =>
+      selected
+        ? buildDeliveryReview(state, selected.id, { generatedAt: state.project.updatedAt }).warning
+        : [],
     [state, selected?.id],
   );
 
@@ -1168,6 +1177,24 @@ export function VersionsPage({
                       {relatedReady ? `${qaOpen}/${qaEntries.length}` : '—'}
                     </b>
                   </div>
+                </div>
+
+                <div className="version-accept-expect version-review-warnings">
+                  <span>交付审查提醒 {deliveryWarnings.length} 条</span>
+                  {deliveryWarnings.length === 0 ? (
+                    <p className="muted small">（没有交付审查提醒）</p>
+                  ) : (
+                    <ul className="mission-list">
+                      {deliveryWarnings.map((entry) => (
+                        <li key={`${entry.code}-${entry.entityId}-${entry.message}`}>
+                          <Tag tone="warn">提醒</Tag>
+                          <code>{entry.code}</code>
+                          <span>{entry.message}</span>
+                          <span className="muted small">关闭：{entry.closeHint}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
 
                 {retroSummary ? (

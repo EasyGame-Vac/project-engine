@@ -1,14 +1,22 @@
 import {
+  REVIEW_FALSIFICATION_HINT_CODES,
+  REVIEW_FINDING_KINDS,
+  REVIEW_INDEPENDENCE_VALUES,
   REVIEW_FINDING_STATUSES,
   REVIEW_REASON_MAX_LENGTH,
   REVIEW_VERDICTS,
+  type ChangeRecord,
   type CheckOutcome,
   type Command,
   type CriterionStatus,
+  type ReviewFalsificationHintCode,
   type ReviewFinding,
+  type ReviewFindingKind,
   type ReviewFindingStatus,
+  type ReviewIndependence,
   type ReviewPacket,
   type ReviewPacketCriterion,
+  type ReviewPacketEvidence,
   type ReviewRecord,
   type ReviewVerdict,
   type ThreadReviewEntry,
@@ -71,6 +79,53 @@ export const REVIEW_FINDING_DRAFT_STATUS_LABEL: Record<ReviewFindingDraftStatus,
   ...REVIEW_FINDING_STATUS_LABEL,
 };
 
+/** 发现类型文案；与 CLI 的 kind 取值同源，包含原始 code 以便对照。 */
+export const REVIEW_FINDING_KIND_LABEL: Record<ReviewFindingKind, string> = {
+  evidence: '证据问题（evidence）',
+  check: '检查问题（check）',
+  counterexample: '反例（counterexample）',
+  drift: '漂移（drift）',
+  other: '其它（other）',
+};
+
+export function reviewFindingKindLabel(kind: ReviewFindingKind | string): string {
+  return (
+    REVIEW_FINDING_KIND_LABEL[kind as ReviewFindingKind] ??
+    `未知类型（${String(kind)}）`
+  );
+}
+
+/** 可证伪性提示码文案；启发式提示，不是审查结论。 */
+export const REVIEW_FALSIFICATION_HINT_LABEL: Record<ReviewFalsificationHintCode, string> = {
+  no_check: '未检查（no_check）',
+  check_failed: '检查未通过（check_failed）',
+  check_stale: '检查已过期（check_stale）',
+  change_after_review: '审查后有改动（change_after_review）',
+  no_review_with_change: '有改动但未审查（no_review_with_change）',
+  evidence_before_change: '证据早于改动（evidence_before_change）',
+};
+
+export function reviewFalsificationHintLabel(code: ReviewFalsificationHintCode | string): string {
+  return (
+    REVIEW_FALSIFICATION_HINT_LABEL[code as ReviewFalsificationHintCode] ??
+    `未知提示（${String(code)}）`
+  );
+}
+
+/** 审查独立性文案；只陈述操作者事实，不评价审查质量。 */
+export const REVIEW_INDEPENDENCE_LABEL: Record<ReviewIndependence, string> = {
+  self: '同一操作者（self）',
+  independent: '独立（independent）',
+  unknown: '未知（unknown）',
+};
+
+export function reviewIndependenceLabel(value: ReviewIndependence | string): string {
+  return (
+    REVIEW_INDEPENDENCE_LABEL[value as ReviewIndependence] ??
+    `未知（${String(value)}）`
+  );
+}
+
 export interface ReviewExpiryView {
   state: 'none' | 'current' | 'expired';
   label: string;
@@ -119,7 +174,13 @@ export function reviewExpiryView(entry: ThreadReviewEntry | null): ReviewExpiryV
 // 审查包分节：只投影 ReviewPacket，不重算规则
 // ---------------------------------------------------------------------------
 
-export type ReviewSectionId = 'contract' | 'criteria' | 'evidence' | 'checks' | 'questions';
+export type ReviewSectionId =
+  | 'contract'
+  | 'criteria'
+  | 'evidence'
+  | 'checks'
+  | 'falsification'
+  | 'questions';
 
 export interface ReviewSection {
   id: ReviewSectionId;
@@ -241,6 +302,33 @@ function checksLines(packet: ReviewPacket): string[] {
   ];
 }
 
+function falsificationLines(packet: ReviewPacket): string[] {
+  return [
+    `- 合计 ${packet.falsification.length} 条（启发式提示，不是审查结论）`,
+    ...(packet.falsification.length === 0
+      ? ['（无必要条件）']
+      : packet.falsification.map((entry) => {
+          const evidence =
+            entry.evidence.count === 0
+              ? '证据 0'
+              : `证据 ${entry.evidence.count}${
+                  entry.evidence.summary === null ? '' : ` · ${entry.evidence.summary}`
+                }`;
+          const change =
+            entry.latestChangeRevision === null ? NONE : `revision ${entry.latestChangeRevision}`;
+          const review =
+            entry.latestReviewRevision === null ? NONE : `revision ${entry.latestReviewRevision}`;
+          const hints =
+            entry.hints.length === 0
+              ? NONE
+              : entry.hints.map((code) => reviewFalsificationHintLabel(code)).join('、');
+          return `- ${oneLine(entry.claim)}（${entry.criterionId}）· ${evidence} · 检查 ${
+            CHECK_OUTCOME_LABEL[entry.check]
+          } · 最近改动 ${change} · 最近审查 ${review} · 提示 ${hints}`;
+        })),
+  ];
+}
+
 function questionLines(packet: ReviewPacket): string[] {
   return [
     `- 合计 ${packet.openQuestions.length} 条`,
@@ -255,13 +343,14 @@ function questionLines(packet: ReviewPacket): string[] {
   ];
 }
 
-/** 固定顺序：契约 → 条件 → 证据 → 检查 → 未决问题。 */
+/** 固定顺序：契约 → 条件 → 证据 → 检查 → 可证伪性 → 未决问题（与 CLI 一致）。 */
 export function reviewPacketSections(packet: ReviewPacket): ReviewSection[] {
   return [
     { id: 'contract', title: '契约', lines: contractLines(packet) },
     { id: 'criteria', title: '验收条件', lines: criteriaLines(packet) },
     { id: 'evidence', title: '证据', lines: evidenceLines(packet) },
     { id: 'checks', title: '检查结论', lines: checksLines(packet) },
+    { id: 'falsification', title: '可证伪性', lines: falsificationLines(packet) },
     { id: 'questions', title: '未决问题', lines: questionLines(packet) },
   ];
 }
@@ -276,6 +365,12 @@ export interface ReviewHistoryFindingView {
   description: string | null;
   status: ReviewFindingStatus;
   statusLabel: string;
+  kind: ReviewFindingKind;
+  kindLabel: string;
+  evidenceId: string | null;
+  changeId: string | null;
+  /** 目标读时解析后的展示文案；悬空 id 显示为未知。 */
+  targets: string[];
   note: string;
 }
 
@@ -283,6 +378,9 @@ export interface ReviewHistoryEntryView {
   record: ReviewRecord;
   verdictLabel: string;
   reason: string;
+  independence: ReviewIndependence;
+  independenceLabel: string;
+  independenceDetail: string;
   findings: ReviewHistoryFindingView[];
   criteria: Array<{ criterionId: string; description: string | null; status: CriterionStatus }>;
 }
@@ -294,38 +392,124 @@ export interface ReviewHistoryView {
   entries: ReviewHistoryEntryView[];
 }
 
+export interface ReviewHistoryContext {
+  evidence?: readonly Pick<ReviewPacketEvidence, 'id' | 'uri'>[];
+  /** 该事项的完整改动列表（不受审查包 changes 分节截断影响）。 */
+  changes?: readonly { changeId: string; commit: string }[];
+  itemId?: string;
+}
+
+function asHistoryContext(
+  input: ReviewHistoryContext | ReviewPacket | undefined,
+): ReviewHistoryContext {
+  if (input === undefined) return {};
+  if ('changes' in input && !Array.isArray(input.changes) && input.changes !== undefined) {
+    const packet = input as ReviewPacket;
+    return {
+      evidence: packet.evidence,
+      // 审查包的 changes 列表可能被截断；截断时只能解析其中已有的记录，但不伪造。
+      changes: packet.changes.records,
+      itemId: packet.item.id,
+    };
+  }
+  return input as ReviewHistoryContext;
+}
+
+function evidenceTargetLabel(
+  evidenceId: string,
+  evidenceOf: ReadonlyMap<string, string>,
+): string {
+  const uri = evidenceOf.get(evidenceId);
+  return uri === undefined ? `未知证据（${evidenceId}）` : `证据 ${uri}（${evidenceId}）`;
+}
+
+function changeTargetLabel(changeId: string, changeOf: ReadonlyMap<string, string>): string {
+  const commit = changeOf.get(changeId);
+  return commit === undefined
+    ? `未知改动（${changeId}）`
+    : `改动 ${commit.slice(0, 12)}（${changeId}）`;
+}
+
+function independenceDetailOf(record: ReviewRecord): string {
+  if (record.independence === 'independent') {
+    const basis =
+      record.basisEventId === null
+        ? '最近完成性事件'
+        : `最近完成性事件 ${record.basisEventId}`;
+    return `${basis}的操作者为 ${record.basisActorId ?? UNKNOWN}，与审查者 ${record.actorId} 不同。`;
+  }
+  if (record.independence === 'self') {
+    const basis =
+      record.basisEventId === null
+        ? '最近完成性事件'
+        : `最近完成性事件 ${record.basisEventId}`;
+    return `${basis}的操作者为 ${record.basisActorId ?? UNKNOWN}，与审查者相同：属于自审，不冒充独立审查。`;
+  }
+  return '没有可比较的完成性事件，或旧审查未记录独立性快照，无法判断。';
+}
+
 /**
  * 审查历史视图。
  *
  * 不重排：输入顺序即 core projectReviews 的固定顺序（最新在前）。
- * 条件描述读时从当前审查包解析；悬空 id 保留并显示为未知，不伪造描述。
+ * 条件描述、证据 uri 与改动 commit 读时从当前投影解析；悬空 id 保留并显示为未知，
+ * 不伪造描述或目标。kind 缺省按 core 口径为 other。
  */
 export function reviewHistoryView(
   records: readonly ReviewRecord[],
   criteria: readonly ReviewPacketCriterion[],
+  context?: ReviewHistoryContext | ReviewPacket,
 ): ReviewHistoryView {
+  const resolved = asHistoryContext(context);
   const descriptionOf = new Map(
     criteria.map((criterion) => [criterion.id, criterion.description] as const),
   );
-  const entries = records.map(
-    (record): ReviewHistoryEntryView => ({
+  const evidenceOf = new Map((resolved.evidence ?? []).map((entry) => [entry.id, entry.uri] as const));
+  const changeOf = new Map(
+    (resolved.changes ?? []).map((entry) => [entry.changeId, entry.commit] as const),
+  );
+  const entries = records.map((record): ReviewHistoryEntryView => {
+    const rawIndependence = record.independence as string | undefined;
+    const independence: ReviewIndependence =
+      rawIndependence !== undefined &&
+      (REVIEW_INDEPENDENCE_VALUES as readonly string[]).includes(rawIndependence)
+        ? (rawIndependence as ReviewIndependence)
+        : 'unknown';
+    return {
       record,
       verdictLabel: reviewVerdictLabel(record.verdict),
       reason: record.reason === null ? '（未记录原因）' : record.reason,
-      findings: record.findings.map((finding) => ({
-        criterionId: finding.criterionId,
-        description: descriptionOf.get(finding.criterionId) ?? null,
-        status: finding.status,
-        statusLabel: REVIEW_FINDING_STATUS_LABEL[finding.status],
-        note: finding.note,
-      })),
+      independence,
+      independenceLabel: reviewIndependenceLabel(independence),
+      independenceDetail: independenceDetailOf({ ...record, independence }),
+      findings: record.findings.map((finding) => {
+        const kind = finding.kind ?? 'other';
+        const evidenceId = finding.evidenceId ?? null;
+        const changeId = finding.changeId ?? null;
+        const targets = [
+          ...(evidenceId === null ? [] : [evidenceTargetLabel(evidenceId, evidenceOf)]),
+          ...(changeId === null ? [] : [changeTargetLabel(changeId, changeOf)]),
+        ];
+        return {
+          criterionId: finding.criterionId,
+          description: descriptionOf.get(finding.criterionId) ?? null,
+          status: finding.status,
+          statusLabel: REVIEW_FINDING_STATUS_LABEL[finding.status],
+          kind,
+          kindLabel: reviewFindingKindLabel(kind),
+          evidenceId,
+          changeId,
+          targets,
+          note: finding.note,
+        };
+      }),
       criteria: record.criteria.map((snapshot) => ({
         criterionId: snapshot.criterionId,
         description: descriptionOf.get(snapshot.criterionId) ?? null,
         status: snapshot.status,
       })),
-    }),
-  );
+    };
+  });
   return { empty: entries.length === 0, total: entries.length, entries };
 }
 
@@ -337,6 +521,12 @@ export interface ReviewFindingDraft {
   criterionId: string;
   /** none：不提交该条发现。 */
   status: ReviewFindingDraftStatus;
+  /** 发现类型；缺省 other（与 core 旧事件同口径）。 */
+  kind?: ReviewFindingKind;
+  /** 可选目标：证据 id（必须属于该条件）。 */
+  evidenceId?: string;
+  /** 可选目标：改动 id（必须属于该事项）。 */
+  changeId?: string;
   note: string;
 }
 
@@ -346,17 +536,20 @@ export interface ReviewForm {
   findings: ReviewFindingDraft[];
 }
 
-/** 每条验收条件一行草稿；默认不记录，绝不替用户预判 pass。 */
+/** 每条验收条件一行草稿；默认不记录，绝不替用户预判 pass 或目标。 */
 export function reviewFindingDrafts(packet: Pick<ReviewPacket, 'criteria'>): ReviewFindingDraft[] {
   return packet.criteria.map((criterion) => ({
     criterionId: criterion.id,
     status: 'none',
+    kind: 'other',
+    evidenceId: '',
+    changeId: '',
     note: '',
   }));
 }
 
 /**
- * 把已有草稿对齐到当前条件列表：按条件顺序保留同 id 的状态与说明，
+ * 把已有草稿对齐到当前条件列表：按条件顺序保留同 id 的状态、类型、目标与说明，
  * 新条件补 none，已删除的条件丢弃（不能提交到不存在的条件）。
  */
 export function reconcileReviewDrafts(
@@ -369,9 +562,63 @@ export function reconcileReviewDrafts(
     return {
       criterionId: criterion.id,
       status: existing?.status ?? 'none',
+      kind: existing?.kind ?? 'other',
+      evidenceId: existing?.evidenceId ?? '',
+      changeId: existing?.changeId ?? '',
       note: existing?.note ?? '',
     };
   });
+}
+
+/** 校验上下文：审查包、显式字段或旧签名的条件数组都可以。 */
+export interface ReviewValidationContext {
+  criteria?: readonly ReviewPacketCriterion[];
+  evidence?: readonly Pick<ReviewPacketEvidence, 'id' | 'criterionIds'>[];
+  changes?: readonly Pick<ChangeRecord, 'changeId' | 'itemId'>[];
+  itemId?: string;
+  /** 审查包 changes 分节被截断时，不能用它判断改动不存在。 */
+  changesComplete?: boolean;
+}
+
+type ReviewValidationInput =
+  | readonly ReviewPacketCriterion[]
+  | ReviewPacket
+  | (ReviewValidationContext & {
+      criteria: readonly ReviewPacketCriterion[];
+    });
+
+interface ResolvedValidationContext {
+  criteria: readonly ReviewPacketCriterion[];
+  evidence: readonly Pick<ReviewPacketEvidence, 'id' | 'criterionIds'>[] | undefined;
+  changes: readonly Pick<ChangeRecord, 'changeId' | 'itemId'>[] | undefined;
+  itemId: string | undefined;
+}
+
+function resolveValidationContext(input: ReviewValidationInput): ResolvedValidationContext {
+  if (Array.isArray(input)) {
+    return { criteria: input, evidence: undefined, changes: undefined, itemId: undefined };
+  }
+  const raw = input as ReviewPacket | (ReviewValidationContext & {
+    criteria: readonly ReviewPacketCriterion[];
+  });
+  if ('item' in raw && 'changes' in raw && !Array.isArray(raw.changes)) {
+    const packet = raw as ReviewPacket;
+    return {
+      criteria: packet.criteria,
+      evidence: packet.evidence,
+      changes: packet.changes.truncated ? undefined : packet.changes.records,
+      itemId: packet.item.id,
+    };
+  }
+  const context = raw as ReviewValidationContext & {
+    criteria: readonly ReviewPacketCriterion[];
+  };
+  return {
+    criteria: context.criteria,
+    evidence: context.evidence,
+    changes: context.changes,
+    itemId: context.itemId,
+  };
 }
 
 /** 发现说明上限；与命令 schema 的 note.max(2000) 同口径。 */
@@ -381,13 +628,18 @@ export const REVIEW_NOTE_MAX_LENGTH = 2000;
  * 表单校验：与命令层 / schema 同口径地提前报错，最终仍由服务端把关。
  *
  * - 原因去空白后 1–2000 字；
- * - 发现必须引用存在的条件、同一条件只能一次、说明不超过 2000 字；
+ * - 发现必须引用存在的条件、同一条件只能一次、kind 属于固定五种、说明不超过 2000 字；
+ * - 提供的 evidenceId 必须存在且属于该条件；提供的 changeId 必须存在且属于该事项；
  * - approve 不能携带 fail / blocked（reject 不限）。
+ *
+ * 旧签名 `(form, criteria)` 仍可用；传入审查包或上下文时额外校验目标归属。
  */
 export function reviewFormError(
   form: ReviewForm,
-  criteria: readonly ReviewPacketCriterion[],
+  input: ReviewValidationInput,
 ): string | null {
+  const context = resolveValidationContext(input);
+  const criteria = context.criteria;
   if (!(REVIEW_VERDICTS as readonly string[]).includes(form.verdict)) {
     return `INVALID_ARGUMENT：审查结论非法：${String(form.verdict)}（可选 approve / reject）`;
   }
@@ -398,9 +650,14 @@ export function reviewFormError(
   }
 
   const known = new Set(criteria.map((criterion) => criterion.id));
+  const criterionById = new Map(criteria.map((criterion) => [criterion.id, criterion] as const));
+  const evidenceIds = new Set((context.evidence ?? []).map((evidence) => evidence.id));
+  const changeById = new Map(
+    (context.changes ?? []).map((change) => [change.changeId, change] as const),
+  );
   const seen = new Set<string>();
   for (const draft of form.findings) {
-    // none 不会进入命令，也就不参与条件存在性 / 重复校验。
+    // none 不会进入命令，也就不参与条件存在性 / 重复 / 目标校验。
     if (draft.status === 'none') continue;
     if (!known.has(draft.criterionId)) {
       return `NODE_NOT_FOUND：验收条件不存在：${draft.criterionId}`;
@@ -411,6 +668,30 @@ export function reviewFormError(
     seen.add(draft.criterionId);
     if (!(REVIEW_FINDING_STATUSES as readonly string[]).includes(draft.status)) {
       return `INVALID_ARGUMENT：审查发现状态非法：${String(draft.status)}（可选 pass / fail / blocked / concern）`;
+    }
+    const kind = draft.kind ?? 'other';
+    if (!(REVIEW_FINDING_KINDS as readonly string[]).includes(kind)) {
+      return `INVALID_ARGUMENT：审查发现类型非法：${String(draft.kind)}（可选 evidence / check / counterexample / drift / other）`;
+    }
+    const evidenceId = draft.evidenceId?.trim() ?? '';
+    if (evidenceId.length > 0) {
+      const criterion = criterionById.get(draft.criterionId)!;
+      if (context.evidence !== undefined && !evidenceIds.has(evidenceId)) {
+        return `NODE_NOT_FOUND：证据不存在：${evidenceId}`;
+      }
+      if (!criterion.evidenceIds.includes(evidenceId)) {
+        return `INVALID_ARGUMENT：证据不属于该条件：${evidenceId}（条件 ${draft.criterionId}）`;
+      }
+    }
+    const changeId = draft.changeId?.trim() ?? '';
+    if (changeId.length > 0 && context.changes !== undefined) {
+      const change = changeById.get(changeId);
+      if (change === undefined) {
+        return `NODE_NOT_FOUND：改动不存在：${changeId}`;
+      }
+      if (context.itemId !== undefined && change.itemId !== context.itemId) {
+        return `INVALID_ARGUMENT：改动不属于该事项：${changeId}（属于 ${change.itemId}）`;
+      }
     }
     const note = draft.note.trim();
     if (note.length > REVIEW_NOTE_MAX_LENGTH) {
@@ -432,21 +713,26 @@ export function reviewFormError(
 }
 
 /**
- * 只构造命令：原因与说明去首尾空白，none 不提交，空发现不带 findings 字段。
+ * 只构造命令：原因与说明去首尾空白，none 不提交，空发现不带 findings 字段；
+ * kind 缺省 other，目标 id 去空白后为空则不带该字段。
  * 不校验、不执行、不改 state；调用方必须先通过 reviewFormError。
  */
 export function reviewRecordCommand(itemId: string, form: ReviewForm): Command {
-  const findings: ReviewFinding[] = form.findings.flatMap((draft) =>
-    draft.status === 'none'
-      ? []
-      : [
-          {
-            criterionId: draft.criterionId,
-            status: draft.status,
-            note: draft.note.trim(),
-          },
-        ],
-  );
+  const findings: ReviewFinding[] = form.findings.flatMap((draft) => {
+    if (draft.status === 'none') return [];
+    const evidenceId = draft.evidenceId?.trim() ?? '';
+    const changeId = draft.changeId?.trim() ?? '';
+    return [
+      {
+        criterionId: draft.criterionId,
+        status: draft.status,
+        kind: draft.kind ?? 'other',
+        ...(evidenceId.length === 0 ? {} : { evidenceId }),
+        ...(changeId.length === 0 ? {} : { changeId }),
+        note: draft.note.trim(),
+      },
+    ];
+  });
   return {
     type: 'record_review',
     itemId,

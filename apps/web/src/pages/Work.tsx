@@ -1,13 +1,16 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
   buildReviewPacket,
   buildWorkEpisode,
   buildWorkThread,
+  changesForItem,
   type BriefChangePlan,
   type BriefChanges,
   type BriefContextRecord,
   type BriefEvidence,
+  type ChangeRecord,
   type Command,
   type CriterionCheck,
   type ProjectState,
@@ -46,6 +49,7 @@ import {
 } from './changes';
 import {
   REVIEW_FINDING_DRAFT_STATUS_LABEL,
+  REVIEW_FINDING_KIND_LABEL,
   REVIEW_VERDICT_LABEL,
   createReviewSubmitLock,
   reconcileReviewDrafts,
@@ -689,11 +693,13 @@ const REVIEW_VERDICT_ORDER: readonly ReviewVerdict[] = ['approve', 'reject'];
  */
 function ReviewPanel({
   packet,
+  changes,
   latestReview,
   writable,
   onSubmit,
 }: {
   packet: ReviewPacket;
+  changes: readonly ChangeRecord[];
   latestReview: ThreadReviewEntry | null;
   writable: boolean;
   onSubmit: (command: Command) => Promise<void>;
@@ -709,8 +715,13 @@ function ReviewPanel({
   const expiry = reviewExpiryView(latestReview);
   const sections = useMemo(() => reviewPacketSections(packet), [packet]);
   const history = useMemo(
-    () => reviewHistoryView(packet.history, packet.criteria),
-    [packet.history, packet.criteria],
+    () =>
+      reviewHistoryView(packet.history, packet.criteria, {
+        evidence: packet.evidence,
+        changes,
+        itemId: packet.item.id,
+      }),
+    [packet.history, packet.criteria, packet.evidence, packet.item.id, changes],
   );
   const effectiveDrafts = useMemo(
     () => reconcileReviewDrafts(drafts, packet.criteria),
@@ -720,10 +731,14 @@ function ReviewPanel({
     () => new Map(effectiveDrafts.map((draft) => [draft.criterionId, draft] as const)),
     [effectiveDrafts],
   );
+  const evidenceById = useMemo(
+    () => new Map(packet.evidence.map((evidence) => [evidence.id, evidence] as const)),
+    [packet.evidence],
+  );
 
   const updateDraft = (
     criterionId: string,
-    patch: Partial<Pick<ReviewFindingDraft, 'status' | 'note'>>,
+    patch: Partial<Pick<ReviewFindingDraft, 'status' | 'kind' | 'evidenceId' | 'changeId' | 'note'>>,
   ) => {
     setNotice(null);
     setDrafts(
@@ -738,7 +753,12 @@ function ReviewPanel({
     // state 更新要等下一次渲染；同一 tick 的重复点击靠同步锁挡住。
     if (!submitLock.current.tryLock()) return;
     const form: ReviewForm = { verdict, reason, findings: effectiveDrafts };
-    const invalid = reviewFormError(form, packet.criteria);
+    const invalid = reviewFormError(form, {
+      criteria: packet.criteria,
+      evidence: packet.evidence,
+      changes,
+      itemId: packet.item.id,
+    });
     if (invalid !== null) {
       submitLock.current.unlock();
       setError(invalid);
@@ -849,7 +869,8 @@ function ReviewPanel({
         <section className="review-findings">
           <h4>逐条条件发现（{packet.criteria.length}）</h4>
           <p className="muted small">
-            「不记录」不进入命令；approve 不能携带 fail / blocked，reject 不限。
+            「不记录」不进入命令；approve 不能携带 fail / blocked，reject 不限；
+            目标和类型与 CLI 同源，证据只能引用该条件、改动只能引用该事项。
           </p>
           {packet.criteria.length === 0 ? (
             <p className="muted small">（该事项没有验收条件，只能提交整体结论。）</p>
@@ -859,8 +880,32 @@ function ReviewPanel({
                 const draft = draftById.get(criterion.id) ?? {
                   criterionId: criterion.id,
                   status: 'none' as const,
+                  kind: 'other' as const,
+                  evidenceId: '',
+                  changeId: '',
                   note: '',
                 };
+                const draftEvidenceId = draft.evidenceId ?? '';
+                const draftChangeId = draft.changeId ?? '';
+                const evidenceOptions =
+                  draftEvidenceId.length > 0 && !criterion.evidenceIds.includes(draftEvidenceId)
+                    ? [...criterion.evidenceIds, draftEvidenceId]
+                    : criterion.evidenceIds;
+                const changeOptions =
+                  draftChangeId.length > 0 && !changes.some((change) => change.changeId === draftChangeId)
+                    ? [
+                        ...changes.map((change) => ({
+                          changeId: change.changeId,
+                          commit: change.commit,
+                          summary: change.summary,
+                        })),
+                        { changeId: draftChangeId, commit: '', summary: '未知改动' },
+                      ]
+                    : changes.map((change) => ({
+                        changeId: change.changeId,
+                        commit: change.commit,
+                        summary: change.summary,
+                      }));
                 return (
                   <li key={criterion.id} className={`work-check work-check-${criterion.check}`}>
                     <div className="work-check-head">
@@ -888,6 +933,71 @@ function ReviewPanel({
                           ).map((status) => (
                             <option key={status} value={status}>
                               {REVIEW_FINDING_DRAFT_STATUS_LABEL[status]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="field">
+                        <span>类型</span>
+                        <select
+                          value={draft.kind ?? 'other'}
+                          disabled={busy || !writable || draft.status === 'none'}
+                          onChange={(event) =>
+                            updateDraft(criterion.id, {
+                              kind: event.target.value as ReviewFindingDraft['kind'],
+                            })
+                          }
+                        >
+                          {REVIEW_FINDING_KINDS.map((kind) => (
+                            <option key={kind} value={kind}>
+                              {REVIEW_FINDING_KIND_LABEL[kind]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="field">
+                        <span>证据目标</span>
+                        <select
+                          value={draftEvidenceId}
+                          disabled={
+                            busy || !writable || draft.status === 'none' || evidenceOptions.length === 0
+                          }
+                          onChange={(event) =>
+                            updateDraft(criterion.id, { evidenceId: event.target.value })
+                          }
+                        >
+                          <option value="">（不指定证据）</option>
+                          {evidenceOptions.map((evidenceId) => {
+                            const evidence = evidenceById.get(evidenceId);
+                            return (
+                              <option key={evidenceId} value={evidenceId}>
+                                {evidence === undefined
+                                  ? `未知证据（${evidenceId}）`
+                                  : `证据 ${evidence.uri}（${evidenceId}）`}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </label>
+                      <label className="field">
+                        <span>改动目标</span>
+                        <select
+                          value={draftChangeId}
+                          disabled={
+                            busy || !writable || draft.status === 'none' || changeOptions.length === 0
+                          }
+                          onChange={(event) =>
+                            updateDraft(criterion.id, { changeId: event.target.value })
+                          }
+                        >
+                          <option value="">（不指定改动）</option>
+                          {changeOptions.map((change) => (
+                            <option key={change.changeId} value={change.changeId}>
+                              {change.commit.length === 0
+                                ? `未知改动（${change.changeId}）`
+                                : `改动 ${shortCommit(change.commit)}（${change.changeId}）${
+                                    change.summary.length === 0 ? '' : ` · ${oneLine(change.summary)}`
+                                  }`}
                             </option>
                           ))}
                         </select>
@@ -950,14 +1060,21 @@ function ReviewPanel({
                   <code className="work-check-id">
                     {entry.record.reviewId ?? entry.record.eventId}
                   </code>
+                  <span className="muted small">
+                    独立性：{entry.independenceLabel}
+                  </span>
                 </div>
                 <p>{entry.reason}</p>
+                <p className="muted small">{entry.independenceDetail}</p>
                 {entry.findings.length === 0 ? null : (
                   <ul>
                     {entry.findings.map((finding) => (
                       <li key={finding.criterionId}>
-                        {finding.statusLabel} ·{' '}
+                        {finding.statusLabel} · {finding.kindLabel} ·{' '}
                         {finding.description ?? `未知条件（${finding.criterionId}）`}
+                        {finding.targets.length === 0
+                          ? ''
+                          : ` · ${finding.targets.join(' · ')}`}
                         {finding.note.length === 0 ? '' : ` · ${finding.note}`}
                       </li>
                     ))}
@@ -1035,6 +1152,10 @@ export function WorkPage({
   const episode = result.kind === 'ready' ? result.episode : null;
   const thread = result.kind === 'ready' ? result.thread : null;
   const packet = result.kind === 'ready' ? result.packet : null;
+  const itemChanges = useMemo(
+    () => (selectedNodeId ? changesForItem(state, selectedNodeId) : []),
+    [state, selectedNodeId],
+  );
   const markdown = useMemo(() => (episode ? renderWorkMarkdown(episode) : ''), [episode]);
 
   const onSelectTarget = (value: string) => {
@@ -1127,6 +1248,7 @@ export function WorkPage({
               <ReviewPanel
                 key={packet.item.id}
                 packet={packet}
+                changes={itemChanges}
                 latestReview={thread?.review.latest ?? null}
                 writable={canWrite(me.role)}
                 onSubmit={(command) => onRunCommands([command])}

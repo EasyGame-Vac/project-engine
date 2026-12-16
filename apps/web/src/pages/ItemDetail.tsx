@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  buildReviewPacket,
   changesForItem,
   isItemActive,
   listGoals,
@@ -21,6 +22,7 @@ import {
   shortCommit,
   type ChangeForm,
 } from './changes';
+import { reviewHistoryView } from './review';
 import { canWrite, type PageProps } from './shared';
 
 function flatten(node: ItemReadModel): ItemReadModel[] {
@@ -80,12 +82,27 @@ export function ItemDetailPage({
     () => (selectedNodeId ? changesForItem(state, selectedNodeId) : []),
     [state, selectedNodeId],
   );
+  // 审查历史来自 core 的 review/v1 投影；目标与独立性只读展示，不在页面重算。
+  const reviewHistory = useMemo(() => {
+    if (!selectedNodeId || !state.items[selectedNodeId]) return null;
+    const packet = buildReviewPacket(state, selectedNodeId, {
+      generatedAt: state.project.updatedAt,
+    });
+    return {
+      packet,
+      view: reviewHistoryView(packet.history, packet.criteria, {
+        evidence: packet.evidence,
+        changes: changesForItem(state, selectedNodeId),
+        itemId: selectedNodeId,
+      }),
+    };
+  }, [state, selectedNodeId]);
   const active = selectedNodeId ? isItemActive(state, selectedNodeId) : false;
   const overrides = selectedNodeId
     ? state.itemActivities.filter((item) => item.nodeId === selectedNodeId && item.systemId !== null)
     : [];
 
-  const [tab, setTab] = useState<'all' | 'goals' | 'history' | 'changes'>('all');
+  const [tab, setTab] = useState<'all' | 'goals' | 'history' | 'changes' | 'reviews'>('all');
   const [recordingChange, setRecordingChange] = useState(false);
   const [changeCommit, setChangeCommit] = useState('');
   const [changeSummary, setChangeSummary] = useState('');
@@ -428,6 +445,62 @@ export function ItemDetailPage({
     </div>
   );
 
+  const reviewPanel = (
+    <div className="panel">
+      <h2>审查历史 ({reviewHistory?.view.total ?? 0})</h2>
+      {reviewHistory === null || reviewHistory.view.empty ? (
+        <p className="muted small">暂无审查结论。</p>
+      ) : (
+        <div className="timeline">
+          {reviewHistory.view.entries.map((entry) => (
+            <div className="timeline-event" key={entry.record.eventId}>
+              <div className="timeline-head">
+                <small>{stamp(entry.record.recordedAt)}</small>
+                <Tag tone={entry.record.verdict === 'approve' ? 'ok' : 'danger'}>
+                  {entry.verdictLabel}
+                </Tag>
+                <Tag tone={entry.independence === 'independent' ? 'ok' : 'neutral'}>
+                  {entry.independenceLabel}
+                </Tag>
+                <span className="muted small">
+                  revision {entry.record.projectRevision} · 审查于{' '}
+                  {entry.record.reviewedRevision ?? '未知'} · {entry.record.actorId}
+                </span>
+              </div>
+              <p>{entry.reason}</p>
+              <p className="muted small">{entry.independenceDetail}</p>
+              {entry.findings.length === 0 ? null : (
+                <ul>
+                  {entry.findings.map((finding) => (
+                    <li key={finding.criterionId}>
+                      {finding.statusLabel} · {finding.kindLabel} ·{' '}
+                      {finding.description ?? `未知条件（${finding.criterionId}）`}
+                      {finding.targets.length === 0 ? '' : ` · ${finding.targets.join(' · ')}`}
+                      {finding.note.length === 0 ? '' : ` · ${finding.note}`}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {entry.criteria.length === 0 ? null : (
+                <p className="muted small">
+                  条件快照：
+                  {entry.criteria
+                    .map(
+                      (snapshot) =>
+                        `${snapshot.description ?? `未知条件（${snapshot.criterionId}）`}=${
+                          snapshot.status
+                        }`,
+                    )
+                    .join('、')}
+                </p>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   const goalPanel = (
     <div className="panel">
       <div className="between">
@@ -654,11 +727,13 @@ export function ItemDetailPage({
           <button type="button" className={tab === 'goals' ? 'tab active' : 'tab'} onClick={() => setTab('goals')}>挂载目标</button>
           <button type="button" className={tab === 'history' ? 'tab active' : 'tab'} onClick={() => setTab('history')}>推进记录</button>
           <button type="button" className={tab === 'changes' ? 'tab active' : 'tab'} onClick={() => setTab('changes')}>改动记录</button>
+          <button type="button" className={tab === 'reviews' ? 'tab active' : 'tab'} onClick={() => setTab('reviews')}>审查历史</button>
         </div>
 
-        {tab !== 'history' && tab !== 'changes' ? goalPanel : null}
-        {tab !== 'goals' && tab !== 'changes' ? timeline : null}
-        {tab !== 'goals' && tab !== 'history' ? changeTimeline : null}
+        {tab !== 'history' && tab !== 'changes' && tab !== 'reviews' ? goalPanel : null}
+        {tab !== 'goals' && tab !== 'changes' && tab !== 'reviews' ? timeline : null}
+        {tab !== 'goals' && tab !== 'history' && tab !== 'reviews' ? changeTimeline : null}
+        {tab === 'all' || tab === 'reviews' ? reviewPanel : null}
 
         {editingItem ? (
           <NodeDialog
