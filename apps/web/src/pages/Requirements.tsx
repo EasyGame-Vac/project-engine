@@ -449,9 +449,10 @@ function ListTableWorkflowView({
 
   return (
     <div className="sheet-work-area">
-      {subTabs}
       <div className="sheet-toolbar">
         <div className="sheet-toolbar-left">
+          {subTabs ? <div className="sheet-toolbar-tabs">{subTabs}</div> : null}
+          {subTabs ? <span className="sheet-toolbar-sep" /> : null}
           {writable ? (
             <>
               <button
@@ -998,9 +999,8 @@ export function RequirementsPage({
     ) : null;
 
   const subTabs =
-    workflowSubRequirements.length > 1 ? (
-      <div className="sheet-subtabs">
-        {workflowSubRequirements.map((entry) => (
+    workflowSubRequirements.length > 0
+      ? workflowSubRequirements.map((entry) => (
           <button
             key={entry.id}
             type="button"
@@ -1012,9 +1012,8 @@ export function RequirementsPage({
               {entry.workflowType.name} · {entry.workflowType.viewLabel}
             </small>
           </button>
-        ))}
-      </div>
-    ) : null;
+        ))
+      : null;
 
   return (
     <div className="sheet-page">
@@ -1040,22 +1039,15 @@ export function RequirementsPage({
             </div>
           </div>
         ) : (
-          <div className="sheet-detail-header">
-            <div className="sheet-detail-header-main">
+          <div className="sheet-titlebar sheet-detail-topbar">
+            <div className="sheet-title-left">
               <button type="button" className="sheet-back-link" onClick={backToList}>
-                ← 返回需求列表
+                ← 需求列表
               </button>
-              <div className="sheet-detail-title-row">
-                <h1>{activeRequirement.name}</h1>
-                {workflowSubRequirements.length === 1 && activeSubRequirementView ? (
-                  <span className="workflow-pill workflow-pill-active sheet-workflow-pill">
-                    {activeSubRequirementView.name} · {activeSubRequirementView.workflowType.name} ·{' '}
-                    {activeSubRequirementView.workflowType.viewLabel}
-                  </span>
-                ) : null}
-              </div>
+              <span className="sheet-title-sep" />
+              <span className="sheet-detail-title">{activeRequirement.name}</span>
             </div>
-            <div className="sheet-detail-header-right">
+            <div className="sheet-title-right">
               {board?.workflow ? (
                 <div className="sheet-progress">
                   <span className="sheet-progress-text">
@@ -1067,11 +1059,11 @@ export function RequirementsPage({
                   <b>{board.summary.percent}%</b>
                 </div>
               ) : null}
-              <button type="button" className="sheet-ghost" onClick={() => setShowInfo(true)}>
+              <button type="button" className="sheet-header-btn" onClick={() => setShowInfo(true)}>
                 需求说明
               </button>
               {writable ? (
-                <button type="button" className="sheet-ghost" disabled={busy} onClick={openAddSub}>
+                <button type="button" className="sheet-header-btn" disabled={busy} onClick={openAddSub}>
                   ＋ 拆分子需求
                 </button>
               ) : null}
