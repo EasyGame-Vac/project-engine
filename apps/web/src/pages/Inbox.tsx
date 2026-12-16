@@ -66,6 +66,7 @@ const TYPE_LABEL: Record<InboxEntryType, string> = {
   delivery: '版本交付',
   blocked: '依赖阻塞',
   proposal: '待批提案',
+  inquiry: '待回答问询',
 };
 
 const RESOLVED_LABEL: Record<InboxResolvedKind, string> = {

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   DomainError,
   WORK_ENTRY_LIMIT,
+  WORK_OPEN_INQUIRY_LIMIT,
   WORK_SCHEMA_VERSION,
   WORK_VERDICT_ORDER,
   buildWorkEpisode,
@@ -18,6 +19,7 @@ import {
   reviewExpiredBy,
   simulatePlan,
   summarizeWorkThread,
+  type Command,
   type ProjectState,
   type WorkEpisode,
 } from '../src/index.js';
@@ -50,6 +52,19 @@ function planContext(state: ProjectState, planId: string, idStart = 1000) {
     actor: { id: 'agent', type: 'agent' },
     plan: { id: planId, reason: '测试变更集' },
   });
+}
+
+type InquiryCommand = Extract<Command, { type: 'record_inquiry' }>;
+
+/** 记录一条问询并返回稳定 id（来自 inquiry.recorded 事件）。 */
+function askInquiry(
+  svc: ReturnType<typeof makeService>,
+  input: Omit<InquiryCommand, 'type'>,
+): string {
+  const events = svc.dispatch({ type: 'record_inquiry', ...input });
+  const recorded = events.find((event) => event.type === 'inquiry.recorded');
+  if (recorded === undefined) throw new Error('问询未记录');
+  return recorded.payload['inquiryId'] as string;
 }
 
 describe('工作回合 work/v1', () => {
@@ -894,6 +909,108 @@ describe('工作回合 work/v1', () => {
     expect(cleared.verdict.reviewWarnings.some((entry) => entry.code === 'open_finding')).toBe(
       false,
     );
+  });
+
+  it('openInquiries：只列该事项 / 所属版本 / 项目范围的 open blocking 问询，最多 5 条；不改变裁决也不阻止 accept', () => {
+    const svc = makeService();
+    const version = addNode(svc, svc.rootId, 'V0.1', { type: 'version' });
+    const item = addNode(svc, version, '问询事项');
+    const other = addNode(svc, version, '其它事项');
+    const otherVersion = addNode(svc, svc.rootId, 'V0.2', { type: 'version' });
+    submitForReview(svc, item);
+
+    const before = episode(svc.state, item);
+    expect(before.verdict.id).toBe('accept');
+
+    const itemInquiry = askInquiry(svc, {
+      scope: 'item',
+      scopeId: item,
+      question: '事项问题',
+      options: [{ label: 'A' }, { label: 'B', tradeoff: '稳' }],
+      recommendationIndex: 1,
+      blocking: true,
+    });
+    const versionInquiry = askInquiry(svc, {
+      scope: 'version',
+      scopeId: version,
+      question: '版本问题',
+      options: [{ label: 'V' }],
+      blocking: true,
+    });
+    const projectInquiry = askInquiry(svc, {
+      scope: 'project',
+      question: '项目问题',
+      options: [{ label: 'P' }],
+      blocking: true,
+    });
+    // 非 blocking、其它事项、其它版本都不进入该事项的问询列表。
+    askInquiry(svc, {
+      scope: 'item',
+      scopeId: item,
+      question: '非阻断问题',
+      options: [{ label: 'N' }],
+      blocking: false,
+    });
+    askInquiry(svc, {
+      scope: 'item',
+      scopeId: other,
+      question: '其它事项问题',
+      options: [{ label: 'O' }],
+      blocking: true,
+    });
+    askInquiry(svc, {
+      scope: 'version',
+      scopeId: otherVersion,
+      question: '其它版本问题',
+      options: [{ label: 'X' }],
+      blocking: true,
+    });
+
+    const result = episode(svc.state, item);
+    expect(result.openInquiries.map((entry) => entry.inquiryId).sort()).toEqual(
+      [itemInquiry, versionInquiry, projectInquiry].sort(),
+    );
+    expect(result.openInquiries.find((entry) => entry.inquiryId === itemInquiry)).toEqual({
+      inquiryId: itemInquiry,
+      question: '事项问题',
+      options: [
+        { label: 'A', tradeoff: null },
+        { label: 'B', tradeoff: '稳' },
+      ],
+      recommendationIndex: 1,
+      scope: 'item',
+      askedRevision: expect.any(Number),
+    });
+
+    // 问询只作提醒：裁决 id 与审查提醒不变，accept 仍生成 complete_node。
+    expect(result.verdict.id).toBe(before.verdict.id);
+    expect(result.verdict.reviewWarnings).toEqual(before.verdict.reviewWarnings);
+    expect(
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '问询不阻止接受' }),
+    ).toEqual([{ type: 'complete_node', nodeId: item, reason: '问询不阻止接受' }]);
+
+    // 超过上限只保留固定数量的条目。
+    for (let index = 0; index < 5; index += 1) {
+      askInquiry(svc, {
+        scope: 'project',
+        question: `项目问题 ${index}`,
+        options: [{ label: `P${index}` }],
+        blocking: true,
+      });
+    }
+    expect(WORK_OPEN_INQUIRY_LIMIT).toBe(5);
+    expect(episode(svc.state, item).openInquiries).toHaveLength(WORK_OPEN_INQUIRY_LIMIT);
+
+    // 回答后立即消失。
+    svc.dispatch({
+      type: 'answer_inquiry',
+      inquiryId: itemInquiry,
+      optionIndex: 1,
+      reason: '已决定',
+    });
+    expect(
+      episode(svc.state, item).openInquiries.some((entry) => entry.inquiryId === itemInquiry),
+    ).toBe(false);
   });
 
   it('裁决 rework：review 退回进行中，completed 先重开，各写一条推进记录', () => {

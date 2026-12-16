@@ -16,6 +16,7 @@ import {
   ACTIONABLE_FINDING_STATUSES,
   openActionableFindingsFor,
 } from './findings.js';
+import { buildInquiries, type InquiryOption } from './inquiry.js';
 import { planMetaOfEvent } from './plan.js';
 import { latestReviewFor, type ReviewFindingStatus } from './review.js';
 import {
@@ -29,6 +30,7 @@ import {
   type AcceptanceResult,
   type CriterionStatus,
   type DomainEvent,
+  type InquiryScope,
   type LifecycleStatus,
   type ProjectState,
 } from './types.js';
@@ -171,6 +173,24 @@ export interface WorkOpenQuestion {
   question: string;
 }
 
+/** 工作回合里列出的 open blocking 问询上限：问询只是提醒，不是门禁。 */
+export const WORK_OPEN_INQUIRY_LIMIT = 5;
+
+/**
+ * 一条与当前事项相关的 open blocking 问询。
+ *
+ * 只投影事实，不进入 reviewWarnings，也不改变裁决 id：
+ * 已回答后立即从列表消失，accept 仍由验收门禁决定。
+ */
+export interface WorkOpenInquiry {
+  inquiryId: string;
+  question: string;
+  options: InquiryOption[];
+  recommendationIndex: number | null;
+  scope: InquiryScope;
+  askedRevision: number;
+}
+
 /**
  * 一次工作的只读投影。
  *
@@ -213,6 +233,12 @@ export interface WorkEpisode {
   outcome: WorkOutcome;
   verdict: WorkVerdict;
   openQuestions: WorkOpenQuestion[];
+  /**
+   * 与该事项、所属版本或项目范围相关的 open blocking 问询，最多 WORK_OPEN_INQUIRY_LIMIT 条。
+   *
+   * 不是 reviewWarnings：不改变裁决 id，也不阻止 accept；回答后立即消失。
+   */
+  openInquiries: WorkOpenInquiry[];
   /**
    * 线程摘要：上一回合、待处理回流、未决条数与 id。
    *
@@ -484,6 +510,40 @@ function openQuestionsOf(contract: WorkBrief, review: WorkReview): WorkOpenQuest
     });
   }
   return questions;
+}
+
+/**
+ * 与当前事项相关的 open blocking 问询：事项自身、所属版本与项目范围。
+ *
+ * 直接复用 inquiry/v1 的投影与固定排序，只做范围过滤、blocking 过滤与截断；
+ * 不把问询写进 reviewWarnings，也不参与裁决规则。
+ */
+function openInquiriesOf(
+  state: ProjectState,
+  itemId: string,
+  versionId: string | null,
+): WorkOpenInquiry[] {
+  const eventCount = Array.isArray(state.events) ? state.events.length : 0;
+  return buildInquiries(state, { status: 'open', limit: eventCount + 1 })
+    .entries.filter(
+      (entry) =>
+        entry.blocking &&
+        (entry.scope === 'project' ||
+          (entry.scope === 'item' && entry.scopeId === itemId) ||
+          (entry.scope === 'version' && versionId !== null && entry.scopeId === versionId)),
+    )
+    .slice(0, WORK_OPEN_INQUIRY_LIMIT)
+    .map((entry) => ({
+      inquiryId: entry.id,
+      question: entry.question,
+      options: entry.options.map((option) => ({
+        label: option.label,
+        tradeoff: option.tradeoff,
+      })),
+      recommendationIndex: entry.recommendationIndex,
+      scope: entry.scope,
+      askedRevision: entry.askedRevision,
+    }));
 }
 
 /**
@@ -1017,6 +1077,7 @@ export function buildWorkEpisode(
     outcome,
     verdict: verdictOf(state, contract),
     openQuestions: openQuestionsOf(contract, review),
+    openInquiries: openInquiriesOf(state, contract.target.id, versionId),
     thread,
   };
 }

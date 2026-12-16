@@ -4,6 +4,7 @@ import {
   INBOX_QA_AGE_DAYS,
   INBOX_RESOLVED_LIMIT,
   INBOX_SCHEMA_VERSION,
+  buildHandoff,
   buildInbox,
   buildMissionBoard,
   createSequentialIds,
@@ -14,6 +15,7 @@ import {
   projectFindings,
   simulatePlan,
   type BuildInboxOptions,
+  type Command,
   type Inbox,
   type ProjectState,
 } from '../src/index.js';
@@ -45,6 +47,16 @@ function addCriterion(
   svc.dispatch({ type: 'add_criterion', nodeId: itemId, description, required });
   const criteria = svc.state.items[itemId]!.criteria;
   return criteria[criteria.length - 1]!.id;
+}
+
+type InquiryCommand = Extract<Command, { type: 'record_inquiry' }>;
+
+/** 记录一条问询并返回稳定 id（来自 inquiry.recorded 事件）。 */
+function askInquiry(svc: Service, input: Omit<InquiryCommand, 'type'>): string {
+  const events = svc.dispatch({ type: 'record_inquiry', ...input });
+  const recorded = events.find((event) => event.type === 'inquiry.recorded');
+  if (recorded === undefined) throw new Error('问询未记录');
+  return recorded.payload['inquiryId'] as string;
 }
 
 /** 把事项挂进版本目标：避免 active_item_without_goal 干扰其它条目。 */
@@ -85,6 +97,7 @@ function expectConsistent(result: Inbox): void {
     delivery: 0,
     blocked: 0,
     proposal: 0,
+    inquiry: 0,
   };
   for (const entry of result.entries) {
     expect(entry.closeHint.trim().length).toBeGreaterThan(0);
@@ -118,6 +131,7 @@ describe('判断队列 inbox/v1', () => {
         delivery: 0,
         blocked: 0,
         proposal: 0,
+        inquiry: 0,
       },
     });
     // 没有可归类的闭环事件时是显式空数组。
@@ -806,6 +820,146 @@ describe('判断队列 inbox/v1', () => {
     unparseable.versions[version]!.updatedAt = '不是时间';
     const unknown = inbox(unparseable, { versionQa: [qa] });
     expect(unknown.entries.some((entry) => entry.entityId === 'qa-no-time')).toBe(false);
+  });
+});
+
+describe('判断队列：问询', () => {
+  it('blocking 问询为 blocking、其余为 warning；项目级跨版本只出现一次，消息含问题 / 选项 / 建议 / 范围 / 年龄', () => {
+    const svc = makeService();
+    const v1 = addVersion(svc, 'V0.1');
+    const v2 = addVersion(svc, 'V0.2');
+    svc.dispatch({ type: 'set_version_expectation', versionId: v1, expectation: '预期' });
+    svc.dispatch({ type: 'set_version_expectation', versionId: v2, expectation: '预期' });
+    const item = addNode(svc, v1, '待问事项', { status: 'in_progress' });
+    mount(svc, v1, [item]);
+
+    const blockingId = askInquiry(svc, {
+      scope: 'item',
+      scopeId: item,
+      question: '要不要继续推进？',
+      options: [{ label: '推进' }, { label: '暂停', tradeoff: '风险更低' }],
+      recommendationIndex: 1,
+      blocking: true,
+    });
+    const versionInquiryId = askInquiry(svc, {
+      scope: 'version',
+      scopeId: v2,
+      question: '版本范围的问题',
+      options: [{ label: '保留' }],
+      blocking: true,
+    });
+    const warningId = askInquiry(svc, {
+      scope: 'project',
+      question: '项目方向是否保持？',
+      options: [{ label: '保持' }],
+      blocking: false,
+    });
+
+    const result = inbox(svc.state);
+    const inquiryEntries = result.entries.filter((entry) => entry.type === 'inquiry');
+    const byId = new Map(inquiryEntries.map((entry) => [entry.entityId, entry]));
+
+    // 项目级问询同时落在两个版本范围内，但按实体去重只保留一条。
+    expect(inquiryEntries).toHaveLength(3);
+    expect(inquiryEntries.filter((entry) => entry.entityId === warningId)).toHaveLength(1);
+
+    const blocking = byId.get(blockingId)!;
+    expect(blocking).toMatchObject({
+      type: 'inquiry',
+      severity: 'blocking',
+      versionId: v1,
+      versionName: 'V0.1',
+      sourceId: blockingId,
+      since: svc.state.events.find((event) => event.type === 'inquiry.recorded')!.occurredAt,
+    });
+    expect(blocking.message).toContain('要不要继续推进？');
+    expect(blocking.message).toContain('推进');
+    expect(blocking.message).toContain('暂停');
+    expect(blocking.message).toContain('风险更低');
+    expect(blocking.message).toContain('建议：1. 暂停');
+    expect(blocking.message).toContain('item');
+    expect(blocking.message).toContain('待问事项');
+    expect(blocking.message).toContain('天');
+    expect(blocking.message).toContain('需要回答');
+    expect(blocking.message).not.toContain('已阻断完成');
+    expect(blocking.closeHint).toBe(
+      `rdhub inquiry answer ${blockingId} --option <n>|--text <回答> --reason <原因>`,
+    );
+    expect(blocking.ageDays).not.toBeNull();
+
+    const versionInquiry = byId.get(versionInquiryId)!;
+    expect(versionInquiry).toMatchObject({ severity: 'blocking', versionId: v2 });
+
+    const warning = byId.get(warningId)!;
+    expect(warning).toMatchObject({
+      severity: 'warning',
+      versionId: null,
+      versionName: INBOX_PROJECT_SCOPE_NAME,
+    });
+    // 固定排序：blocking 永远在 warning 之前。
+    expect(result.entries.indexOf(blocking)).toBeLessThan(result.entries.indexOf(warning));
+    expectConsistent(result);
+  });
+
+  it('已回答的问询立即消失；已取消版本下的问询不进入默认聚合', () => {
+    const svc = makeService();
+    const active = addVersion(svc, '在用版本');
+    const cancelled = addVersion(svc, '已取消版本');
+    svc.dispatch({ type: 'set_version_expectation', versionId: active, expectation: '预期' });
+    svc.dispatch({ type: 'cancel_node', nodeId: cancelled, reason: '不再交付' });
+
+    const openId = askInquiry(svc, {
+      scope: 'version',
+      scopeId: active,
+      question: '在用版本的问题',
+      options: [{ label: 'A' }],
+      blocking: true,
+    });
+    const cancelledId = askInquiry(svc, {
+      scope: 'version',
+      scopeId: cancelled,
+      question: '已取消版本的问题',
+      options: [{ label: 'B' }],
+      blocking: true,
+    });
+
+    expect(inbox(svc.state).entries.some((entry) => entry.entityId === cancelledId)).toBe(false);
+
+    svc.dispatch({
+      type: 'answer_inquiry',
+      inquiryId: openId,
+      optionIndex: 0,
+      reason: '已决定',
+    });
+    const result = inbox(svc.state);
+    expect(result.entries.some((entry) => entry.entityId === openId)).toBe(false);
+    expect(result.entries.some((entry) => entry.entityId === cancelledId)).toBe(false);
+    expectConsistent(result);
+  });
+
+  it('handoff.pending 复用同一问询条目，焦点首条阻断可以命中 blocking 问询', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'set_version_expectation', versionId: version, expectation: '预期' });
+    const inquiryId = askInquiry(svc, {
+      scope: 'version',
+      scopeId: version,
+      question: '交付前要决定的问题',
+      options: [{ label: '现在做' }, { label: '以后做' }],
+      recommendationIndex: 0,
+      blocking: true,
+    });
+
+    const handoff = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+    const pending = handoff.pending.groups.flatMap((group) => group.entries);
+    const entry = pending.find((candidate) => candidate.entityId === inquiryId);
+    expect(entry).toMatchObject({ type: 'inquiry', severity: 'blocking' });
+    expect(entry?.closeHint).toContain(`rdhub inquiry answer ${inquiryId}`);
+    expect(handoff.focus.firstBlocking).toMatchObject({
+      source: 'inbox',
+      entityId: inquiryId,
+      code: inquiryId,
+    });
   });
 });
 

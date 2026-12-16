@@ -1,4 +1,4 @@
-import type { BriefVersionQa } from './brief.js';
+import { containingVersionId, type BriefVersionQa } from './brief.js';
 import {
   deliveryShipStatus,
   projectDeliveryDecisions,
@@ -8,6 +8,7 @@ import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import { openActionableFindings, type FindingRecord } from './findings.js';
 import { ancestorItemIds, descendantItemIds } from './graph.js';
+import { buildInquiries, type InquiryEntry } from './inquiry.js';
 import {
   buildMissionBoard,
   type MissionBoard,
@@ -74,7 +75,8 @@ export const INBOX_PROJECT_SCOPE_NAME = '项目级' as const;
  *   以及最新审查结论为 reject 的事项（sourceId=review_verdict，有效 blocking / 过期 warning）；
  * - delivery：处于 review 的版本缺少针对当前状态的 ship 裁决；
  * - blocked：进行中但被依赖阻塞的事项；
- * - proposal：待批提案（基线过期时为 blocking）。
+ * - proposal：待批提案（基线过期时为 blocking）；
+ * - inquiry：未回答的问询（blocking 问询为 blocking，其余为 warning）。
  */
 export type InboxEntryType =
   | 'finding'
@@ -84,7 +86,8 @@ export type InboxEntryType =
   | 'review'
   | 'delivery'
   | 'blocked'
-  | 'proposal';
+  | 'proposal'
+  | 'inquiry';
 
 /** 固定类型顺序。 */
 export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
@@ -96,6 +99,7 @@ export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
   'delivery',
   'blocked',
   'proposal',
+  'inquiry',
 ];
 
 /** 默认条目上限：跨版本聚合可能很重，默认截断；--limit 可调整。 */
@@ -711,6 +715,84 @@ function qaEntry(
   };
 }
 
+/** 全部未回答问询；limit 用事件数 + 1，保证不因列表上限漏掉范围过滤前的条目。 */
+function openInquiriesOf(state: ProjectState): InquiryEntry[] {
+  const eventCount = Array.isArray(state.events) ? state.events.length : 0;
+  return buildInquiries(state, { status: 'open', limit: eventCount + 1 }).entries;
+}
+
+/**
+ * 问询所属版本：与开工包的范围口径一致，只按实体归属确定，不猜版本。
+ *
+ * 项目范围与无法确定版本的实体为 null；版本、事项与版本目标沿现有归属解析。
+ */
+function inquiryVersionId(state: ProjectState, inquiry: InquiryEntry): string | null {
+  switch (inquiry.scope) {
+    case 'project':
+      return null;
+    case 'version':
+      return inquiry.scopeId;
+    case 'item':
+      return inquiry.scopeId === null ? null : containingVersionId(state, inquiry.scopeId);
+    case 'goal': {
+      const goal = inquiry.scopeId === null ? undefined : state.goals?.[inquiry.scopeId];
+      return goal !== undefined && goal.scope === 'version' ? goal.versionId : null;
+    }
+    case 'system':
+      return null;
+  }
+}
+
+/**
+ * 问询条目：已回答不进入；blocking 问询为 blocking，其余为 warning。
+ *
+ * 只陈述「需要回答」，不把 blocking 误读成完成门禁；关闭方式统一指向 inquiry answer。
+ */
+function inquiryEntry(
+  state: ProjectState,
+  inquiry: InquiryEntry,
+  generatedAt: string,
+): InboxEntry {
+  const versionId = inquiryVersionId(state, inquiry);
+  const versionName =
+    versionId === null
+      ? INBOX_PROJECT_SCOPE_NAME
+      : (state.versions[versionId]?.name ?? versionId);
+  const scopeName =
+    inquiry.scopeName ??
+    (inquiry.scope === 'project' ? state.project.name : (inquiry.scopeId ?? '未知范围'));
+  const optionsText =
+    inquiry.options.length === 0
+      ? '（无选项）'
+      : inquiry.options
+          .map(
+            (option, index) =>
+              `${index}. ${option.label}${option.tradeoff === null ? '' : `（${option.tradeoff}）`}`,
+          )
+          .join('；');
+  const recommendation =
+    inquiry.recommendationIndex === null
+      ? '无'
+      : `${inquiry.recommendationIndex}. ${
+          inquiry.options[inquiry.recommendationIndex]?.label ?? '未知选项'
+        }`;
+  const age = ageDaysOf(inquiry.askedAt, generatedAt);
+  return {
+    entityId: inquiry.id,
+    type: 'inquiry',
+    severity: inquiry.blocking ? 'blocking' : 'warning',
+    versionId,
+    versionName,
+    sourceId: inquiry.id,
+    message: `问询「${inquiry.question}」需要回答；范围 ${inquiry.scope}「${scopeName}」；选项：${optionsText}；建议：${recommendation}；${
+      age === null ? '提出时间未知' : `已提出 ${age} 天`
+    }`,
+    closeHint: `rdhub inquiry answer ${inquiry.id} --option <n>|--text <回答> --reason <原因>`,
+    since: inquiry.askedAt,
+    ageDays: age,
+  };
+}
+
 /**
  * 回合条目：无裁决（verdict 为 continue，没有最终判断）或回流待处理。
  *
@@ -1192,6 +1274,7 @@ function countEntries(entries: readonly InboxEntry[]): InboxCounts {
     delivery: 0,
     blocked: 0,
     proposal: 0,
+    inquiry: 0,
   };
   for (const entry of entries) {
     bySeverity[entry.severity] += 1;
@@ -1264,6 +1347,22 @@ export function buildInbox(state: ProjectState, options: BuildInboxOptions): Inb
       continue;
     }
     entries.push(proposalEntry(state, proposal, options.generatedAt, versionId));
+  }
+
+  // 问询同样独立于版本任务台收集一次：同一问询只出现一条，不会按版本重复。
+  // 已回答不进入；默认聚合跳过已取消 / 已删除版本，显式 --version 仍可指定。
+  for (const inquiry of openInquiriesOf(state)) {
+    const versionId = inquiryVersionId(state, inquiry);
+    if (versionId !== null) {
+      const version = state.versions[versionId];
+      if (version === undefined || version.deletedAt !== null) continue;
+      if (options.version !== undefined) {
+        if (versionId !== targetVersionId) continue;
+      } else if (version.status === 'cancelled') {
+        continue;
+      }
+    }
+    entries.push(inquiryEntry(state, inquiry, options.generatedAt));
   }
 
   const deduped = dedupeByEntity(entries.sort(compareEntries));
