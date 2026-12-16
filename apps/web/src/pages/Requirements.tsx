@@ -700,7 +700,7 @@ export function RequirementsPage({
     completedAt: string | null;
   }
 
-  /** 汇总一个需求节点的进度；includeSelf=false 时忽略节点自身的 workflow（用于大需求）。 */
+  /** 汇总进度：大需求按子需求任务汇总（无任务时按子需求数量兜底），子需求按自身任务汇总。 */
   const summarizeRequirementNode = (rootNode: RequirementView, includeSelf: boolean): RequirementListRow => {
     const seen = new Set<string>();
     const usedWorkflows: WorkflowTypeDef[] = [];
@@ -711,13 +711,51 @@ export function RequirementsPage({
     let hasWorkflowNodes = false;
     let allWorkflowDone = true;
     let latestCompletionMs: number | null = null;
-    const walk = (entry: RequirementView, isRoot: boolean) => {
-      if (isRoot && !includeSelf) {
-        for (const child of entry.children) walk(child, false);
-        return;
+
+    const recordCompletion = (board: WorkflowBoard, fallbackTime: string) => {
+      const acceptanceTimes = board.items
+        .map((task) => task.acceptance?.recordedAt)
+        .filter((time): time is string => Boolean(time));
+      const times = acceptanceTimes
+        .map((time) => Date.parse(time))
+        .filter((time) => Number.isFinite(time));
+      const completedMs = times.length > 0 ? Math.max(...times) : Date.parse(fallbackTime);
+      if (Number.isFinite(completedMs)) {
+        latestCompletionMs = latestCompletionMs === null
+          ? completedMs
+          : Math.max(latestCompletionMs, completedMs);
       }
-      if (entry.workflowType) {
-        const item = state.items[entry.id];
+    };
+
+    if (includeSelf) {
+      // 子需求行：按该子需求工作流下的任务完成数统计。
+      const item = state.items[rootNode.id];
+      const workflowType = item ? getRequirementWorkflowType(item) : null;
+      if (item && workflowType) {
+        hasWorkflowNodes = true;
+        seen.add(workflowType.id);
+        usedWorkflows.push(workflowType);
+        const board = buildRequirementBoard(state, rootNode.id);
+        total = board.summary.total;
+        passed = board.summary.passed;
+        failed = board.summary.failed;
+        blocked = board.summary.blocked;
+        if (board.summary.finalReady) {
+          recordCompletion(board, item.updatedAt);
+        } else {
+          allWorkflowDone = false;
+        }
+      }
+    } else {
+      // 大需求行：优先统计所有子需求下的任务总数；子需求暂无任务时，按子需求数量统计。
+      let taskTotal = 0;
+      let taskPassed = 0;
+      let taskFailed = 0;
+      let taskBlocked = 0;
+      let subRequirementTotal = 0;
+      const walkSubRequirement = (node: RequirementView) => {
+        subRequirementTotal += 1;
+        const item = state.items[node.id];
         const workflowType = item ? getRequirementWorkflowType(item) : null;
         if (item && workflowType) {
           hasWorkflowNodes = true;
@@ -725,33 +763,36 @@ export function RequirementsPage({
             seen.add(workflowType.id);
             usedWorkflows.push(workflowType);
           }
-          const childBoard = buildRequirementBoard(state, entry.id);
-          total += childBoard.summary.total;
-          passed += childBoard.summary.passed;
-          failed += childBoard.summary.failed;
-          blocked += childBoard.summary.blocked;
-          if (childBoard.summary.finalReady) {
-            const acceptanceTimes = childBoard.items
-              .map((task) => task.acceptance?.recordedAt)
-              .filter((time): time is string => Boolean(time));
-            const times = acceptanceTimes
-              .map((time) => Date.parse(time))
-              .filter((time) => Number.isFinite(time));
-            const completedMs = times.length > 0 ? Math.max(...times) : Date.parse(item.updatedAt);
-            if (Number.isFinite(completedMs)) {
-              latestCompletionMs = latestCompletionMs === null
-                ? completedMs
-                : Math.max(latestCompletionMs, completedMs);
-            }
+          const board = buildRequirementBoard(state, node.id);
+          taskTotal += board.summary.total;
+          taskPassed += board.summary.passed;
+          taskFailed += board.summary.failed;
+          taskBlocked += board.summary.blocked;
+          if (board.summary.finalReady) {
+            recordCompletion(board, item.updatedAt);
           } else {
             allWorkflowDone = false;
           }
+        } else {
+          allWorkflowDone = false;
         }
-        return;
+        for (const child of node.children) walkSubRequirement(child);
+      };
+      for (const child of rootNode.children) walkSubRequirement(child);
+      if (taskTotal > 0) {
+        total = taskTotal;
+        passed = taskPassed;
+        failed = taskFailed;
+        blocked = taskBlocked;
+      } else {
+        total = subRequirementTotal;
+        passed = 0;
+        failed = 0;
+        blocked = 0;
+        allWorkflowDone = false;
       }
-      for (const child of entry.children) walk(child, false);
-    };
-    walk(rootNode, true);
+    }
+
     const rootItem = state.items[rootNode.id];
     const finalReady = total > 0 && passed === total;
     const statusKey: RequirementStatusKey =
@@ -1133,19 +1174,16 @@ export function RequirementsPage({
       key: 'progress',
       title: '进度',
       width: includeTimestamps ? 130 : 145,
-      render: (row) =>
-        row.total > 0 ? (
-          <div className="requirement-list-progress">
-            <div className="sheet-progress-bar">
-              <span style={{ width: `${row.percent}%` }} />
-            </div>
-            <span>
-              {row.passed}/{row.total}（{row.percent}%）
-            </span>
+      render: (row) => (
+        <div className="requirement-list-progress">
+          <div className="sheet-progress-bar">
+            <span style={{ width: `${row.percent}%` }} />
           </div>
-        ) : (
-          <span className="sheet-muted">—</span>
-        ),
+          <span>
+            {row.passed}/{row.total}（{row.percent}%）
+          </span>
+        </div>
+      ),
     },
     ...(includeStatus
       ? [
