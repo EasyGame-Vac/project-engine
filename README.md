@@ -86,6 +86,9 @@ node packages/cli/bin/rdhub.mjs delivery <版本>
 node packages/cli/bin/rdhub.mjs delivery record <版本> ship --reason "验收通过"
 node packages/cli/bin/rdhub.mjs findings --status open
 node packages/cli/bin/rdhub.mjs finding resolve <findingId> --resolution fixed --reason "已补充反例验证"
+node packages/cli/bin/rdhub.mjs inquiries --status open
+node packages/cli/bin/rdhub.mjs inquiry ask "登录用 Cookie 还是 Token？" --option "Cookie 会话" --option "Bearer Token" --recommend 1 --blocking
+node packages/cli/bin/rdhub.mjs inquiry answer <问询 id> --option 1 --reason "与现有鉴权保持一致"
 node packages/cli/bin/rdhub.mjs risk dispose <风险> mitigate --reason "准备降级方案" --review-at 2026-12-31
 node packages/cli/bin/rdhub.mjs risk dispositions --risk <风险>
 node packages/cli/bin/rdhub.mjs show <节点>
@@ -227,6 +230,24 @@ node packages/cli/bin/rdhub.mjs change record <事项> --from-git HEAD --summary
 它不替代验收、依赖、ready 或交付裁决，也不是代码审查或知识库，不改变事项状态或字段。
 git 采集只在 CLI 本地执行；核心与 Web 不运行 git。协议口径见
 [实现决策](docs/实现决策.md) §33。
+
+### 问询：待回答的事实，不是门禁
+
+```bash
+# 1. 列出问询：默认全部，open 在前；--status open|answered|all
+node packages/cli/bin/rdhub.mjs inquiries --status open
+
+# 2. 记录问询：只追加 inquiry.recorded；--recommend 为 0 基下标
+node packages/cli/bin/rdhub.mjs inquiry ask "登录用 Cookie 还是 Token？" \
+  --option "Cookie 会话" --option "Bearer Token" --recommend 1 --blocking
+
+# 3. 回答：只追加 inquiry.answered；同一问询只能回答一次
+node packages/cli/bin/rdhub.mjs inquiry answer <问询 id> --option 1 --reason "与现有鉴权保持一致"
+```
+
+`blocking` 是注意力级别，不是门禁：它不会阻断 `complete`、`work close` 或版本 `ship`。回答也不等于
+事项完成，不改变状态、验收条件、证据或进度；只有已回答的问询会进入 `memory/v1`（未回答的不进入）。
+协议口径见 [实现决策](docs/实现决策.md) §36。
 
 ## 目录结构
 
