@@ -249,6 +249,37 @@ node packages/cli/bin/rdhub.mjs inquiry answer <问询 id> --option 1 --reason "
 事项完成，不改变状态、验收条件、证据或进度；只有已回答的问询会进入 `memory/v1`（未回答的不进入）。
 协议口径见 [实现决策](docs/实现决策.md) §36。
 
+### 对账：AI 判断的可复核记录，不是验收门禁
+
+```bash
+# 1. 读上下文包与当前对账（只读）：交付、目标、事项、记忆、未回答问询与写出规范
+node packages/cli/bin/rdhub.mjs align <版本>
+
+# 2. 写映射文件后记录：只追加 alignment.recorded；--dry-run 只预演不落库
+cat > alignment.json <<'JSON'
+{
+  "schemaVersion": "alignment-map/v1",
+  "versionId": "<版本>",
+  "promise": "与当前版本交付一致的一句话",
+  "clauses": [
+    { "key": "login", "text": "能登录", "goalIds": ["<目标 id>"] }
+  ],
+  "reason": "核对承诺与目标映射"
+}
+JSON
+node packages/cli/bin/rdhub.mjs align record alignment.json --dry-run
+node packages/cli/bin/rdhub.mjs align record alignment.json
+
+# 3. 生成修复骨架：只输出可审查的保守命令，不自动改树、不自动完成
+node packages/cli/bin/rdhub.mjs align repair <版本> --dry-run
+node packages/cli/bin/rdhub.mjs align repair <版本> --out repair.json
+```
+
+对账是 AI 判断的可复核记录：`covered` 只表示子句至少有一个仍有效目标引用，**不证明映射真的服务于承诺**。
+它是提醒，不是验收门禁：不阻断 `complete`、`work close` 或版本 `ship`，不改变目标 / 事项 / 版本字段，
+除 revision 外不改变任何状态。修复骨架只生成可审查的保守命令（含 `TODO:` 的需人补全），不会自动改树或自动完成。
+协议口径见 [实现决策](docs/实现决策.md) §37。
+
 ## 目录结构
 
 ```text
