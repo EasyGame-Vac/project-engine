@@ -780,6 +780,13 @@ export function RequirementsPage({
   const [newSubName, setNewSubName] = useState('');
   const [newSubGoal, setNewSubGoal] = useState('');
   const [newSubWorkflow, setNewSubWorkflow] = useState(workflowTypes[0]?.id ?? '');
+  const [editingTarget, setEditingTarget] = useState<{
+    nodeId: string;
+    kind: 'requirement' | 'subrequirement';
+  } | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editGoal, setEditGoal] = useState('');
+  const [editWorkflowType, setEditWorkflowType] = useState('');
 
   const statusLabelMap: Record<RequirementStatusKey, string> = {
     no_workflow: '未配置工作流',
@@ -874,6 +881,47 @@ export function RequirementsPage({
     setShowAddSub(true);
   };
 
+  const openEditRequirement = (nodeId: string, kind: 'requirement' | 'subrequirement') => {
+    const item = state.items[nodeId];
+    if (!item) return;
+    setError(null);
+    setEditingTarget({ nodeId, kind });
+    setEditName(item.name);
+    setEditGoal(item.goal);
+    setEditWorkflowType(
+      kind === 'subrequirement'
+        ? getRequirementWorkflowTypeId(item) ?? workflowTypes[0]?.id ?? ''
+        : '',
+    );
+  };
+
+  const submitEditRequirement = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!editingTarget) return;
+    const item = state.items[editingTarget.nodeId];
+    if (!item) return;
+    const name = editName.trim();
+    if (!name) return;
+    const ok = await run(async () => {
+      await api.sendCommand(state.project.id, {
+        type: 'update_node',
+        nodeId: item.id,
+        patch: { name, goal: editGoal.trim() },
+      });
+      if (editingTarget.kind === 'subrequirement') {
+        const nextWorkflowType = editWorkflowType.trim();
+        if (nextWorkflowType && nextWorkflowType !== getRequirementWorkflowTypeId(item)) {
+          await api.sendCommand(state.project.id, {
+            type: 'set_requirement_workflow',
+            nodeId: item.id,
+            workflowType: nextWorkflowType,
+          });
+        }
+      }
+    });
+    if (ok) setEditingTarget(null);
+  };
+
   const submitAddRoot = async (event: FormEvent) => {
     event.preventDefault();
     if (!selectedVersion) return;
@@ -963,6 +1011,7 @@ export function RequirementsPage({
     firstTitle: string,
     actionLabel: string,
     onOpen: (nodeId: string) => void,
+    onEdit: (nodeId: string) => void,
     includeVersion: boolean,
   ): SheetColumn<RequirementListRow>[] => {
     const columns: SheetColumn<RequirementListRow>[] = [
@@ -1063,17 +1112,34 @@ export function RequirementsPage({
       width: 120,
       cellClassName: 'sheet-cell-actions',
       render: (row) => (
-        <button type="button" className="sheet-link-btn" onClick={() => onOpen(row.node.id)}>
-          {actionLabel}
-        </button>
+        <>
+          <button type="button" className="sheet-link-btn" onClick={() => onOpen(row.node.id)}>
+            {actionLabel}
+          </button>
+          <button type="button" className="sheet-link-btn" onClick={() => onEdit(row.node.id)}>
+            编辑
+          </button>
+        </>
       ),
     },
     ];
     return columns;
   };
 
-  const requirementColumns = makeSummaryColumns('需求', '查看子需求', enterRequirement, true);
-  const subRequirementColumns = makeSummaryColumns('子需求', '查看任务', enterSubRequirement, false);
+  const requirementColumns = makeSummaryColumns(
+    '需求',
+    '查看子需求',
+    enterRequirement,
+    (nodeId) => openEditRequirement(nodeId, 'requirement'),
+    true,
+  );
+  const subRequirementColumns = makeSummaryColumns(
+    '子需求',
+    '查看任务',
+    enterSubRequirement,
+    (nodeId) => openEditRequirement(nodeId, 'subrequirement'),
+    false,
+  );
 
   const versionPicker =
     versions.length > 0 ? (
@@ -1138,6 +1204,16 @@ export function RequirementsPage({
             </div>
             <div className="sheet-title-right">
               {progressBlock(activeRequirementSummary)}
+              {writable ? (
+                <button
+                  type="button"
+                  className="sheet-header-btn"
+                  disabled={busy}
+                  onClick={() => openEditRequirement(activeRequirement.id, 'requirement')}
+                >
+                  编辑
+                </button>
+              ) : null}
               <button type="button" className="sheet-header-btn" onClick={() => setShowInfo(true)}>
                 需求说明
               </button>
@@ -1173,6 +1249,16 @@ export function RequirementsPage({
                   </div>
                   <b>{board.summary.percent}%</b>
                 </div>
+              ) : null}
+              {writable ? (
+                <button
+                  type="button"
+                  className="sheet-header-btn"
+                  disabled={busy}
+                  onClick={() => openEditRequirement(activeSubRequirement.id, 'subrequirement')}
+                >
+                  编辑
+                </button>
               ) : null}
               <button type="button" className="sheet-header-btn" onClick={() => setShowInfo(true)}>
                 需求说明
@@ -1400,6 +1486,69 @@ export function RequirementsPage({
                   创建需求
                 </button>
                 <button type="button" className="sheet-ghost" onClick={() => setShowAddRoot(false)}>
+                  取消
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+
+      {editingTarget ? (
+        <div className="sheet-modal-backdrop" onClick={() => setEditingTarget(null)}>
+          <div className="sheet-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="sheet-modal-head">
+              <h3>{editingTarget.kind === 'requirement' ? '编辑大需求' : '编辑子需求'}</h3>
+              <button
+                type="button"
+                className="sheet-icon-btn"
+                onClick={() => setEditingTarget(null)}
+                aria-label="关闭"
+              >
+                ✕
+              </button>
+            </div>
+            <form className="sheet-modal-form" onSubmit={(event) => void submitEditRequirement(event)}>
+              <label className="sheet-form-field">
+                <span>名称</span>
+                <input
+                  className="sheet-input"
+                  value={editName}
+                  onChange={(event) => setEditName(event.target.value)}
+                  autoFocus
+                />
+              </label>
+              <label className="sheet-form-field">
+                <span>目标说明</span>
+                <textarea
+                  className="sheet-textarea"
+                  rows={5}
+                  value={editGoal}
+                  onChange={(event) => setEditGoal(event.target.value)}
+                  placeholder="这个需求要完成什么"
+                />
+              </label>
+              {editingTarget.kind === 'subrequirement' ? (
+                <label className="sheet-form-field">
+                  <span>工作流类型（必选）</span>
+                  <select
+                    className="sheet-select"
+                    value={editWorkflowType}
+                    onChange={(event) => setEditWorkflowType(event.target.value)}
+                  >
+                    {workflowTypes.map((entry) => (
+                      <option key={entry.id} value={entry.id}>
+                        {entry.name} · {entry.viewLabel}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
+              <div className="sheet-modal-actions">
+                <button type="submit" className="sheet-primary" disabled={busy || !editName.trim()}>
+                  保存
+                </button>
+                <button type="button" className="sheet-ghost" onClick={() => setEditingTarget(null)}>
                   取消
                 </button>
               </div>
