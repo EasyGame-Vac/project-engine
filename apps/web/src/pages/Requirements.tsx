@@ -761,10 +761,6 @@ export function RequirementsPage({
         : [],
     [state, activeTreeNode],
   );
-  const activeRequirementSummary = activeRequirementId
-    ? requirementRows.find((row) => row.node.id === activeRequirementId) ?? null
-    : null;
-
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [listStatusFilter, setListStatusFilter] = useState('all');
@@ -772,7 +768,6 @@ export function RequirementsPage({
   const [subStatusFilter, setSubStatusFilter] = useState('all');
   const [subQuery, setSubQuery] = useState('');
   const [addTaskSignal, setAddTaskSignal] = useState(0);
-  const [showInfo, setShowInfo] = useState(false);
   const [showAddRoot, setShowAddRoot] = useState(false);
   const [showAddSub, setShowAddSub] = useState(false);
   const [newRootName, setNewRootName] = useState('');
@@ -853,7 +848,6 @@ export function RequirementsPage({
   };
 
   const enterRequirement = (requirementId: string) => {
-    setShowInfo(false);
     setActiveSubRequirementId(null);
     setActiveRequirementId(requirementId);
     setSubStatusFilter('all');
@@ -861,18 +855,15 @@ export function RequirementsPage({
   };
 
   const enterSubRequirement = (subRequirementId: string) => {
-    setShowInfo(false);
     setActiveSubRequirementId(subRequirementId);
   };
 
   const backToList = () => {
-    setShowInfo(false);
     setActiveRequirementId(null);
     setActiveSubRequirementId(null);
   };
 
   const backToSubRequirements = () => {
-    setShowInfo(false);
     setActiveSubRequirementId(null);
   };
 
@@ -967,17 +958,6 @@ export function RequirementsPage({
     }
   };
 
-  const changeWorkflowType = (next: string) => {
-    if (!activeSubRequirement || !next) return;
-    void run(async () => {
-      await api.sendCommand(state.project.id, {
-        type: 'set_requirement_workflow',
-        nodeId: activeSubRequirement.id,
-        workflowType: next,
-      });
-    });
-  };
-
   const addRow = async (input: { name: string; goal: string; detail: string }): Promise<boolean> => {
     if (!activeSubRequirement) return false;
     return run(async () => {
@@ -1009,8 +989,6 @@ export function RequirementsPage({
 
   const makeSummaryColumns = (
     firstTitle: string,
-    actionLabel: string,
-    onOpen: (nodeId: string) => void,
     onEdit: (nodeId: string) => void,
     includeVersion: boolean,
   ): SheetColumn<RequirementListRow>[] => {
@@ -1109,17 +1087,12 @@ export function RequirementsPage({
     {
       key: 'actions',
       title: '操作',
-      width: 120,
+      width: 90,
       cellClassName: 'sheet-cell-actions',
       render: (row) => (
-        <>
-          <button type="button" className="sheet-link-btn" onClick={() => onOpen(row.node.id)}>
-            {actionLabel}
-          </button>
-          <button type="button" className="sheet-link-btn" onClick={() => onEdit(row.node.id)}>
-            编辑
-          </button>
-        </>
+        <button type="button" className="sheet-link-btn" onClick={() => onEdit(row.node.id)}>
+          编辑
+        </button>
       ),
     },
     ];
@@ -1128,15 +1101,11 @@ export function RequirementsPage({
 
   const requirementColumns = makeSummaryColumns(
     '需求',
-    '查看子需求',
-    enterRequirement,
     (nodeId) => openEditRequirement(nodeId, 'requirement'),
     true,
   );
   const subRequirementColumns = makeSummaryColumns(
     '子需求',
-    '查看任务',
-    enterSubRequirement,
     (nodeId) => openEditRequirement(nodeId, 'subrequirement'),
     false,
   );
@@ -1153,19 +1122,6 @@ export function RequirementsPage({
           ))}
         </select>
       </label>
-    ) : null;
-
-  const progressBlock = (summary: RequirementListRow | null) =>
-    summary && summary.total > 0 ? (
-      <div className="sheet-progress">
-        <span className="sheet-progress-text">
-          已完成 {summary.passed}/{summary.total}
-        </span>
-        <div className="sheet-progress-bar">
-          <span style={{ width: `${summary.percent}%` }} />
-        </div>
-        <b>{summary.percent}%</b>
-      </div>
     ) : null;
 
   return (
@@ -1203,20 +1159,6 @@ export function RequirementsPage({
               ) : null}
             </div>
             <div className="sheet-title-right">
-              {progressBlock(activeRequirementSummary)}
-              {writable ? (
-                <button
-                  type="button"
-                  className="sheet-header-btn"
-                  disabled={busy}
-                  onClick={() => openEditRequirement(activeRequirement.id, 'requirement')}
-                >
-                  编辑
-                </button>
-              ) : null}
-              <button type="button" className="sheet-header-btn" onClick={() => setShowInfo(true)}>
-                需求说明
-              </button>
               {writable ? (
                 <button type="button" className="sheet-primary" disabled={busy} onClick={openAddSub}>
                   ＋ 新建子需求
@@ -1239,30 +1181,6 @@ export function RequirementsPage({
               ) : null}
             </div>
             <div className="sheet-title-right">
-              {board?.workflow ? (
-                <div className="sheet-progress">
-                  <span className="sheet-progress-text">
-                    已完成 {board.summary.passed}/{board.summary.total}
-                  </span>
-                  <div className="sheet-progress-bar">
-                    <span style={{ width: `${board.summary.percent}%` }} />
-                  </div>
-                  <b>{board.summary.percent}%</b>
-                </div>
-              ) : null}
-              {writable ? (
-                <button
-                  type="button"
-                  className="sheet-header-btn"
-                  disabled={busy}
-                  onClick={() => openEditRequirement(activeSubRequirement.id, 'subrequirement')}
-                >
-                  编辑
-                </button>
-              ) : null}
-              <button type="button" className="sheet-header-btn" onClick={() => setShowInfo(true)}>
-                需求说明
-              </button>
               {writable && board?.workflow ? (
                 <button
                   type="button"
@@ -1354,102 +1272,6 @@ export function RequirementsPage({
           <div className="sheet-empty-page">该子需求尚未绑定工作流类型，请在需求说明中重新选择工作流类型。</div>
         </div>
       )}
-
-      {showInfo && activeRequirement ? (
-        <div className="sheet-drawer-backdrop" onClick={() => setShowInfo(false)}>
-          <aside className="sheet-drawer" onClick={(event) => event.stopPropagation()}>
-            <div className="sheet-drawer-head">
-              <div>
-                <div className="sheet-drawer-kicker">需求说明与流程</div>
-                <h3>{activeRequirement.name}</h3>
-                {activeSubRequirement ? (
-                  <div className="sheet-muted small">当前子需求：{activeSubRequirement.name}</div>
-                ) : null}
-              </div>
-              <button
-                type="button"
-                className="sheet-icon-btn"
-                onClick={() => setShowInfo(false)}
-                aria-label="关闭需求说明"
-              >
-                ✕
-              </button>
-            </div>
-            {activeSubRequirement ? (
-              <>
-                <div className="sheet-drawer-section-title">子需求目标 / 说明</div>
-                <div className="sheet-drawer-body">
-                  {activeSubRequirement.goal ? (
-                    <MarkdownView text={activeSubRequirement.goal} />
-                  ) : (
-                    <p className="sheet-muted">暂无目标说明</p>
-                  )}
-                </div>
-                {activeWorkflow ? (
-                  <>
-                    <div className="sheet-drawer-section-title">当前工作流</div>
-                    <div className="sheet-info-block">
-                      <div className="sheet-info-row">
-                        <span className="sheet-info-label">工作流类型</span>
-                        {writable ? (
-                          <select
-                            className="sheet-select"
-                            value={getRequirementWorkflowTypeId(activeSubRequirement) ?? ''}
-                            onChange={(event) => changeWorkflowType(event.target.value)}
-                            disabled={busy}
-                          >
-                            {workflowTypes.map((entry) => (
-                              <option key={entry.id} value={entry.id}>
-                                {entry.name} · {entry.viewLabel}
-                              </option>
-                            ))}
-                          </select>
-                        ) : (
-                          <span>
-                            {activeWorkflow.name} · {activeWorkflow.viewLabel}
-                          </span>
-                        )}
-                      </div>
-                      <p>{activeWorkflow.description}</p>
-                      <div className="sheet-info-row">
-                        <span className="sheet-info-label">推进方式</span>
-                        <span>{activeWorkflow.advancement.description}</span>
-                      </div>
-                      <div className="sheet-info-row">
-                        <span className="sheet-info-label">单项验收</span>
-                        <span>{activeWorkflow.acceptance.itemRule}</span>
-                      </div>
-                      <div className="sheet-info-row">
-                        <span className="sheet-info-label">最终完成</span>
-                        <span>{activeWorkflow.acceptance.finalRule}</span>
-                      </div>
-                      <div className="sheet-legend">
-                        {activeWorkflow.stages.map((stage) => (
-                          <StagePill key={stage.id} stage={stage} />
-                        ))}
-                      </div>
-                    </div>
-                  </>
-                ) : null}
-              </>
-            ) : (
-              <>
-                <div className="sheet-drawer-section-title">大需求目标 / 说明</div>
-                <div className="sheet-drawer-body">
-                  {activeRequirement.goal ? (
-                    <MarkdownView text={activeRequirement.goal} />
-                  ) : (
-                    <p className="sheet-muted">暂无目标说明</p>
-                  )}
-                </div>
-                <p className="sheet-muted sheet-info-container-tip">
-                  大需求本身不绑定工作流，只负责组织子需求；每个子需求必须绑定一个工作流类型。
-                </p>
-              </>
-            )}
-          </aside>
-        </div>
-      ) : null}
 
       {showAddRoot ? (
         <div className="sheet-modal-backdrop" onClick={() => setShowAddRoot(false)}>
