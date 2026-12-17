@@ -1,4 +1,12 @@
 import { buildWorkBrief, containingVersionId, type WorkBrief } from './brief.js';
+import {
+  CHANGE_FILE_LIMIT,
+  CHANGE_FILE_STATUSES,
+  CHANGE_SUMMARY_LIMIT,
+  normalizeChangeCommit,
+  type ChangeFileInput,
+  type ChangeTotals,
+} from './changes.js';
 import type { Command } from './commands.js';
 import {
   WORK_CONTRACT_ASSUMPTION_LIMIT,
@@ -11,9 +19,10 @@ import {
   type WorkContractStatus,
 } from './contract.js';
 import { ProjectCalculator } from './derived.js';
-import { DomainError } from './errors.js';
+import { DomainError, type ErrorCode } from './errors.js';
 import { childItemIds, descendantItemIds, itemParentId } from './graph.js';
 import { buildHandoff, defaultFocusVersionId, type Handoff } from './handoff.js';
+import { buildIntakeContext } from './intake.js';
 import {
   INQUIRY_OPTION_LABEL_MAX_LENGTH,
   INQUIRY_OPTION_LIMIT,
@@ -22,6 +31,9 @@ import {
   INQUIRY_REASON_MAX_LENGTH,
   buildInquiries,
 } from './inquiry.js';
+import { checkPlan, type PlanCheckFinding } from './plan.js';
+import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand } from './proposal.js';
+import { createSystemContext } from './runtime.js';
 import type { ItemRecord, LifecycleStatus, ProjectState, VersionRecord } from './types.js';
 import { RISK_ITEM_TYPE } from './types.js';
 
@@ -110,6 +122,30 @@ export interface AskInquiryOutput {
   eventIds: string[];
 }
 
+export interface RecordChangeOutput {
+  revision: number;
+  itemId: string;
+  commit: string;
+  eventIds: string[];
+}
+
+export interface CheckPlanOutput {
+  commands: number;
+  blocking: number;
+  warning: number;
+  findings: PlanCheckFinding[];
+}
+
+export interface ProposePlanOutput {
+  revision: number;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  blocking: number;
+  warning: number;
+  eventIds: string[];
+}
+
 const GET_PROJECT_CONTEXT_NAME = 'get_project_context';
 const NEXT_WORK_NAME = 'next_work';
 const ITEM_BRIEF_NAME = 'item_brief';
@@ -117,6 +153,9 @@ const RECORD_PROGRESS_NAME = 'record_progress';
 const RECORD_EVIDENCE_NAME = 'record_evidence';
 const DECLARE_CONTRACT_NAME = 'declare_contract';
 const ASK_INQUIRY_NAME = 'ask_inquiry';
+const RECORD_CHANGE_NAME = 'record_change';
+const CHECK_PLAN_NAME = 'check_plan';
+const PROPOSE_PLAN_NAME = 'propose_plan';
 
 const NEXT_WORK_DEFAULT_LIMIT = 10;
 const NEXT_WORK_MAX_LIMIT = 50;
@@ -382,6 +421,146 @@ export function listAgentTools(): AgentToolDefinition[] {
           },
         },
         required: ['question', 'options', 'reason'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: RECORD_CHANGE_NAME,
+      description:
+        '记录事项改动事实：按事项 id 或唯一名称解析，只构造 record_change 命令并经由命令层写入；不改事项状态、进度、验收条件或证据。commit 与路径规范化由命令层负责。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          item: {
+            type: 'string',
+            minLength: 1,
+            description: '事项 id 或唯一名称。',
+          },
+          commit: {
+            type: 'string',
+            minLength: 1,
+            description: '提交 sha（原样交给命令层去空白、转小写并校验）。',
+          },
+          summary: {
+            type: 'string',
+            minLength: 1,
+            description: '改动说明（交给命令层校验 1~2000 字）。',
+          },
+          files: {
+            type: 'array',
+            minItems: 1,
+            maxItems: CHANGE_FILE_LIMIT,
+            items: {
+              type: 'object',
+              properties: {
+                path: {
+                  type: 'string',
+                  minLength: 1,
+                  description: '文件路径（由命令层规范化并拒绝绝对路径与 ..）。',
+                },
+                status: {
+                  type: 'string',
+                  enum: ['added', 'modified', 'deleted', 'renamed'],
+                },
+                additions: { type: ['number', 'null'], minimum: 0 },
+                deletions: { type: ['number', 'null'], minimum: 0 },
+              },
+              required: ['path'],
+              additionalProperties: false,
+            },
+            description: `文件改动清单（1~${CHANGE_FILE_LIMIT} 条）。`,
+          },
+          totals: {
+            type: 'object',
+            properties: {
+              files: { type: 'number', minimum: 0 },
+              additions: { type: 'number', minimum: 0 },
+              deletions: { type: 'number', minimum: 0 },
+            },
+            additionalProperties: false,
+            description: '可选总计；由命令层校验并计算未知项。',
+          },
+        },
+        required: ['item', 'commit', 'summary', 'files'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: CHECK_PLAN_NAME,
+      description:
+        '只读审查计划：复用 checkPlan 检查命令序列并返回 blocking / warning / findings；不调用 dispatch，不落库。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          commands: {
+            type: 'array',
+            items: { type: 'object' },
+            description: '待审查命令数组（允许为空或超限，由 checkPlan 报告 finding）。',
+          },
+          intent: {
+            type: 'string',
+            minLength: 1,
+            description: '可选意图文本；提供时做意图覆盖审查。',
+          },
+          target: {
+            type: 'string',
+            minLength: 1,
+            description: '可选目标（id 或唯一名称）；提供时做越界审查。',
+          },
+          expectedRevision: {
+            type: 'integer',
+            minimum: 0,
+            description: '可选基线 revision；省略时 checkPlan 报告 baseline_missing warning。',
+          },
+        },
+        required: ['commands'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: PROPOSE_PLAN_NAME,
+      description:
+        '记录待批提案：先 checkPlan，有 blocking 时抛 PLAN_CHECK_BLOCKED 且不落库；否则预演取得 diff 摘要，构建完整 record_proposal 命令并经由命令层写入。只记录提案，不执行计划命令，批准与应用仍由人完成。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          commands: {
+            type: 'array',
+            minItems: 1,
+            maxItems: PROPOSAL_COMMAND_LIMIT,
+            items: { type: 'object' },
+            description: `提案内嵌完整命令（1~${PROPOSAL_COMMAND_LIMIT} 条）。`,
+          },
+          reason: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 500,
+            description: '提出提案的原因（去空白后 1~500 字）。',
+          },
+          proposalId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 128,
+            description: '提案唯一 id（去空白后 1~128 字；重复由命令层拒绝）。',
+          },
+          planId: {
+            type: 'string',
+            minLength: 1,
+            maxLength: 128,
+            description: '可选变更集 id；省略时等于 proposalId。',
+          },
+          intent: {
+            type: 'string',
+            minLength: 1,
+            description: '可选提案意图（去空白后 1~2000 字）；只记录，不执行。',
+          },
+          expectedRevision: {
+            type: 'integer',
+            minimum: 0,
+            description: '可选基线 revision；省略时取当前 revision。',
+          },
+        },
+        required: ['commands', 'reason', 'proposalId'],
         additionalProperties: false,
       },
     },
@@ -1098,6 +1277,282 @@ async function askInquiry(
   };
 }
 
+function parseChangeFiles(value: unknown, tool: string): ChangeFileInput[] {
+  if (!Array.isArray(value)) {
+    throw new DomainError('INVALID_ARGUMENT', 'files 必须是数组', { tool, field: 'files' });
+  }
+  if (value.length < 1 || value.length > CHANGE_FILE_LIMIT) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `files 必须是 1~${CHANGE_FILE_LIMIT} 条`,
+      { tool, field: 'files', count: value.length, limit: CHANGE_FILE_LIMIT },
+    );
+  }
+  return value.map((entry, index) => {
+    const field = `files[${index}]`;
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new DomainError('INVALID_ARGUMENT', `${field} 必须是对象`, { tool, field });
+    }
+    const record = entry as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (key !== 'path' && key !== 'status' && key !== 'additions' && key !== 'deletions') {
+        throw new DomainError('INVALID_ARGUMENT', `未知参数：${field}.${key}`, {
+          tool,
+          field: `${field}.${key}`,
+        });
+      }
+    }
+    const path = record['path'];
+    if (typeof path !== 'string' || path.trim().length === 0) {
+      throw new DomainError('INVALID_ARGUMENT', `${field}.path 必须是非空字符串`, {
+        tool,
+        field: `${field}.path`,
+      });
+    }
+    const file: ChangeFileInput = { path };
+    if (record['status'] !== undefined) {
+      const status = record['status'];
+      if (
+        typeof status !== 'string' ||
+        !(CHANGE_FILE_STATUSES as readonly string[]).includes(status)
+      ) {
+        throw new DomainError('INVALID_ARGUMENT', `${field}.status 非法`, {
+          tool,
+          field: `${field}.status`,
+          status,
+        });
+      }
+      file.status = status as ChangeFileInput['status'];
+    }
+    for (const key of ['additions', 'deletions'] as const) {
+      if (record[key] === undefined) continue;
+      const value = record[key];
+      if (
+        value !== null &&
+        (typeof value !== 'number' || !Number.isInteger(value) || value < 0)
+      ) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `${field}.${key} 必须是非负整数或 null`,
+          { tool, field: `${field}.${key}`, value },
+        );
+      }
+      file[key] = value;
+    }
+    return file;
+  });
+}
+
+function parseChangeTotals(value: unknown, tool: string): ChangeTotals | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new DomainError('INVALID_ARGUMENT', 'totals 必须是对象', { tool, field: 'totals' });
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'files' && key !== 'additions' && key !== 'deletions') {
+      throw new DomainError('INVALID_ARGUMENT', `未知参数：totals.${key}`, {
+        tool,
+        field: `totals.${key}`,
+      });
+    }
+  }
+  const totals: ChangeTotals = {};
+  for (const key of ['files', 'additions', 'deletions'] as const) {
+    if (record[key] === undefined) continue;
+    const value = record[key];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+      throw new DomainError('INVALID_ARGUMENT', `totals.${key} 必须是非负整数`, {
+        tool,
+        field: `totals.${key}`,
+        value,
+      });
+    }
+    totals[key] = value;
+  }
+  return totals;
+}
+
+function parseAgentCommands(value: unknown, tool: string): Command[] {
+  if (!Array.isArray(value)) {
+    throw new DomainError('INVALID_ARGUMENT', 'commands 必须是数组', {
+      tool,
+      field: 'commands',
+    });
+  }
+  return value.map((entry, index) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new DomainError('INVALID_ARGUMENT', `commands[${index}] 必须是对象`, {
+        tool,
+        field: `commands[${index}]`,
+      });
+    }
+    if (typeof (entry as Record<string, unknown>)['type'] !== 'string') {
+      throw new DomainError('INVALID_ARGUMENT', `commands[${index}].type 必须是字符串`, {
+        tool,
+        field: `commands[${index}].type`,
+      });
+    }
+    return entry as Command;
+  });
+}
+
+function agentSystemContext(backend: AgentToolBackend) {
+  return createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+}
+
+async function recordChange(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<RecordChangeOutput> {
+  const tool = RECORD_CHANGE_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['item', 'commit', 'summary', 'files', 'totals'], tool);
+
+  const itemRef = requireNonEmptyString(args['item'], 'item', tool);
+  const commit = requireNonEmptyString(args['commit'], 'commit', tool);
+  const summary = requireNonEmptyString(args['summary'], 'summary', tool);
+  if (summary.trim().length > CHANGE_SUMMARY_LIMIT) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `summary 去空白后不能超过 ${CHANGE_SUMMARY_LIMIT} 字`,
+      { tool, field: 'summary', length: summary.trim().length, limit: CHANGE_SUMMARY_LIMIT },
+    );
+  }
+  const files = parseChangeFiles(args['files'], tool);
+  const totals = parseChangeTotals(args['totals'], tool);
+
+  const state = await backend.getState();
+  const item = resolveAgentItem(state, itemRef);
+  const command: Command = {
+    type: 'record_change',
+    itemId: item.id,
+    commit,
+    summary,
+    files,
+    ...(totals === undefined ? {} : { totals }),
+  };
+  const result = await backend.dispatch(command);
+  const normalizedCommit = normalizeChangeCommit(commit);
+  if (normalizedCommit === null) {
+    throw new DomainError('INVARIANT_VIOLATION', `命令层接受了非法 commit：${commit}`, {
+      tool,
+      commit,
+    });
+  }
+  return {
+    revision: result.revision,
+    itemId: item.id,
+    commit: normalizedCommit,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
+async function checkPlanTool(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<CheckPlanOutput> {
+  const tool = CHECK_PLAN_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['commands', 'intent', 'target', 'expectedRevision'], tool);
+
+  const commands = parseAgentCommands(args['commands'], tool);
+  const intentText =
+    args['intent'] === undefined
+      ? undefined
+      : requireNonEmptyString(args['intent'], 'intent', tool).trim();
+  const target =
+    args['target'] === undefined
+      ? undefined
+      : requireNonEmptyString(args['target'], 'target', tool).trim();
+  const expectedRevision = optionalNonNegativeInteger(
+    args['expectedRevision'],
+    'expectedRevision',
+    tool,
+  );
+
+  const state = await backend.getState();
+  const intent =
+    intentText === undefined
+      ? undefined
+      : buildIntakeContext(state, intentText, { generatedAt: backend.now() });
+  const findings = checkPlan(state, commands, agentSystemContext(backend), {
+    ...(target === undefined ? {} : { target }),
+    ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    ...(intent === undefined ? {} : { intent }),
+  });
+  const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
+  return {
+    commands: commands.length,
+    blocking,
+    warning: findings.length - blocking,
+    findings,
+  };
+}
+
+async function proposePlan(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposePlanOutput> {
+  const tool = PROPOSE_PLAN_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(
+    args,
+    ['commands', 'reason', 'proposalId', 'planId', 'intent', 'expectedRevision'],
+    tool,
+  );
+  const expectedRevision = optionalNonNegativeInteger(
+    args['expectedRevision'],
+    'expectedRevision',
+    tool,
+  );
+
+  const state = await backend.getState();
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId: args['proposalId'] as string,
+      ...(args['planId'] === undefined ? {} : { planId: args['planId'] as string }),
+      reason: args['reason'] as string,
+      ...(args['intent'] === undefined ? {} : { intent: args['intent'] as string }),
+      commands: args['commands'] as Command[],
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    },
+    agentSystemContext(backend),
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    revision: result.revision,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    blocking: built.blocking,
+    warning: built.warning,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 /**
  * 调用 Agent 工具：领域拒绝以 DomainError 抛出，由协议层转成工具错误内容。
  */
@@ -1121,6 +1576,12 @@ export async function callAgentTool(
       return declareContract(backend, input);
     case ASK_INQUIRY_NAME:
       return askInquiry(backend, input);
+    case RECORD_CHANGE_NAME:
+      return recordChange(backend, input);
+    case CHECK_PLAN_NAME:
+      return checkPlanTool(backend, input);
+    case PROPOSE_PLAN_NAME:
+      return proposePlan(backend, input);
     default:
       throw new DomainError('INVALID_ARGUMENT', `未知工具：${name}`, { tool: name });
   }

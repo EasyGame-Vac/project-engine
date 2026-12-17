@@ -2,25 +2,44 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   AGENT_TOOL_SCHEMA_VERSION,
   HANDOFF_SCHEMA_VERSION,
+  PROPOSAL_COMMAND_LIMIT,
   DomainError,
   ProjectService,
   buildWorkBrief,
   buildWorkContract,
   callAgentTool,
   listAgentTools,
+  projectChanges,
+  projectProposals,
   type AgentToolBackend,
   type AgentToolDispatchResult,
   type AskInquiryOutput,
+  type CheckPlanOutput,
   type Command,
   type DeclareContractOutput,
   type ItemBriefOutput,
   type NextWorkOutput,
+  type ProposePlanOutput,
   type ProjectContextOutput,
   type ProjectState,
+  type RecordChangeOutput,
   type RecordEvidenceOutput,
   type RecordProgressOutput,
 } from '../src/index.js';
 import { addNode, completeLeaf, makeService } from './helpers.js';
+
+const gitMocks = vi.hoisted(() => ({
+  execFileSync: vi.fn(() => {
+    throw new Error('核心与 MCP 不应调用 git');
+  }),
+  execSync: vi.fn(() => {
+    throw new Error('核心与 MCP 不应调用 git');
+  }),
+  spawnSync: vi.fn(() => {
+    throw new Error('核心与 MCP 不应调用 git');
+  }),
+}));
+vi.mock('node:child_process', () => gitMocks);
 
 const FIXED_NOW = '2026-12-01T00:00:00.000Z';
 
@@ -78,6 +97,9 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       'record_evidence',
       'declare_contract',
       'ask_inquiry',
+      'record_change',
+      'check_plan',
+      'propose_plan',
     ]);
     const names = new Set(first.map((tool) => tool.name));
     for (const forbidden of [
@@ -88,7 +110,9 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       'delete_node',
       'record_check',
       'record_review',
+      'apply_plan',
       'resolve_proposal',
+      'approve_proposal',
       'set_criterion_status',
     ]) {
       expect(names.has(forbidden)).toBe(false);
@@ -117,6 +141,14 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     const inquiry = first.find((tool) => tool.name === 'ask_inquiry')!;
     expect(inquiry.description).toContain('问询不是门禁');
     expect(inquiry.inputSchema['required']).toEqual(['question', 'options', 'reason']);
+    const change = first.find((tool) => tool.name === 'record_change')!;
+    expect(change.inputSchema['required']).toEqual(['item', 'commit', 'summary', 'files']);
+    const check = first.find((tool) => tool.name === 'check_plan')!;
+    expect(check.description).toContain('只读');
+    expect(check.inputSchema['required']).toEqual(['commands']);
+    const propose = first.find((tool) => tool.name === 'propose_plan')!;
+    expect(propose.description).toContain('不执行计划命令');
+    expect(propose.inputSchema['required']).toEqual(['commands', 'reason', 'proposalId']);
   });
 
   it('get_project_context 输出项目名、revision 与既有 handoff/v1 投影，同输入稳定', async () => {
@@ -1072,5 +1104,413 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       openInquiries: 1,
       contractStatus: 'open',
     });
+  });
+
+  it('record_change：只 dispatch record_change，commit / 路径规范化由命令层负责并返回规范化 commit', async () => {
+    const svc = makeService('示例项目');
+    const item = addNode(svc, svc.rootId, '改动事项', { status: 'in_progress' });
+    const { backend, dispatch } = memoryBackend(svc);
+    const beforeRevision = svc.revision;
+    const beforeItem = JSON.stringify(svc.state.items[item]);
+
+    const output = (await callAgentTool(backend, 'record_change', {
+      item: '改动事项',
+      commit: '  AAAAAAA  ',
+      summary: '  修复校验  ',
+      files: [{ path: './src//a.ts', additions: 2, deletions: 1 }],
+      totals: { files: 1 },
+    })) as RecordChangeOutput;
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0]?.[0]).toEqual({
+      type: 'record_change',
+      itemId: item,
+      commit: '  AAAAAAA  ',
+      summary: '  修复校验  ',
+      files: [{ path: './src//a.ts', additions: 2, deletions: 1 }],
+      totals: { files: 1 },
+    });
+    expect(output).toEqual({
+      revision: beforeRevision + 1,
+      itemId: item,
+      commit: 'aaaaaaa',
+      eventIds: [expect.any(String)],
+    });
+    expect(JSON.stringify(svc.state.items[item])).toBe(beforeItem);
+    const [change] = projectChanges(svc.state);
+    expect(change).toMatchObject({
+      itemId: item,
+      commit: 'aaaaaaa',
+      summary: '修复校验',
+      files: [{ path: 'src/a.ts', status: 'modified', additions: 2, deletions: 1 }],
+      stats: { files: 1, additions: 2, deletions: 1 },
+    });
+  });
+
+  it('record_change：files 数量、字段与事项解析 fail fast 且不 dispatch', async () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '改动事项');
+    const { backend, dispatch } = memoryBackend(svc);
+    const base = {
+      item,
+      commit: 'a'.repeat(7),
+      summary: '记录改动',
+      files: [{ path: 'src/a.ts' }],
+    };
+    const cases: Array<{ label: string; input: Record<string, unknown>; code: string }> = [
+      { label: 'files 为空', input: { ...base, files: [] }, code: 'INVALID_ARGUMENT' },
+      {
+        label: 'files 超过 200 条',
+        input: {
+          ...base,
+          files: Array.from({ length: 201 }, (_, index) => ({ path: `src/${index}.ts` })),
+        },
+        code: 'INVALID_ARGUMENT',
+      },
+      { label: 'files 非数组', input: { ...base, files: 'src/a.ts' }, code: 'INVALID_ARGUMENT' },
+      {
+        label: '文件条目额外键',
+        input: { ...base, files: [{ path: 'src/a.ts', extra: true }] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: 'totals 非对象',
+        input: { ...base, totals: [] },
+        code: 'INVALID_ARGUMENT',
+      },
+      { label: '未知事项', input: { ...base, item: '不存在' }, code: 'NODE_NOT_FOUND' },
+      { label: '额外参数', input: { ...base, extra: true }, code: 'INVALID_ARGUMENT' },
+    ];
+    for (const entry of cases) {
+      const error = await catchDomainError(() =>
+        callAgentTool(backend, 'record_change', entry.input),
+      );
+      expect(error.code, entry.label).toBe(entry.code);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectChanges(svc.state)).toEqual([]);
+  });
+
+  it('check_plan：只读复用 checkPlan，返回 findings 且绝不 dispatch', async () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '待取消事项');
+    const { backend, dispatch } = memoryBackend(svc);
+    const beforeRevision = svc.revision;
+    const beforeState = JSON.stringify(svc.state);
+
+    const output = (await callAgentTool(backend, 'check_plan', {
+      commands: [{ type: 'cancel_node', nodeId: item, reason: '不做' }],
+      expectedRevision: beforeRevision,
+    })) as CheckPlanOutput;
+
+    expect(output.commands).toBe(1);
+    expect(output.blocking).toBe(1);
+    expect(output.warning).toBe(0);
+    expect(output.findings.map((finding) => finding.code)).toContain('irreversible_command');
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(beforeRevision);
+    expect(JSON.stringify(svc.state)).toBe(beforeState);
+  });
+
+  it('check_plan：预演失败、基线、目标与意图审查都转换为 finding', async () => {
+    const svc = makeService();
+    const target = addNode(svc, svc.rootId, '目标事项');
+    const other = addNode(svc, svc.rootId, '范围外事项');
+    const { backend, dispatch } = memoryBackend(svc);
+
+    const failed = (await callAgentTool(backend, 'check_plan', {
+      commands: [{ type: 'set_progress', nodeId: 'missing-item', value: 0.5 }],
+      expectedRevision: svc.revision,
+    })) as CheckPlanOutput;
+    expect(failed.blocking).toBe(1);
+    expect(failed.findings.map((finding) => finding.code)).toContain('simulation_failed');
+
+    const missingBaseline = (await callAgentTool(backend, 'check_plan', {
+      commands: [{ type: 'set_progress', nodeId: target, value: 0.2 }],
+    })) as CheckPlanOutput;
+    expect(missingBaseline.blocking).toBe(0);
+    expect(missingBaseline.warning).toBe(1);
+    expect(missingBaseline.findings[0]?.code).toBe('baseline_missing');
+
+    const stale = (await callAgentTool(backend, 'check_plan', {
+      commands: [{ type: 'set_progress', nodeId: target, value: 0.2 }],
+      expectedRevision: svc.revision - 1,
+    })) as CheckPlanOutput;
+    expect(stale.findings.map((finding) => finding.code)).toContain('baseline_stale');
+
+    const outOfScope = (await callAgentTool(backend, 'check_plan', {
+      commands: [{ type: 'update_node', nodeId: other, patch: { name: '改名' } }],
+      target,
+      expectedRevision: svc.revision,
+    })) as CheckPlanOutput;
+    expect(outOfScope.findings.map((finding) => finding.code)).toContain('out_of_scope');
+
+    const intent = (await callAgentTool(backend, 'check_plan', {
+      commands: [{ type: 'update_node', nodeId: target, patch: { name: '改名' } }],
+      intent: 'zzzzzz-完全未命中的意图',
+      expectedRevision: svc.revision,
+    })) as CheckPlanOutput;
+    expect(intent.findings.map((finding) => finding.code)).toContain('intent_no_target');
+
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('propose_plan：合法计划构建完整 record_proposal 并只 dispatch 该命令，项目状态未被应用', async () => {
+    const svc = makeService('示例项目');
+    const item = addNode(svc, svc.rootId, '实现支付', { status: 'not_started' });
+    const { backend, dispatch } = memoryBackend(svc);
+    const beforeRevision = svc.revision;
+    const commands: Command[] = [{ type: 'change_status', nodeId: item, to: 'in_progress' }];
+
+    const output = (await callAgentTool(backend, 'propose_plan', {
+      commands,
+      reason: '  开始实现支付  ',
+      proposalId: '  proposal-1  ',
+      planId: 'plan-1',
+      intent: '  打通支付主链路  ',
+    })) as ProposePlanOutput;
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0]?.[0]).toEqual({
+      type: 'record_proposal',
+      proposalId: 'proposal-1',
+      planId: 'plan-1',
+      baselineRevision: beforeRevision,
+      reason: '开始实现支付',
+      intent: '打通支付主链路',
+      commands,
+      check: { blocking: 0, warning: 0, findings: [] },
+      diff: { added: 0, updated: 1, removed: 0 },
+    });
+    expect(output).toEqual({
+      revision: beforeRevision + 1,
+      proposalId: 'proposal-1',
+      planId: 'plan-1',
+      baselineRevision: beforeRevision,
+      blocking: 0,
+      warning: 0,
+      eventIds: [expect.any(String)],
+    });
+
+    const [proposal] = projectProposals(svc.state);
+    expect(proposal).toMatchObject({
+      proposalId: 'proposal-1',
+      planId: 'plan-1',
+      baselineRevision: beforeRevision,
+      intent: '打通支付主链路',
+      commands,
+      check: { blocking: 0, warning: 0, findings: [] },
+      diff: { added: 0, updated: 1, removed: 0 },
+      status: 'proposed',
+    });
+    expect(svc.state.items[item]?.status).toBe('not_started');
+  });
+
+  it('propose_plan：blocking、基线过期与预演失败都抛 PLAN_CHECK_BLOCKED 且不落库', async () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+    const { backend, dispatch } = memoryBackend(svc);
+    const beforeRevision = svc.revision;
+
+    const blocked = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_plan', {
+        commands: [{ type: 'cancel_node', nodeId: item, reason: '不做' }],
+        reason: '取消事项',
+        proposalId: 'p-blocked',
+      }),
+    );
+    expect(blocked.code).toBe('PLAN_CHECK_BLOCKED');
+    expect(blocked.details).toMatchObject({
+      proposalId: 'p-blocked',
+      planId: 'p-blocked',
+      baselineRevision: beforeRevision,
+      blocking: 1,
+    });
+    expect(
+      (blocked.details['findings'] as Array<{ code: string }>).map((finding) => finding.code),
+    ).toContain('irreversible_command');
+
+    const stale = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_plan', {
+        commands: [{ type: 'change_status', nodeId: item, to: 'in_progress' }],
+        reason: '基线过期',
+        proposalId: 'p-stale',
+        expectedRevision: beforeRevision - 1,
+      }),
+    );
+    expect(stale.code).toBe('PLAN_CHECK_BLOCKED');
+    expect(
+      (stale.details['findings'] as Array<{ code: string }>).map((finding) => finding.code),
+    ).toContain('baseline_stale');
+
+    const simulationFailed = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_plan', {
+        commands: [{ type: 'set_progress', nodeId: 'missing-item', value: 0.5 }],
+        reason: '预演失败',
+        proposalId: 'p-fail',
+      }),
+    );
+    expect(simulationFailed.code).toBe('PLAN_CHECK_BLOCKED');
+    expect(
+      (simulationFailed.details['findings'] as Array<{ code: string }>).map(
+        (finding) => finding.code,
+      ),
+    ).toContain('simulation_failed');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(beforeRevision);
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  it('propose_plan：命令 1–49 条上限与字段校验 fail fast 且不 dispatch', async () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+    const { backend, dispatch } = memoryBackend(svc);
+    const valid: Command = { type: 'set_progress', nodeId: item, value: 0.2 };
+    const base = { reason: '记录提案', proposalId: 'p-limit' };
+    const cases: Array<{ label: string; input: Record<string, unknown>; code: string }> = [
+      { label: '空命令', input: { ...base, commands: [] }, code: 'INVALID_ARGUMENT' },
+      {
+        label: '超过 49 条',
+        input: {
+          ...base,
+          commands: Array.from({ length: PROPOSAL_COMMAND_LIMIT + 1 }, () => valid),
+        },
+        code: 'INVALID_ARGUMENT',
+      },
+      { label: 'commands 非数组', input: { ...base, commands: 'x' }, code: 'INVALID_ARGUMENT' },
+      {
+        label: '缺 proposalId',
+        input: { commands: [valid], reason: '记录提案' },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '空 reason',
+        input: { ...base, reason: '  ', commands: [valid] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '空 intent',
+        input: { ...base, intent: '  ', commands: [valid] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '负 expectedRevision',
+        input: { ...base, expectedRevision: -1, commands: [valid] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '额外参数',
+        input: { ...base, extra: true, commands: [valid] },
+        code: 'INVALID_ARGUMENT',
+      },
+    ];
+    for (const entry of cases) {
+      const error = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_plan', entry.input),
+      );
+      expect(error.code, entry.label).toBe(entry.code);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  it('propose_plan：重复 proposalId 由命令层拒绝，不新增 revision 或提案', async () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+    const { backend, dispatch } = memoryBackend(svc);
+
+    await callAgentTool(backend, 'propose_plan', {
+      commands: [{ type: 'update_node', nodeId: item, patch: { name: '改名' } }],
+      reason: '第一次提案',
+      proposalId: 'p-dup',
+    });
+    const revision = svc.revision;
+
+    const error = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_plan', {
+        commands: [{ type: 'update_node', nodeId: item, patch: { name: '再改名' } }],
+        reason: '第二次提案',
+        proposalId: 'p-dup',
+        planId: 'plan-other',
+      }),
+    );
+    expect(error.code).toBe('DUPLICATE');
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toHaveLength(1);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('record_change / check_plan / propose_plan 不调用 git', async () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+    const { backend } = memoryBackend(svc);
+    const commands: Command[] = [{ type: 'set_progress', nodeId: item, value: 0.3 }];
+
+    await callAgentTool(backend, 'record_change', {
+      item,
+      commit: 'b'.repeat(7),
+      summary: '不调用 git',
+      files: [{ path: 'src/a.ts' }],
+    });
+    await callAgentTool(backend, 'check_plan', {
+      commands,
+      expectedRevision: svc.revision,
+    });
+    await callAgentTool(backend, 'propose_plan', {
+      commands,
+      reason: '不调用 git',
+      proposalId: 'p-no-git',
+    });
+
+    expect(gitMocks.execFileSync).not.toHaveBeenCalled();
+    expect(gitMocks.execSync).not.toHaveBeenCalled();
+    expect(gitMocks.spawnSync).not.toHaveBeenCalled();
+  });
+
+  it('Demo：记录改动 → check_plan 看到 blocking finding → propose_plan 生成待批准提案且未应用', async () => {
+    const svc = makeService('示例项目');
+    const version = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+    const item = addNode(svc, version, '实现登录', { status: 'in_progress' });
+    const { backend, dispatch } = memoryBackend(svc);
+
+    const change = (await callAgentTool(backend, 'record_change', {
+      item: '实现登录',
+      commit: 'c'.repeat(40),
+      summary: '补充登录校验',
+      files: [{ path: 'src/login.ts', status: 'modified', additions: 12, deletions: 3 }],
+    })) as RecordChangeOutput;
+    expect(change.revision).toBe(svc.revision);
+
+    const checked = (await callAgentTool(backend, 'check_plan', {
+      commands: [{ type: 'cancel_node', nodeId: item, reason: '取消实现' }],
+      expectedRevision: svc.revision,
+    })) as CheckPlanOutput;
+    expect(checked.blocking).toBeGreaterThan(0);
+    expect(checked.findings.some((finding) => finding.severity === 'blocking')).toBe(true);
+
+    const proposed = (await callAgentTool(backend, 'propose_plan', {
+      commands: [{ type: 'update_node', nodeId: item, patch: { name: '实现登录（含校验）' } }],
+      reason: '补充登录校验后更新事项名称',
+      proposalId: 'proposal:demo',
+      intent: '实现登录',
+      expectedRevision: svc.revision,
+    })) as ProposePlanOutput;
+    expect(proposed.revision).toBe(svc.revision);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+
+    const proposals = projectProposals(svc.state);
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]).toMatchObject({
+      proposalId: 'proposal:demo',
+      planId: 'proposal:demo',
+      status: 'proposed',
+      commands: [{ type: 'update_node', nodeId: item, patch: { name: '实现登录（含校验）' } }],
+      check: { blocking: 0, warning: 0, findings: [] },
+      diff: { added: 0, updated: 1, removed: 0 },
+    });
+    // 项目状态未被应用：事项名称保持原值。
+    expect(svc.state.items[item]?.name).toBe('实现登录');
+    expect(projectChanges(svc.state)).toHaveLength(1);
   });
 });

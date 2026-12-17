@@ -1,5 +1,7 @@
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
+import { checkPlan, simulatePlan, type PlanCheckFinding } from './plan.js';
+import type { CommandContext } from './runtime.js';
 import type {
   DomainEvent,
   ProjectState,
@@ -238,6 +240,106 @@ export function assertProposalDraft(
   }
 
   return { proposalId, planId, baselineRevision, reason, intent, commands, check, diff };
+}
+
+export interface RecordProposalBuildInput {
+  proposalId: string;
+  /** 省略时与 proposalId 相同，与 CLI `plan propose` 口径一致。 */
+  planId?: string;
+  reason: string;
+  intent?: string | null;
+  commands: readonly Command[];
+  /** 省略时取当前 revision。 */
+  expectedRevision?: number;
+}
+
+export type BuildRecordProposalResult =
+  | {
+      ok: true;
+      command: Extract<Command, { type: 'record_proposal' }>;
+      proposalId: string;
+      planId: string;
+      baselineRevision: number;
+      blocking: number;
+      warning: number;
+      findings: PlanCheckFinding[];
+      diff: ProposalDiffSummary;
+    }
+  | {
+      ok: false;
+      proposalId: string;
+      planId: string;
+      baselineRevision: number;
+      blocking: number;
+      warning: number;
+      findings: PlanCheckFinding[];
+    };
+
+/**
+ * 纯函数：校验提案字段，复用 checkPlan 预演并把完整计划构造成 record_proposal 命令。
+ * blocking 时返回 ok:false（不构造命令、不落库），调用方决定展示或抛错。
+ * 这里不修改 state、不写事件；最终落库仍由命令层的 assertProposalDraft 把关。
+ */
+export function buildRecordProposalCommand(
+  state: ProjectState,
+  input: RecordProposalBuildInput,
+  context: CommandContext,
+): BuildRecordProposalResult {
+  const proposalId = requireText(input.proposalId, 'proposalId');
+  const planId = requireText(input.planId === undefined ? proposalId : input.planId, 'planId');
+  const reason = requireText(input.reason, 'reason', 500);
+  const intent = requireIntent(input.intent);
+  const commands = requireCommands(input.commands);
+  const baselineRevision = requireNonNegativeInteger(
+    input.expectedRevision ?? state.project.revision,
+    'baselineRevision',
+  );
+
+  const planContext: CommandContext = {
+    ...context,
+    plan: { id: planId, reason },
+  };
+  const findings = checkPlan(state, commands, planContext, {
+    expectedRevision: baselineRevision,
+  });
+  const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
+  const warning = findings.length - blocking;
+  if (blocking > 0) {
+    return { ok: false, proposalId, planId, baselineRevision, blocking, warning, findings };
+  }
+
+  const simulation = simulatePlan(state, commands, planContext);
+  if (!simulation.ok) {
+    const failure = simulation.failure!;
+    throw invalid(
+      `提案预演失败：第 ${failure.index + 1} 条命令 ${failure.type} 预演失败（${failure.code}）：${failure.message}`,
+      { index: failure.index, type: failure.type, code: failure.code },
+    );
+  }
+
+  const check: ProposalCheckSummary = { blocking, warning, findings };
+  const command: Extract<Command, { type: 'record_proposal' }> = {
+    type: 'record_proposal',
+    proposalId,
+    planId,
+    baselineRevision,
+    reason,
+    ...(intent === null ? {} : { intent }),
+    commands,
+    check,
+    diff: simulation.diff.summary,
+  };
+  return {
+    ok: true,
+    command,
+    proposalId,
+    planId,
+    baselineRevision,
+    blocking,
+    warning,
+    findings,
+    diff: simulation.diff.summary,
+  };
 }
 
 function eventInvalid(event: DomainEvent, message: string): DomainError {
