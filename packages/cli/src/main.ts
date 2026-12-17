@@ -132,6 +132,7 @@ import { flagBool, flagList, flagNumber, flagString, parseArgv, type ParsedArgs 
 import { HubClient, HubError, type ProjectListItem } from './client.js';
 import { configPath, loadConfig, readConfigFile, saveConfig, type CliConfig } from './config.js';
 import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, readGitChange, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
+import { createHubAgentBackend, runMcpServer } from './mcp.js';
 import { renderPlanDiff, renderTree } from './render.js';
 import { registerAuxNodes, resolveNode, resolveProject } from './resolve.js';
 
@@ -321,10 +322,15 @@ const HELP = `研发中台 CLI（rdhub）
   local resolve <repo://路径>            用本机 localPath 解析仓库相对证据地址
   local clear-remote                     清除数据库里遗留的 metadata.localPath
 
+Agent / MCP
+  mcp [--project <id|名称>]              启动 MCP stdio 服务（按行分隔 JSON-RPC 2.0，stdout 只输出协议帧）
+                                       项目启动时解析一次：--project / RDHUB_PROJECT / 本机 currentProject
+
 环境变量
   RDHUB_API_URL   后端地址（默认 http://127.0.0.1:8091）
   RDHUB_TOKEN     API_TOKEN（AI/脚本首选，无需登录）
   RDHUB_COOKIE    会话 Cookie（一般由 login 自动保存）
+  RDHUB_PROJECT   MCP 默认绑定的项目（--project 优先）
 
 退出码：0 成功 / 1 业务错误 / 2 用法错误 / 3 未认证`;
 
@@ -6240,6 +6246,20 @@ const handlers: Record<string, Handler> = {
     const { project } = await loadModel(ctx, args);
     const data: unknown = JSON.parse(readFileSync(file, 'utf8'));
     print(await ctx.client.importProject(project.id, data));
+  },
+
+  async mcp(ctx, args) {
+    const ref =
+      flagString(args.flags, 'project') ??
+      process.env['RDHUB_PROJECT'] ??
+      ctx.config.currentProject;
+    if (!ref) {
+      fail('mcp 需要项目：--project <id|名称>、RDHUB_PROJECT 或先运行 rdhub use <项目>');
+    }
+    const projects = await ctx.client.listProjects();
+    const project = resolveProject(projects, ref);
+    process.stderr.write(`rdhub mcp：已绑定项目 ${project.name}（${project.id}）\n`);
+    await runMcpServer({ backend: createHubAgentBackend(ctx.client, project.id) });
   },
 };
 

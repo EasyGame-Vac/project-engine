@@ -34,3 +34,4 @@ export * from './assumption.js';
 export * from './risk.js';
 export * from './handoff.js';
 export * from './retro-review.js';
+export * from './agent.js';
