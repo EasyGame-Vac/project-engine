@@ -2,12 +2,15 @@ import { PassThrough, type Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DomainError,
+  MEMORY_DRAFT_SCHEMA_VERSION,
   ProjectService,
   buildDeliveryJudgment,
   buildJudgment,
+  buildMemoryReview,
   buildScope,
   createSequentialIds,
   createSteppingClock,
+  projectProposals,
   type AgentToolBackend,
   type AgentToolDispatchResult,
   type Command,
@@ -288,7 +291,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定十六个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定十八个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -310,6 +313,8 @@ describe('MCP stdio 协议帧', () => {
       'record_change',
       'check_plan',
       'propose_plan',
+      'memory_review',
+      'propose_memory',
       'get_scope_context',
       'record_scope_decision',
       'review_draft',
@@ -1141,6 +1146,132 @@ describe('MCP 预审提案工具', () => {
     expect(invalid.parsed['code']).toBe('INVALID_ARGUMENT');
     expect(dispatch).not.toHaveBeenCalled();
     expect(svc.revision).toBe(revision);
+  });
+});
+
+describe('MCP 记忆维护工具', () => {
+  it('memory_review 与 buildMemoryReview 同源：只读，不产生事件、不推进 revision', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'memory_review', { since: 0, limit: 2 }, 1),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toEqual(
+      JSON.parse(
+        JSON.stringify(
+          buildMemoryReview(svc.state, { generatedAt: FIXED_NOW, since: 0, limit: 2 }),
+        ),
+      ) as Record<string, unknown>,
+    );
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('propose_memory 只写一条 record_proposal：提案待批准，草案命令未执行', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const evidence = svc.state.events[0]!.eventId;
+    const revision = svc.revision;
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'propose_memory', {
+        draft: {
+          schemaVersion: MEMORY_DRAFT_SCHEMA_VERSION,
+          proposalId: 'proposal:mcp-memory',
+          reason: '整理记忆',
+          operations: [
+            {
+              type: 'record_conclusion',
+              kind: 'note',
+              text: 'MCP 提案结论',
+              scope: 'project',
+              reason: '原因',
+              evidence: [evidence],
+            },
+          ],
+        },
+      }),
+    );
+
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      revision: revision + 1,
+      proposalId: 'proposal:mcp-memory',
+      planId: 'proposal:mcp-memory',
+      baselineRevision: revision,
+      blocking: 0,
+      warning: 0,
+      commands: 1,
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    const proposals = projectProposals(svc.state);
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]).toMatchObject({ proposalId: 'proposal:mcp-memory', status: 'proposed' });
+    expect(svc.state.events.filter((event) => event.type === 'conclusion.recorded')).toHaveLength(
+      0,
+    );
+  });
+
+  it('propose_memory 非法草案以 isError:true 的 { code, message, details } 文本返回且不写库', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const invalid = toolPayload(
+      await callToolFrame(session, 'propose_memory', {
+        draft: { schemaVersion: MEMORY_DRAFT_SCHEMA_VERSION, reason: '  ', operations: [] },
+      }),
+    );
+    expect(invalid.isError).toBe(true);
+    expect(invalid.parsed['code']).toBe('INVALID_ARGUMENT');
+    expect(typeof invalid.parsed['message']).toBe('string');
+    expect(invalid.parsed['details']).toBeTruthy();
+
+    const blocked = toolPayload(
+      await callToolFrame(session, 'propose_memory', {
+        draft: {
+          schemaVersion: MEMORY_DRAFT_SCHEMA_VERSION,
+          proposalId: 'proposal:mcp-blocked',
+          reason: '整理记忆',
+          operations: [
+            {
+              type: 'record_conclusion',
+              kind: 'note',
+              text: '笔记',
+              scope: 'version',
+              scopeId: 'version:missing',
+              reason: '原因',
+              evidence: [svc.state.events[0]!.eventId],
+            },
+          ],
+        },
+      }),
+    );
+    expect(blocked.isError).toBe(true);
+    expect(blocked.parsed['code']).toBe('PLAN_CHECK_BLOCKED');
+    expect(blocked.parsed['details']).toMatchObject({ proposalId: 'proposal:mcp-blocked' });
+
+    const missingDraft = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'propose_memory', arguments: {} },
+    });
+    expect(missingDraft).toMatchObject({
+      id: 9,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
   });
 });
 

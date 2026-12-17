@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   AGENT_TOOL_SCHEMA_VERSION,
   HANDOFF_SCHEMA_VERSION,
+  MEMORY_DRAFT_SCHEMA_VERSION,
   PROPOSAL_COMMAND_LIMIT,
   DomainError,
   ProjectService,
+  buildMemoryReview,
   buildWorkBrief,
   buildWorkContract,
   callAgentTool,
@@ -18,7 +20,9 @@ import {
   type Command,
   type DeclareContractOutput,
   type ItemBriefOutput,
+  type MemoryReview,
   type NextWorkOutput,
+  type ProposeMemoryOutput,
   type ProposePlanOutput,
   type ProjectContextOutput,
   type ProjectState,
@@ -100,6 +104,8 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       'record_change',
       'check_plan',
       'propose_plan',
+      'memory_review',
+      'propose_memory',
     ]);
     const names = new Set(first.map((tool) => tool.name));
     for (const forbidden of [
@@ -149,6 +155,13 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     const propose = first.find((tool) => tool.name === 'propose_plan')!;
     expect(propose.description).toContain('不执行计划命令');
     expect(propose.inputSchema['required']).toEqual(['commands', 'reason', 'proposalId']);
+    const memoryReview = first.find((tool) => tool.name === 'memory_review')!;
+    expect(memoryReview.description).toContain('只读');
+    expect(memoryReview.inputSchema['required']).toBeUndefined();
+    const proposeMemory = first.find((tool) => tool.name === 'propose_memory')!;
+    expect(proposeMemory.description).toContain('不批准');
+    expect(proposeMemory.description).toContain('不应用');
+    expect(proposeMemory.inputSchema['required']).toEqual(['draft']);
   });
 
   it('get_project_context 输出项目名、revision 与既有 handoff/v1 投影，同输入稳定', async () => {
@@ -1439,6 +1452,197 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     expect(svc.revision).toBe(revision);
     expect(projectProposals(svc.state)).toHaveLength(1);
     expect(dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  it('memory_review：只读复用 buildMemoryReview，version / since / limit 生效且绝不 dispatch', async () => {
+    const svc = makeService('记忆项目');
+    const version = addNode(svc, svc.rootId, 'V1.0', { type: 'version' });
+    const item = addNode(svc, version, '登录');
+    svc.dispatch({ type: 'record_conclusion', kind: 'note', text: '项目笔记', scope: 'project' });
+    svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'assumption',
+      text: '会话可复用',
+      scope: 'item',
+      scopeId: item,
+    });
+    const { backend, dispatch } = memoryBackend(svc);
+    const before = JSON.stringify(svc.state);
+
+    const full = (await callAgentTool(backend, 'memory_review', {})) as MemoryReview;
+    expect(full).toEqual(buildMemoryReview(svc.state, { generatedAt: FIXED_NOW }));
+    expect(full.boundary.readOnly).toBe(true);
+    expect(full.boundary.writes).toEqual([]);
+
+    const filtered = (await callAgentTool(backend, 'memory_review', {
+      version: 'V1.0',
+      since: 0,
+      limit: 1,
+    })) as MemoryReview;
+    expect(filtered.filter).toEqual({ versionId: version, sinceRevision: 0, limit: 1 });
+    expect(filtered.assumptions).toHaveLength(1);
+    expect(filtered.assumptions[0]!.text).toBe('会话可复用');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(JSON.stringify(svc.state)).toBe(before);
+  });
+
+  it('memory_review：非法参数 fail fast 且不 dispatch', async () => {
+    const svc = makeService();
+    const { backend, dispatch } = memoryBackend(svc);
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ['since 负数', { since: -1 }],
+      ['since 非整数', { since: 1.5 }],
+      ['since 超过 revision', { since: svc.revision + 1 }],
+      ['limit 0', { limit: 0 }],
+      ['version 空串', { version: '  ' }],
+      ['未知参数', { extra: true }],
+    ];
+    for (const [label, input] of cases) {
+      const error = await catchDomainError(() => callAgentTool(backend, 'memory_review', input));
+      expect(error.code, label).toBe('INVALID_ARGUMENT');
+    }
+    const unknownVersion = await catchDomainError(() =>
+      callAgentTool(backend, 'memory_review', { version: '不存在' }),
+    );
+    expect(unknownVersion.code).toBe('NODE_NOT_FOUND');
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('propose_memory：只 dispatch 一条 record_proposal，提案待批准且草案未应用', async () => {
+    const svc = makeService('记忆提案');
+    addNode(svc, svc.rootId, '登录');
+    const evidence = svc.state.events[0]!.eventId;
+    const { backend, dispatch } = memoryBackend(svc);
+    const baseline = svc.revision;
+    const draft = {
+      schemaVersion: MEMORY_DRAFT_SCHEMA_VERSION,
+      proposalId: 'proposal:memory-1',
+      reason: '整理登录记忆',
+      intent: '记录一条结论',
+      operations: [
+        {
+          type: 'record_conclusion',
+          kind: 'decision',
+          text: '登录使用短期令牌',
+          scope: 'project',
+          reason: '安全基线',
+          evidence: [evidence],
+        },
+      ],
+    };
+
+    const output = (await callAgentTool(backend, 'propose_memory', {
+      draft,
+    })) as ProposeMemoryOutput;
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const [command, expectedRevision] = dispatch.mock.calls[0]!;
+    expect(expectedRevision).toBe(baseline);
+    expect(command.type).toBe('record_proposal');
+    if (command.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(command.commands).toEqual([
+      {
+        type: 'record_conclusion',
+        kind: 'decision',
+        text: '登录使用短期令牌',
+        scope: 'project',
+        reason: `安全基线 [evidence: ${evidence}]`,
+      },
+    ]);
+    expect(output).toMatchObject({
+      revision: baseline + 1,
+      proposalId: 'proposal:memory-1',
+      planId: 'proposal:memory-1',
+      baselineRevision: baseline,
+      blocking: 0,
+      warning: 0,
+      commands: 1,
+      diff: { added: 0, updated: 0, removed: 0 },
+    });
+    expect(output.eventIds).toHaveLength(1);
+
+    const proposals = projectProposals(svc.state);
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]).toMatchObject({ proposalId: 'proposal:memory-1', status: 'proposed' });
+    // 未批准、未应用：草案结论没有落成 conclusion.recorded。
+    expect(svc.state.events.filter((event) => event.type === 'conclusion.recorded')).toHaveLength(
+      0,
+    );
+  });
+
+  it('propose_memory：非法草案、未知证据与 blocking 预演都 fail fast 且不 dispatch', async () => {
+    const svc = makeService('记忆提案');
+    const evidence = svc.state.events[0]!.eventId;
+    const { backend, dispatch } = memoryBackend(svc);
+    const before = svc.revision;
+
+    const invalid = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_memory', {
+        draft: { schemaVersion: MEMORY_DRAFT_SCHEMA_VERSION, reason: '  ', operations: [] },
+      }),
+    );
+    expect(invalid.code).toBe('INVALID_ARGUMENT');
+    expect(invalid.details).toBeTruthy();
+
+    const unknownEvidence = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_memory', {
+        draft: {
+          schemaVersion: MEMORY_DRAFT_SCHEMA_VERSION,
+          reason: '维护记忆',
+          proposalId: 'proposal:bad-evidence',
+          operations: [
+            {
+              type: 'retract_conclusion',
+              conclusionId: 'conclusion:missing',
+              reason: '原因',
+              evidence: ['event:missing'],
+            },
+          ],
+        },
+      }),
+    );
+    expect(unknownEvidence.code).toBe('NODE_NOT_FOUND');
+
+    const blocked = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_memory', {
+        draft: {
+          schemaVersion: MEMORY_DRAFT_SCHEMA_VERSION,
+          reason: '维护记忆',
+          proposalId: 'proposal:blocked',
+          operations: [
+            {
+              type: 'record_conclusion',
+              kind: 'note',
+              text: '笔记',
+              scope: 'version',
+              scopeId: 'version:missing',
+              reason: '原因',
+              evidence: [evidence],
+            },
+          ],
+        },
+      }),
+    );
+    expect(blocked.code).toBe('PLAN_CHECK_BLOCKED');
+    expect(blocked.details).toMatchObject({
+      proposalId: 'proposal:blocked',
+      planId: 'proposal:blocked',
+    });
+
+    const missingDraft = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_memory', {}),
+    );
+    expect(missingDraft.code).toBe('INVALID_ARGUMENT');
+
+    const extra = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_memory', { draft: {}, dryRun: true }),
+    );
+    expect(extra.code).toBe('INVALID_ARGUMENT');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(before);
+    expect(projectProposals(svc.state)).toEqual([]);
   });
 
   it('record_change / check_plan / propose_plan 不调用 git', async () => {

@@ -31,10 +31,21 @@ import {
   INQUIRY_REASON_MAX_LENGTH,
   buildInquiries,
 } from './inquiry.js';
+import {
+  buildMemoryProposalCommand,
+  buildMemoryReview,
+  type MemoryReview,
+} from './memory-review.js';
 import { checkPlan, type PlanCheckFinding } from './plan.js';
 import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand } from './proposal.js';
 import { createSystemContext } from './runtime.js';
-import type { ItemRecord, LifecycleStatus, ProjectState, VersionRecord } from './types.js';
+import type {
+  ItemRecord,
+  LifecycleStatus,
+  ProjectState,
+  ProposalDiffSummary,
+  VersionRecord,
+} from './types.js';
 import { RISK_ITEM_TYPE } from './types.js';
 
 /**
@@ -146,6 +157,18 @@ export interface ProposePlanOutput {
   eventIds: string[];
 }
 
+export interface ProposeMemoryOutput {
+  revision: number;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  blocking: number;
+  warning: number;
+  commands: number;
+  diff: ProposalDiffSummary;
+  eventIds: string[];
+}
+
 const GET_PROJECT_CONTEXT_NAME = 'get_project_context';
 const NEXT_WORK_NAME = 'next_work';
 const ITEM_BRIEF_NAME = 'item_brief';
@@ -156,6 +179,8 @@ const ASK_INQUIRY_NAME = 'ask_inquiry';
 const RECORD_CHANGE_NAME = 'record_change';
 const CHECK_PLAN_NAME = 'check_plan';
 const PROPOSE_PLAN_NAME = 'propose_plan';
+const MEMORY_REVIEW_NAME = 'memory_review';
+const PROPOSE_MEMORY_NAME = 'propose_memory';
 
 const NEXT_WORK_DEFAULT_LIMIT = 10;
 const NEXT_WORK_MAX_LIMIT = 50;
@@ -561,6 +586,49 @@ export function listAgentTools(): AgentToolDefinition[] {
           },
         },
         required: ['commands', 'reason', 'proposalId'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: MEMORY_REVIEW_NAME,
+      description:
+        '读取记忆复核 memory-review/v1：事件窗口、有效结论、开放假设、计数与截断、草案输出合同。只读，不写库、不产生事件。version 只过滤结论与假设，since 只过滤事件窗口。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          version: {
+            type: 'string',
+            minLength: 1,
+            description: '聚焦版本（id 或唯一名称）；省略时不过滤。',
+          },
+          since: {
+            type: 'integer',
+            minimum: 0,
+            description: '只看该 revision 之后的事件（不含 since 本身）；必须是 0..当前 revision。',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            description: '每节条目上限（正整数）；省略时使用 memory-review/v1 默认值。',
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: PROPOSE_MEMORY_NAME,
+      description:
+        '把记忆草案落成提案：复用 memory-draft/v1 结构与 eventId 引用校验及命令层预演，只构造并写入一条 record_proposal。不批准、不应用草案命令；批准与应用仍由人完成。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          draft: {
+            type: 'object',
+            description:
+              '记忆草案对象（memory-draft/v1：{ schemaVersion, reason, operations, proposalId?, planId?, baselineRevision?, intent? }）。',
+          },
+        },
+        required: ['draft'],
         additionalProperties: false,
       },
     },
@@ -1553,6 +1621,83 @@ async function proposePlan(
   };
 }
 
+/** 只读复核：复用 memory-review/v1，不 dispatch、不修改 state。 */
+async function memoryReviewTool(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<MemoryReview> {
+  const tool = MEMORY_REVIEW_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['version', 'since', 'limit'], tool);
+
+  const version = args['version'];
+  if (version !== undefined) requireNonEmptyString(version, 'version', tool);
+  const since = optionalNonNegativeInteger(args['since'], 'since', tool);
+  const limit = optionalPositiveInteger(args['limit'], 'limit', tool);
+
+  const state = await backend.getState();
+  return buildMemoryReview(state, {
+    generatedAt: backend.now(),
+    ...(version === undefined ? {} : { version: version as string }),
+    ...(since === undefined ? {} : { since }),
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+/**
+ * 记忆提案：复用 memory-draft/v1 的结构 / 引用校验与命令层预演，
+ * 只构造并 dispatch 一条 record_proposal；不批准、不应用。
+ */
+async function proposeMemory(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeMemoryOutput> {
+  const tool = PROPOSE_MEMORY_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['draft'], tool);
+  if (args['draft'] === undefined) {
+    throw new DomainError('INVALID_ARGUMENT', 'draft 必填', { tool, field: 'draft' });
+  }
+
+  const state = await backend.getState();
+  const context = agentSystemContext(backend);
+  const built = buildMemoryProposalCommand(
+    state,
+    { draft: args['draft'], proposalId: context.ids.next('proposal') },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    revision: result.revision,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    blocking: built.blocking,
+    warning: built.warning,
+    commands: built.commands.length,
+    diff: built.diff,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 /**
  * 调用 Agent 工具：领域拒绝以 DomainError 抛出，由协议层转成工具错误内容。
  */
@@ -1582,6 +1727,10 @@ export async function callAgentTool(
       return checkPlanTool(backend, input);
     case PROPOSE_PLAN_NAME:
       return proposePlan(backend, input);
+    case MEMORY_REVIEW_NAME:
+      return memoryReviewTool(backend, input);
+    case PROPOSE_MEMORY_NAME:
+      return proposeMemory(backend, input);
     default:
       throw new DomainError('INVALID_ARGUMENT', `未知工具：${name}`, { tool: name });
   }
