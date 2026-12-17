@@ -280,6 +280,72 @@ node packages/cli/bin/rdhub.mjs align repair <版本> --out repair.json
 除 revision 外不改变任何状态。修复骨架只生成可审查的保守命令（含 `TODO:` 的需人补全），不会自动改树或自动完成。
 协议口径见 [实现决策](docs/实现决策.md) §37。
 
+### MCP：Agent 工具入口（`agent-tools/v1`）
+
+MCP 是新的对外接口，但只是**传输与工具发现**：它不新增门禁，也不提供绕过门禁的捷径；
+写工具只构造现有领域命令并交给命令层，所有校验仍以命令层为准。
+
+```bash
+# 先启动后端，并构建 CLI
+pnpm --filter @project-engine/cli build
+
+export RDHUB_API_URL=http://127.0.0.1:8091
+export RDHUB_TOKEN=<API_TOKEN>
+export RDHUB_PROJECT=<项目 id 或名称>
+
+# 启动 MCP stdio 服务：每行一个 JSON-RPC 2.0 帧，stdout 只输出协议帧，诊断走 stderr
+node packages/cli/bin/rdhub.mjs mcp --project <项目 id 或名称>
+```
+
+客户端配置片段（Claude Desktop 风格；opencode 等客户端同样使用本机命令 + 参数 + 环境变量）：
+
+```json
+{
+  "mcpServers": {
+    "project-engine": {
+      "command": "node",
+      "args": [
+        "/绝对路径/project-engine/packages/cli/bin/rdhub.mjs",
+        "mcp",
+        "--project",
+        "<项目 id 或名称>"
+      ],
+      "env": {
+        "RDHUB_API_URL": "http://127.0.0.1:8091",
+        "RDHUB_TOKEN": "<API_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+启动时项目解析顺序：`--project` > `RDHUB_PROJECT` > `~/.rdhub/config.json` 的 `currentProject`
+（`rdhub use <项目>` 写入）；先按 id，再按唯一名称解析，重名或不存在直接失败。项目在启动时绑定一次，
+一个 MCP 会话只服务一个项目。
+
+工具清单（参数带 `?` 为可选）：
+
+| 类别 | 工具 | 参数 | 说明 |
+| --- | --- | --- | --- |
+| 只读 | `get_project_context` | `version?`、`limit?` | 项目名、revision 与 `handoff/v1` 投影 |
+| 只读 | `next_work` | `version?`、`limit?`（默认 10，1~50） | 当前版本可开工事项 |
+| 只读 | `item_brief` | `item`、`memoryLimit?` | 事项开工包 `brief/v1` |
+| 只读 | `check_plan` | `commands`、`intent?`、`target?`、`expectedRevision?` | 只审查命令序列，不写库 |
+| 安全写 | `record_progress` | `item`、`value`、`reason`、`expectedRevision?` | 构造 `set_progress` |
+| 安全写 | `record_evidence` | `item`、`uri`、`description?`、`criterionIds?` | 构造 `submit_evidence`；证据声明不等于验收通过 |
+| 安全写 | `declare_contract` | `item`、`intent`、`criteria`、`stopConditions`、`assumptions?`、`reason` | 构造 `record_work_contract`；声明不等于完成 |
+| 安全写 | `ask_inquiry` | `question`、`options`、`reason`、`item?`、`recommendationIndex?`、`blocking?` | 构造 `record_inquiry`；问询不是门禁 |
+| 安全写 | `record_change` | `item`、`commit`、`summary`、`files`、`totals?` | 构造 `record_change` |
+| 提案 | `propose_plan` | `commands`、`reason`、`proposalId`、`planId?`、`intent?`、`expectedRevision?` | 先 `checkPlan`，再只记录提案；不批准、不应用 |
+
+- **边界**：MCP 只是传输与工具发现，不新增门禁；Agent 仍受现有提案门禁与验收门禁约束。
+  工具清单不包含 `complete_node` / `cancel_node` / `delete_node` / 批准或应用提案等不可逆入口；
+  `propose_plan` 只记录待批提案，批准与应用仍由人完成。完成与验收只能走既有命令层。
+- **错误**：工具业务拒绝以 `isError:true` 的文本 JSON `{ code, message, details }` 返回；
+  协议层错误才是 JSON-RPC `error`。工具输出是事实与投影，**不等于审查结论，也不等于验收通过**。
+- 完整协议常量、方法、错误码、工具边界与后端适配见
+  [实现决策](docs/实现决策.md) §38。
+
 ## 目录结构
 
 ```text
@@ -316,7 +382,9 @@ project-engine/
 
 ## 状态
 
-当前为 **V0.2**：领域引擎、Web 界面、后台 API 与 CLI 已可用。后续方向包括汇报留档、MCP 工具与审批流增强。详见 [项目管理能力差距](docs/项目管理能力差距.md)。
+当前为 **V0.2**：领域引擎、Web 界面、后台 API 与 CLI 已可用；MCP stdio 入口（`agent-tools/v1`）已实现。
+后续方向包括汇报留档、审批流增强与自动规划；V0.5 的其余能力（审批流增强、自动规划）仍未完成。
+详见 [项目管理能力差距](docs/项目管理能力差距.md)。
 
 ## 贡献
 
