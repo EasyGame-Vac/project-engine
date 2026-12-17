@@ -40,6 +40,7 @@ import {
   buildMissionBoard,
   buildProjectMemory,
   buildReviewPacket,
+  buildReviewProposalCommand,
   buildScope,
   buildVersionRetro,
   buildWorkContract,
@@ -198,6 +199,10 @@ const HELP = `研发中台 CLI（rdhub）
   review <事项> [--json]               审查包：契约 / 条件与证据 / 检查 / 可证伪性 / 未决问题 / 未处置发现 / 最新结论与历史（只读）
   judge <事项> [--json]                判断请求：review 事项逐条必要条件给出证据 / 最新检查（含 fail / stale）/
                                        最近改动 / 历史发现 / 可证伪提示；非 review 返回 decision:null 与原因（只读，不产生事件）
+  judge propose <事项> --from <文件> [--dry-run] [--json]
+                                        把结构化预审草案落成提案：校验草案并生成一条 record_proposal
+                                        （内含一条 record_review），复用 plan 检查与事实 diff；
+                                        --dry-run 只校验与预演，不落库；批准与应用仍由人完成
   review record <事项> --verdict approve|reject --reason <原因>
          [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]]...
                                        记录审查结论：只追加 review.recorded 并快照当时条件状态；
@@ -3334,6 +3339,120 @@ const handlers: Record<string, Handler> = {
     } catch (error) {
       failDomain(error);
     }
+  },
+
+  /**
+   * 预审提案：把结构化草案落成一条 record_proposal（内含一条 record_review）。
+   * 校验与 plan 检查全部复用 core；--dry-run 只预演不落库。
+   */
+  async 'judge propose'(ctx, args) {
+    const ref = args.positionals[0];
+    const file = flagString(args.flags, 'from');
+    if (!ref || file === undefined) {
+      fail('用法：rdhub judge propose <事项> --from <文件> [--dry-run] [--json]');
+    }
+    let draft: unknown;
+    try {
+      draft = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取预审草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const item = resolveNode(model, ref);
+    const dryRun = flagBool(args.flags, 'dry-run');
+
+    let built: ReturnType<typeof buildReviewProposalCommand>;
+    try {
+      built = buildReviewProposalCommand(
+        state,
+        { item: item.id, draft, proposalId: `proposal:${randomUUID()}` },
+        createSystemContext({ actor: { id: 'judge-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 judge propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      item: { id: item.id, name: item.name },
+      review: {
+        verdict: built.reviewCommand.verdict,
+        findings: built.reviewCommand.findings?.length ?? 0,
+      },
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '预审草案可落成提案（未写入）：',
+        `  事项：${item.name}（${item.id}）`,
+        `  审查：${built.reviewCommand.verdict} · 发现 ${built.reviewCommand.findings?.length ?? 0} 条`,
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：1 条（record_review）  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  事项：${item.name}（${item.id}）`,
+      `  审查：${built.reviewCommand.verdict} · 发现 ${built.reviewCommand.findings?.length ?? 0} 条`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：1 条（record_review）  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      '  批准：rdhub plan approve ' + built.proposalId,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
   /**
@@ -6819,6 +6938,8 @@ async function main(): Promise<void> {
   if (first === 'memory' && (second === 'add' || second === 'retract')) key = `memory ${second}`;
   // finding 默认是单段只读命令；只有 finding resolve 才是处置子命令。
   if (first === 'finding' && second === 'resolve') key = 'finding resolve';
+  // judge 默认是单段只读命令；只有 judge propose 才是写入子命令。
+  if (first === 'judge' && second === 'propose') key = 'judge propose';
   // mission 默认是单段命令（mission <版本>）；只有 mission plan 才是变更集子命令。
   if (first === 'mission' && second === 'plan') key = 'mission plan';
   // active <事项> on|off 的第二个参数是事项名，只有 active system 才是双段命令。

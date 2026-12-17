@@ -287,7 +287,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定十四个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定十五个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -313,6 +313,7 @@ describe('MCP stdio 协议帧', () => {
       'record_scope_decision',
       'review_draft',
       'judge_item',
+      'propose_review',
     ]);
     for (const tool of tools) {
       expect(typeof tool['description']).toBe('string');
@@ -1019,6 +1020,89 @@ describe('MCP 草案审查工具', () => {
       });
     }
 
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+  });
+});
+
+describe('MCP 预审提案工具', () => {
+  it('propose_review 只写一条 record_proposal（内含 record_review），事项事实零变化', async () => {
+    const { svc, itemId, backend, dispatch } = makeProject();
+    svc.dispatch({ type: 'add_criterion', nodeId: itemId, description: '测试通过', required: true });
+    const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+    const session = createMcpSession(backend);
+    const beforeItem = svc.state.items[itemId]!;
+    const revision = svc.revision;
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'propose_review', {
+        item: itemId,
+        draft: {
+          verdict: 'reject',
+          reason: '证据不足',
+          findings: [
+            { criterionId, status: 'fail', kind: 'evidence', note: '缺少边界用例' },
+          ],
+          proposalId: 'proposal:mcp-1',
+        },
+      }),
+    );
+
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: false,
+      proposalId: 'proposal:mcp-1',
+      planId: 'proposal:mcp-1',
+      baselineRevision: revision,
+      blocking: 0,
+      warning: 0,
+      diff: { added: 0, updated: 0, removed: 0 },
+      revision: revision + 1,
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands).toHaveLength(1);
+    expect(sent.commands[0]!.type).toBe('record_review');
+    // 提案不是执行：事项对象与发现投影都不变。
+    expect(svc.state.items[itemId]).toBe(beforeItem);
+    expect(svc.state.events.filter((event) => event.type === 'review.recorded')).toHaveLength(0);
+    expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('propose_review dryRun 只校验不落库；非法草案返回工具错误且不写库', async () => {
+    const { svc, itemId, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const dry = toolPayload(
+      await callToolFrame(session, 'propose_review', {
+        item: itemId,
+        draft: { verdict: 'approve', reason: '通过', proposalId: 'proposal:dry' },
+        dryRun: true,
+      }),
+    );
+    expect(dry.isError).toBe(false);
+    expect(dry.parsed).toMatchObject({
+      ok: true,
+      dryRun: true,
+      proposalId: 'proposal:dry',
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+
+    const invalid = toolPayload(
+      await callToolFrame(session, 'propose_review', {
+        item: itemId,
+        draft: { verdict: 'reject', reason: '   ', proposalId: 'proposal:bad' },
+      }),
+    );
+    expect(invalid.isError).toBe(true);
+    expect(invalid.parsed['code']).toBe('INVALID_ARGUMENT');
     expect(dispatch).not.toHaveBeenCalled();
     expect(svc.revision).toBe(revision);
   });

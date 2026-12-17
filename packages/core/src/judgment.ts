@@ -8,12 +8,20 @@ import {
   type BriefVersionQa,
   type WorkBrief,
 } from './brief.js';
+import { execute, type Command } from './commands.js';
 import type { DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import { FINDING_SCHEMA_VERSION, projectFindings, type FindingRecord } from './findings.js';
+import { resolvePlanTarget, type PlanCheckFinding } from './plan.js';
+import { buildRecordProposalCommand } from './proposal.js';
 import {
+  REVIEW_FINDING_KINDS,
+  REVIEW_FINDING_STATUSES,
   REVIEW_SCHEMA_VERSION,
+  REVIEW_VERDICTS,
   buildReviewPacket,
+  type ReviewFindingKind,
+  type ReviewFindingStatus,
   type ReviewOpenQuestion,
   type ReviewPacket,
   type ReviewPacketChanges,
@@ -22,8 +30,15 @@ import {
   type ReviewPacketFalsification,
   type ReviewPacketOpenFinding,
   type ReviewRecord,
+  type ReviewVerdict,
 } from './review.js';
-import type { CriterionStatus, LifecycleStatus, ProjectState } from './types.js';
+import type { CommandContext } from './runtime.js';
+import type {
+  CriterionStatus,
+  LifecycleStatus,
+  ProjectState,
+  ProposalDiffSummary,
+} from './types.js';
 
 /**
  * 判断请求协议。
@@ -272,4 +287,368 @@ export function buildJudgment(
     gaps: brief.gaps,
   };
   return { ...base, decision, reason: decision.reason };
+}
+
+// ---------------------------------------------------------------------------
+// 结构化预审草案 → record_review 命令 → record_proposal 提案
+// ---------------------------------------------------------------------------
+
+/** 发现说明的长度上限，与 schema 的 record_review.findings[].note 一致。 */
+const REVIEW_DRAFT_NOTE_LIMIT = 2000;
+
+const REVIEW_DRAFT_FIELDS = [
+  'verdict',
+  'reason',
+  'findings',
+  'proposalId',
+  'planId',
+  'baselineRevision',
+  'intent',
+] as const;
+
+const REVIEW_DRAFT_FINDING_FIELDS = [
+  'criterionId',
+  'status',
+  'kind',
+  'evidenceId',
+  'changeId',
+  'note',
+] as const;
+
+/** 预审草案里单条发现的输入：引用与状态最终由 record_review 命令层校验。 */
+export interface ReviewDraftFinding {
+  criterionId: string;
+  status: ReviewFindingStatus;
+  kind?: ReviewFindingKind;
+  evidenceId?: string;
+  changeId?: string;
+  /** 省略时写入空串。 */
+  note?: string;
+}
+
+/**
+ * 结构化预审草案（文件 / MCP 参数的 JSON 形状）。
+ *
+ * 只描述「要记录的审查结论」与提案元信息，不直接写事实：
+ * - verdict / reason / findings 构成一条 record_review；
+ * - proposalId / planId / baselineRevision / intent 是可选的提案信封字段；
+ * - 条件归属、证据 / 改动引用、状态与类型是否合法全部由命令层校验，
+ *   这里只做结构解析，不复制领域规则。
+ */
+export interface ReviewDraft {
+  verdict: ReviewVerdict;
+  /**
+   * 审查原因，去空白后 1–2000 字。
+   * 同一条文本也作为提案原因，因此实际落库时还须满足提案的 500 字上限。
+   */
+  reason: string;
+  findings?: ReviewDraftFinding[];
+  /** 省略时由调用方生成；也用于拒绝重复提案。 */
+  proposalId?: string;
+  /** 省略时等于 proposalId。 */
+  planId?: string;
+  /** 省略时取当前 revision；与当前不一致返回 VERSION_CONFLICT。 */
+  baselineRevision?: number;
+  /** 可选提案意图，去空白后 1–2000 字。 */
+  intent?: string;
+}
+
+function draftInvalid(message: string, details: Record<string, unknown> = {}): DomainError {
+  return new DomainError('INVALID_ARGUMENT', message, details);
+}
+
+function draftRecord(value: unknown, field: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw draftInvalid(`${field} 必须是对象`, { field });
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertDraftFields(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  field: string,
+): void {
+  const known = new Set(allowed);
+  for (const key of Object.keys(record)) {
+    if (!known.has(key)) {
+      throw draftInvalid(`${field} 含未知字段：${key}（可用：${allowed.join(' / ')}）`, {
+        field,
+        key,
+      });
+    }
+  }
+}
+
+function draftText(record: Record<string, unknown>, key: string, field: string): string {
+  const value = record[key];
+  if (typeof value !== 'string') {
+    throw draftInvalid(`${field} 必须是字符串`, { field });
+  }
+  const text = value.trim();
+  if (text.length === 0) {
+    throw draftInvalid(`${field} 不能为空`, { field });
+  }
+  return text;
+}
+
+function optionalDraftText(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+): string | undefined {
+  if (record[key] === undefined) return undefined;
+  return draftText(record, key, field);
+}
+
+function optionalDraftNote(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+): string | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw draftInvalid(`${field} 必须是字符串`, { field });
+  }
+  const text = value.trim();
+  if (text.length > REVIEW_DRAFT_NOTE_LIMIT) {
+    throw draftInvalid(`${field} 不能超过 ${REVIEW_DRAFT_NOTE_LIMIT} 字`, {
+      field,
+      length: text.length,
+    });
+  }
+  return text;
+}
+
+function optionalDraftRevision(record: Record<string, unknown>): number | undefined {
+  const value = record['baselineRevision'];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw draftInvalid('baselineRevision 必须是非负整数', { field: 'baselineRevision', value });
+  }
+  return value;
+}
+
+function parseDraftFinding(value: unknown, index: number): ReviewDraftFinding {
+  const field = `findings[${index}]`;
+  const record = draftRecord(value, field);
+  assertDraftFields(record, REVIEW_DRAFT_FINDING_FIELDS, field);
+
+  const criterionId = draftText(record, 'criterionId', `${field}.criterionId`);
+  const status = record['status'];
+  if (
+    typeof status !== 'string' ||
+    !(REVIEW_FINDING_STATUSES as readonly string[]).includes(status)
+  ) {
+    throw draftInvalid(
+      `${field}.status 非法：${String(status)}（可选 ${REVIEW_FINDING_STATUSES.join(' / ')}）`,
+      { field: `${field}.status`, status },
+    );
+  }
+  let kind: ReviewFindingKind | undefined;
+  if (record['kind'] !== undefined) {
+    const rawKind = record['kind'];
+    if (
+      typeof rawKind !== 'string' ||
+      !(REVIEW_FINDING_KINDS as readonly string[]).includes(rawKind)
+    ) {
+      throw draftInvalid(
+        `${field}.kind 非法：${String(rawKind)}（可选 ${REVIEW_FINDING_KINDS.join(' / ')}）`,
+        { field: `${field}.kind`, kind: rawKind },
+      );
+    }
+    kind = rawKind as ReviewFindingKind;
+  }
+  const evidenceId = optionalDraftText(record, 'evidenceId', `${field}.evidenceId`);
+  const changeId = optionalDraftText(record, 'changeId', `${field}.changeId`);
+  const note = optionalDraftNote(record, 'note', `${field}.note`);
+
+  return {
+    criterionId,
+    status: status as ReviewFindingStatus,
+    ...(kind === undefined ? {} : { kind }),
+    ...(evidenceId === undefined ? {} : { evidenceId }),
+    ...(changeId === undefined ? {} : { changeId }),
+    ...(note === undefined ? {} : { note }),
+  };
+}
+
+/**
+ * 解析并校验预审草案的结构（不解析引用）。
+ *
+ * 未知字段、缺字段、类型错误一律 INVALID_ARGUMENT；
+ * verdict / status / kind 只接受既有词表。引用归属、理由长度等仍由命令层把关。
+ */
+export function parseReviewDraft(value: unknown): ReviewDraft {
+  const record = draftRecord(value, '草案');
+  assertDraftFields(record, REVIEW_DRAFT_FIELDS, '草案');
+
+  const verdict = record['verdict'];
+  if (
+    typeof verdict !== 'string' ||
+    !(REVIEW_VERDICTS as readonly string[]).includes(verdict)
+  ) {
+    throw draftInvalid(
+      `verdict 非法：${String(verdict)}（可选 ${REVIEW_VERDICTS.join(' / ')}）`,
+      { field: 'verdict', verdict },
+    );
+  }
+  const reason = draftText(record, 'reason', 'reason');
+
+  let findings: ReviewDraftFinding[] | undefined;
+  if (record['findings'] !== undefined) {
+    const rawFindings = record['findings'];
+    if (!Array.isArray(rawFindings)) {
+      throw draftInvalid('findings 必须是数组', { field: 'findings' });
+    }
+    findings = rawFindings.map((entry, index) => parseDraftFinding(entry, index));
+  }
+
+  const proposalId = optionalDraftText(record, 'proposalId', 'proposalId');
+  const planId = optionalDraftText(record, 'planId', 'planId');
+  const baselineRevision = optionalDraftRevision(record);
+  const intent = optionalDraftText(record, 'intent', 'intent');
+
+  return {
+    verdict: verdict as ReviewVerdict,
+    reason,
+    ...(findings === undefined ? {} : { findings }),
+    ...(proposalId === undefined ? {} : { proposalId }),
+    ...(planId === undefined ? {} : { planId }),
+    ...(baselineRevision === undefined ? {} : { baselineRevision }),
+    ...(intent === undefined ? {} : { intent }),
+  };
+}
+
+export interface BuildReviewProposalInput {
+  /** 事项 id 或唯一名称。 */
+  item: string;
+  /** 草案 JSON；结构见 ReviewDraft。 */
+  draft: unknown;
+  /** 草案没有 proposalId 时使用；两者都没有则拒绝。 */
+  proposalId?: string;
+}
+
+export interface ReviewProposalSummary {
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  blocking: number;
+  warning: number;
+  findings: PlanCheckFinding[];
+}
+
+export type BuildReviewProposalResult =
+  | (ReviewProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** command 内嵌的唯一命令：record_review。 */
+      reviewCommand: Extract<Command, { type: 'record_review' }>;
+      diff: ProposalDiffSummary;
+    })
+  | (ReviewProposalSummary & { ok: false });
+
+/**
+ * 把结构化预审草案落成提案命令。
+ *
+ * 分工：
+ * - 草案结构由 parseReviewDraft 校验；
+ * - 事项按 id / 唯一名称解析；
+ * - record_review 的引用 / 状态 / 理由等规则由命令层在预演中校验（不复制规则）；
+ * - 提案本身复用 buildRecordProposalCommand：既有 checkPlan 预演 + 事实 diff；
+ * - baselineRevision 过期时返回 VERSION_CONFLICT（与提案批准口径一致）。
+ *
+ * 纯函数：不修改 state、不写事件；最终落库仍由 record_proposal 命令层把关。
+ */
+export function buildReviewProposalCommand(
+  state: ProjectState,
+  input: BuildReviewProposalInput,
+  context: CommandContext,
+): BuildReviewProposalResult {
+  const draft = parseReviewDraft(input.draft);
+  const target = resolvePlanTarget(state, input.item);
+  if (target.kind !== 'item') {
+    throw new DomainError('NODE_NOT_FOUND', `不是事项：${target.id}`, {
+      item: input.item,
+      kind: target.kind,
+    });
+  }
+
+  const reviewCommand: Extract<Command, { type: 'record_review' }> = {
+    type: 'record_review',
+    itemId: target.id,
+    verdict: draft.verdict,
+    reason: draft.reason,
+    ...(draft.findings === undefined
+      ? {}
+      : {
+          findings: draft.findings.map((finding) => ({
+            criterionId: finding.criterionId,
+            status: finding.status,
+            ...(finding.kind === undefined ? {} : { kind: finding.kind }),
+            ...(finding.evidenceId === undefined ? {} : { evidenceId: finding.evidenceId }),
+            ...(finding.changeId === undefined ? {} : { changeId: finding.changeId }),
+            note: finding.note ?? '',
+          })),
+        }),
+  };
+
+  // 复用命令层校验：草案里的引用与状态只在 commands.ts 维护一套规则。
+  execute(state, reviewCommand, context);
+
+  const proposalId = (draft.proposalId ?? input.proposalId ?? '').trim();
+  if (proposalId.length === 0) {
+    throw draftInvalid('缺少提案 id：草案 proposalId 或调用方生成的 proposalId');
+  }
+  const planId = draft.planId ?? proposalId;
+  const baselineRevision = draft.baselineRevision ?? state.project.revision;
+
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason: draft.reason,
+      ...(draft.intent === undefined ? {} : { intent: draft.intent }),
+      commands: [reviewCommand],
+      expectedRevision: baselineRevision,
+    },
+    context,
+  );
+
+  if (!built.ok) {
+    const stale = built.findings.find((finding) => finding.code === 'baseline_stale');
+    if (stale !== undefined) {
+      throw new DomainError('VERSION_CONFLICT', stale.message, {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        currentRevision: state.project.revision,
+      });
+    }
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      blocking: built.blocking,
+      warning: built.warning,
+      findings: built.findings,
+    };
+  }
+
+  return {
+    ok: true,
+    command: built.command,
+    reviewCommand,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    blocking: built.blocking,
+    warning: built.warning,
+    findings: built.findings,
+    diff: built.diff,
+  };
 }

@@ -6,10 +6,12 @@ import {
   SCOPE_TARGET_KINDS,
   buildScope,
   buildJudgment,
+  buildReviewProposalCommand,
   callAgentTool,
   checkVersionDraft,
   compileVersionDraftStructure,
   compileVersionDraftWiring,
+  createSystemContext,
   diffVersionDraft,
   isBlockingDraftGap,
   listAgentTools,
@@ -18,8 +20,10 @@ import {
   type AgentToolDefinition,
   type AgentToolDispatchResult,
   type Command,
+  type ErrorCode,
   type Judgment,
   type ProjectState,
+  type ProposalDiffSummary,
   type Scope,
   type ScopeResolution,
   type ScopeTargetKind,
@@ -332,12 +336,49 @@ const JUDGMENT_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const PROPOSE_REVIEW_NAME = 'propose_review';
+
+/**
+ * 预审提案工具：写工具，但只写一条 record_proposal（内含一条 record_review）。
+ * 草案校验、命令构造与 plan 检查全部来自 core 的 buildReviewProposalCommand；
+ * MCP 不复制规则，也不执行内嵌的审查命令。
+ */
+const REVIEW_PROPOSAL_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: PROPOSE_REVIEW_NAME,
+    description:
+      '把结构化预审草案落成提案：构造一条 record_proposal（内含一条 record_review），复用既有 checkPlan 预演与事实 diff，再由命令层写入。草案引用（条件 / 证据 / 改动）与状态全部由命令层校验；基线过期返回 VERSION_CONFLICT，重复 proposalId 由命令层拒绝。只记录提案，不执行审查命令；批准与应用仍由人完成。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        item: {
+          type: 'string',
+          minLength: 1,
+          description: '事项 id 或唯一名称。',
+        },
+        draft: {
+          type: 'object',
+          description:
+            '结构化预审草案：{ verdict: approve|reject, reason, findings?: [{ criterionId, status, kind?, evidenceId?, changeId?, note? }], proposalId?, planId?, baselineRevision?, intent? }。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '可选：只校验并返回提案摘要，不写入。',
+        },
+      },
+      required: ['item', 'draft'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
     ...SCOPE_TOOL_DEFINITIONS,
     ...DRAFT_TOOL_DEFINITIONS,
     ...JUDGMENT_TOOL_DEFINITIONS,
+    ...REVIEW_PROPOSAL_TOOL_DEFINITIONS,
   ];
 }
 
@@ -609,6 +650,95 @@ async function judgeItem(backend: AgentToolBackend, input: unknown): Promise<Jud
   return buildJudgment(state, item, { generatedAt: backend.now() });
 }
 
+interface ProposeReviewOutput {
+  ok: true;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  blocking: number;
+  warning: number;
+  diff: ProposalDiffSummary;
+  /** 写入后的 revision；dryRun 时为 null。 */
+  revision: number | null;
+  eventIds: string[];
+}
+
+/**
+ * 预审提案：只构造并（可选）写入 record_proposal，不执行内嵌的 record_review。
+ * 草案校验与 plan 检查复用 core，MCP 不新增规则或门禁。
+ */
+async function proposeReview(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeReviewOutput> {
+  const tool = PROPOSE_REVIEW_NAME;
+  const args = input as Record<string, unknown>;
+  const itemRef = requireScopeString(args['item'], 'item', tool);
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', { tool, field: 'dryRun' });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+  const built = buildReviewProposalCommand(
+    state,
+    { item: itemRef, draft: args['draft'] },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      blocking: built.blocking,
+      warning: built.warning,
+      diff: built.diff,
+      revision: null,
+      eventIds: [],
+    };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ok: true,
+    dryRun: false,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    blocking: built.blocking,
+    warning: built.warning,
+    diff: built.diff,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -639,6 +769,8 @@ async function callTool(
       output = await reviewDraft(backend, args);
     } else if (name === JUDGE_ITEM_NAME) {
       output = await judgeItem(backend, args);
+    } else if (name === PROPOSE_REVIEW_NAME) {
+      output = await proposeReview(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }

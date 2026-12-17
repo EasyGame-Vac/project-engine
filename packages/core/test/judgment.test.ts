@@ -2,10 +2,22 @@ import { describe, expect, it } from 'vitest';
 import {
   JUDGMENT_SCHEMA_VERSION,
   buildJudgment,
+  buildReviewProposalCommand,
+  createSequentialIds,
+  createSteppingClock,
+  createSystemContext,
+  parseReviewDraft,
+  projectChanges,
   projectFindings,
   type Judgment,
 } from '../src/index.js';
-import { addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
+import {
+  FIXED_START,
+  addNode,
+  catchDomainError,
+  makeService,
+  submitForReview,
+} from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
@@ -13,6 +25,32 @@ type Service = ReturnType<typeof makeService>;
 
 function judgment(svc: Service, target: string): Judgment {
   return buildJudgment(svc.state, target, { generatedAt: GENERATED_AT });
+}
+
+/** 与命令层无关的稳定上下文：顺序 id + 步进时钟，便于重复构建。 */
+function proposalContext() {
+  return createSystemContext({
+    ids: createSequentialIds(1000),
+    clock: createSteppingClock(FIXED_START),
+    actor: { id: 'reviewer', type: 'user' },
+  });
+}
+
+/** 一个带必要 / 可选条件的事项，事件与 revision 都由命令层产生。 */
+function makeReviewTarget(svc: Service, name = '待审查事项') {
+  const itemId = addNode(svc, svc.state.project.rootId, name, { status: 'in_progress' });
+  svc.dispatch({ type: 'add_criterion', nodeId: itemId, description: '测试通过', required: true });
+  svc.dispatch({ type: 'add_criterion', nodeId: itemId, description: '文档更新', required: false });
+  const [required, optional] = svc.state.items[itemId]!.criteria;
+  return { itemId, required: required!, optional: optional! };
+}
+
+function buildProposal(svc: Service, itemId: string, draft: unknown) {
+  return buildReviewProposalCommand(
+    svc.state,
+    { item: itemId, draft },
+    proposalContext(),
+  );
 }
 
 describe('判断请求 judgment/v1', () => {
@@ -228,5 +266,262 @@ describe('判断请求 judgment/v1', () => {
     expect(catchDomainError(() => judgment(svc, svc.state.project.rootId)).code).toBe(
       'NODE_NOT_FOUND',
     );
+  });
+});
+
+describe('结构化预审草案 → 提案', () => {
+  it('合法草案只生成一条 record_proposal（内含一条 record_review），落库后事项 / 证据 / 条件 / 发现零变化', () => {
+    const svc = makeService();
+    const { itemId, required } = makeReviewTarget(svc);
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: itemId,
+      uri: 'docs/report.md',
+      criterionIds: [required.id],
+    });
+    const evidenceId = svc.state.items[itemId]!.evidence[0]!.id;
+    svc.dispatch({
+      type: 'record_change',
+      itemId,
+      commit: 'a'.repeat(40),
+      summary: '实现改动',
+      files: [{ path: 'src/a.ts', additions: 3, deletions: 1 }],
+    });
+    const changeId = projectChanges(svc.state)[0]!.changeId;
+    submitForReview(svc, itemId);
+    // 先有一条历史审查与发现，验证提案不会改动发现投影。
+    svc.dispatch({
+      type: 'record_review',
+      itemId,
+      verdict: 'reject',
+      reason: '旧结论',
+      findings: [{ criterionId: required.id, status: 'concern', note: '旧发现' }],
+    });
+
+    const draft = {
+      verdict: 'reject',
+      reason: '证据未覆盖边界',
+      findings: [
+        {
+          criterionId: required.id,
+          status: 'fail',
+          kind: 'evidence',
+          evidenceId,
+          changeId,
+          note: '缺少边界用例',
+        },
+      ],
+      proposalId: 'proposal:review-1',
+      intent: '记录一次预审',
+    };
+    const built = buildProposal(svc, itemId, draft);
+    expect(built.ok).toBe(true);
+    if (!built.ok) throw new Error('合法草案必须生成提案');
+
+    expect(built.command.type).toBe('record_proposal');
+    expect(built.command.commands).toHaveLength(1);
+    expect(built.command.commands[0]!.type).toBe('record_review');
+    expect(built.reviewCommand).toMatchObject({
+      type: 'record_review',
+      itemId,
+      verdict: 'reject',
+      reason: '证据未覆盖边界',
+    });
+    expect(built.reviewCommand.findings).toEqual([
+      {
+        criterionId: required.id,
+        status: 'fail',
+        kind: 'evidence',
+        evidenceId,
+        changeId,
+        note: '缺少边界用例',
+      },
+    ]);
+    // 内嵌命令只记录审查事实：预演 diff 必须为零。
+    expect(built.diff).toEqual({ added: 0, updated: 0, removed: 0 });
+    expect(built.blocking).toBe(0);
+
+    const beforeItem = svc.state.items[itemId]!;
+    const beforeFindings = projectFindings(svc.state);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    svc.dispatch(built.command);
+
+    expect(svc.revision).toBe(revision + 1);
+    expect(svc.state.events).toHaveLength(eventCount + 1);
+    expect(svc.state.events.at(-1)!.type).toBe('plan.proposed');
+    // 提案不是执行：事项、证据、条件与发现投影都必须是原对象 / 原值。
+    expect(svc.state.items[itemId]).toBe(beforeItem);
+    expect(projectFindings(svc.state)).toEqual(beforeFindings);
+    expect(svc.state.events.filter((event) => event.type === 'review.recorded')).toHaveLength(
+      1,
+    );
+  });
+
+  it('引用或字段非法时返回稳定错误码：条件 / 状态 / 类型 / 证据 / 改动 / 理由', () => {
+    const svc = makeService();
+    const { itemId, required, optional } = makeReviewTarget(svc);
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: itemId,
+      uri: 'docs/report.md',
+      criterionIds: [required.id],
+    });
+    const evidenceId = svc.state.items[itemId]!.evidence[0]!.id;
+    svc.dispatch({
+      type: 'record_change',
+      itemId,
+      commit: 'b'.repeat(40),
+      summary: '本事项改动',
+      files: [{ path: 'src/b.ts' }],
+    });
+    const otherItem = addNode(svc, svc.state.project.rootId, '别的事项', {
+      status: 'in_progress',
+    });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: otherItem,
+      description: '别的条件',
+      required: true,
+    });
+    const otherCriterion = svc.state.items[otherItem]!.criteria[0]!.id;
+    svc.dispatch({
+      type: 'record_change',
+      itemId: otherItem,
+      commit: 'c'.repeat(40),
+      summary: '别的事项改动',
+      files: [{ path: 'src/c.ts' }],
+    });
+    const otherChangeId = projectChanges(svc.state).find(
+      (change) => change.itemId === otherItem,
+    )!.changeId;
+
+    const error = (draft: unknown) =>
+      catchDomainError(() => buildProposal(svc, itemId, draft));
+
+    const foreignCriterion = error({
+      verdict: 'reject',
+      reason: '条件不属于该事项',
+      findings: [{ criterionId: otherCriterion, status: 'fail' }],
+    });
+    expect(foreignCriterion.code).toBe('NODE_NOT_FOUND');
+    expect(foreignCriterion.message).toContain(otherCriterion);
+
+    const badStatus = error({
+      verdict: 'reject',
+      reason: '状态非法',
+      findings: [{ criterionId: required.id, status: 'maybe' }],
+    });
+    expect(badStatus.code).toBe('INVALID_ARGUMENT');
+    expect(badStatus.message).toContain('status');
+
+    const badKind = error({
+      verdict: 'reject',
+      reason: '类型非法',
+      findings: [{ criterionId: required.id, status: 'fail', kind: 'guess' }],
+    });
+    expect(badKind.code).toBe('INVALID_ARGUMENT');
+    expect(badKind.message).toContain('kind');
+
+    const foreignEvidence = error({
+      verdict: 'reject',
+      reason: '证据不属于该条件',
+      findings: [{ criterionId: optional.id, status: 'fail', evidenceId }],
+    });
+    expect(foreignEvidence.code).toBe('INVALID_ARGUMENT');
+    expect(foreignEvidence.message).toContain('不属于该条件');
+
+    const foreignChange = error({
+      verdict: 'reject',
+      reason: '改动不属于该事项',
+      findings: [{ criterionId: required.id, status: 'fail', changeId: otherChangeId }],
+    });
+    expect(foreignChange.code).toBe('INVALID_ARGUMENT');
+    expect(foreignChange.message).toContain('不属于该事项');
+
+    const emptyReason = error({ verdict: 'reject', reason: '   ' });
+    expect(emptyReason.code).toBe('INVALID_ARGUMENT');
+    expect(emptyReason.message).toContain('reason');
+  });
+
+  it('基线过期返回 VERSION_CONFLICT，草案不落库', () => {
+    const svc = makeService();
+    const { itemId } = makeReviewTarget(svc);
+    submitForReview(svc, itemId);
+    const revision = svc.revision;
+
+    const stale = catchDomainError(() =>
+      buildProposal(svc, itemId, {
+        verdict: 'approve',
+        reason: '通过',
+        proposalId: 'proposal:stale',
+        baselineRevision: revision - 1,
+      }),
+    );
+
+    expect(stale.code).toBe('VERSION_CONFLICT');
+    expect(stale.message).toContain('已过期');
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.filter((event) => event.type === 'plan.proposed')).toHaveLength(0);
+  });
+
+  it('重复 proposalId 由 record_proposal 命令层拒绝', () => {
+    const svc = makeService();
+    const { itemId } = makeReviewTarget(svc);
+    const draft = { verdict: 'approve', reason: '通过', proposalId: 'proposal:dup' };
+
+    const first = buildProposal(svc, itemId, draft);
+    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error('首次草案必须生成提案');
+    svc.dispatch(first.command);
+
+    const second = buildProposal(svc, itemId, draft);
+    expect(second.ok).toBe(true);
+    if (!second.ok) throw new Error('重复 id 在构建阶段不拦截，交给命令层');
+    const revision = svc.revision;
+    const duplicate = catchDomainError(() => svc.dispatch(second.command));
+
+    expect(duplicate.code).toBe('DUPLICATE');
+    expect(duplicate.message).toContain('proposal:dup');
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('草案结构未知字段 / 缺少提案 id / 事项不存在 fail fast；parseReviewDraft 归一化省略字段', () => {
+    const svc = makeService();
+    const { itemId } = makeReviewTarget(svc);
+
+    const unknown = catchDomainError(() =>
+      buildProposal(svc, itemId, { verdict: 'approve', reason: '通过', extra: true }),
+    );
+    expect(unknown.code).toBe('INVALID_ARGUMENT');
+    expect(unknown.message).toContain('extra');
+
+    const missingProposalId = catchDomainError(() =>
+      buildProposal(svc, itemId, { verdict: 'approve', reason: '通过' }),
+    );
+    expect(missingProposalId.code).toBe('INVALID_ARGUMENT');
+    expect(missingProposalId.message).toContain('提案 id');
+
+    const missingItem = catchDomainError(() =>
+      buildProposal(svc, 'missing-item', {
+        verdict: 'approve',
+        reason: '通过',
+        proposalId: 'proposal:missing-item',
+      }),
+    );
+    expect(missingItem.code).toBe('NODE_NOT_FOUND');
+
+    expect(
+      parseReviewDraft({
+        verdict: 'approve',
+        reason: '  通过  ',
+        findings: [{ criterionId: ' c1 ', status: 'pass' }],
+      }),
+    ).toEqual({
+      verdict: 'approve',
+      reason: '通过',
+      findings: [{ criterionId: 'c1', status: 'pass' }],
+    });
   });
 });
