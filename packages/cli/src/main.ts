@@ -36,6 +36,7 @@ import {
   buildInbox,
   buildInquiries,
   buildIntakeContext,
+  buildJudgment,
   buildMissionBoard,
   buildProjectMemory,
   buildReviewPacket,
@@ -145,7 +146,7 @@ import { HubClient, HubError, type ProjectListItem } from './client.js';
 import { configPath, loadConfig, readConfigFile, saveConfig, type CliConfig } from './config.js';
 import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, readGitChange, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
 import { createHubAgentBackend, runMcpServer } from './mcp.js';
-import { renderPlanDiff, renderTree } from './render.js';
+import { renderJudgment, renderPlanDiff, renderTree } from './render.js';
 import { registerAuxNodes, resolveNode, resolveProject } from './resolve.js';
 
 const HELP = `研发中台 CLI（rdhub）
@@ -195,6 +196,8 @@ const HELP = `研发中台 CLI（rdhub）
   risk dispositions [--risk <风险>] [--json]
                                        风险处置投影（最新在前，只读；处置 ≠ 关闭，风险状态不变）
   review <事项> [--json]               审查包：契约 / 条件与证据 / 检查 / 可证伪性 / 未决问题 / 未处置发现 / 最新结论与历史（只读）
+  judge <事项> [--json]                判断请求：review 事项逐条必要条件给出证据 / 最新检查（含 fail / stale）/
+                                       最近改动 / 历史发现 / 可证伪提示；非 review 返回 decision:null 与原因（只读，不产生事件）
   review record <事项> --verdict approve|reject --reason <原因>
          [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]]...
                                        记录审查结论：只追加 review.recorded 并快照当时条件状态；
@@ -3305,6 +3308,29 @@ const handlers: Record<string, Handler> = {
         return;
       }
       process.stdout.write(`${renderReview(packet, state)}\n`);
+    } catch (error) {
+      failDomain(error);
+    }
+  },
+
+  /**
+   * 判断请求：只读信封，组合开工包 / 审查 / 发现投影。
+   * 不记录结论、不产生事件、不改 revision；非 review 事项明确返回 decision:null。
+   */
+  async judge(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub judge <事项> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const item = resolveNode(model, ref);
+    try {
+      const request = buildJudgment(state, item.id, {
+        generatedAt: state.project.updatedAt,
+      });
+      if (flagBool(args.flags, 'json')) {
+        print(request);
+        return;
+      }
+      process.stdout.write(`${renderJudgment(request).join('\n')}\n`);
     } catch (error) {
       failDomain(error);
     }

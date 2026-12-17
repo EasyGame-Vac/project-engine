@@ -5,6 +5,7 @@ import {
   SCOPE_RESOLUTIONS,
   SCOPE_TARGET_KINDS,
   buildScope,
+  buildJudgment,
   callAgentTool,
   checkVersionDraft,
   compileVersionDraftStructure,
@@ -17,6 +18,7 @@ import {
   type AgentToolDefinition,
   type AgentToolDispatchResult,
   type Command,
+  type Judgment,
   type ProjectState,
   type Scope,
   type ScopeResolution,
@@ -304,8 +306,39 @@ const DRAFT_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const JUDGE_ITEM_NAME = 'judge_item';
+
+/**
+ * 判断请求工具：只读信封。字段全部来自 core 的 buildJudgment
+ * （内部组合 brief/v1、review/v1 与 finding/v1）；MCP 不复制规则、不记录结论。
+ */
+const JUDGMENT_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: JUDGE_ITEM_NAME,
+    description:
+      '读取事项判断请求 judgment/v1：组合开工包 brief/v1、审查包 review/v1 与 finding/v1，只读。review 事项逐条必要条件给出证据 / 最新检查（含 fail / stale）/ 最近改动 / 历史发现 / 可证伪提示；非 review 事项返回 decision:null 与原因，不伪造请求。不记录结论、不产生事件、不改 revision。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        item: {
+          type: 'string',
+          minLength: 1,
+          description: '事项 id 或唯一名称。',
+        },
+      },
+      required: ['item'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
-  return [...listAgentTools(), ...SCOPE_TOOL_DEFINITIONS, ...DRAFT_TOOL_DEFINITIONS];
+  return [
+    ...listAgentTools(),
+    ...SCOPE_TOOL_DEFINITIONS,
+    ...DRAFT_TOOL_DEFINITIONS,
+    ...JUDGMENT_TOOL_DEFINITIONS,
+  ];
 }
 
 function requireScopeString(value: unknown, field: string, tool: string): string {
@@ -559,6 +592,23 @@ async function reviewDraft(
   };
 }
 
+/**
+ * 判断请求：只读 getState 后调用 core 的 buildJudgment，与 CLI judge / Web 同源。
+ * 非 review 事项是正常结果（decision:null），不是错误；未知事项由 core Fail Fast。
+ */
+async function judgeItem(backend: AgentToolBackend, input: unknown): Promise<Judgment> {
+  const args = input as Record<string, unknown>;
+  const item = args['item'];
+  if (typeof item !== 'string' || item.trim().length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', 'item 必须是非空字符串', {
+      tool: JUDGE_ITEM_NAME,
+      field: 'item',
+    });
+  }
+  const state = await backend.getState();
+  return buildJudgment(state, item, { generatedAt: backend.now() });
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -587,6 +637,8 @@ async function callTool(
       output = await recordScopeDecision(backend, args);
     } else if (name === REVIEW_DRAFT_NAME) {
       output = await reviewDraft(backend, args);
+    } else if (name === JUDGE_ITEM_NAME) {
+      output = await judgeItem(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }

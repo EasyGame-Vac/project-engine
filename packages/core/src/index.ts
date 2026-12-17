@@ -8,6 +8,7 @@ export * from './derived.js';
 export * from './checks.js';
 export * from './review.js';
 export * from './findings.js';
+export * from './judgment.js';
 export * from './inquiry.js';
 export * from './alignment.js';
 export * from './scope.js';

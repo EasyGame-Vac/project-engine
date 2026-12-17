@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   DomainError,
   ProjectService,
+  buildJudgment,
   buildScope,
   createSequentialIds,
   createSteppingClock,
@@ -286,7 +287,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定十三个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定十四个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -311,6 +312,7 @@ describe('MCP stdio 协议帧', () => {
       'get_scope_context',
       'record_scope_decision',
       'review_draft',
+      'judge_item',
     ]);
     for (const tool of tools) {
       expect(typeof tool['description']).toBe('string');
@@ -322,6 +324,41 @@ describe('MCP stdio 协议帧', () => {
     expect(reviewDraft['description']).toContain('只读');
     expect(reviewDraft['description']).toContain('不应用');
     expect(reviewDraft['description']).toContain('不改变项目');
+  });
+
+  it('judge_item 与 core buildJudgment 同源：非 review 明确 null，review 给出请求且只读', async () => {
+    const { svc, itemId, backend } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const notReview = toolPayload(await callToolFrame(session, 'judge_item', { item: itemId }));
+    expect(notReview.isError).toBe(false);
+    expect(notReview.parsed['decision']).toBeNull();
+    expect(notReview.parsed['reason']).toContain('in_progress');
+    expect(notReview.parsed['sources']).toEqual({
+      brief: 'brief/v1',
+      review: 'review/v1',
+      findings: 'finding/v1',
+    });
+
+    svc.dispatch({ type: 'change_status', nodeId: itemId, to: 'review' });
+    const reviewRevision = svc.revision;
+    const reviewEvents = svc.state.events.length;
+    const frame = toolPayload(await callToolFrame(session, 'judge_item', { item: itemId }));
+    expect(frame.isError).toBe(false);
+    expect(frame.parsed['decision']).not.toBeNull();
+    expect(frame.parsed).toEqual(
+      JSON.parse(
+        JSON.stringify(buildJudgment(svc.state, itemId, { generatedAt: FIXED_NOW })),
+      ) as Record<string, unknown>,
+    );
+
+    // 只读：工具调用不产生事件、不推进 revision。
+    expect(svc.state.events.length).toBe(reviewEvents);
+    expect(svc.revision).toBe(reviewRevision);
+    expect(svc.revision).toBeGreaterThan(revision);
+    expect(svc.state.events.length).toBeGreaterThan(eventCount);
   });
 
   it('tools/call 领域错误与未知工具返回 isError:true 的 text 内容，不是 JSON-RPC error', async () => {

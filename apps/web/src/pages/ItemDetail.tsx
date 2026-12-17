@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   FINDING_RESOLUTIONS,
+  buildJudgment,
   buildReviewPacket,
   changesForItem,
   isItemActive,
@@ -345,6 +346,12 @@ export function ItemDetailPage({
         itemId: selectedNodeId,
       }),
     };
+  }, [state, selectedNodeId]);
+  // 判断请求来自 core 的 judgment/v1 信封（与 CLI judge / MCP judge_item 同一函数）；
+  // 非 review 事项明确 decision:null，页面不伪造条件清单。
+  const judgment = useMemo(() => {
+    if (!selectedNodeId || !state.items[selectedNodeId]) return null;
+    return buildJudgment(state, selectedNodeId, { generatedAt: state.project.updatedAt });
   }, [state, selectedNodeId]);
   // 审查发现来自 core 的 finding/v1 投影；已处置切换只改筛选，不重算规则。
   const findings = useMemo(
@@ -821,6 +828,68 @@ export function ItemDetailPage({
       </div>
     );
 
+  const judgmentPanel =
+    judgment === null ? null : (
+      <div className="panel">
+        <h2>判断请求</h2>
+        <p className="muted small">
+          来自 judgment/v1 只读信封：组合开工包 brief/v1、审查包 review/v1 与 finding/v1；
+          CLI `rdhub judge` / MCP `judge_item` 同源，不记录结论、不产生事件。
+        </p>
+        <p className="muted small">
+          {judgment.reason} · revision {judgment.revision}
+        </p>
+        {judgment.decision === null ? null : (
+          <>
+            <p className="muted small">
+              必要条件 {judgment.decision.criteria.length} 条 · 未处置发现{' '}
+              {judgment.decision.openFindingsTotal} 条 · 未决问题{' '}
+              {judgment.decision.openQuestions.length} 条 · 问询{' '}
+              {judgment.decision.inquiries.total} 条未答
+            </p>
+            {judgment.decision.criteria.length === 0 ? (
+              <p className="muted small">没有必要的验收条件。</p>
+            ) : (
+              <ul className="finding-list">
+                {judgment.decision.criteria.map((criterion) => (
+                  <li key={criterion.criterionId}>
+                    <div className="finding-head">
+                      <Tag tone={criterion.status === 'met' ? 'ok' : 'warn'}>
+                        {criterion.status}
+                      </Tag>
+                      <Tag
+                        tone={
+                          criterion.check.outcome === 'fail'
+                            ? 'danger'
+                            : criterion.check.outcome === 'stale'
+                              ? 'warn'
+                              : 'neutral'
+                        }
+                      >
+                        检查 {criterion.check.outcome}
+                      </Tag>
+                      <strong>{criterion.description}</strong>
+                      <code className="finding-id">{criterion.criterionId}</code>
+                    </div>
+                    <p className="muted small">
+                      证据 {criterion.evidence.length} 条 · 最近改动{' '}
+                      {criterion.latestChangeRevision === null
+                        ? '未知'
+                        : `r${criterion.latestChangeRevision}`}{' '}
+                      · 历史发现 {criterion.findings.length} 条 · 可证伪提示{' '}
+                      {criterion.falsification.hints.length === 0
+                        ? '无'
+                        : criterion.falsification.hints.join(', ')}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
+      </div>
+    );
+
   const inquiryPanel = (
     <div className="panel">
       <div className="between">
@@ -1114,6 +1183,7 @@ export function ItemDetailPage({
         {tab !== 'history' && tab !== 'changes' && tab !== 'reviews' ? goalPanel : null}
         {tab !== 'goals' && tab !== 'changes' && tab !== 'reviews' ? timeline : null}
         {tab !== 'goals' && tab !== 'history' && tab !== 'reviews' ? changeTimeline : null}
+        {tab === 'all' || tab === 'reviews' ? judgmentPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewFindingsPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewPanel : null}
         {tab === 'all' ? inquiryPanel : null}

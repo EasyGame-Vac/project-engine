@@ -1,5 +1,7 @@
 import type {
   ItemReadModel,
+  Judgment,
+  JudgmentCriterion,
   NodeStatus,
   PlanDiff,
   PlanDiffCollection,
@@ -43,6 +45,115 @@ export function renderTree(node: ItemReadModel, depth = Number.POSITIVE_INFINITY
   };
   walk(node, 0);
   return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// 判断请求：review 事项的判断材料信封（judgment/v1）
+// ---------------------------------------------------------------------------
+
+/** 判断请求里每条条件最多展开的发现行数；其余只给计数，完整内容用 --json。 */
+const JUDGMENT_FINDING_PREVIEW = 5;
+
+function judgmentCriterionLines(criterion: JudgmentCriterion): string[] {
+  const lines: string[] = [
+    `    - [${criterion.status}] ${criterion.description}（${criterion.criterionId}）`,
+  ];
+  lines.push(
+    criterion.evidence.length === 0
+      ? '      证据：无'
+      : `      证据：${criterion.evidence.map((entry) => entry.uri).join('、')}`,
+  );
+
+  const check = criterion.check;
+  const exit = check.exitCode === null ? '' : `（exit ${check.exitCode}）`;
+  const command = check.command === null ? '' : ` · ${check.command}`;
+  const revision = check.revision === null ? ' · revision 未知' : ` · r${check.revision}`;
+  lines.push(`      检查：${check.outcome}${exit}${command}${revision}`);
+  lines.push(
+    `      最近改动：${
+      criterion.latestChangeRevision === null ? '未知' : `r${criterion.latestChangeRevision}`
+    }`,
+  );
+
+  const open = criterion.findings.filter((finding) => finding.status === 'open').length;
+  lines.push(`      历史发现：${criterion.findings.length} 条（未处置 ${open}）`);
+  for (const finding of criterion.findings.slice(0, JUDGMENT_FINDING_PREVIEW)) {
+    const resolution =
+      finding.latestResolution === null ? '' : ` · 处置 ${finding.latestResolution.resolution}`;
+    lines.push(
+      `        - ${finding.findingStatus} · ${finding.kind} · ${
+        finding.note.trim().length === 0 ? '（无说明）' : finding.note
+      }${resolution}`,
+    );
+  }
+  if (criterion.findings.length > JUDGMENT_FINDING_PREVIEW) {
+    lines.push(
+      `        … 其余 ${criterion.findings.length - JUDGMENT_FINDING_PREVIEW} 条见 --json`,
+    );
+  }
+
+  lines.push(
+    `      可证伪提示：${
+      criterion.falsification.hints.length === 0
+        ? '无'
+        : criterion.falsification.hints.join(', ')
+    }`,
+  );
+  return lines;
+}
+
+/**
+ * 稳定文本渲染：字段全部来自 core 的 judgment/v1 信封（与 MCP / Web 同源）。
+ * 未知保持「未知」，不显示成 0；非 review 事项只显示原因，不伪造条件清单。
+ */
+export function renderJudgment(judgment: Judgment): string[] {
+  const lines: string[] = [
+    `判断请求：${judgment.item.name}（${judgment.item.id}）  ${judgment.schemaVersion} · ${judgment.item.status} · revision ${judgment.revision}`,
+    `  原因：${judgment.reason}`,
+    `  来源：brief ${judgment.sources.brief} · review ${judgment.sources.review} · findings ${judgment.sources.findings}`,
+  ];
+  const decision = judgment.decision;
+  if (decision === null) return lines;
+
+  lines.push(`  必要条件：${decision.criteria.length} 条`);
+  if (decision.criteria.length === 0) lines.push('    （无必要条件）');
+  for (const criterion of decision.criteria) lines.push(...judgmentCriterionLines(criterion));
+
+  lines.push(
+    `  契约：验收 ${decision.contract.acceptance.accepted ? '通过' : '未通过'} · 进度 ${
+      decision.contract.progress.value === null
+        ? '未知'
+        : `${Math.round(decision.contract.progress.value * 100)}%`
+    } · ready ${decision.contract.ready ? '是' : '否'}`,
+  );
+  for (const reason of decision.contract.acceptance.reasons) lines.push(`    - ${reason}`);
+
+  const stats = decision.changes.stats;
+  lines.push(
+    `  最近改动：${decision.changes.count} 条${decision.changes.truncated ? '（已截断）' : ''} · 合计 文件 ${
+      stats.files ?? '未知'
+    } · +${stats.additions ?? '未知'} -${stats.deletions ?? '未知'}`,
+  );
+  lines.push(
+    `  未处置发现：${decision.openFindingsTotal} 条${decision.openFindingsTruncated ? '（已截断）' : ''}`,
+  );
+  lines.push(`  未决问题：${decision.openQuestions.length} 条`);
+  lines.push(
+    `  问询：${decision.inquiries.total} 条未答${decision.inquiries.truncated ? '（已截断）' : ''}`,
+  );
+  lines.push(
+    `  契约偏差：${decision.contractDeviations.total} 条${decision.contractDeviations.truncated ? '（已截断）' : ''}`,
+  );
+  lines.push(`  开工缺口：${decision.gaps.length} 条`);
+  lines.push(
+    decision.latestReview === null
+      ? '  最新审查：未审查'
+      : `  最新审查：${decision.latestReview.verdict ?? '未知结论'} · r${
+          decision.latestReview.projectRevision
+        } · 审查于 ${decision.latestReview.reviewedRevision ?? '未知'}`,
+  );
+  lines.push(`  审查历史：${decision.history.length} 条`);
+  return lines;
 }
 
 // ---------------------------------------------------------------------------
