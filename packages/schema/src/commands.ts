@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Command } from '@project-engine/core';
+import { WORK_RECONCILE_CODES, type Command } from '@project-engine/core';
 
 /**
  * 命令协议：与 @project-engine/core 的 Command 一一对应。
@@ -470,6 +470,14 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     stopConditions: z.array(z.string().trim().min(1).max(200)).min(1).max(5),
     // 可选 0–5 条假设，每条去空白后 1–200 字。
     assumptions: z.array(z.string().trim().min(1).max(200)).max(5).optional(),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+  }),
+  z.object({
+    type: z.literal('acknowledge_work_deviation'),
+    itemId: z.string().min(1),
+    code: z.enum(WORK_RECONCILE_CODES),
+    entityId: z.string().trim().min(1),
     // 与 core 同口径：去空白后 1–2000 字。
     reason: z.string().trim().min(1).max(2000),
   }),

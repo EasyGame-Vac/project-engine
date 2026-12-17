@@ -17,6 +17,7 @@ import { openActionableFindingsFor } from './findings.js';
 import { itemParentId } from './graph.js';
 import { buildInquiries } from './inquiry.js';
 import type {
+  ActorType,
   CriterionStatus,
   DomainEvent,
   ProjectState,
@@ -27,6 +28,12 @@ export const WORK_CONTRACT_SCHEMA_VERSION = 'work-contract/v1' as const;
 
 /** work.contract_recorded 事件类型；与 DomainEventType 保持一致。 */
 export const WORK_CONTRACT_RECORDED_EVENT_TYPE = 'work.contract_recorded' as const;
+
+/** work.deviation_acknowledged 事件类型；与 DomainEventType 保持一致。 */
+export const WORK_DEVIATION_ACKNOWLEDGED_EVENT_TYPE = 'work.deviation_acknowledged' as const;
+
+/** 偏差确认原因去空白后的长度上限。 */
+export const WORK_DEVIATION_ACK_REASON_MAX_LENGTH = 2000;
 
 /** 单份契约引用的验收条件条数上限（至少 1 条）。 */
 export const WORK_CONTRACT_CRITERIA_LIMIT = 20;
@@ -368,6 +375,32 @@ export interface WorkReconcileDeviation {
   entityId: string;
   message: string;
   closeHint: string;
+  /** 当前契约下是否已被逐条确认；确认不改变 severity。 */
+  acknowledged: boolean;
+  ackReason: string | null;
+  ackEventId: string | null;
+  ackActorId: string | null;
+  ackRevision: number | null;
+  /** 确认事件的发生时间；未确认时为 null。 */
+  ackRecordedAt: string | null;
+}
+
+/**
+ * 一条偏差确认记录：事件 payload + 事件元信息。
+ * 坏 payload 跳过，不伪造默认值。
+ */
+export interface WorkDeviationAckRecord {
+  ackId: string;
+  itemId: string;
+  contractId: string;
+  code: WorkReconcileCode;
+  entityId: string;
+  reason: string;
+  eventId: string;
+  projectRevision: number;
+  recordedAt: string;
+  actorId: string;
+  actorType: ActorType;
 }
 
 export interface WorkReconcileCounts {
@@ -387,8 +420,78 @@ export interface WorkReconcile {
   contractId: string | null;
   deviations: WorkReconcileDeviation[];
   counts: WorkReconcileCounts;
-  /** 没有 blocking 偏差时为 true；info / warning 不影响 ready。 */
+  /** 没有未确认的 blocking 偏差时为 true；info / warning 不影响 ready。 */
   ready: boolean;
+}
+
+/**
+ * 解析单条 work.deviation_acknowledged；不是该类型或关键字段损坏时返回 null（整条跳过）。
+ */
+export function workDeviationAckRecordOfEvent(
+  event: DomainEvent,
+): WorkDeviationAckRecord | null {
+  if (event.type !== WORK_DEVIATION_ACKNOWLEDGED_EVENT_TYPE) return null;
+  const payload = event.payload ?? {};
+  const ackId = nonEmptyTextOf(payload['ackId']);
+  const itemId = nonEmptyTextOf(payload['itemId']);
+  const contractId = nonEmptyTextOf(payload['contractId']);
+  const code = nonEmptyTextOf(payload['code']);
+  const entityId = nonEmptyTextOf(payload['entityId']);
+  const reason = nonEmptyTextOf(payload['reason']);
+  if (
+    ackId === null ||
+    itemId === null ||
+    contractId === null ||
+    code === null ||
+    entityId === null ||
+    reason === null
+  ) {
+    return null;
+  }
+  if (!(WORK_RECONCILE_CODES as readonly string[]).includes(code)) return null;
+  return {
+    ackId,
+    itemId,
+    contractId,
+    code: code as WorkReconcileCode,
+    entityId,
+    reason,
+    eventId: event.eventId,
+    projectRevision: event.projectRevision,
+    recordedAt: event.occurredAt,
+    actorId: event.actorId,
+    actorType: event.actorType,
+  };
+}
+
+function ackKeyOf(contractId: string, code: WorkReconcileCode, entityId: string): string {
+  return `${contractId}\u0000${code}\u0000${entityId}`;
+}
+
+/**
+ * 每个 contractId + code + entityId 最新的有效确认：revision 优先，其次事件流顺序。
+ * 旧确认保留在事件流里，但只有最新一条用于投影。
+ */
+function latestWorkDeviationAcks(state: ProjectState): Map<string, WorkDeviationAckRecord> {
+  const events = Array.isArray(state.events) ? state.events : [];
+  const latest = new Map<string, { record: WorkDeviationAckRecord; index: number }>();
+  events.forEach((event, index) => {
+    if (event.projectId !== state.project.id) return;
+    const record = workDeviationAckRecordOfEvent(event);
+    if (record === null) return;
+    const key = ackKeyOf(record.contractId, record.code, record.entityId);
+    const current = latest.get(key);
+    if (
+      current === undefined ||
+      record.projectRevision > current.record.projectRevision ||
+      (record.projectRevision === current.record.projectRevision && index > current.index)
+    ) {
+      latest.set(key, { record, index });
+    }
+  });
+  const result = new Map<string, WorkDeviationAckRecord>();
+  for (const [key, entry] of latest) result.set(key, entry.record);
+  return result;
 }
 
 function versionIdOf(state: ProjectState, itemId: string): string | null {
@@ -419,76 +522,92 @@ const WORK_RECONCILE_CODE_RANK: Record<WorkReconcileCode, number> = Object.fromE
 export function buildWorkReconcile(state: ProjectState, itemId: string): WorkReconcile {
   const contract = buildWorkContract(state, itemId);
   const item = state.items[contract.itemId]!;
+  const contractId = contract.latest?.contractId ?? null;
+  const acks = latestWorkDeviationAcks(state);
   const deviations: WorkReconcileDeviation[] = [];
+  const pushDeviation = (
+    code: WorkReconcileCode,
+    entityId: string,
+    message: string,
+    closeHint: string,
+  ): void => {
+    const ack = contractId === null ? undefined : acks.get(ackKeyOf(contractId, code, entityId));
+    deviations.push({
+      code,
+      severity: WORK_RECONCILE_SEVERITY[code],
+      entityId,
+      message,
+      closeHint,
+      acknowledged: ack !== undefined,
+      ackReason: ack?.reason ?? null,
+      ackEventId: ack?.eventId ?? null,
+      ackActorId: ack?.actorId ?? null,
+      ackRevision: ack?.projectRevision ?? null,
+      ackRecordedAt: ack?.recordedAt ?? null,
+    });
+  };
 
   if (contract.status === 'none' || contract.latest === null) {
-    deviations.push({
-      code: 'contract_missing',
-      severity: WORK_RECONCILE_SEVERITY.contract_missing,
-      entityId: item.id,
-      message: `事项「${item.name}」尚未记录回合契约：承诺与事实尚未对账`,
-      closeHint: `记录回合契约：rdhub work contract ${item.name} --criterion <id> --intent <文本> --stop <文本> --reason <原因>`,
-    });
+    pushDeviation(
+      'contract_missing',
+      item.id,
+      `事项「${item.name}」尚未记录回合契约：承诺与事实尚未对账`,
+      `记录回合契约：rdhub work contract ${item.name} --criterion <id> --intent <文本> --stop <文本> --reason <原因>`,
+    );
   } else {
     for (const criterion of contract.criteria) {
       const label = `${criterion.description}（${criterion.id}）`;
       if (criterion.status !== 'met') {
-        deviations.push({
-          code: 'criterion_unmet',
-          severity: WORK_RECONCILE_SEVERITY.criterion_unmet,
-          entityId: criterion.id,
-          message: `契约验收条件未满足（${criterion.status}）：${label}`,
-          closeHint: `补齐验收条件事实（先补证据再标记满足）：rdhub evidence ${item.name} --criterion ${criterion.id} --uri <链接>；rdhub criterion met ${item.name} ${criterion.id}`,
-        });
+        pushDeviation(
+          'criterion_unmet',
+          criterion.id,
+          `契约验收条件未满足（${criterion.status}）：${label}`,
+          `补齐验收条件事实（先补证据再标记满足）：rdhub evidence ${item.name} --criterion ${criterion.id} --uri <链接>；rdhub criterion met ${item.name} ${criterion.id}`,
+        );
       }
       if (criterion.evidenceCount === 0) {
-        deviations.push({
-          code: 'no_evidence',
-          severity: WORK_RECONCILE_SEVERITY.no_evidence,
-          entityId: criterion.id,
-          message: `契约验收条件缺少证据：${label}`,
-          closeHint: `补证据：rdhub evidence ${item.name} --criterion ${criterion.id} --uri <链接>`,
-        });
+        pushDeviation(
+          'no_evidence',
+          criterion.id,
+          `契约验收条件缺少证据：${label}`,
+          `补证据：rdhub evidence ${item.name} --criterion ${criterion.id} --uri <链接>`,
+        );
       }
       if (criterion.latestCheck === 'fail') {
-        deviations.push({
-          code: 'check_failed',
-          severity: WORK_RECONCILE_SEVERITY.check_failed,
-          entityId: criterion.id,
-          message: `契约验收条件的检查未通过：${label}`,
-          closeHint: `重跑检查：rdhub check ${item.name} --criterion ${criterion.id} -- <命令>`,
-        });
+        pushDeviation(
+          'check_failed',
+          criterion.id,
+          `契约验收条件的检查未通过：${label}`,
+          `重跑检查：rdhub check ${item.name} --criterion ${criterion.id} -- <命令>`,
+        );
       }
       if (criterion.latestCheck === 'stale') {
-        deviations.push({
-          code: 'check_stale',
-          severity: WORK_RECONCILE_SEVERITY.check_stale,
-          entityId: criterion.id,
-          message: `契约验收条件的检查已过期：${label}`,
-          closeHint: `重跑检查：rdhub check ${item.name} --criterion ${criterion.id} -- <命令>`,
-        });
+        pushDeviation(
+          'check_stale',
+          criterion.id,
+          `契约验收条件的检查已过期：${label}`,
+          `重跑检查：rdhub check ${item.name} --criterion ${criterion.id} -- <命令>`,
+        );
       }
     }
 
     for (const change of changesForItem(state, item.id)) {
       if (change.recordedRevision <= contract.latest.revision) continue;
-      deviations.push({
-        code: 'change_after_contract',
-        severity: WORK_RECONCILE_SEVERITY.change_after_contract,
-        entityId: change.changeId,
-        message: `契约（revision ${contract.latest.revision}）之后有改动（revision ${change.recordedRevision}）：${change.summary}`,
-        closeHint: `确认改动后继续：rdhub work ack ${item.name} --reason <原因>`,
-      });
+      pushDeviation(
+        'change_after_contract',
+        change.changeId,
+        `契约（revision ${contract.latest.revision}）之后有改动（revision ${change.recordedRevision}）：${change.summary}`,
+        `确认改动后继续：rdhub work ack ${item.name} --code change_after_contract --entity ${change.changeId} --reason <原因>`,
+      );
     }
 
     for (const finding of openActionableFindingsFor(state, item.id)) {
-      deviations.push({
-        code: 'open_finding',
-        severity: WORK_RECONCILE_SEVERITY.open_finding,
-        entityId: finding.findingId,
-        message: `未处置审查发现（${finding.findingStatus}，条件 ${finding.criterionId}）：${finding.note}`,
-        closeHint: `处置发现：rdhub finding resolve ${finding.findingId} --resolution <fixed|accepted|deferred|invalid> --reason <原因>`,
-      });
+      pushDeviation(
+        'open_finding',
+        finding.findingId,
+        `未处置审查发现（${finding.findingStatus}，条件 ${finding.criterionId}）：${finding.note}`,
+        `处置发现：rdhub finding resolve ${finding.findingId} --resolution <fixed|accepted|deferred|invalid> --reason <原因>`,
+      );
     }
 
     const versionId = versionIdOf(state, item.id);
@@ -503,13 +622,12 @@ export function buildWorkReconcile(state: ProjectState, itemId: string): WorkRec
         (entry.scope === 'version' && versionId !== null && entry.scopeId === versionId),
     );
     for (const inquiry of openInquiries) {
-      deviations.push({
-        code: 'unanswered_inquiry',
-        severity: WORK_RECONCILE_SEVERITY.unanswered_inquiry,
-        entityId: inquiry.id,
-        message: `未回答问询：${inquiry.question}`,
-        closeHint: `回答问询：rdhub inquiry answer ${inquiry.id} --option <n>|--text <回答> --reason <原因>`,
-      });
+      pushDeviation(
+        'unanswered_inquiry',
+        inquiry.id,
+        `未回答问询：${inquiry.question}`,
+        `回答问询：rdhub inquiry answer ${inquiry.id} --option <n>|--text <回答> --reason <原因>`,
+      );
     }
   }
 
@@ -529,9 +647,11 @@ export function buildWorkReconcile(state: ProjectState, itemId: string): WorkRec
     itemId: item.id,
     revision: state.project.revision,
     contractStatus: contract.status,
-    contractId: contract.latest?.contractId ?? null,
+    contractId,
     deviations,
     counts,
-    ready: counts.blocking === 0,
+    ready: deviations.every(
+      (deviation) => deviation.severity !== 'blocking' || deviation.acknowledged,
+    ),
   };
 }

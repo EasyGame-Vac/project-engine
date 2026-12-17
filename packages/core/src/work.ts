@@ -748,7 +748,7 @@ export function draftWorkVerdictPlan(
 
     const reconcile = buildWorkReconcile(state, item.id);
     const blockingDeviations = reconcile.deviations.filter(
-      (deviation) => deviation.severity === 'blocking',
+      (deviation) => deviation.severity === 'blocking' && !deviation.acknowledged,
     );
     if (blockingDeviations.length > 0) {
       const deviationText = blockingDeviations

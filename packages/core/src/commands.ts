@@ -26,6 +26,10 @@ import {
   WORK_CONTRACT_REASON_MAX_LENGTH,
   WORK_CONTRACT_STOP_LIMIT,
   WORK_CONTRACT_TEXT_MAX_LENGTH,
+  WORK_DEVIATION_ACK_REASON_MAX_LENGTH,
+  WORK_RECONCILE_CODES,
+  buildWorkReconcile,
+  type WorkReconcileCode,
 } from './contract.js';
 import { findExpectation, requireGoal, requireVersion } from './evolution.js';
 import { DomainError } from './errors.js';
@@ -421,6 +425,17 @@ export type Command =
       stopConditions: string[];
       /** 0–5 条，每条去空白后 1–200 字。 */
       assumptions?: string[];
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+    }
+  | {
+      type: 'acknowledge_work_deviation';
+      /** 必须是存在、未删除、未完成 / 取消的事项。 */
+      itemId: string;
+      /** 必须命中当前契约对账中的一条偏差。 */
+      code: WorkReconcileCode;
+      /** 与 code 一起定位当前偏差的来源实体 id。 */
+      entityId: string;
       /** 去空白后 1–2000 字。 */
       reason: string;
     };
@@ -3075,6 +3090,92 @@ export function execute(
               intent,
               stopConditions,
               assumptions,
+              reason,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'acknowledge_work_deviation': {
+      // 偏差确认是决定事实：只追加一条 work.deviation_acknowledged，不改任何实体或状态。
+      const item = state.items[command.itemId];
+      if (item === undefined || item.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${command.itemId}`, {
+          itemId: command.itemId,
+        });
+      }
+      if (item.status === 'completed') {
+        throw new DomainError('INVALID_ARGUMENT', `已完成事项不能确认偏差：${item.name}`, {
+          itemId: item.id,
+          status: item.status,
+        });
+      }
+      if (item.status === 'cancelled') {
+        throw new DomainError('INVALID_ARGUMENT', `已取消事项不能确认偏差：${item.name}`, {
+          itemId: item.id,
+          status: item.status,
+        });
+      }
+      const code = command.code;
+      if (!(WORK_RECONCILE_CODES as readonly string[]).includes(code)) {
+        throw new DomainError('INVALID_ARGUMENT', `未知契约偏差 code：${String(code)}`, {
+          itemId: item.id,
+          code,
+        });
+      }
+      const entityId = typeof command.entityId === 'string' ? command.entityId.trim() : '';
+      if (entityId.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '偏差来源实体 id 不能为空', {
+          itemId: item.id,
+        });
+      }
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > WORK_DEVIATION_ACK_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `偏差确认原因去空白后必须是 1–${WORK_DEVIATION_ACK_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: WORK_DEVIATION_ACK_REASON_MAX_LENGTH },
+        );
+      }
+
+      const reconcile = buildWorkReconcile(state, item.id);
+      if (reconcile.contractStatus === 'none' || reconcile.contractId === null) {
+        throw new DomainError('INVALID_ARGUMENT', `事项尚未记录回合契约，不能确认偏差：${item.name}`, {
+          itemId: item.id,
+          contractId: null,
+        });
+      }
+      const deviation = reconcile.deviations.find(
+        (entry) => entry.code === code && entry.entityId === entityId,
+      );
+      if (deviation === undefined) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `当前契约下不存在该偏差：${code}@${entityId}（事项 ${item.name}）`,
+          {
+            itemId: item.id,
+            contractId: reconcile.contractId,
+            code,
+            entityId,
+          },
+        );
+      }
+
+      return commit(
+        state,
+        [
+          draftEvent(
+            'work.deviation_acknowledged',
+            item.id,
+            {
+              ackId: ctx.ids.next('ack'),
+              itemId: item.id,
+              contractId: reconcile.contractId,
+              code,
+              entityId,
               reason,
             },
             reason,

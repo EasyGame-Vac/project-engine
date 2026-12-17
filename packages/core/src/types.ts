@@ -8,6 +8,7 @@
  */
 
 import type { Command } from './commands.js';
+import type { WorkReconcileCode } from './contract.js';
 import type { ReviewCriterionSnapshot, ReviewFinding, ReviewVerdict } from './review.js';
 
 // ---------------------------------------------------------------------------
@@ -277,7 +278,8 @@ export type DomainEventType =
   | 'inquiry.recorded'
   | 'inquiry.answered'
   | 'alignment.recorded'
-  | 'work.contract_recorded';
+  | 'work.contract_recorded'
+  | 'work.deviation_acknowledged';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -515,6 +517,21 @@ export interface WorkContractRecordedPayload {
   /** 0–5 条，每条去空白后 1–200 字。 */
   assumptions: string[];
   /** 去空白后 1–2000 字。 */
+  reason: string;
+}
+
+/**
+ * work.deviation_acknowledged 事件 payload。
+ *
+ * 逐条确认一条当前契约偏差：只追加决定事实，不改事项、验收条件、证据、进度或状态。
+ * 契约重新记录后 contractId 变化，旧确认不再适用于新契约。
+ */
+export interface WorkDeviationAcknowledgedPayload {
+  ackId: string;
+  itemId: string;
+  contractId: string;
+  code: WorkReconcileCode;
+  entityId: string;
   reason: string;
 }
 

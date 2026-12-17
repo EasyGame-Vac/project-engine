@@ -2,14 +2,20 @@ import { describe, expect, it } from 'vitest';
 import {
   WORK_CONTRACT_RECORDED_EVENT_TYPE,
   WORK_CONTRACT_SCHEMA_VERSION,
+  WORK_DEVIATION_ACKNOWLEDGED_EVENT_TYPE,
+  WORK_DEVIATION_ACK_REASON_MAX_LENGTH,
+  WORK_RECONCILE_SCHEMA_VERSION,
   buildWorkContract,
+  buildWorkReconcile,
   type Command,
   type DomainEvent,
   type ProjectService,
+  type WorkReconcileCode,
 } from '../src/index.js';
 import { addNode, catchDomainError, completeLeaf, makeService } from './helpers.js';
 
 type RecordWorkContractCommand = Extract<Command, { type: 'record_work_contract' }>;
+type AcknowledgeWorkDeviationCommand = Extract<Command, { type: 'acknowledge_work_deviation' }>;
 
 function addItem(
   svc: ProjectService,
@@ -378,5 +384,286 @@ describe('回合契约 work-contract/v1', () => {
     svc.dispatch({ type: 'delete_node', nodeId: item, reason: '删除' });
     const error = catchDomainError(() => buildWorkContract(svc.state, item));
     expect(error.code).toBe('NODE_NOT_FOUND');
+  });
+
+  it('确认偏差只追加一条事件；重复确认以最新为准，重新记录契约后旧确认不再适用', () => {
+    expect(WORK_DEVIATION_ACKNOWLEDGED_EVENT_TYPE).toBe('work.deviation_acknowledged');
+    expect(WORK_RECONCILE_SCHEMA_VERSION).toBe('reconcile/v1');
+
+    const svc = makeService();
+    const item = addItem(svc, '事项 A', ['条件一']);
+    const [criterionId] = criterionIdsOf(svc, item);
+    recordContract(svc, item, { criteriaIds: [criterionId!] });
+
+    const before = buildWorkReconcile(svc.state, item);
+    expect(before.deviations.map((entry) => entry.code)).toEqual([
+      'criterion_unmet',
+      'no_evidence',
+    ]);
+    expect(before.deviations.every((entry) => !entry.acknowledged)).toBe(true);
+    expect(before.ready).toBe(false);
+
+    const beforeItem = JSON.stringify(svc.state.items[item]);
+    const beforeRevision = svc.revision;
+    const beforeEvents = svc.state.events.length;
+    const ack = svc.dispatch({
+      type: 'acknowledge_work_deviation',
+      itemId: item,
+      code: 'criterion_unmet',
+      entityId: `  ${criterionId!}  `,
+      reason: '  已人工核对，接受该偏差  ',
+    });
+    expect(ack).toHaveLength(1);
+    expect(ack[0]!.type).toBe('work.deviation_acknowledged');
+    expect(ack[0]!.nodeId).toBe(item);
+    expect(ack[0]!.projectRevision).toBe(beforeRevision + 1);
+    expect(ack[0]!.reason).toBe('已人工核对，接受该偏差');
+    expect(ack[0]!.payload).toMatchObject({
+      itemId: item,
+      code: 'criterion_unmet',
+      entityId: criterionId,
+      reason: '已人工核对，接受该偏差',
+    });
+    expect(typeof ack[0]!.payload['ackId']).toBe('string');
+    const firstContractId = ack[0]!.payload['contractId'];
+    expect(typeof firstContractId).toBe('string');
+    expect(svc.state.events).toHaveLength(beforeEvents + 1);
+    // 事项、验收条件、证据与状态都不变。
+    expect(JSON.stringify(svc.state.items[item])).toBe(beforeItem);
+
+    const after = buildWorkReconcile(svc.state, item);
+    const acknowledged = after.deviations.find((entry) => entry.code === 'criterion_unmet')!;
+    expect(acknowledged).toMatchObject({
+      code: 'criterion_unmet',
+      severity: 'blocking',
+      entityId: criterionId,
+      acknowledged: true,
+      ackReason: '已人工核对，接受该偏差',
+      ackActorId: 'tester',
+      ackRevision: beforeRevision + 1,
+      ackEventId: ack[0]!.eventId,
+      ackRecordedAt: ack[0]!.occurredAt,
+    });
+    // 另一条偏差未确认，仍阻止 ready。
+    expect(after.deviations.find((entry) => entry.code === 'no_evidence')!.acknowledged).toBe(
+      false,
+    );
+    expect(after.ready).toBe(false);
+
+    // 同一偏差重复确认：追加新事件，最新一条用于投影，历史保留。
+    const repeated = svc.dispatch({
+      type: 'acknowledge_work_deviation',
+      itemId: item,
+      code: 'criterion_unmet',
+      entityId: criterionId!,
+      reason: '再次确认',
+    });
+    expect(repeated[0]!.projectRevision).toBe(beforeRevision + 2);
+    const latest = buildWorkReconcile(svc.state, item).deviations.find(
+      (entry) => entry.code === 'criterion_unmet',
+    )!;
+    expect(latest.ackReason).toBe('再次确认');
+    expect(latest.ackEventId).toBe(repeated[0]!.eventId);
+    expect(latest.ackRevision).toBe(beforeRevision + 2);
+    expect(
+      svc.state.events.filter((event) => event.type === 'work.deviation_acknowledged'),
+    ).toHaveLength(2);
+
+    // 重新记录契约后 contractId 变化：旧确认不再适用于新契约。
+    recordContract(svc, item, {
+      criteriaIds: [criterionId!],
+      intent: '第二回合',
+      reason: '重新记录契约',
+    });
+    const recontracted = buildWorkReconcile(svc.state, item);
+    expect(recontracted.contractId).not.toBe(firstContractId);
+    expect(recontracted.deviations.every((entry) => !entry.acknowledged)).toBe(true);
+    expect(recontracted.deviations.every((entry) => entry.ackReason === null)).toBe(true);
+    expect(recontracted.deviations.every((entry) => entry.ackEventId === null)).toBe(true);
+
+    // 人为写入指向别的契约的确认（跨契约 ack）：不适用于当前契约。
+    const base = svc.state.events[svc.state.events.length - 1]!;
+    const otherContractAck: DomainEvent = {
+      ...base,
+      eventId: 'event-ack-other-contract',
+      type: 'work.deviation_acknowledged',
+      projectRevision: base.projectRevision + 1,
+      payload: {
+        ackId: 'ack-other-contract',
+        itemId: item,
+        contractId: 'contract-other',
+        code: 'criterion_unmet',
+        entityId: criterionId,
+        reason: '跨契约确认',
+      },
+    };
+    const crossContract = buildWorkReconcile(
+      { ...svc.state, events: [...svc.state.events, otherContractAck] },
+      item,
+    );
+    expect(crossContract.deviations.every((entry) => !entry.acknowledged)).toBe(true);
+  });
+
+  it('确认偏差校验：无契约、未知 code、非当前偏差、原因非法与终态事项全部 fail fast 且不落库', () => {
+    const svc = makeService();
+    const item = addItem(svc, '事项 A', ['条件一']);
+    const [criterionId] = criterionIdsOf(svc, item);
+    recordContract(svc, item, { criteriaIds: [criterionId!] });
+
+    const noContract = addItem(svc, '无契约事项', ['条件一']);
+    const [noContractCriterion] = criterionIdsOf(svc, noContract);
+    const missing = addItem(svc, '不存在的事项', ['条件一']);
+    svc.dispatch({ type: 'delete_node', nodeId: missing, reason: '删除' });
+    const deleted = addItem(svc, '待删除', ['条件一']);
+    svc.dispatch({ type: 'delete_node', nodeId: deleted, reason: '删除' });
+    const cancelled = addItem(svc, '已取消', ['条件一']);
+    svc.dispatch({ type: 'cancel_node', nodeId: cancelled, reason: '不做' });
+    const completed = addItem(svc, '已完成');
+    completeLeaf(svc, completed);
+
+    const ack = (
+      target: string,
+      overrides: Partial<AcknowledgeWorkDeviationCommand> = {},
+    ): DomainEvent[] =>
+      svc.dispatch({
+        type: 'acknowledge_work_deviation',
+        itemId: target,
+        code: 'criterion_unmet',
+        entityId: criterionId!,
+        reason: '确认偏差',
+        ...overrides,
+      });
+
+    const cases: Array<{ label: string; run: () => unknown; code: string }> = [
+      {
+        label: '事项不存在',
+        run: () => ack('item-missing'),
+        code: 'NODE_NOT_FOUND',
+      },
+      {
+        label: '事项已删除',
+        run: () => ack(deleted),
+        code: 'NODE_NOT_FOUND',
+      },
+      {
+        label: '事项已取消',
+        run: () => ack(cancelled),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '事项已完成',
+        run: () => ack(completed),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '无契约',
+        run: () =>
+          ack(noContract, {
+            code: 'criterion_unmet',
+            entityId: noContractCriterion!,
+          }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '未知 code',
+        run: () => ack(item, { code: 'unknown_code' as WorkReconcileCode }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: 'code + entity 不是当前偏差',
+        run: () => ack(item, { code: 'criterion_unmet', entityId: item }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '跨事项条件 id',
+        run: () => ack(item, { entityId: noContractCriterion! }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '空 entity',
+        run: () => ack(item, { entityId: '   ' }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '空原因',
+        run: () => ack(item, { reason: '   ' }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '原因超过上限',
+        run: () =>
+          ack(item, { reason: 'x'.repeat(WORK_DEVIATION_ACK_REASON_MAX_LENGTH + 1) }),
+        code: 'INVALID_ARGUMENT',
+      },
+    ];
+
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    for (const entry of cases) {
+      const error = catchDomainError(entry.run);
+      expect(error.code, entry.label).toBe(entry.code);
+    }
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+    expect(
+      svc.state.events.filter((event) => event.type === 'work.deviation_acknowledged'),
+    ).toHaveLength(0);
+
+    // 原因上限边界仍可用；写入后的确认字段完整。
+    const boundary = ack(item, {
+      reason: 'x'.repeat(WORK_DEVIATION_ACK_REASON_MAX_LENGTH),
+    });
+    expect(boundary).toHaveLength(1);
+    expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('坏 payload 跳过：缺字段、未知 code 或空原因都不伪造确认', () => {
+    const svc = makeService();
+    const item = addItem(svc, '事项 A', ['条件一']);
+    const [criterionId] = criterionIdsOf(svc, item);
+    recordContract(svc, item, { criteriaIds: [criterionId!] });
+    const contractId = buildWorkReconcile(svc.state, item).contractId!;
+    const base = svc.state.events[svc.state.events.length - 1]!;
+    const ackEvent = (
+      eventId: string,
+      offset: number,
+      payload: Record<string, unknown>,
+    ): DomainEvent => ({
+      ...base,
+      eventId,
+      type: 'work.deviation_acknowledged',
+      projectRevision: base.projectRevision + offset,
+      payload,
+    });
+    const valid = {
+      ackId: 'ack-valid',
+      itemId: item,
+      contractId,
+      code: 'criterion_unmet',
+      entityId: criterionId,
+      reason: '有效确认',
+    };
+    const events = [
+      ...svc.state.events,
+      ackEvent('event-ack-bad-1', 1, { ...valid, ackId: '  ' }),
+      ackEvent('event-ack-bad-2', 2, { ...valid, code: 'not_a_code' }),
+      ackEvent('event-ack-bad-3', 3, { ...valid, reason: '   ' }),
+      ackEvent('event-ack-bad-4', 4, { ...valid, contractId: '' }),
+    ];
+    const reconcile = buildWorkReconcile({ ...svc.state, events }, item);
+    expect(reconcile.deviations.every((entry) => !entry.acknowledged)).toBe(true);
+    expect(reconcile.ready).toBe(false);
+
+    const validEvent = ackEvent('event-ack-valid', 5, valid);
+    const withValid = buildWorkReconcile(
+      { ...svc.state, events: [...events, validEvent] },
+      item,
+    );
+    const acked = withValid.deviations.find((entry) => entry.code === 'criterion_unmet')!;
+    expect(acked).toMatchObject({
+      acknowledged: true,
+      ackReason: '有效确认',
+      ackEventId: 'event-ack-valid',
+    });
   });
 });

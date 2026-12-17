@@ -21,6 +21,7 @@ import {
   PROPOSAL_COMMAND_LIMIT,
   REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
+  WORK_RECONCILE_CODES,
   ProjectCalculator,
   assertProposalApplicable,
   buildAlignment,
@@ -126,6 +127,7 @@ import {
   type WorkContract,
   type WorkEpisode,
   type WorkReconcile,
+  type WorkReconcileCode,
   type WorkThread,
 } from '@project-engine/core';
 import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/schema';
@@ -225,6 +227,9 @@ const HELP = `研发中台 CLI（rdhub）
   work contract <事项> --criterion <id>... --intent <文本> --stop <文本>... [--assumption <文本>...] --reason <原因> [--dry-run] [--json]
                                        记录回合契约：只追加 work.contract_recorded，不改事项 / 条件 / 状态；
                                        条件 id 可直接从 work <事项> 的验收条件里复制；--dry-run 只预演不落库
+  work ack <事项> --code <code> --entity <id> --reason <原因> [--json]
+                                       确认一条当前契约偏差：只追加 work.deviation_acknowledged，
+                                       不改事项 / 条件 / 证据 / 状态；旧确认在新契约下不再适用
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
                                        回合裁决：接受完成 / 打回返工 / 改向；--dry-run 只预演不落库；
                                        accept 前检查最新审查：当前有效的 reject 会拒绝（REVIEW_REJECTED），
@@ -743,8 +748,14 @@ function renderWorkReconcile(reconcile: WorkReconcile): string[] {
   }
   for (const deviation of reconcile.deviations) {
     lines.push(
-      `  - [${deviation.severity}] ${deviation.code} · entity=${deviation.entityId} · ${deviation.message}`,
+      `  - [${deviation.severity}${deviation.acknowledged ? ' · 已确认' : ''}] ${deviation.code} · entity=${deviation.entityId} · ${deviation.message}`,
     );
+    if (deviation.acknowledged) {
+      lines.push(`      已确认：${deviation.ackReason ?? '（无理由）'}`);
+      lines.push(
+        `      确认信息：操作者 ${deviation.ackActorId ?? '（未知）'} · ${deviation.ackRecordedAt ?? '（未知时间）'} · revision ${deviation.ackRevision ?? '未知'}`,
+      );
+    }
     lines.push(`      关闭：${deviation.closeHint}`);
   }
   return lines;
@@ -3862,6 +3873,71 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 确认当前契约偏差：只追加一条 work.deviation_acknowledged，不改事项或状态。
+   * 命令层负责校验契约、code + entity 命中与原因长度；同一偏差重复确认保留历史，最新生效。
+   */
+  async 'work ack'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub work ack <事项> --code <code> --entity <id> --reason <原因> [--json]',
+      );
+    }
+    const code = flagString(args.flags, 'code');
+    if (code === undefined || !(WORK_RECONCILE_CODES as readonly string[]).includes(code)) {
+      fail(`--code 必须是当前契约偏差 code：${WORK_RECONCILE_CODES.join('|')}`);
+    }
+    const entityId = flagString(args.flags, 'entity');
+    if (entityId === undefined || entityId.trim().length === 0) {
+      fail('必须给出 --entity <偏差来源实体 id>');
+    }
+    const reason = flagString(args.flags, 'reason');
+    if (reason === undefined || reason.trim().length === 0) fail('必须给出 --reason <原因>');
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`work ack 只支持事项：${target.name}`);
+
+    const command: Command = {
+      type: 'acknowledge_work_deviation',
+      itemId: target.id,
+      code: code as WorkReconcileCode,
+      entityId,
+      reason,
+    };
+    const result = await sendCommand(ctx, project.id, command);
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'work.deviation_acknowledged');
+    const payload = event?.payload ?? {};
+    const ackId = typeof payload['ackId'] === 'string' ? payload['ackId'] : null;
+    const contractId =
+      typeof payload['contractId'] === 'string' ? payload['contractId'] : null;
+    const storedEntityId =
+      typeof payload['entityId'] === 'string' ? payload['entityId'] : entityId.trim();
+    const storedReason = typeof payload['reason'] === 'string' ? payload['reason'] : reason.trim();
+
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        revision: result.revision,
+        ackId,
+        contractId,
+        code,
+        entityId: storedEntityId,
+        itemId: target.id,
+      });
+      return;
+    }
+    process.stdout.write(
+      `已确认偏差：${code}@${storedEntityId} · ${target.name}（${target.id}） · revision ${result.revision}\n` +
+        `确认：${ackId ?? '（未知）'} · 契约：${contractId ?? '（未知）'}\n` +
+        `理由：${storedReason}\n` +
+        `提示：确认只记录决定事实，不改变事项 / 条件 / 证据 / 状态；用 rdhub work ${target.name} 读回。\n`,
+    );
+  },
+
+  /**
    * 工作线程：一个事项的全部回合 + 当前未决，复用核心 thread/v1。
    * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
    */
@@ -6317,8 +6393,10 @@ async function main(): Promise<void> {
   ) {
     key = 'align';
   }
-  // work 默认是单段命令（work <事项>）；只有 work close / work contract 才是子命令。
-  if (first === 'work' && (second === 'close' || second === 'contract')) key = `work ${second}`;
+  // work 默认是单段命令（work <事项>）；只有 work close / work contract / work ack 才是子命令。
+  if (first === 'work' && (second === 'close' || second === 'contract' || second === 'ack')) {
+    key = `work ${second}`;
+  }
   // memory 默认是单段只读命令；memory add / memory retract 才是写入子命令。
   if (first === 'memory' && (second === 'add' || second === 'retract')) key = `memory ${second}`;
   // finding 默认是单段只读命令；只有 finding resolve 才是处置子命令。

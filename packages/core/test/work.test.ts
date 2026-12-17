@@ -1543,4 +1543,173 @@ describe('回合对账 reconcile/v1 与 accept 门禁', () => {
       draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: 'warning 不阻断' }),
     ).toEqual([{ type: 'complete_node', nodeId: item, reason: 'warning 不阻断' }]);
   });
+
+  it('demo：可选条件未满足先拒绝 accept，ack 全部 blocking 后通过；work 仍展示已确认理由；同一 revision 输出稳定', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '契约事项');
+    const criterionId = addOptionalCriterion(svc, item, '可选条件');
+    recordContract(svc, item, criterionId);
+    submitForReview(svc, item);
+
+    // acceptance 已通过，但契约里的一条可选条件未满足。
+    const before = episode(svc.state, item);
+    expect(before.contract.acceptance.accepted).toBe(true);
+    expect(before.reconcile.ready).toBe(false);
+    expect(before.reconcile.deviations.map((entry) => entry.code)).toEqual([
+      'criterion_unmet',
+      'no_evidence',
+    ]);
+    const rejected = catchDomainError(() =>
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '想直接接受' }),
+    );
+    expect(rejected.code).toBe('WORK_CONTRACT_DEVIATION');
+
+    const beforeItem = JSON.stringify(svc.state.items[item]);
+    const beforeStatus = svc.state.items[item]!.status;
+    const beforeRevision = svc.revision;
+    const acks = before.reconcile.deviations.map((deviation, index) => {
+      const events = svc.dispatch({
+        type: 'acknowledge_work_deviation',
+        itemId: item,
+        code: deviation.code,
+        entityId: deviation.entityId,
+        reason: `人工确认偏差 ${index + 1}`,
+      });
+      expect(events).toHaveLength(1);
+      expect(events[0]!.type).toBe('work.deviation_acknowledged');
+      expect(events[0]!.projectRevision).toBe(beforeRevision + index + 1);
+      return events[0]!;
+    });
+
+    // ack 只追加事件：事项状态、验收条件、证据、进度与依赖都不变。
+    expect(JSON.stringify(svc.state.items[item])).toBe(beforeItem);
+    expect(svc.state.items[item]!.status).toBe(beforeStatus);
+
+    const acknowledged = episode(svc.state, item);
+    expect(acknowledged.reconcile.ready).toBe(true);
+    // counts 仍按 severity 统计；确认不降低严重度。
+    expect(acknowledged.reconcile.counts).toEqual({
+      blocking: 2,
+      warning: 0,
+      info: 0,
+      total: 2,
+    });
+    expect(acknowledged.reconcile.deviations).toHaveLength(2);
+    for (const [index, deviation] of acknowledged.reconcile.deviations.entries()) {
+      const ackEvent = acks[index]!;
+      expect(deviation).toMatchObject({
+        severity: 'blocking',
+        acknowledged: true,
+        ackReason: `人工确认偏差 ${index + 1}`,
+        ackActorId: 'tester',
+        ackEventId: ackEvent.eventId,
+        ackRevision: beforeRevision + index + 1,
+        ackRecordedAt: ackEvent.occurredAt,
+      });
+      expect(deviation.ackRecordedAt).not.toBeNull();
+      expect(deviation.ackActorId).not.toBeNull();
+      // work 输出不隐藏已确认偏差：理由、时间与操作者都仍在投影里。
+      expect(deviation.ackReason).toBe(`人工确认偏差 ${index + 1}`);
+    }
+
+    // 同一 revision 输出稳定、读投影不修改状态。
+    const stateBefore = JSON.stringify(svc.state);
+    const first = episode(svc.state, item);
+    const second = episode(svc.state, item);
+    expect(JSON.stringify(first)).toBe(JSON.stringify(second));
+    expect(JSON.stringify(svc.state)).toBe(stateBefore);
+
+    // 全部 blocking 已确认：继续走原有验收门禁并通过 accept。
+    expect(
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '确认偏差后接受' }),
+    ).toEqual([{ type: 'complete_node', nodeId: item, reason: '确认偏差后接受' }]);
+
+    // rework / redirect 不受 ack 影响，仍按原规则生成命令。
+    expect(
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'rework', reason: '仍可返工' }).map(
+        (command) => command.type,
+      ),
+    ).toEqual(['change_status', 'add_progress_record']);
+    expect(
+      draftWorkVerdictPlan(svc.state, item, {
+        verdict: 'redirect',
+        reason: '仍可改向',
+        goal: '新目标',
+      }).map((command) => command.type),
+    ).toEqual(['change_goal', 'add_progress_record']);
+
+    // 未确认的 blocking 偏差仍拒绝 accept。
+    const third = addNode(svc, svc.rootId, '仍有未确认偏差');
+    const thirdCriterion = addOptionalCriterion(svc, third, '可选条件');
+    recordContract(svc, third, thirdCriterion);
+    submitForReview(svc, third);
+    const stillBlocked = catchDomainError(() =>
+      draftWorkVerdictPlan(svc.state, third, { verdict: 'accept', reason: '还有未确认偏差' }),
+    );
+    expect(stillBlocked.code).toBe('WORK_CONTRACT_DEVIATION');
+  });
+
+  it('warning ack：只记录确认、不改变严重度，且 warning 始终不阻断 accept', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '警告事项');
+    const criterionId = addOptionalCriterion(svc, item, '警告条件');
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'repo://warn.txt',
+      criterionIds: [criterionId],
+    });
+    recordContract(svc, item, criterionId);
+    submitForReview(svc, item);
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'b'.repeat(40),
+      summary: '契约后改动',
+      files: [{ path: 'src/a.ts', additions: 1, deletions: 0 }],
+    });
+
+    const before = episode(svc.state, item);
+    expect(before.reconcile.deviations.map((entry) => entry.code)).toEqual([
+      'change_after_contract',
+    ]);
+    const deviation = before.reconcile.deviations[0]!;
+    expect(deviation.severity).toBe('warning');
+    expect(deviation.acknowledged).toBe(false);
+    expect(before.reconcile.ready).toBe(true);
+    expect(
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: 'warning 不阻断' }),
+    ).toEqual([{ type: 'complete_node', nodeId: item, reason: 'warning 不阻断' }]);
+
+    const beforeItem = JSON.stringify(svc.state.items[item]);
+    const events = svc.dispatch({
+      type: 'acknowledge_work_deviation',
+      itemId: item,
+      code: 'change_after_contract',
+      entityId: deviation.entityId,
+      reason: '改动已人工复核',
+    });
+    expect(events).toHaveLength(1);
+    expect(JSON.stringify(svc.state.items[item])).toBe(beforeItem);
+
+    const after = episode(svc.state, item);
+    expect(after.reconcile.counts).toEqual({ blocking: 0, warning: 1, info: 0, total: 1 });
+    expect(after.reconcile.deviations[0]).toMatchObject({
+      code: 'change_after_contract',
+      severity: 'warning',
+      acknowledged: true,
+      ackReason: '改动已人工复核',
+      ackActorId: 'tester',
+    });
+    expect(after.reconcile.deviations[0]!.ackRecordedAt).toBe(events[0]!.occurredAt);
+    expect(after.reconcile.ready).toBe(true);
+    expect(
+      draftWorkVerdictPlan(svc.state, item, {
+        verdict: 'accept',
+        reason: '确认 warning 后仍不阻断',
+      }),
+    ).toEqual([
+      { type: 'complete_node', nodeId: item, reason: '确认 warning 后仍不阻断' },
+    ]);
+  });
 });
