@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   MEMORY_DRAFT_SCHEMA_VERSION,
+  MEMORY_REVIEW_HINT_CODES,
+  MEMORY_REVIEW_HINT_SEVERITY,
   MEMORY_REVIEW_SCHEMA_VERSION,
   ProjectService,
   assertMemoryDraftEvidence,
@@ -87,6 +89,8 @@ describe('记忆复核 memory-review/v1', () => {
     });
     expect(review.conclusions).toEqual([]);
     expect(review.assumptions).toEqual([]);
+    expect(review.assumptionReviews).toEqual([]);
+    expect(review.hints).toEqual([]);
     expect(review.events.length).toBe(svc.state.events.length);
     expect(review.truncation.events.truncated).toBe(false);
     expect(review.outputContract.schemaVersion).toBe(MEMORY_DRAFT_SCHEMA_VERSION);
@@ -189,6 +193,188 @@ describe('记忆复核 memory-review/v1', () => {
     expect(review.assumptions.map((entry) => entry.text)).toEqual(['A 的假设']);
     expect(review.conclusions.map((entry) => entry.text)).toContain('项目级笔记');
     expect(review.conclusions.map((entry) => entry.text)).not.toContain('B 的假设');
+  });
+
+  it('启发式提示：版本已结束 / 开放假设 / 被推翻假设 / 重复文本，顺序与严重度固定', () => {
+    const svc = makeService('提示项目');
+    const versionId = addNode(svc, svc.rootId, 'V1.0', { type: 'version' });
+    const itemId = addNode(svc, versionId, '登录');
+    const versionConclusion = conclusionIdOf(
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'note',
+        text: '版本内的有效结论',
+        scope: 'item',
+        scopeId: itemId,
+      }),
+    );
+    const openAssumption = conclusionIdOf(
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'assumption',
+        text: '尚未审查的假设',
+        scope: 'item',
+        scopeId: itemId,
+      }),
+    );
+    const refutedAssumption = conclusionIdOf(
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'assumption',
+        text: '已被推翻的假设',
+        scope: 'item',
+        scopeId: itemId,
+      }),
+    );
+    svc.dispatch({
+      type: 'record_assumption_review',
+      conclusionId: refutedAssumption,
+      status: 'refuted',
+      reason: '反例',
+    });
+    const duplicateA = conclusionIdOf(
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'note',
+        text: '重复  文本',
+        scope: 'project',
+      }),
+    );
+    const duplicateB = conclusionIdOf(
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'note',
+        text: '重复 文本',
+        scope: 'project',
+      }),
+    );
+    // 版本进入终态后，挂在它下面的有效结论 / 假设仍然存在。
+    svc.dispatch({ type: 'cancel_node', nodeId: versionId, reason: '版本结束' });
+
+    const review = buildMemoryReview(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+    });
+
+    expect(MEMORY_REVIEW_HINT_CODES.map((code) => MEMORY_REVIEW_HINT_SEVERITY[code])).toEqual([
+      'attention',
+      'info',
+      'attention',
+      'attention',
+      'info',
+    ]);
+    expect(review.hints.map((hint) => hint.code)).toEqual([
+      'version_terminal_entry_active',
+      'assumption_open',
+      'assumption_refuted_active',
+      'duplicate_normalized_text',
+    ]);
+    for (const hint of review.hints) {
+      expect(hint.heuristic).toBe(true);
+      expect(hint.severity).toBe(MEMORY_REVIEW_HINT_SEVERITY[hint.code]);
+      expect(hint.closeHint.length).toBeGreaterThan(0);
+    }
+    expect(review.hints[0]!.refs).toEqual(
+      [versionId, versionConclusion, openAssumption, refutedAssumption].sort(),
+    );
+    expect(review.hints[1]!.refs).toEqual([openAssumption]);
+    expect(review.hints[2]!.refs).toEqual([refutedAssumption]);
+    expect(review.hints[3]!.refs).toEqual([duplicateA, duplicateB].sort());
+  });
+
+  it('来源 revision 早于窗口且无后续引用：给出提示；窗口覆盖来源时不提示', () => {
+    const svc = makeService('窗口提示项目');
+    const early = conclusionIdOf(
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'note',
+        text: '窗口之前的结论',
+        scope: 'project',
+      }),
+    );
+    addNode(svc, svc.rootId, 'V1.0', { type: 'version' });
+    const since = svc.revision;
+
+    const review = buildMemoryReview(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      since,
+    });
+    const stale = review.hints.filter(
+      (hint) => hint.code === 'source_before_window_unreferenced',
+    );
+    expect(stale.map((hint) => hint.refs)).toContainEqual([early]);
+
+    const covered = buildMemoryReview(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      since: 0,
+    });
+    expect(
+      covered.hints.some((hint) => hint.code === 'source_before_window_unreferenced'),
+    ).toBe(false);
+  });
+
+  it('假设分节：开放假设与最新审查分开，已撤回的不进入审查列表', () => {
+    const svc = makeService('假设焦点项目');
+    const open = conclusionIdOf(
+      svc.dispatch({ type: 'record_conclusion', kind: 'assumption', text: '开放', scope: 'project' }),
+    );
+    const confirmed = conclusionIdOf(
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'assumption',
+        text: '已确认',
+        scope: 'project',
+      }),
+    );
+    svc.dispatch({
+      type: 'record_assumption_review',
+      conclusionId: confirmed,
+      status: 'confirmed',
+      reason: '验证通过',
+    });
+    const retracted = conclusionIdOf(
+      svc.dispatch({
+        type: 'record_conclusion',
+        kind: 'assumption',
+        text: '已撤回',
+        scope: 'project',
+      }),
+    );
+    svc.dispatch({
+      type: 'retract_conclusion',
+      conclusionId: retracted,
+      reason: '不再需要',
+    });
+
+    const review = buildMemoryReview(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+    });
+    expect(review.assumptions.map((entry) => entry.conclusionId)).toEqual([open]);
+    expect(review.assumptionReviews.map((entry) => entry.conclusionId)).toEqual([confirmed]);
+    expect(review.assumptionReviews[0]!.latestReview?.status).toBe('confirmed');
+  });
+
+  it('提示在同一 revision 稳定，且不改变任何记忆状态', () => {
+    const svc = makeService('稳定项目');
+    svc.dispatch({ type: 'record_conclusion', kind: 'note', text: '重复  文本', scope: 'project' });
+    svc.dispatch({ type: 'record_conclusion', kind: 'note', text: '重复 文本', scope: 'project' });
+    const beforeState = JSON.stringify(svc.state);
+    const beforeMemory = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const options = { generatedAt: svc.state.project.updatedAt };
+    const first = buildMemoryReview(svc.state, options);
+    const second = buildMemoryReview(svc.state, options);
+
+    expect(second).toEqual(first);
+    expect(first.hints.length).toBeGreaterThan(0);
+    expect(JSON.stringify(svc.state)).toBe(beforeState);
+    expect(
+      buildProjectMemory(svc.state, {
+        generatedAt: svc.state.project.updatedAt,
+        status: 'all',
+      }),
+    ).toEqual(beforeMemory);
   });
 
   it('非法 since / limit / version 直接失败', () => {

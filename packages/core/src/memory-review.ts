@@ -33,7 +33,9 @@ import type {
   DomainEvent,
   ProjectState,
   ProposalDiffSummary,
+  VersionRecord,
 } from './types.js';
+import { TERMINAL_STATUSES } from './types.js';
 
 /** 记忆复核协议版本；字段一旦发布就向后兼容，只能新增。 */
 export const MEMORY_REVIEW_SCHEMA_VERSION = 'memory-review/v1' as const;
@@ -184,10 +186,17 @@ export interface MemoryReview {
   conclusions: MemoryEntry[];
   /** 尚未审查、未撤回的假设（assumption/v1 open），已按 limit 截断。 */
   assumptions: AssumptionEntry[];
+  /** 已有最新审查（确认 / 推翻）且未撤回的假设，最近审查在前，已按 limit 截断。 */
+  assumptionReviews: AssumptionEntry[];
   /** 窗口事件摘要（全量，不受 limit 影响）。 */
   eventCounts: MemoryReviewEventCount[];
   /** 窗口事件明细，最近在前，已按 limit 截断。 */
   events: MemoryReviewEvent[];
+  /**
+   * 启发式提示：固定 code 顺序与严重度，每条都带 heuristic: true 与 closeHint。
+   * 只指出可能过期的注意力，不是审查结论，不改变任何记忆状态，也不进入门禁。
+   */
+  hints: MemoryReviewHint[];
   truncation: MemoryReviewTruncations;
   outputContract: MemoryReviewOutputContract;
   boundary: MemoryReviewBoundary;
@@ -243,6 +252,262 @@ function assumptionVersionId(state: ProjectState, entry: AssumptionEntry): strin
 function assumptionInVersion(state: ProjectState, entry: AssumptionEntry, versionId: string): boolean {
   if (entry.scope === 'project') return true;
   return assumptionVersionId(state, entry) === versionId;
+}
+
+// ---------------------------------------------------------------------------
+// 启发式提示：只指出注意力，不做结论、不改状态
+// ---------------------------------------------------------------------------
+
+/**
+ * 提示 code 的固定顺序；hints 数组按这个顺序分组输出。
+ *
+ * 新增 code 只能追加到末尾，保证同一 revision 的既有顺序不变。
+ */
+export const MEMORY_REVIEW_HINT_CODES = [
+  'version_terminal_entry_active',
+  'assumption_open',
+  'assumption_refuted_active',
+  'duplicate_normalized_text',
+  'source_before_window_unreferenced',
+] as const;
+
+export type MemoryReviewHintCode = (typeof MEMORY_REVIEW_HINT_CODES)[number];
+
+export type MemoryReviewHintSeverity = 'attention' | 'info';
+
+/** 严重度是固定映射，不随条目状态或调用方参数变化。 */
+export const MEMORY_REVIEW_HINT_SEVERITY: Readonly<
+  Record<MemoryReviewHintCode, MemoryReviewHintSeverity>
+> = {
+  version_terminal_entry_active: 'attention',
+  assumption_open: 'info',
+  assumption_refuted_active: 'attention',
+  duplicate_normalized_text: 'attention',
+  source_before_window_unreferenced: 'info',
+};
+
+/**
+ * 一条启发式提示。
+ *
+ * heuristic 恒为 true：这是确定性的注意力提示，不是审查结论；
+ * hints 不改变任何记忆状态，也不进入任何门禁或提案校验。
+ */
+export interface MemoryReviewHint {
+  code: MemoryReviewHintCode;
+  severity: MemoryReviewHintSeverity;
+  heuristic: true;
+  /** 人读说明：命中了什么。 */
+  message: string;
+  /** 关闭方式：建议动作，不是自动执行。 */
+  closeHint: string;
+  /** 相关稳定 id（结论 / 假设 / 版本 / 来源），去重后固定排序。 */
+  refs: string[];
+}
+
+/** 每个 code 固定的关闭方式；不在提示里生成自由文本，保证可复现。 */
+const HINT_CLOSE_HINTS: Readonly<Record<MemoryReviewHintCode, string>> = {
+  version_terminal_entry_active:
+    '确认版本是否真的已结束：仍有效的结论可移到项目范围或活跃版本，否则用 record_conclusion 取代 / retract_conclusion 撤回。',
+  assumption_open:
+    '用 record_assumption_review 审查该假设（confirmed / refuted），或 retract_conclusion 撤回。',
+  assumption_refuted_active:
+    '被推翻的假设仍然有效：重新审查（record_assumption_review）或 retract_conclusion 撤回。',
+  duplicate_normalized_text:
+    '确认重复条目是否同义：保留一条，其余用 retract_conclusion 撤回，或用 record_conclusion 合并。',
+  source_before_window_unreferenced:
+    '来源早于窗口且窗口内没有引用：确认是否仍有效；需要时用 record_conclusion 重申或 retract_conclusion 撤回。',
+};
+
+/** 文本规范化：NFKC、去首尾空白、连续空白折叠为一个空格；保留大小写。 */
+function normalizedText(text: string): string {
+  return text.normalize('NFKC').trim().replace(/\s+/gu, ' ');
+}
+
+function textPreview(text: string, limit = 40): string {
+  const flat = normalizedText(text);
+  return flat.length <= limit ? flat : `${flat.slice(0, limit - 1)}…`;
+}
+
+/** 去重并固定排序的引用 id；空 id 直接丢弃。 */
+function sortedRefs(ids: readonly (string | null)[]): string[] {
+  return [...new Set(ids.filter((id): id is string => id !== null && id.length > 0))].sort(
+    compareText,
+  );
+}
+
+/** 结论所属版本；口径与 memory/v1 的版本过滤一致，无法确定时为 null。 */
+function entryVersionId(state: ProjectState, entry: MemoryEntry): string | null {
+  if (entry.scopeId === null) return null;
+  if (entry.scope === 'version') return entry.scopeId;
+  if (entry.scope === 'goal') {
+    const goal = state.goals?.[entry.scopeId];
+    return goal !== undefined && goal.scope === 'version' ? goal.versionId : null;
+  }
+  if (entry.scope === 'item') return containingVersionId(state, entry.scopeId);
+  return null;
+}
+
+/** 已结束（completed / cancelled）且未删除的版本；其它情况为 null。 */
+function terminalVersionOf(state: ProjectState, versionId: string): VersionRecord | null {
+  const version = state.versions[versionId];
+  if (version === undefined || version.deletedAt !== null) return null;
+  return TERMINAL_STATUSES.includes(version.status) ? version : null;
+}
+
+interface MemoryReviewHintInput {
+  state: ProjectState;
+  since: number | undefined;
+  limit: number;
+  /** 有效结论（已按 limit 截断）。 */
+  activeConclusions: readonly MemoryEntry[];
+  /** 版本过滤后的全部假设。 */
+  scopedAssumptions: readonly AssumptionEntry[];
+  /** 已截断的开放假设。 */
+  openAssumptions: readonly AssumptionEntry[];
+  /** 已截断的已审查假设（确认 / 推翻，未撤回）。 */
+  reviewedAssumptions: readonly AssumptionEntry[];
+  /** 窗口内全部事件（截断前）。 */
+  windowEvents: readonly DomainEvent[];
+}
+
+/**
+ * 生成启发式提示。
+ *
+ * 纯函数、只读：
+ * - 每个 code 的严重度固定，顺序按 MEMORY_REVIEW_HINT_CODES；
+ * - 同一 code 内按稳定 id / 固定列表顺序排序，同一 revision 输出一致；
+ * - 不修改任何记忆状态，也不判断条目是否真的过期。
+ */
+function buildMemoryReviewHints(input: MemoryReviewHintInput): MemoryReviewHint[] {
+  const hints: MemoryReviewHint[] = [];
+  const hintOf = (
+    code: MemoryReviewHintCode,
+    message: string,
+    refs: readonly (string | null)[],
+  ): MemoryReviewHint => ({
+    code,
+    severity: MEMORY_REVIEW_HINT_SEVERITY[code],
+    heuristic: true,
+    message,
+    closeHint: HINT_CLOSE_HINTS[code],
+    refs: sortedRefs(refs),
+  });
+
+  // 1. 所属版本已结束，但条目仍然有效。
+  const refsByVersion = new Map<string, Set<string>>();
+  const addVersionRef = (versionId: string | null, ref: string): void => {
+    if (versionId === null || terminalVersionOf(input.state, versionId) === null) return;
+    const refs = refsByVersion.get(versionId) ?? new Set<string>();
+    refs.add(ref);
+    refsByVersion.set(versionId, refs);
+  };
+  for (const entry of input.activeConclusions) {
+    addVersionRef(entryVersionId(input.state, entry), entry.id);
+  }
+  for (const entry of input.scopedAssumptions) {
+    if (entry.retracted) continue;
+    addVersionRef(assumptionVersionId(input.state, entry), entry.conclusionId);
+  }
+  for (const versionId of [...refsByVersion.keys()].sort(compareText).slice(0, input.limit)) {
+    const version = input.state.versions[versionId]!;
+    const refs = refsByVersion.get(versionId)!;
+    hints.push(
+      hintOf(
+        'version_terminal_entry_active',
+        `版本「${version.name}」已结束（${version.status}），但仍有 ${refs.size} 条有效记忆 / 假设属于它。`,
+        [versionId, ...refs],
+      ),
+    );
+  }
+
+  // 2. 开放假设：尚未审查。
+  for (const entry of input.openAssumptions) {
+    hints.push(
+      hintOf('assumption_open', `开放假设尚未审查：${textPreview(entry.text)}`, [
+        entry.conclusionId,
+      ]),
+    );
+  }
+
+  // 3. 被推翻的假设仍然有效（未撤回）。
+  for (const entry of input.reviewedAssumptions) {
+    if (entry.status !== 'refuted') continue;
+    hints.push(
+      hintOf(
+        'assumption_refuted_active',
+        `假设已被推翻但仍有效（未撤回）：${textPreview(entry.text)}`,
+        [entry.conclusionId],
+      ),
+    );
+  }
+
+  // 4. 规范化文本完全重复：有效结论 + 未撤回假设（同一 id 只算一次）。
+  const refsByText = new Map<string, Set<string>>();
+  const addTextRef = (text: string, ref: string): void => {
+    const key = normalizedText(text);
+    if (key.length === 0) return;
+    const refs = refsByText.get(key) ?? new Set<string>();
+    refs.add(ref);
+    refsByText.set(key, refs);
+  };
+  for (const entry of input.activeConclusions) addTextRef(entry.text, entry.id);
+  for (const entry of input.scopedAssumptions) {
+    if (entry.retracted) continue;
+    addTextRef(entry.text, entry.conclusionId);
+  }
+  const duplicateGroups = [...refsByText.entries()]
+    .filter(([, refs]) => refs.size > 1)
+    .sort((left, right) => compareText(left[0], right[0]));
+  for (const [text, refs] of duplicateGroups.slice(0, input.limit)) {
+    hints.push(
+      hintOf(
+        'duplicate_normalized_text',
+        `规范化文本完全重复：${refs.size} 条条目共用「${textPreview(text)}」。`,
+        [...refs],
+      ),
+    );
+  }
+
+  // 5. 来源 revision 早于窗口，且窗口内没有任何引用。
+  if (input.since !== undefined) {
+    const referenced = new Set<string>();
+    for (const event of input.windowEvents) {
+      const entityId = eventEntityId(event);
+      if (entityId !== null) referenced.add(entityId);
+    }
+    const stale = new Map<string, { id: string; sourceId: string; revision: number }>();
+    const addStale = (id: string, sourceId: string, revision: number): void => {
+      const existing = stale.get(id);
+      if (existing === undefined || revision < existing.revision) {
+        stale.set(id, { id, sourceId, revision });
+      }
+    };
+    for (const entry of input.activeConclusions) {
+      if (entry.source.revision >= input.since) continue;
+      if (referenced.has(entry.source.id) || referenced.has(entry.id)) continue;
+      addStale(entry.id, entry.source.id, entry.source.revision);
+    }
+    for (const entry of input.scopedAssumptions) {
+      if (entry.retracted) continue;
+      if (entry.recordedRevision >= input.since) continue;
+      if (referenced.has(entry.conclusionId)) continue;
+      addStale(entry.conclusionId, entry.conclusionId, entry.recordedRevision);
+    }
+    const staleEntries = [...stale.values()].sort(
+      (left, right) => compareText(left.id, right.id) || left.revision - right.revision,
+    );
+    for (const entry of staleEntries.slice(0, input.limit)) {
+      hints.push(
+        hintOf(
+          'source_before_window_unreferenced',
+          `来源 revision ${entry.revision} 早于窗口 since ${input.since}，且窗口内没有引用：${entry.id}`,
+          [entry.id, entry.sourceId],
+        ),
+      );
+    }
+  }
+
+  return hints;
 }
 
 /** payload 里第一个稳定实体 id；顺序固定，避免同一事件在不同调用下变化。 */
@@ -375,6 +640,10 @@ export function buildMemoryReview(
     (entry) => assumptionStatusOf(entry) === 'open',
   );
   const assumptions = openAssumptions.slice(0, limit);
+  // 最新审查：只保留已有审查且未撤回的假设；顺序沿用 assumption/v1（最近活动在前）。
+  const reviewedAssumptions = scopedAssumptions
+    .filter((entry) => !entry.retracted && entry.latestReview !== null)
+    .slice(0, limit);
 
   // 事件窗口：同一项目、revision > since；最近在前，limit 只截断明细。
   const windowEvents = (Array.isArray(state.events) ? state.events : [])
@@ -405,6 +674,17 @@ export function buildMemoryReview(
           windowEvents[0]!.projectRevision,
         );
 
+  const hints = buildMemoryReviewHints({
+    state,
+    since,
+    limit,
+    activeConclusions: activeMemory.entries,
+    scopedAssumptions,
+    openAssumptions: assumptions,
+    reviewedAssumptions,
+    windowEvents,
+  });
+
   return {
     schemaVersion: MEMORY_REVIEW_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -427,8 +707,10 @@ export function buildMemoryReview(
     },
     conclusions: activeMemory.entries,
     assumptions,
+    assumptionReviews: reviewedAssumptions,
     eventCounts,
     events,
+    hints,
     truncation: {
       events: truncationOf(windowEvents.length, events.length, limit),
       conclusions: truncationOf(

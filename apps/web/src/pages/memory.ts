@@ -13,6 +13,9 @@ import type {
   MemoryEntry,
   MemoryKind,
   MemoryReview,
+  MemoryReviewHint,
+  MemoryReviewHintCode,
+  MemoryReviewHintSeverity,
   MemoryReviewTruncation,
   MemoryStatus,
   ProposalRecord,
@@ -292,6 +295,54 @@ export function memoryReviewSummaryLines(review: MemoryReview): string[] {
     `草案合同 ${review.outputContract.schemaVersion}：${review.outputContract.operations.join(' / ')}`,
     `边界：${review.boundary.readOnly ? '只读' : '可写'}，本次复核不写入任何领域状态。`,
   ];
+}
+
+export const MEMORY_HINT_CODE_LABEL: Record<MemoryReviewHintCode, string> = {
+  version_terminal_entry_active: '版本已结束仍有有效条目',
+  assumption_open: '开放假设',
+  assumption_refuted_active: '被推翻假设仍有效',
+  duplicate_normalized_text: '规范化文本重复',
+  source_before_window_unreferenced: '来源早于窗口且无引用',
+};
+
+export const MEMORY_HINT_SEVERITY_LABEL: Record<MemoryReviewHintSeverity, string> = {
+  attention: '需注意',
+  info: '参考',
+};
+
+/**
+ * 启发式提示行：顺序与严重度来自 core 的 hints，这里只加人读标签。
+ * 提示不是审查结论，只指出注意力，不改变任何记忆状态。
+ */
+export function memoryReviewHintLines(hints: readonly MemoryReviewHint[]): string[] {
+  return hints.map((hint) => {
+    const refs = hint.refs.length === 0 ? '' : `（${hint.refs.join(', ')}）`;
+    return `[${MEMORY_HINT_SEVERITY_LABEL[hint.severity]}] ${MEMORY_HINT_CODE_LABEL[hint.code]}：${hint.message}${refs} · 关闭：${hint.closeHint}`;
+  });
+}
+
+/** 假设焦点：开放假设与最新审查分节文案；只展示 core 已经截断的列表。 */
+export function memoryAssumptionFocusLines(
+  review: Pick<MemoryReview, 'assumptions' | 'assumptionReviews'>,
+): string[] {
+  const open =
+    review.assumptions.length === 0
+      ? '开放假设：无'
+      : `开放假设（${review.assumptions.length}）：${review.assumptions
+          .map((entry) => memoryTextPreview(entry.text, 60).summary)
+          .join('；')}`;
+  const reviewed =
+    review.assumptionReviews.length === 0
+      ? '最新审查：无'
+      : `最新审查（${review.assumptionReviews.length}）：${review.assumptionReviews
+          .map(
+            (entry) =>
+              `${memoryTextPreview(entry.text, 60).summary} → ${entry.status}${
+                entry.latestReview === null ? '' : `（r${entry.latestReview.projectRevision}）`
+              }`,
+          )
+          .join('；')}`;
+  return [open, reviewed];
 }
 
 /**

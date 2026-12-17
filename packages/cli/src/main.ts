@@ -2408,6 +2408,30 @@ function renderMemoryReview(review: MemoryReview): string {
   }
 
   lines.push('');
+  lines.push(`最新审查（${review.assumptionReviews.length}）：`);
+  if (review.assumptionReviews.length === 0) lines.push('  （无）');
+  for (const entry of review.assumptionReviews) {
+    const latest = entry.latestReview;
+    lines.push(`  - [${MEMORY_REVIEW_ASSUMPTION_LABEL[entry.status]}] ${entry.text}`);
+    lines.push(
+      `      id：${entry.conclusionId} · 范围：${entry.scope ?? '（未知）'}` +
+        (entry.scopeId === null ? '' : `/${entry.scopeId}`) +
+        (latest === null
+          ? ''
+          : ` · r${latest.projectRevision}${latest.reason === null ? '' : ` · ${latest.reason}`}`),
+    );
+  }
+
+  lines.push('');
+  lines.push(`启发式提示（${review.hints.length}，不是审查结论）：`);
+  if (review.hints.length === 0) lines.push('  （无）');
+  for (const hint of review.hints) {
+    lines.push(`  - [${hint.severity}] ${hint.code}：${hint.message}`);
+    if (hint.refs.length > 0) lines.push(`      refs：${hint.refs.join(', ')}`);
+    lines.push(`      关闭：${hint.closeHint}`);
+  }
+
+  lines.push('');
   lines.push('事件摘要：');
   if (review.eventCounts.length === 0) lines.push('  （无）');
   for (const entry of review.eventCounts) {

@@ -21,12 +21,14 @@ import {
   filterMemoryEntries,
   groupMemoryEntries,
   isMemoryProposal,
+  memoryAssumptionFocusLines,
   memoryDetailLinks,
   memoryEmptyText,
   memoryKindLabel,
   memoryMaintenancePermissionText,
   memoryProposalEmptyText,
   memoryReviewEmptyText,
+  memoryReviewHintLines,
   memoryReviewSummaryLines,
   memoryReviewTruncationLines,
   memorySourceText,
@@ -265,6 +267,9 @@ export function MemoryPage({
   const reviewCopied = reviewJson !== null && copiedReviewJson === reviewJson;
   const reviewEmpty = review === null ? null : memoryReviewEmptyText(review);
   const reviewTruncations = review === null ? [] : memoryReviewTruncationLines(review);
+  const reviewHints = review === null ? [] : memoryReviewHintLines(review.hints);
+  const assumptionFocus =
+    review === null ? [] : memoryAssumptionFocusLines(review);
   const permissionText = memoryMaintenancePermissionText(writable);
   const proposalEmptyText = memoryProposalEmptyText({
     pending: pendingProposals.length,
@@ -522,6 +527,22 @@ export function MemoryPage({
                           ))}
                         </div>
                       )}
+                      <h3>启发式提示（不是审查结论）</h3>
+                      {reviewHints.length === 0 ? (
+                        <p className="muted small">没有启发式提示。</p>
+                      ) : (
+                        <ul className="plain-list">
+                          {reviewHints.map((line, index) => (
+                            <li key={`${index}-${line}`}>{line}</li>
+                          ))}
+                        </ul>
+                      )}
+                      <h3>假设焦点</h3>
+                      <ul className="plain-list">
+                        {assumptionFocus.map((line, index) => (
+                          <li key={`${index}-${line}`}>{line}</li>
+                        ))}
+                      </ul>
                     </>
                   )}
 
