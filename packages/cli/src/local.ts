@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
+import { capAuditDiff, type AuditArtifactInput } from '@project-engine/core';
 import { HubError } from './client.js';
 
 /**
@@ -369,4 +370,45 @@ export function readGitChange(inputRoot: string, rev?: string): GitChange {
       deletions: sumOf(files.map((file) => file.deletions)),
     },
   };
+}
+
+/**
+ * 读取某个 commit 的 diff 工件（只读）。
+ *
+ * 非 git 仓库、未知 commit、git show 失败都返回不可用原因而不是抛错，
+ * 让 audit context 仍然可用（工件不可用是显式事实，不是上下文失败）。
+ * 输出经 capAuditDiff 截断；git 只在 CLI 本地执行，core 不认识 git。
+ */
+export function readGitDiff(
+  inputRoot: string,
+  commit: string,
+  limit: number,
+): AuditArtifactInput {
+  const root = resolve(inputRoot.trim());
+  if (!existsSync(root) || !statSync(root).isDirectory()) {
+    return { unavailable: `本地路径不存在或不是目录：${root}` };
+  }
+  const inside = runGit(root, ['rev-parse', '--is-inside-work-tree']);
+  if (!inside.ok || inside.stdout.trim() !== 'true') {
+    return { unavailable: `不是 git 仓库：${root}` };
+  }
+  const target = commit.trim();
+  if (target.length === 0 || target.startsWith('-')) {
+    return { unavailable: `未知 commit：${commit}` };
+  }
+  const shown = runGit(root, [
+    'show',
+    '--format=',
+    '--no-ext-diff',
+    '--no-color',
+    '--unified=3',
+    target,
+  ]);
+  if (!shown.ok) {
+    return {
+      unavailable:
+        shown.stderr.length > 0 ? `无法读取 ${target} 的 diff：${shown.stderr}` : `未知 commit：${target}`,
+    };
+  }
+  return capAuditDiff(shown.stdout, limit);
 }
