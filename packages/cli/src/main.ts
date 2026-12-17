@@ -27,6 +27,8 @@ import {
   WORK_RECONCILE_CODES,
   ProjectCalculator,
   assertProposalApplicable,
+  buildAcceptanceContext,
+  buildAcceptanceProposalCommand,
   buildAlignment,
   buildAlignmentPacket,
   buildBrief,
@@ -91,6 +93,7 @@ import {
   versionDraftClauseCoverage,
   versionDraftPlanId,
   versionDraftUpdatePlanId,
+  type AcceptanceContext,
   type Alignment,
   type AlignmentMap,
   type AlignmentMapClauseInput,
@@ -217,6 +220,12 @@ const HELP = `研发中台 CLI（rdhub）
          [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]]...
                                        记录审查结论：只追加 review.recorded 并快照当时条件状态；
                                        kind 可选 evidence|check|counterexample|drift|other，缺省 other
+  acceptance context <事项> [--json]
+                                       验收上下文包：事项事实 / 版本承诺与对账子句 / 关联目标 /
+                                       现有条件·证据·检查·发现 / 记忆与问询 / 启发式提示 / 草案合同（只读）
+  acceptance propose --from <文件> [--dry-run] [--json]
+                                       把 acceptance-draft/v1 草案落成一条 record_proposal；
+                                       只允许 add_criterion / update_criterion；--dry-run 只校验与预演，不落库
   findings [--item <事项>] [--status open|resolved] [--json]
                                        审查发现投影：列出 finding/v1 发现与最新处置（只读；处置 ≠ 关闭事项）
   finding resolve <findingId> --resolution fixed|accepted|deferred|invalid --reason <原因>
@@ -2473,6 +2482,119 @@ function renderMemoryReview(review: MemoryReview): string {
   return lines.join('\n');
 }
 
+/** 验收上下文的人读分节；--json 时才输出完整协议。 */
+function renderAcceptanceContext(context: AcceptanceContext): string {
+  const lines: string[] = [];
+  const item = context.item;
+  lines.push(`验收上下文：${item.target.name}  (id=${item.target.id})`);
+  lines.push(
+    `  ${context.schemaVersion} · revision ${context.revision} · 生成于 ${context.generatedAt}`,
+  );
+  lines.push(
+    `  类型：${item.target.type}  状态：${item.target.status}  可开工：${item.ready ? '是' : '否'}`,
+  );
+  lines.push(`  验收：${item.acceptance.accepted ? '通过' : '未通过'}`);
+  for (const reason of item.acceptance.reasons) lines.push(`    - ${reason}`);
+  lines.push('');
+
+  if (context.version === null) {
+    lines.push('版本：不在版本内（无承诺与对账子句）');
+  } else {
+    const version = context.version;
+    lines.push(`版本：${version.name} (${version.id}) · 对账 ${version.status}`);
+    lines.push(`  交付：${version.delivery}`);
+    lines.push(`  预期：${version.expectation ?? '（无）'}`);
+    if (version.commitment !== null) {
+      lines.push(`  当前承诺：${version.commitment.current}`);
+      lines.push(`  修订历史：${version.commitment.history.length} 条`);
+    }
+    lines.push(
+      `  子句：${version.clauses.length} 条（覆盖 ${version.counts.covered} / 未覆盖 ${version.counts.uncovered} / 未解释漂移 ${version.counts.drift}）`,
+    );
+    for (const clause of version.clauses) {
+      const mark = clause.covered ? '✓' : clause.explained ? '≈' : '?';
+      lines.push(
+        `    - [${mark}] ${clause.key}：${clause.text}  目标 ${clause.goalIds.length}`,
+      );
+    }
+  }
+  lines.push('');
+
+  lines.push(
+    `关联目标：${context.goals.related.length} 个 · 未映射 ${context.goals.unmapped.length} · 支撑 ${context.goals.support.length}`,
+  );
+  for (const goal of context.goals.related) {
+    lines.push(
+      `  · ${goal.name} (${goal.id}) [${goal.status}] 估算 ${formatPercent(goal.estimatedProgress)}`,
+    );
+  }
+  for (const goal of context.goals.unmapped) {
+    lines.push(`  ? 未映射：${goal.name} (${goal.id}) [${goal.status}]`);
+  }
+  lines.push('');
+
+  lines.push(`现有条件：${context.criteria.length} 条`);
+  if (context.criteria.length === 0) lines.push('  （无）');
+  for (const criterion of context.criteria) {
+    lines.push(
+      `  - ${criterion.description}（${criterion.required ? '必要' : '可选'}） id=${criterion.id} 状态=${criterion.status} 检查=${criterion.check} 证据=${criterion.evidenceIds.length}`,
+    );
+  }
+  lines.push(
+    `证据：${context.evidence.length} 条 · 检查：${context.checks.length} 条 · 未处置发现：${context.findings.open.length}/${context.findings.total}${context.findings.truncated ? '（已截断）' : ''}`,
+  );
+  for (const finding of context.findings.open) {
+    lines.push(
+      `  - [${finding.status}] ${finding.criterionDescription ?? finding.criterionId}：${finding.note}`,
+    );
+  }
+  lines.push('');
+
+  lines.push(
+    `有效记忆：${context.memory.entries.length} 条（共 ${context.memory.total} 条${context.memory.truncated ? '，已截断' : ''}）`,
+  );
+  for (const entry of context.memory.entries) lines.push(`  - ${entry.text}`);
+  lines.push(
+    `未答问询：${context.inquiries.entries.length} 条（共 ${context.inquiries.total} 条${context.inquiries.truncated ? '，已截断' : ''}）`,
+  );
+  for (const entry of context.inquiries.entries) lines.push(`  - ${entry.question}`);
+  lines.push('');
+
+  lines.push(`启发式提示（${context.hints.length}，不是验收结论）：`);
+  if (context.hints.length === 0) lines.push('  （无）');
+  for (const hint of context.hints) {
+    lines.push(`  - [${hint.severity}] ${hint.source}/${hint.code}：${hint.message}`);
+    if (hint.refs.length > 0) lines.push(`      refs：${hint.refs.join(', ')}`);
+  }
+  lines.push('');
+
+  lines.push('草案合同：');
+  lines.push(
+    `  协议：${context.draft.schemaVersion} · 操作：${context.draft.operations.join(' / ')}`,
+  );
+  lines.push(
+    `  上限：操作 ${context.draft.limits.operations} / 描述 ${context.draft.limits.description} / reason ${context.draft.limits.reason} / intent ${context.draft.limits.intent}`,
+  );
+  lines.push(`  事项：${context.draft.item}`);
+  lines.push(`  新增：${context.draft.addCriterion}`);
+  lines.push(`  更新：${context.draft.updateCriterion}`);
+  lines.push(`  校验：${context.draft.check}`);
+  lines.push(`  提案：${context.draft.propose}`);
+  lines.push(`  批准：${context.draft.approve}`);
+  lines.push(`  应用：${context.draft.apply}`);
+  lines.push(`  读回：${context.draft.readBack}`);
+
+  lines.push('');
+  lines.push('边界：');
+  lines.push(
+    `  只读：${context.boundary.readOnly ? '是' : '否'} · 写入：${context.boundary.writes.length === 0 ? '无' : context.boundary.writes.join(', ')}`,
+  );
+  lines.push(`  事实：${context.boundary.facts}`);
+  lines.push(`  提示：${context.boundary.hints}`);
+  lines.push(`  草案：${context.boundary.draft}`);
+  return lines.join('\n');
+}
+
 const ASSUMPTION_STATUS_LABEL: Record<AssumptionStatus, string> = {
   open: '待审查',
   confirmed: '已确认',
@@ -4603,6 +4725,138 @@ const handlers: Record<string, Handler> = {
       `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
       `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
       `  批准：rdhub plan approve ${built.proposalId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 验收上下文：只读投影，事项事实 / 版本承诺与对账子句 / 条件证据检查发现 /
+   * 记忆问询 / 启发式提示 / 草案合同。
+   * generatedAt 注入 project.updatedAt，同一 revision 输出稳定。
+   */
+  async 'acceptance context'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub acceptance context <事项> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    let context: AcceptanceContext;
+    try {
+      context = buildAcceptanceContext(state, target.id, {
+        generatedAt: state.project.updatedAt,
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderAcceptanceContext(context)}\n`);
+  },
+
+  /**
+   * 验收提案：acceptance-draft/v1 → 一条 record_proposal。
+   * 结构 / 事项与条件引用由 core 校验；领域规则复用命令层预演；--dry-run 不落库。
+   */
+  async 'acceptance propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub acceptance propose --from <文件> [--dry-run] [--json]');
+    }
+    let draft: unknown;
+    try {
+      draft = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取验收草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof buildAcceptanceProposalCommand>;
+    try {
+      built = buildAcceptanceProposalCommand(
+        state,
+        { draft, proposalId: `proposal:${randomUUID()}` },
+        createSystemContext({ actor: { id: 'acceptance-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          itemId: built.itemId,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 acceptance propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      itemId: built.itemId,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '验收草案可落成提案（未写入）：',
+        `  事项：${built.itemId}`,
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  事项：${built.itemId}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+      `  读回：rdhub brief ${built.itemId}`,
     ];
     process.stdout.write(`${lines.join('\n')}\n`);
   },
@@ -7336,7 +7590,7 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'inquiry', 'align', 'scope']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'inquiry', 'align', 'scope', 'acceptance']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }
