@@ -6,7 +6,13 @@ import {
   SCOPE_TARGET_KINDS,
   buildScope,
   callAgentTool,
+  checkVersionDraft,
+  compileVersionDraftStructure,
+  compileVersionDraftWiring,
+  diffVersionDraft,
+  isBlockingDraftGap,
   listAgentTools,
+  parseVersionDraft,
   type AgentToolBackend,
   type AgentToolDefinition,
   type AgentToolDispatchResult,
@@ -15,6 +21,9 @@ import {
   type Scope,
   type ScopeResolution,
   type ScopeTargetKind,
+  type VersionDraft,
+  type VersionDraftDiffEntry,
+  type VersionDraftGap,
   type VersionRecord,
 } from '@project-engine/core';
 import { HubClient, HubError } from './client.js';
@@ -268,8 +277,35 @@ const SCOPE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const REVIEW_DRAFT_NAME = 'review_draft';
+
+/**
+ * 草案审查工具：只读投影。结构校验与规则全部来自 core
+ * （parseVersionDraft → checkVersionDraft → diffVersionDraft），
+ * MCP 不复制规则、不写提案、不应用、不发命令。
+ */
+const DRAFT_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: REVIEW_DRAFT_NAME,
+    description:
+      '只读审查版本草案：先做结构校验，再调用 core 的 checkVersionDraft / diffVersionDraft，与 CLI `draft check` / `draft diff` 同源，并尝试统计结构 / 接线两阶段的命令数。不记录提案、不应用、不改变项目：不写库、不产生事件。gaps 全量返回；diff 只给计数与 key；阶段只给命令数统计，结构未落地时接线阶段返回 deferred。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        draft: {
+          type: 'object',
+          description:
+            '版本草案对象（version-draft/v1，字段与 CLI draft check 读取的草案文件一致）。',
+        },
+      },
+      required: ['draft'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
-  return [...listAgentTools(), ...SCOPE_TOOL_DEFINITIONS];
+  return [...listAgentTools(), ...SCOPE_TOOL_DEFINITIONS, ...DRAFT_TOOL_DEFINITIONS];
 }
 
 function requireScopeString(value: unknown, field: string, tool: string): string {
@@ -432,6 +468,97 @@ async function recordScopeDecision(
   };
 }
 
+interface ReviewDraftDiffSummary {
+  count: number;
+  keys: string[];
+}
+
+interface ReviewDraftPhase {
+  /** 可编译时的命令数；无法统计时为 null。 */
+  commands: number | null;
+  /** 是否因前置阶段未落地（或草案不唯一）而无法统计。 */
+  deferred: boolean;
+  reason: string | null;
+}
+
+interface ReviewDraftDiff {
+  added: ReviewDraftDiffSummary | null;
+  drifted: ReviewDraftDiffSummary | null;
+  missing: ReviewDraftDiffSummary | null;
+  /** 差异无法计算时（如目标版本不存在）的原因；此时三项均为 null。 */
+  deferred?: { reason: string };
+}
+
+interface ReviewDraftOutput {
+  readOnly: true;
+  ok: boolean;
+  draftId: string;
+  version: string;
+  blocking: number;
+  warning: number;
+  gaps: VersionDraftGap[];
+  diff: ReviewDraftDiff;
+  phases: { structure: ReviewDraftPhase; wiring: ReviewDraftPhase };
+}
+
+function summarizeDiffEntries(entries: readonly VersionDraftDiffEntry[]): ReviewDraftDiffSummary {
+  return { count: entries.length, keys: entries.map((entry) => `${entry.kind}:${entry.key}`) };
+}
+
+/** 只统计可编译命令；前置阶段未落地时返回 deferred，不复制核心的估算规则。 */
+function reviewPhase(compile: () => Command[]): ReviewDraftPhase {
+  try {
+    return { commands: compile().length, deferred: false, reason: null };
+  } catch (error) {
+    if (!(error instanceof DomainError)) throw error;
+    return { commands: null, deferred: true, reason: error.message };
+  }
+}
+
+/**
+ * 草案自检入口：只读 getState 后调用 core 的同名函数，与 CLI draft check / diff 同口径。
+ * 不写提案、不应用、不落库；blocking 缺口是正常工具结果，不是协议错误。
+ */
+async function reviewDraft(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ReviewDraftOutput> {
+  const args = input as Record<string, unknown>;
+  const draft: VersionDraft = parseVersionDraft(args['draft']);
+  const state = await backend.getState();
+
+  const gaps = checkVersionDraft(state, draft);
+  const blocking = gaps.filter(isBlockingDraftGap).length;
+
+  let diff: ReviewDraftDiff;
+  try {
+    const computed = diffVersionDraft(state, draft);
+    diff = {
+      added: summarizeDiffEntries(computed.added),
+      drifted: summarizeDiffEntries(computed.drifted),
+      missing: summarizeDiffEntries(computed.missing),
+    };
+  } catch (error) {
+    if (!(error instanceof DomainError)) throw error;
+    diff = { added: null, drifted: null, missing: null, deferred: { reason: error.message } };
+  }
+
+  return {
+    readOnly: true,
+    ok: blocking === 0,
+    draftId: draft.draftId,
+    version: draft.version,
+    blocking,
+    warning: gaps.length - blocking,
+    gaps,
+    diff,
+    phases: {
+      structure: reviewPhase(() => compileVersionDraftStructure(state, draft)),
+      wiring: reviewPhase(() => compileVersionDraftWiring(state, draft)),
+    },
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -453,12 +580,16 @@ async function callTool(
     }
   }
   try {
-    const output =
-      name === GET_SCOPE_CONTEXT_NAME
-        ? await getScopeContext(backend, args)
-        : name === RECORD_SCOPE_DECISION_NAME
-          ? await recordScopeDecision(backend, args)
-          : await callAgentTool(backend, name, args);
+    let output: unknown;
+    if (name === GET_SCOPE_CONTEXT_NAME) {
+      output = await getScopeContext(backend, args);
+    } else if (name === RECORD_SCOPE_DECISION_NAME) {
+      output = await recordScopeDecision(backend, args);
+    } else if (name === REVIEW_DRAFT_NAME) {
+      output = await reviewDraft(backend, args);
+    } else {
+      output = await callAgentTool(backend, name, args);
+    }
     return toolSuccessResult(output);
   } catch (error) {
     return toolErrorResult(error);

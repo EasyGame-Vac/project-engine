@@ -286,7 +286,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定十二个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定十三个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -310,6 +310,7 @@ describe('MCP stdio 协议帧', () => {
       'propose_plan',
       'get_scope_context',
       'record_scope_decision',
+      'review_draft',
     ]);
     for (const tool of tools) {
       expect(typeof tool['description']).toBe('string');
@@ -317,6 +318,10 @@ describe('MCP stdio 协议帧', () => {
       expect(schema['additionalProperties']).toBe(false);
       expect(schema['type']).toBe('object');
     }
+    const reviewDraft = tools.find((tool) => tool['name'] === 'review_draft')!;
+    expect(reviewDraft['description']).toContain('只读');
+    expect(reviewDraft['description']).toContain('不应用');
+    expect(reviewDraft['description']).toContain('不改变项目');
   });
 
   it('tools/call 领域错误与未知工具返回 isError:true 的 text 内容，不是 JSON-RPC error', async () => {
@@ -802,6 +807,183 @@ describe('MCP 范围工具', () => {
       id: 1,
       error: { code: JSON_RPC_ERROR_CODES.invalidParams },
     });
+  });
+});
+
+describe('MCP 草案审查工具', () => {
+  it('review_draft 合法草案：ok true、阶段统计、diff 只给计数与 key，且 revision 不变', async () => {
+    const { svc, backend, dispatch, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const draft = {
+      draftId: 'review-ok',
+      version: versionId,
+      goals: [
+        { key: 'g1', name: '审查目标', content: '审查目标内容', items: ['i1'], serves: ['c1'] },
+      ],
+      systems: [{ key: 's1', name: '审查系统' }],
+      items: [
+        {
+          key: 'i1',
+          name: '审查事项',
+          goal: '事项交付',
+          parent: null,
+          system: 's1',
+          criteria: [{ description: '验收通过', required: true }],
+          dependsOn: [],
+        },
+      ],
+    };
+
+    const payload = toolPayload(await callToolFrame(session, 'review_draft', { draft }, 1));
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed['readOnly']).toBe(true);
+    expect(payload.parsed['ok']).toBe(true);
+    expect(payload.parsed['blocking']).toBe(0);
+    expect(payload.parsed['warning']).toBeGreaterThan(0);
+    const gaps = payload.parsed['gaps'] as Array<Record<string, unknown>>;
+    expect(gaps.every((gap) => gap['severity'] === 'warning')).toBe(true);
+    expect(payload.parsed['diff']).toEqual({
+      added: { count: 3, keys: ['goal:g1', 'system:s1', 'item:i1'] },
+      drifted: { count: 0, keys: [] },
+      missing: { count: 0, keys: [] },
+    });
+    const phases = payload.parsed['phases'] as {
+      structure: { commands: number | null; deferred: boolean };
+      wiring: { commands: number | null; deferred: boolean; reason: string | null };
+    };
+    expect(phases.structure).toMatchObject({ commands: 3, deferred: false });
+    expect(phases.wiring.deferred).toBe(true);
+    expect(phases.wiring.commands).toBeNull();
+    expect(typeof phases.wiring.reason).toBe('string');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('review_draft blocking 草案：ok false、gaps 全量，仍是正常工具结果', async () => {
+    const { svc, backend, dispatch, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const draft = {
+      draftId: 'review-blocked',
+      version: versionId,
+      goals: [{ key: 'g1', name: '坏目标', content: 'x', items: ['missing-item'] }],
+      items: [
+        {
+          key: 'i1',
+          name: '坏事项',
+          parent: 'missing-parent',
+          criteria: [],
+          dependsOn: ['missing-dep'],
+        },
+      ],
+    };
+
+    const payload = toolPayload(await callToolFrame(session, 'review_draft', { draft }, 1));
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed['ok']).toBe(false);
+    const blocking = payload.parsed['blocking'] as number;
+    expect(blocking).toBeGreaterThan(0);
+    const gaps = payload.parsed['gaps'] as Array<{
+      code: string;
+      severity: string;
+      message: string;
+      entityKey: string | null;
+    }>;
+    expect(gaps).toHaveLength(blocking + (payload.parsed['warning'] as number));
+    expect(
+      gaps.some((gap) => gap.code === 'dependency_unknown' && gap.severity === 'blocking'),
+    ).toBe(true);
+    for (const gap of gaps) {
+      expect(typeof gap.code).toBe('string');
+      expect(typeof gap.message).toBe('string');
+      expect(gap).toHaveProperty('entityKey');
+    }
+    expect(payload.parsed['diff']).toMatchObject({
+      added: { count: 2, keys: ['goal:g1', 'item:i1'] },
+      drifted: { count: 0, keys: [] },
+      missing: { count: 0, keys: [] },
+    });
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('review_draft 未知版本：unknown_version 作为 gap，diff / 阶段标注 deferred', async () => {
+    const { svc, backend, dispatch } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const draft = {
+      draftId: 'review-unknown-version',
+      version: '不存在的版本',
+      goals: [],
+      systems: [],
+      items: [],
+    };
+    const payload = toolPayload(await callToolFrame(session, 'review_draft', { draft }, 1));
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed['ok']).toBe(false);
+    const gaps = payload.parsed['gaps'] as Array<{ code: string; severity: string }>;
+    expect(gaps).toContainEqual(
+      expect.objectContaining({ code: 'unknown_version', severity: 'blocking' }),
+    );
+    expect(payload.parsed['diff']).toMatchObject({
+      added: null,
+      drifted: null,
+      missing: null,
+      deferred: { reason: expect.any(String) },
+    });
+    const phases = payload.parsed['phases'] as {
+      structure: { commands: null; deferred: boolean };
+      wiring: { commands: null; deferred: boolean };
+    };
+    expect(phases.structure).toMatchObject({ commands: null, deferred: true });
+    expect(phases.wiring).toMatchObject({ commands: null, deferred: true });
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('review_draft 非法草案结构：工具错误 INVALID_ARGUMENT，参数不是对象时是协议错误', async () => {
+    const { svc, backend, dispatch, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const invalidDrafts: Array<Record<string, unknown>> = [
+      { draftId: 'bad draft id', version: versionId },
+      { draftId: 'missing-version' },
+      { draftId: 'bad-goals', version: versionId, goals: 'not-array' },
+    ];
+    for (const [index, draft] of invalidDrafts.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'review_draft', { draft }, index + 1),
+      );
+      expect(payload.isError).toBe(true);
+      expect(payload.parsed['code']).toBe('INVALID_ARGUMENT');
+    }
+
+    for (const [id, args] of [
+      [10, {}],
+      [11, { draft: '{"draftId":' }],
+    ] as const) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'review_draft', arguments: args },
+      });
+      expect(response).toMatchObject({
+        id,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
   });
 });
 
