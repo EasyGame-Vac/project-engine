@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import {
+  buildMemoryReview,
   buildProjectMemory,
+  projectProposals,
   type MemoryEntry,
   type MemoryKind,
   type MemoryStatus,
@@ -18,17 +20,25 @@ import {
   MEMORY_STATUS_ORDER,
   filterMemoryEntries,
   groupMemoryEntries,
+  isMemoryProposal,
   memoryDetailLinks,
   memoryEmptyText,
   memoryKindLabel,
+  memoryMaintenancePermissionText,
+  memoryProposalEmptyText,
+  memoryReviewEmptyText,
+  memoryReviewSummaryLines,
+  memoryReviewTruncationLines,
   memorySourceText,
   memorySupersedeChain,
   memoryTextPreview,
+  parseMemoryReviewWindow,
+  pendingMemoryProposals,
   type MemoryDetailLinks,
   type MemoryFilterState,
   type MemoryLink,
 } from './memory';
-import type { PageProps } from './shared';
+import { canWrite, copyText, type PageProps } from './shared';
 
 function statusTone(status: MemoryStatus): 'ok' | 'warn' | 'muted' {
   if (status === 'active') return 'ok';
@@ -175,6 +185,7 @@ function MemoryDetail({
  */
 export function MemoryPage({
   workspace,
+  me,
   query,
   onQuery,
   onNavigate,
@@ -183,6 +194,10 @@ export function MemoryPage({
   const state = workspace.service.state;
   const [filter, setFilter] = useState<MemoryFilterState>(DEFAULT_MEMORY_FILTER);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [reviewSince, setReviewSince] = useState('');
+  const [reviewVersionId, setReviewVersionId] = useState('');
+  const [copiedReviewJson, setCopiedReviewJson] = useState<string | null>(null);
+  const writable = canWrite(me.role);
 
   // 与判断台一致：项目根锚点只是历史容器，不作为可选交付版本。
   const versions = useMemo(
@@ -215,6 +230,53 @@ export function MemoryPage({
       };
     }
   }, [state, filter.versionId, filter.status, query]);
+
+  // 记忆维护：与 CLI memory review 同一 core 投影（generatedAt 注入 updatedAt）。
+  // 页面只负责传入窗口参数并展示结果，不在这里重算窗口、计数或截断。
+  const reviewResult = useMemo(() => {
+    const parsed = parseMemoryReviewWindow({ since: reviewSince, versionId: reviewVersionId });
+    if (!parsed.ok) return { kind: 'error' as const, message: parsed.message };
+    try {
+      return {
+        kind: 'ready' as const,
+        review: buildMemoryReview(state, {
+          generatedAt: state.project.updatedAt,
+          ...(parsed.since === null ? {} : { since: parsed.since }),
+          ...(parsed.versionId === null ? {} : { version: parsed.versionId }),
+        }),
+      };
+    } catch (caught) {
+      return {
+        kind: 'error' as const,
+        message: caught instanceof Error ? caught.message : String(caught),
+      };
+    }
+  }, [state, reviewSince, reviewVersionId]);
+
+  const proposals = useMemo(() => projectProposals(state), [state]);
+  const pendingProposals = useMemo(() => pendingMemoryProposals(proposals), [proposals]);
+  const memoryProposalTotal = useMemo(
+    () => proposals.filter(isMemoryProposal).length,
+    [proposals],
+  );
+
+  const review = reviewResult.kind === 'ready' ? reviewResult.review : null;
+  const reviewJson = review === null ? null : JSON.stringify(review, null, 2);
+  const reviewCopied = reviewJson !== null && copiedReviewJson === reviewJson;
+  const reviewEmpty = review === null ? null : memoryReviewEmptyText(review);
+  const reviewTruncations = review === null ? [] : memoryReviewTruncationLines(review);
+  const permissionText = memoryMaintenancePermissionText(writable);
+  const proposalEmptyText = memoryProposalEmptyText({
+    pending: pendingProposals.length,
+    memoryTotal: memoryProposalTotal,
+    writable,
+  });
+
+  const onCopyReview = () => {
+    if (reviewJson === null) return;
+    copyText(reviewJson);
+    setCopiedReviewJson(reviewJson);
+  };
 
   return (
     <>
@@ -386,6 +448,124 @@ export function MemoryPage({
                     )}
                   </section>
                 </div>
+
+                <section className="panel">
+                  <div className="panel-head">
+                    <h2>记忆维护</h2>
+                    <span className="muted small">
+                      memory-review/v1 · 与 CLI <code>rdhub memory review</code> 同一投影
+                    </span>
+                  </div>
+
+                  <div className="work-actions">
+                    <label className="work-picker">
+                      <span>since</span>
+                      <input
+                        className="work-since"
+                        type="number"
+                        min={0}
+                        max={state.project.revision}
+                        step={1}
+                        placeholder={`0~${state.project.revision}`}
+                        value={reviewSince}
+                        onChange={(event) => setReviewSince(event.target.value)}
+                      />
+                    </label>
+                    <label className="work-picker">
+                      <span>版本</span>
+                      <select
+                        value={reviewVersionId}
+                        onChange={(event) => setReviewVersionId(event.target.value)}
+                      >
+                        <option value="">全部版本</option>
+                        {versions.map((version) => (
+                          <option key={version.id} value={version.id}>
+                            {version.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <span className="plan-input-spacer" />
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={onCopyReview}
+                      disabled={review === null}
+                    >
+                      {reviewCopied ? '已复制 JSON' : '复制复核包 JSON'}
+                    </button>
+                  </div>
+
+                  {reviewResult.kind === 'error' ? (
+                    <p className="notice notice-warn">{reviewResult.message}</p>
+                  ) : review === null ? null : (
+                    <>
+                      <ul className="plain-list">
+                        {memoryReviewSummaryLines(review).map((line) => (
+                          <li key={line}>{line}</li>
+                        ))}
+                      </ul>
+                      {reviewTruncations.map((line) => (
+                        <p key={line} className="notice notice-warn">
+                          {line}
+                        </p>
+                      ))}
+                      {reviewEmpty === null ? null : (
+                        <p className="muted small">{reviewEmpty}</p>
+                      )}
+                      {review.eventCounts.length === 0 ? null : (
+                        <div className="brief-meta">
+                          {review.eventCounts.map((entry) => (
+                            <span key={entry.type}>
+                              {entry.type} × {entry.count}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  <h3>待批记忆提案</h3>
+                  {permissionText === null ? null : (
+                    <p className="notice notice-warn">{permissionText}</p>
+                  )}
+                  {pendingProposals.length === 0 ? (
+                    <p className="muted small">{proposalEmptyText}</p>
+                  ) : (
+                    <ul className="plan-proposal-list">
+                      {pendingProposals.map((proposal) => {
+                        const intent = memoryTextPreview(
+                          proposal.intent?.trim() || proposal.reason,
+                          90,
+                        );
+                        return (
+                          <li key={proposal.proposalId} className="plan-proposal-item">
+                            <div className="proposal-detail-head">
+                              <div>
+                                <h3>{proposal.reason}</h3>
+                                <p className="muted small">
+                                  <code>{proposal.proposalId}</code> · 基线 revision{' '}
+                                  {proposal.baselineRevision}（当前 {state.project.revision}）·{' '}
+                                  {proposal.commands.length} 条命令
+                                </p>
+                                <p className="muted small" title={intent.full}>
+                                  意图：{intent.summary}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                className="ghost"
+                                onClick={() => onNavigate('inbox')}
+                              >
+                                去判断台
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </section>
               </>
             );
           })()

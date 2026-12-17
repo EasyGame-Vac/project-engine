@@ -1,12 +1,22 @@
 /**
- * 项目记忆页的纯函数：过滤、分组、状态排序、来源文案、取代链与空态。
+ * 项目记忆页的纯函数：过滤、分组、状态排序、来源文案、取代链与空态；
+ * 以及记忆维护分节的窗口输入、复核摘要、提案筛选与空态。
  *
  * 口径说明：
  * - 版本 / 状态 / 字面查询由 core 的 buildProjectMemory 处理，页面不重算；
+ * - 维护窗口 / 复核计数 / 截断由 core 的 buildMemoryReview 处理，这里只做展示；
  * - 这里只做展示层的「类型过滤 + 固定状态分组」，同组内保持 core 的固定排序；
  * - 所有函数只读入参，不修改条目，也不产生任何命令。
  */
-import type { MemoryEntry, MemoryKind, MemoryStatus } from '@project-engine/core';
+import type {
+  Command,
+  MemoryEntry,
+  MemoryKind,
+  MemoryReview,
+  MemoryReviewTruncation,
+  MemoryStatus,
+  ProposalRecord,
+} from '@project-engine/core';
 
 export type MemoryStatusFilter = MemoryStatus | 'all';
 export type MemoryKindFilter = MemoryKind | 'all';
@@ -206,4 +216,140 @@ export function memorySupersedeChain(
     next = link.entry.supersededBy;
   }
   return chain;
+}
+
+// ---------------------------------------------------------------------------
+// 记忆维护：memory-review/v1 的展示层（窗口输入、摘要、提案筛选与空态）
+// ---------------------------------------------------------------------------
+
+/** 记忆草案只映射这三类命令；识别「记忆提案」只读命令类型，不重算提案状态。 */
+export const MEMORY_PROPOSAL_COMMAND_TYPES: readonly Command['type'][] = [
+  'record_conclusion',
+  'retract_conclusion',
+  'record_assumption_review',
+];
+
+export interface MemoryReviewWindowInput {
+  /** since 原始输入；空串表示全部事件。 */
+  since: string;
+  /** 版本 id；空串表示全部版本。 */
+  versionId: string;
+}
+
+export type MemoryReviewWindowResult =
+  | { ok: true; since: number | null; versionId: string | null }
+  | { ok: false; message: string };
+
+/**
+ * 解析维护窗口输入：只把界面文本翻译成 buildMemoryReview 的参数。
+ * 是否超过当前 revision、版本是否存在仍由 core 校验并抛错，不在这里重算。
+ */
+export function parseMemoryReviewWindow(input: MemoryReviewWindowInput): MemoryReviewWindowResult {
+  const versionId = input.versionId.trim();
+  const text = input.since.trim();
+  const version = versionId.length === 0 ? null : versionId;
+  if (text.length === 0) return { ok: true, since: null, versionId: version };
+  const since = Number(text);
+  if (!Number.isInteger(since) || since < 0) {
+    return { ok: false, message: `since 必须是非负整数：${input.since}` };
+  }
+  return { ok: true, since, versionId: version };
+}
+
+/** 窗口文案：fromRevision 为 null 表示窗口内没有事件。 */
+export function memoryReviewWindowText(review: Pick<MemoryReview, 'window'>): string {
+  const from = review.window.fromRevision === null ? '（无事件）' : review.window.fromRevision;
+  return `revision ${from}..${review.window.toRevision}`;
+}
+
+/** 单节截断提示；未截断返回 null，页面不自己拼数字。 */
+export function memoryReviewTruncationText(
+  truncation: MemoryReviewTruncation,
+  label: string,
+): string | null {
+  if (!truncation.truncated) return null;
+  return `${label}已截断：共 ${truncation.total} 条，只显示 ${truncation.kept} 条（上限 ${truncation.limit}）。`;
+}
+
+/** 三节截断提示，固定顺序；没有截断时为空数组。 */
+export function memoryReviewTruncationLines(review: Pick<MemoryReview, 'truncation'>): string[] {
+  return [
+    memoryReviewTruncationText(review.truncation.events, '事件明细'),
+    memoryReviewTruncationText(review.truncation.conclusions, '有效结论'),
+    memoryReviewTruncationText(review.truncation.assumptions, '开放假设'),
+  ].filter((line): line is string => line !== null);
+}
+
+/** 复核包摘要：所有数字直接取自 core 投影，不在这里重算。 */
+export function memoryReviewSummaryLines(review: MemoryReview): string[] {
+  const conclusions = review.counts.conclusions;
+  const assumptions = review.counts.assumptions;
+  return [
+    `${review.schemaVersion} · revision ${review.revision} · 生成于 ${review.generatedAt}`,
+    `窗口 ${memoryReviewWindowText(review)} · since ${review.filter.sinceRevision ?? '全部'} · 版本 ${review.filter.versionId ?? '全部版本'} · 上限 ${review.filter.limit}`,
+    `事件 ${review.counts.events} 条 · 结论 ${conclusions.total} 条（有效 ${conclusions.active} / 已被取代 ${conclusions.superseded} / 已撤回 ${conclusions.retracted}）`,
+    `假设 ${assumptions.total} 条（待审查 ${assumptions.open} / 已确认 ${assumptions.confirmed} / 已推翻 ${assumptions.refuted} / 已撤回 ${assumptions.retracted}）`,
+    `草案合同 ${review.outputContract.schemaVersion}：${review.outputContract.operations.join(' / ')}`,
+    `边界：${review.boundary.readOnly ? '只读' : '可写'}，本次复核不写入任何领域状态。`,
+  ];
+}
+
+/**
+ * 事件窗口空态：只描述窗口，不把「没有事件」说成「没有结论」；
+ * 结论与假设始终是当前状态，可能仍有内容。
+ */
+export function memoryReviewEmptyText(
+  review: Pick<MemoryReview, 'counts' | 'window'>,
+): string | null {
+  if (review.counts.events > 0) return null;
+  if (review.window.sinceRevision === null) {
+    return '当前项目还没有事件：复核窗口为空。';
+  }
+  return `since revision ${review.window.sinceRevision} 之后没有事件：调小 since 或清空。结论与假设仍按当前状态展示。`;
+}
+
+/** 记忆提案：至少一条命令，且全部是记忆草案命令；混合计划不算。 */
+export function isMemoryProposal(proposal: Pick<ProposalRecord, 'commands'>): boolean {
+  return (
+    proposal.commands.length > 0 &&
+    proposal.commands.every((command) => MEMORY_PROPOSAL_COMMAND_TYPES.includes(command.type))
+  );
+}
+
+/**
+ * 待批记忆提案：状态来自 core 的 projectProposals，这里只筛选不改状态；
+ * 输入顺序（最新在前）保持不变。
+ */
+export function pendingMemoryProposals(
+  proposals: readonly ProposalRecord[],
+): ProposalRecord[] {
+  return proposals.filter(
+    (proposal) => proposal.status === 'proposed' && isMemoryProposal(proposal),
+  );
+}
+
+export interface MemoryProposalEmptyInput {
+  /** 待批记忆提案数。 */
+  pending: number;
+  /** 该项目全部记忆提案数（含已裁决 / 已应用）。 */
+  memoryTotal: number;
+  /** 当前用户是否有写权限。 */
+  writable: boolean;
+}
+
+/** 待批列表空态：区分只读、全部已裁决与从未有过记忆提案。 */
+export function memoryProposalEmptyText(input: MemoryProposalEmptyInput): string | null {
+  if (input.pending > 0) return null;
+  if (!input.writable) {
+    return '没有待批记忆提案；当前角色只读，可以查看，但不能在判断台裁决。';
+  }
+  if (input.memoryTotal > 0) {
+    return '记忆提案都已裁决或应用：没有待批项。';
+  }
+  return '还没有记忆提案：复制复核包 JSON，用 rdhub memory propose 生成草案并记录提案。';
+}
+
+/** 只读提示：没有写权限时说明能看什么、不能做什么；有权限返回 null。 */
+export function memoryMaintenancePermissionText(writable: boolean): string | null {
+  return writable ? null : '只读成员可以查看维护窗口与复核包，但不能在判断台批准或驳回提案。';
 }
