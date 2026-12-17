@@ -1608,6 +1608,11 @@ function renderDraftGaps(gaps: readonly VersionDraftGap[]): string {
       ? '  存在 blocking：draft apply 会被拒绝；修复后重跑 draft check。'
       : '  没有 blocking：draft apply 可以继续；warning 不阻止落地，可按需处理。',
   );
+  if (gaps.some((gap) => gap.code === 'stale_base')) {
+    lines.push(
+      '  基线已过期：重新拉 draft context，或先跑 draft diff 确认差异；apply 仍按 expectedRevision 防止并发覆盖。',
+    );
+  }
   return lines.join('\n');
 }
 
@@ -1637,7 +1642,7 @@ function renderDraftContext(context: DraftContext): string {
     `  现有树：目标 ${context.tree.goals.length} / 系统 ${context.tree.systems.length} / 事项 ${context.tree.items.length}`,
   );
   lines.push(
-    `  骨架：draftId=${context.skeleton.draftId}（goals / systems / items 均为空数组）`,
+    `  骨架：draftId=${context.skeleton.draftId} · baseRevision=${context.skeleton.baseRevision ?? context.baseRevision}（goals / systems / items 均为空数组）`,
   );
   const truncations = Object.entries(context.truncation)
     .filter(([, entry]) => entry.truncated || entry.sourceCapped === true)
@@ -4978,6 +4983,8 @@ const handlers: Record<string, Handler> = {
         ok: blocking === 0,
         draftId: draft.draftId,
         version: draft.version,
+        baseRevision: draft.baseRevision ?? null,
+        currentRevision: state.project.revision,
         blocking,
         warning,
         gaps,
@@ -4990,8 +4997,15 @@ const handlers: Record<string, Handler> = {
           ? ''
           : `；未服务：${coverage.unserved.join('、')}`) +
         '（声明是待复核映射，不是覆盖证明）';
+      const base =
+        draft.baseRevision === undefined
+          ? '未声明（旧草案）'
+          : draft.baseRevision === state.project.revision
+            ? `r${draft.baseRevision}（与当前一致）`
+            : `r${draft.baseRevision}（已过期，当前 r${state.project.revision}）`;
       const lines = [
         `草案检查：${draft.draftId}（目标版本 ${draft.version}）`,
+        `  基线：${base}`,
         `  目标：${draft.goals.length} 个  系统：${draft.systems.length} 个  事项：${draft.items.length} 个`,
         coverageLine,
         renderDraftGaps(gaps),

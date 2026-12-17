@@ -322,6 +322,7 @@ export function buildDraftContext(
     schemaVersion: VERSION_DRAFT_SCHEMA_VERSION,
     draftId: suggestedDraftId(versionId, state.project.revision),
     version: versionId,
+    baseRevision: state.project.revision,
     delivery: null,
     expectation: null,
     goals: [],

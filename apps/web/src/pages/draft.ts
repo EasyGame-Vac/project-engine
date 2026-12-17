@@ -163,12 +163,46 @@ export function draftClauseCoverage(
 
 export interface DraftSummary extends DraftGapSummary {
   coverage: DraftClauseCoverageView;
+  base: DraftBaseView;
+}
+
+/**
+ * 草案基线视图：只提醒草案是对着哪个 revision 写的，不是冲突检测。
+ * 并发写入仍由 apply 的 expectedRevision 保证。
+ */
+export interface DraftBaseView {
+  /** 草案声明的基线；旧草案没有该字段时为 null。 */
+  draft: number | null;
+  /** 当前项目 revision。 */
+  current: number;
+  /** 有基线且与当前不一致。 */
+  stale: boolean;
+  /** 固定文案：未声明 / 一致 / 已过期。 */
+  label: string;
+}
+
+export function draftBaseView(state: ProjectState, draft: VersionDraft): DraftBaseView {
+  const base = draft.baseRevision ?? null;
+  const current = state.project.revision;
+  const stale = base !== null && base !== current;
+  return {
+    draft: base,
+    current,
+    stale,
+    label:
+      base === null
+        ? '草案未声明基线'
+        : stale
+          ? `基线 r${base} 已过期（当前 r${current}）`
+          : `基线 r${base} 与当前一致`,
+  };
 }
 
 export function summarizeDraft(state: ProjectState, draft: VersionDraft): DraftSummary {
   return {
     ...summarizeDraftGaps(checkVersionDraft(state, draft)),
     coverage: draftClauseCoverage(state, draft),
+    base: draftBaseView(state, draft),
   };
 }
 

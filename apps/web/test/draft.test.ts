@@ -199,6 +199,57 @@ describe('草案 serves 覆盖摘要', () => {
   });
 });
 
+describe('草案基线摘要', () => {
+  it('旧草案不提示；基线一致不提示；过期只提醒并显示两个 revision', () => {
+    const svc = makeService();
+    const base = svc.revision;
+
+    const legacy = parseVersionDraft({ draftId: 'legacy', version: svc.rootId });
+    const legacySummary = summarizeDraft(svc.state, legacy);
+    expect(legacySummary.base).toEqual({
+      draft: null,
+      current: base,
+      stale: false,
+      label: '草案未声明基线',
+    });
+    expect(
+      legacySummary.groups
+        .flatMap((group) => group.gaps)
+        .some((gap) => gap.code === 'stale_base'),
+    ).toBe(false);
+
+    const draft = parseVersionDraft({
+      draftId: 'based',
+      version: svc.rootId,
+      baseRevision: base,
+    });
+    const fresh = summarizeDraft(svc.state, draft);
+    expect(fresh.base).toEqual({
+      draft: base,
+      current: base,
+      stale: false,
+      label: `基线 r${base} 与当前一致`,
+    });
+    expect(
+      fresh.groups.flatMap((group) => group.gaps).some((gap) => gap.code === 'stale_base'),
+    ).toBe(false);
+
+    // 改一条事项后 revision 前进：同一草案显示过期，但只是提醒。
+    svc.dispatch({ type: 'create_node', parentId: svc.rootId, input: { name: '改一条事项' } });
+    const stale = summarizeDraft(svc.state, draft);
+    expect(stale.base).toEqual({
+      draft: base,
+      current: svc.revision,
+      stale: true,
+      label: `基线 r${base} 已过期（当前 r${svc.revision}）`,
+    });
+    expect(
+      stale.groups.flatMap((group) => group.gaps).find((gap) => gap.code === 'stale_base'),
+    ).toMatchObject({ severity: 'warning' });
+    expect(stale.canApply).toBe(true);
+  });
+});
+
 describe('两阶段命令数与 planId', () => {
   it('结构 / 接线计数与 core 编译结果一致，planId 固定为 draft:<id>:<phase>', () => {
     const svc = makeService();

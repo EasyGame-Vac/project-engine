@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ALIGNMENT_CLAUSE_LIMIT,
   PLAN_COMMAND_LIMIT,
+  buildDraftContext,
   checkVersionDraft,
   compileVersionDraftIncremental,
   compileVersionDraftStructure,
@@ -141,6 +142,26 @@ describe('版本草案 parseVersionDraft', () => {
 
     const missingVersion = catchDomainError(() => parseVersionDraft({ draftId: 'x' }));
     expect(missingVersion.code).toBe('INVALID_ARGUMENT');
+  });
+
+  it('baseRevision 可选：只接受非负整数，缺失不写字段', () => {
+    expect(parseVersionDraft({ draftId: 'base', version: 'v' }).baseRevision).toBeUndefined();
+    expect(
+      parseVersionDraft({ draftId: 'base', version: 'v', baseRevision: null }).baseRevision,
+    ).toBeUndefined();
+    expect(
+      parseVersionDraft({ draftId: 'base', version: 'v', baseRevision: 3 }).baseRevision,
+    ).toBe(3);
+    expect(
+      parseVersionDraft({ draftId: 'base', version: 'v', baseRevision: 0 }).baseRevision,
+    ).toBe(0);
+
+    for (const bad of [-1, 1.5, '1', true]) {
+      const error = catchDomainError(() =>
+        parseVersionDraft({ draftId: 'base', version: 'v', baseRevision: bad }),
+      );
+      expect(error.code).toBe('INVALID_ARGUMENT');
+    }
   });
 });
 
@@ -449,6 +470,36 @@ describe('版本草案缺口检查', () => {
     expect(codes).not.toContain('too_many_structure_commands');
   });
 
+  it('基线过期只提示 stale_base，不阻断；旧草案缺失基线不提示', () => {
+    const svc = makeService();
+    const draft = parseVersionDraft({
+      draftId: 'stale',
+      version: svc.rootId,
+      baseRevision: svc.revision,
+    });
+
+    // 基线一致：没有提示。
+    expect(checkVersionDraft(svc.state, draft).some((entry) => entry.code === 'stale_base')).toBe(
+      false,
+    );
+
+    // 旧草案没有 baseRevision：不新增提示。
+    const legacy = parseVersionDraft({ draftId: 'legacy', version: svc.rootId });
+    expect(checkVersionDraft(svc.state, legacy).some((entry) => entry.code === 'stale_base')).toBe(
+      false,
+    );
+
+    // 改一条事项后 revision 前进：同一草案提示过期，但仍可 apply。
+    addNode(svc, svc.rootId, '后来新增的事项');
+    const gaps = checkVersionDraft(svc.state, draft);
+    const stale = gaps.find((entry) => entry.code === 'stale_base');
+    expect(stale).toMatchObject({ severity: 'warning', entityKey: null });
+    expect(stale?.message).toContain(`revision ${draft.baseRevision}`);
+    expect(stale?.message).toContain(`revision ${svc.revision}`);
+    expect(gaps.filter(isBlockingDraftGap)).toEqual([]);
+    expect(checkVersionDraft(svc.state, draft)).toEqual(gaps);
+  });
+
   it('导出往返：导出的草案没有 blocking，且保留现有树的 warning', () => {
     const svc = makeService();
     svc.dispatch({ type: 'change_goal', nodeId: svc.rootId, goal: '支付 v1' });
@@ -460,6 +511,7 @@ describe('版本草案缺口检查', () => {
     const state = applyDraft(svc, sampleDraft(svc.rootId));
 
     const exported = exportVersionDraft(state, svc.rootId);
+    expect(exported.baseRevision).toBe(state.project.revision);
     expect(exported.delivery).toBe('支付 v1');
     expect(exported.expectation).toBe('支付可用');
     expect(exported.goals).toHaveLength(2);
@@ -499,6 +551,18 @@ describe('版本草案缺口检查', () => {
     expect(state).toEqual(snapshot);
     expect(state.project.revision).toBe(revision);
     expect(state.events).toHaveLength(events);
+  });
+
+  it('draft context 骨架与导出树都带当前 revision', () => {
+    const svc = makeService();
+    const context = buildDraftContext(svc.state, svc.rootId, { generatedAt: FIXED_START });
+    expect(context.skeleton.baseRevision).toBe(svc.revision);
+    expect(context.tree.baseRevision).toBe(svc.revision);
+    expect(
+      checkVersionDraft(svc.state, context.skeleton).some(
+        (entry) => entry.code === 'stale_base',
+      ),
+    ).toBe(false);
   });
 });
 

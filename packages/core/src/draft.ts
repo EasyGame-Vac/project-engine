@@ -83,6 +83,8 @@ export interface VersionDraft {
   draftId: string;
   /** 目标版本：id 或唯一名称。 */
   version: string;
+  /** 生成草案时的项目 revision；旧草案可以没有，缺失时不做基线提醒。 */
+  baseRevision?: number;
   /** 版本交付（一句话）；null 表示草案不修改版本描述。 */
   delivery: string | null;
   /** 版本预期；null 表示草案不修改版本预期。 */
@@ -129,6 +131,15 @@ function requireText(value: unknown, field: string, limit: number): string {
 function optionalText(value: unknown, field: string, limit: number): string | null {
   if (value === undefined || value === null) return null;
   return requireText(value, field, limit);
+}
+
+/** 可选 revision：缺失（undefined / null）不写字段；出现时必须是非负整数。 */
+function optionalRevision(value: unknown, field: string): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw invalid(`${field} 必须是非负整数`, { field, value });
+  }
+  return value;
 }
 
 function arrayField(record: Record<string, unknown>, field: string): unknown[] {
@@ -266,10 +277,12 @@ export function parseVersionDraft(value: unknown): VersionDraft {
   if (!/^[A-Za-z0-9._-]+$/.test(draftId)) {
     throw invalid('draftId 只能包含字母、数字、点、下划线、连字符', { draftId });
   }
+  const baseRevision = optionalRevision(record['baseRevision'], 'baseRevision');
   return {
     schemaVersion: VERSION_DRAFT_SCHEMA_VERSION,
     draftId,
     version: requireText(record['version'], 'version', NAME_LIMIT),
+    ...(baseRevision === undefined ? {} : { baseRevision }),
     delivery: optionalText(record['delivery'], 'delivery', CONTENT_LIMIT),
     expectation: optionalText(record['expectation'], 'expectation', CONTENT_LIMIT),
     goals: arrayField(record, 'goals').map(parseGoal),
@@ -1227,6 +1240,7 @@ export function exportVersionDraft(state: ProjectState, versionId: string): Vers
     schemaVersion: VERSION_DRAFT_SCHEMA_VERSION,
     draftId: exportDraftId(version.id),
     version: version.id,
+    baseRevision: state.project.revision,
     delivery: version.description.trim().length === 0 ? null : version.description,
     expectation: expectation !== null && expectation.trim().length > 0 ? expectation : null,
     goals,
@@ -1243,6 +1257,7 @@ export type VersionDraftGapCode =
   | 'empty_draft'
   | 'duplicate_key'
   | 'unknown_version'
+  | 'stale_base'
   | 'missing_delivery'
   | 'unknown_clause'
   | 'goal_without_clause'
@@ -1266,6 +1281,7 @@ const GAP_ORDER: readonly VersionDraftGapCode[] = [
   'empty_draft',
   'duplicate_key',
   'unknown_version',
+  'stale_base',
   'missing_delivery',
   'unknown_clause',
   'goal_without_clause',
@@ -1286,6 +1302,7 @@ const GAP_SEVERITY: Readonly<Record<VersionDraftGapCode, 'blocking' | 'warning'>
   empty_draft: 'warning',
   duplicate_key: 'blocking',
   unknown_version: 'blocking',
+  stale_base: 'warning',
   missing_delivery: 'warning',
   unknown_clause: 'warning',
   goal_without_clause: 'warning',
@@ -1483,6 +1500,14 @@ export function checkVersionDraft(
     draft.expectation === null
   ) {
     push('empty_draft', '草案为空：没有目标、系统、事项，也没有交付或预期变更');
+  }
+
+  // 基线只是提醒：项目级 revision 变化频繁，不伪装成冲突检测；并发仍由 expectedRevision 保证。
+  if (draft.baseRevision !== undefined && draft.baseRevision !== state.project.revision) {
+    push(
+      'stale_base',
+      `草案基线 revision ${draft.baseRevision} 与当前 revision ${state.project.revision} 不一致：重新拉 draft context 或确认差异；不阻断落地`,
+    );
   }
 
   for (const [collection, keys] of [
