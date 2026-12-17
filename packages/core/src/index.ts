@@ -22,6 +22,7 @@ export * from './report.js';
 export * from './service.js';
 export * from './plan.js';
 export * from './draft.js';
+export * from './draft-context.js';
 export * from './proposal.js';
 export * from './brief.js';
 export * from './work.js';

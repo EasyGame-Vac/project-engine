@@ -1,4 +1,5 @@
 import {
+  DRAFT_CONTEXT_SCHEMA_VERSION,
   DomainError,
   checkVersionDraft,
   compileVersionDraftStructure,
@@ -9,6 +10,8 @@ import {
   simulatePlan,
   versionDraftPlanId,
   type Command,
+  type DraftContext,
+  type DraftContextTruncation,
   type ProjectState,
   type VersionDraft,
   type VersionDraftGap,
@@ -401,4 +404,181 @@ export function draftFailureView(
     pending,
     landedNote,
   };
+}
+
+// ---------------------------------------------------------------------------
+// AI 拆解上下文 draft-context/v1
+// ---------------------------------------------------------------------------
+
+export interface DraftContextParseError {
+  kind: 'empty' | 'json' | 'shape';
+  message: string;
+}
+
+export type DraftContextParseResult =
+  | { ok: true; context: DraftContext }
+  | { ok: false; error: DraftContextParseError };
+
+function contextRecord(value: unknown, field: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${field} 必须是对象`);
+  }
+  return value as Record<string, unknown>;
+}
+
+/**
+ * 文本 → 拆解上下文：JSON 解析 + 最小形状校验。
+ * 只校验页面要读的字段；领域语义仍由 core 的 buildDraftContext 负责。
+ */
+export function parseDraftContextText(text: string): DraftContextParseResult {
+  if (text.trim().length === 0) {
+    return { ok: false, error: { kind: 'empty', message: '先粘贴 rdhub draft context 的 JSON。' } };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (caught) {
+    return {
+      ok: false,
+      error: {
+        kind: 'json',
+        message: `JSON 解析失败：${caught instanceof Error ? caught.message : String(caught)}`,
+      },
+    };
+  }
+  try {
+    const record = contextRecord(parsed, '上下文');
+    if (record['schemaVersion'] !== DRAFT_CONTEXT_SCHEMA_VERSION) {
+      throw new Error(
+        `schemaVersion 必须是 ${DRAFT_CONTEXT_SCHEMA_VERSION}：${String(record['schemaVersion'])}`,
+      );
+    }
+    const version = contextRecord(record['version'], 'version');
+    if (typeof version['id'] !== 'string' || version['id'].length === 0) {
+      throw new Error('version.id 必须是非空字符串');
+    }
+    if (typeof version['name'] !== 'string' || typeof version['delivery'] !== 'string') {
+      throw new Error('version.name / version.delivery 必须是字符串');
+    }
+    const expectation = record['expectation'];
+    if (expectation !== null && typeof expectation !== 'string') {
+      throw new Error('expectation 必须是字符串或 null');
+    }
+    if (
+      !Number.isInteger(record['baseRevision']) ||
+      (record['baseRevision'] as number) < 0
+    ) {
+      throw new Error('baseRevision 必须是非负整数');
+    }
+    for (const field of ['clauses', 'versionQa', 'memory', 'inquiries', 'items', 'rules']) {
+      if (!Array.isArray(record[field])) throw new Error(`${field} 必须是数组`);
+    }
+    for (const field of ['tree', 'skeleton', 'outputContract', 'truncation']) {
+      contextRecord(record[field], field);
+    }
+    return { ok: true, context: parsed as DraftContext };
+  } catch (caught) {
+    return {
+      ok: false,
+      error: {
+        kind: 'shape',
+        message: caught instanceof Error ? caught.message : String(caught),
+      },
+    };
+  }
+}
+
+export interface DraftContextClauseView {
+  key: string;
+  text: string;
+  source: 'alignment' | 'delivery';
+  covered: boolean;
+  explained: boolean;
+  resolution: string | null;
+}
+
+/** 上下文卡片的标准视图：页面只渲染这里，不自己拼装字段。 */
+export interface DraftContextView {
+  versionId: string;
+  versionName: string;
+  delivery: string;
+  expectation: string | null;
+  clauseSource: 'alignment' | 'delivery';
+  clauseCount: number;
+  clauses: DraftContextClauseView[];
+  baseRevision: number;
+  itemCount: number;
+  memoryCount: number;
+  inquiryCount: number;
+  qaCount: number;
+  tree: { goals: number; systems: number; items: number };
+  /** 被截断或到达上游上限的节；空数组表示没有提示。 */
+  truncationLabels: string[];
+  rules: readonly string[];
+}
+
+const TRUNCATION_LABEL: Record<keyof DraftContext['truncation'], string> = {
+  clauses: '子句',
+  items: '事项',
+  memory: '记忆',
+  inquiries: '问询',
+  decisions: '范围决定',
+  versionQa: '版本 Q&A',
+};
+
+function truncationLabel(
+  name: keyof DraftContext['truncation'],
+  entry: DraftContextTruncation,
+): string | null {
+  const label = TRUNCATION_LABEL[name];
+  if (entry.truncated) return `${label} ${entry.kept}/${entry.total}`;
+  if (entry.sourceCapped) return `${label} 已达上游上限（${entry.total}）`;
+  return null;
+}
+
+export function draftContextView(context: DraftContext): DraftContextView {
+  const clauses: DraftContextClauseView[] = context.clauses.map((clause) => ({
+    key: clause.key,
+    text: clause.text,
+    source: 'source' in clause ? clause.source : 'alignment',
+    covered: clause.covered,
+    explained: clause.explained,
+    resolution: clause.decision?.resolution ?? clause.invalidDecision?.resolution ?? null,
+  }));
+  const truncationLabels = (
+    Object.keys(TRUNCATION_LABEL) as Array<keyof DraftContext['truncation']>
+  )
+    .map((name) => truncationLabel(name, context.truncation[name]))
+    .filter((entry): entry is string => entry !== null);
+  return {
+    versionId: context.version.id,
+    versionName: context.version.name,
+    delivery: context.version.delivery,
+    expectation: context.expectation,
+    clauseSource: clauses[0]?.source ?? 'delivery',
+    clauseCount: clauses.length,
+    clauses,
+    baseRevision: context.baseRevision,
+    itemCount: context.items.length,
+    memoryCount: context.memory.length,
+    inquiryCount: context.inquiries.length,
+    qaCount: context.versionQa.length,
+    tree: {
+      goals: context.tree.goals.length,
+      systems: context.tree.systems.length,
+      items: context.tree.items.length,
+    },
+    truncationLabels,
+    rules: context.rules,
+  };
+}
+
+/** 复制用：完整上下文 JSON（与 CLI --json 同形）。 */
+export function draftContextText(context: DraftContext): string {
+  return `${JSON.stringify(context, null, 2)}\n`;
+}
+
+/** 填入用：合法 VersionDraft 信封 + 空数组，交给现有解析器继续编辑。 */
+export function draftContextSkeletonText(context: DraftContext): string {
+  return `${JSON.stringify(context.skeleton, null, 2)}\n`;
 }

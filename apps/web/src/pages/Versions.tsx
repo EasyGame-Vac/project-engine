@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import {
   SCOPE_REASON_MAX_LENGTH,
   buildDeliveryReview,
+  buildDraftContext,
   buildScope,
   buildVersionRetro,
   evaluateVersion,
@@ -26,7 +27,7 @@ import {
 import { formatDate, formatDateTime } from '../lib/format';
 import { createGoalProgressResolver } from '../lib/goal-progress';
 import { flattenItems } from '../data/workspace';
-import { allVersionViews, canWrite, entityName, isDefectEntity, matches, nodeOptions, type PageProps } from './shared';
+import { allVersionViews, canWrite, copyText, entityName, isDefectEntity, matches, nodeOptions, type PageProps } from './shared';
 import { summarizeRetro } from './retro';
 import {
   ALIGNMENT_STATUS_LABEL,
@@ -50,6 +51,9 @@ import {
   compileDraftPhase,
   draftApplyBlockedReason,
   draftBatchRequest,
+  draftContextSkeletonText,
+  draftContextText,
+  draftContextView,
   draftFailureView,
   draftPhaseApplied,
   parseDraftText,
@@ -340,6 +344,19 @@ export function VersionsPage({
           wiringApplied: draftPreview.phases.wiring.applied,
         };
   const draftBlockedReason = draftGate === null ? null : draftApplyBlockedReason(draftGate);
+
+  // AI 拆解上下文：与 CLI 同一个核心函数；Q&A 来自本页已加载的版本数据。
+  const draftContext = useMemo(
+    () =>
+      tab !== 'draft' || selected === null
+        ? null
+        : buildDraftContext(state, selected.id, {
+            generatedAt: state.project.updatedAt,
+            versionQa: qaEntries,
+          }),
+    [tab, state, selected?.id, qaEntries],
+  );
+  const draftContextCard = draftContext === null ? null : draftContextView(draftContext);
   // state 更新是异步的：ref 保证同一帧内的重复点击也只提交一次。
   const draftBusyRef = useRef(false);
 
@@ -2053,6 +2070,55 @@ export function VersionsPage({
                     {!writable ? <Tag tone="neutral">只读</Tag> : null}
                   </div>
                 </div>
+
+                {draftContext !== null && draftContextCard !== null ? (
+                  <div className="notice">
+                    <div className="version-goal-summary-top">
+                      <b>AI 拆解上下文</b>
+                      <Tag tone="neutral">
+                        {draftContextCard.clauseSource === 'alignment' ? '对账子句' : '交付子句'}
+                      </Tag>
+                    </div>
+                    <div className="version-goal-summary-meta">
+                      <span>子句 {draftContextCard.clauseCount}</span>
+                      <span>事项 {draftContextCard.itemCount}</span>
+                      <span>记忆 {draftContextCard.memoryCount}</span>
+                      <span>问询 {draftContextCard.inquiryCount}</span>
+                      <span>已确认 Q&A {draftContextCard.qaCount}</span>
+                      <span>revision {draftContextCard.baseRevision}</span>
+                    </div>
+                    <p className="muted small">
+                      现有树：目标 {draftContextCard.tree.goals} / 系统 {draftContextCard.tree.systems} / 事项{' '}
+                      {draftContextCard.tree.items}
+                      {draftContextCard.expectation ? ` · 预期：${draftContextCard.expectation}` : ''}
+                    </p>
+                    {draftContextCard.truncationLabels.length > 0 ? (
+                      <p className="muted small">
+                        已截断：{draftContextCard.truncationLabels.join('、')}
+                      </p>
+                    ) : null}
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        onClick={() => copyText(draftContextText(draftContext))}
+                      >
+                        复制上下文
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDraftText(draftContextSkeletonText(draftContext));
+                          setDraftFileName(null);
+                          setDraftFileError(null);
+                          setDraftFailure(null);
+                          setDraftOutcome(null);
+                        }}
+                      >
+                        填入骨架
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
 
                 <div className="form-grid">
                   <label className="field field-wide">

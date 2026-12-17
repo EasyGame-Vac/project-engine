@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DRAFT_CONTEXT_SCHEMA_VERSION,
   ProjectService,
+  buildDraftContext,
   checkVersionDraft,
   compileVersionDraftStructure,
   compileVersionDraftWiring,
@@ -18,9 +20,13 @@ import {
   draftApplyBlockedReason,
   draftBatchRequest,
   draftCanApply,
+  draftContextSkeletonText,
+  draftContextText,
+  draftContextView,
   draftFailureView,
   draftPhaseApplied,
   draftPlanId,
+  parseDraftContextText,
   parseDraftText,
   previewDraftPhases,
   summarizeDraftGaps,
@@ -274,5 +280,114 @@ describe('失败文案', () => {
     expect(failure.reason).toBe('网络中断');
     expect(failure.commandIndex).toBeNull();
     expect(failure.landedNote).toContain('没有部分落地');
+  });
+});
+
+describe('AI 拆解上下文', () => {
+  function addVersion(svc: ProjectService, name: string, delivery: string): string {
+    const event = svc.dispatch({
+      type: 'create_node',
+      parentId: svc.rootId,
+      input: { name, type: 'version' },
+    })[0]!;
+    const id = event.nodeId!;
+    svc.dispatch({ type: 'update_node', nodeId: id, patch: { goal: delivery } });
+    return id;
+  }
+
+  it('解析上下文 JSON，生成摘要视图与可解析的骨架文本', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1', '交付一句话');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '这一版的预期',
+    });
+    const context = buildDraftContext(svc.state, version, { generatedAt: FIXED_START });
+
+    const parsed = parseDraftContextText(draftContextText(context));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.context.schemaVersion).toBe(DRAFT_CONTEXT_SCHEMA_VERSION);
+    expect(parsed.context).toEqual(context);
+
+    const view = draftContextView(parsed.context);
+    expect(view).toMatchObject({
+      versionId: version,
+      versionName: 'V1',
+      delivery: '交付一句话',
+      expectation: '这一版的预期',
+      clauseSource: 'delivery',
+      clauseCount: 1,
+      qaCount: 0,
+      baseRevision: svc.revision,
+    });
+    expect(view.clauses[0]).toMatchObject({ key: 'delivery', source: 'delivery' });
+    expect(view.truncationLabels).toEqual([]);
+
+    const skeleton = parseDraftText(draftContextSkeletonText(context));
+    expect(skeleton.ok).toBe(true);
+    if (!skeleton.ok) return;
+    expect(skeleton.draft.version).toBe(version);
+    expect(skeleton.draft.goals).toEqual([]);
+    expect(skeleton.draft.systems).toEqual([]);
+    expect(skeleton.draft.items).toEqual([]);
+    expect(
+      checkVersionDraft(svc.state, skeleton.draft).filter((gap) => gap.severity === 'blocking'),
+    ).toEqual([]);
+  });
+
+  it('空文本、非法 JSON、错误 schemaVersion 分别给出可读错误', () => {
+    const empty = parseDraftContextText('   ');
+    expect(empty.ok).toBe(false);
+    if (!empty.ok) expect(empty.error.kind).toBe('empty');
+
+    const badJson = parseDraftContextText('{ "schemaVersion": ');
+    expect(badJson.ok).toBe(false);
+    if (!badJson.ok) expect(badJson.error.kind).toBe('json');
+
+    const badShape = parseDraftContextText(JSON.stringify({ schemaVersion: 'draft-context/v2' }));
+    expect(badShape.ok).toBe(false);
+    if (!badShape.ok) {
+      expect(badShape.error.kind).toBe('shape');
+      expect(badShape.error.message).toContain(DRAFT_CONTEXT_SCHEMA_VERSION);
+    }
+  });
+
+  it('截断提示来自核心的 truncation，不静默丢', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V2', '截断');
+    svc.dispatch({
+      type: 'create_node',
+      parentId: version,
+      input: { name: '事项 1' },
+    });
+    svc.dispatch({
+      type: 'create_node',
+      parentId: version,
+      input: { name: '事项 2' },
+    });
+    svc.dispatch({ type: 'record_conclusion', kind: 'note', text: '记忆 1', scope: 'project' });
+    svc.dispatch({ type: 'record_conclusion', kind: 'note', text: '记忆 2', scope: 'project' });
+    for (const question of ['问询 1', '问询 2']) {
+      svc.dispatch({
+        type: 'record_inquiry',
+        scope: 'project',
+        question,
+        options: [{ label: '做' }, { label: '不做' }],
+        blocking: false,
+      });
+    }
+
+    const context = buildDraftContext(svc.state, version, {
+      generatedAt: FIXED_START,
+      limits: { items: 1, memory: 1, inquiries: 1 },
+    });
+    const view = draftContextView(context);
+    expect(view.truncationLabels).toEqual([
+      '事项 1/2',
+      '记忆 1/2',
+      '问询 1/2',
+    ]);
   });
 });

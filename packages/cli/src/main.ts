@@ -31,6 +31,7 @@ import {
   buildAlignmentPacket,
   buildBrief,
   buildDeliveryReview,
+  buildDraftContext,
   buildHandoff,
   buildInbox,
   buildInquiries,
@@ -91,6 +92,7 @@ import {
   type Scope,
   type ScopeChangeFile,
   type Command,
+  type DraftContext,
   type NodeStatus,
   type PlanCheckFinding,
   type ProjectState,
@@ -273,6 +275,9 @@ const HELP = `研发中台 CLI（rdhub）
   draft diff <文件> [--json]           对比草案与现状：新增 / 漂移 / 缺失（只读；缺失只报告不删除）
   draft check <文件> [--json]           校验版本草案（结构 / 引用 / 命令上限），有 blocking 时退出码 1
   draft export <版本> [--out <文件>]    把现有版本导出成可编辑草案（默认 stdout，只读）
+  draft context <版本> [--json] [--out <文件>]
+                                        AI 拆解上下文：版本 / 子句 / 预期 / 已确认 Q&A / 记忆 / 问询 /
+                                        现有树 / 骨架 / 规则与输出合同（只读，不产生事件）
   draft apply <文件> [--dry-run] [--json]
                                        首次两阶段落地：结构 draft:<id>:structure → 接线 draft:<id>:wiring；
                                        已有 draftKey 时走增量 draft:<id>:update:<revision>，只补差异
@@ -1601,6 +1606,49 @@ function renderDraftGaps(gaps: readonly VersionDraftGap[]): string {
     blocking.length > 0
       ? '  存在 blocking：draft apply 会被拒绝；修复后重跑 draft check。'
       : '  没有 blocking：draft apply 可以继续；warning 不阻止落地，可按需处理。',
+  );
+  return lines.join('\n');
+}
+
+/** 草案上下文摘要：各节计数、截断与规则；完整内容在 --json / --out。 */
+function renderDraftContext(context: DraftContext): string {
+  const firstClause = context.clauses[0];
+  const source =
+    firstClause !== undefined && 'source' in firstClause ? '交付描述' : '对账子句';
+  const lines: string[] = [
+    `草案上下文：${context.version.name}（${context.version.id}）· revision ${context.baseRevision}`,
+    `  子句：${context.clauses.length} 条（来源：${source}）`,
+  ];
+  for (const clause of context.clauses) {
+    const clauseState = clause.covered ? 'covered' : clause.explained ? 'explained' : 'open';
+    lines.push(`    · ${clause.key} [${clauseState}] ${clause.text}`);
+  }
+  lines.push(`  预期：${context.expectation ?? '（无）'}`);
+  lines.push(`  已确认 Q&A：${context.versionQa.length} 条`);
+  for (const entry of context.versionQa) {
+    lines.push(`    · Q：${entry.question}`);
+    lines.push(`      A：${entry.answer}`);
+  }
+  lines.push(`  记忆：${context.memory.length} 条`);
+  lines.push(`  未答问询：${context.inquiries.length} 条`);
+  lines.push(`  事项：${context.items.length} 个`);
+  lines.push(
+    `  现有树：目标 ${context.tree.goals.length} / 系统 ${context.tree.systems.length} / 事项 ${context.tree.items.length}`,
+  );
+  lines.push(
+    `  骨架：draftId=${context.skeleton.draftId}（goals / systems / items 均为空数组）`,
+  );
+  const truncations = Object.entries(context.truncation)
+    .filter(([, entry]) => entry.truncated || entry.sourceCapped === true)
+    .map(([name, entry]) => {
+      const suffix = entry.sourceCapped === true ? '，上游已封顶' : '';
+      return `${name} ${entry.kept}/${entry.total}${suffix}`;
+    });
+  lines.push(`  截断：${truncations.length === 0 ? '（无）' : truncations.join('、')}`);
+  lines.push('  规则：');
+  for (const rule of context.rules) lines.push(`    - ${rule}`);
+  lines.push(
+    `  输出合同：${context.outputContract.schemaVersion} · 顺序 ${context.outputContract.order.join(' → ')}`,
   );
   return lines.join('\n');
 }
@@ -4856,6 +4904,62 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(text);
+  },
+
+  /**
+   * AI 拆解上下文：只读投影，不产生事件。
+   * 版本 Q&A 只能由 API 获取：CLI 读出后注入，core 不读数据库也不发请求。
+   */
+  async 'draft context'(ctx, args) {
+    const ref = args.positionals[0];
+    const { project, state, model } = await loadModel(ctx, args);
+    let versionId: string;
+    if (ref !== undefined) {
+      versionId = resolveNode(model, ref).id;
+    } else {
+      const versions = Object.values(state.versions ?? {}).filter(
+        (entry) => entry.deletedAt === null,
+      );
+      if (versions.length !== 1) {
+        fail('请指定版本：rdhub draft context <版本> [--json] [--out <文件>]');
+      }
+      versionId = versions[0]!.id;
+    }
+    if (state.versions[versionId] === undefined) fail(`不是版本：${ref ?? versionId}`);
+
+    const versionQa = await ctx.client.listVersionQa(project.id, versionId);
+    let context: DraftContext;
+    try {
+      context = buildDraftContext(state, versionId, {
+        generatedAt: state.project.updatedAt,
+        versionQa,
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    const out = flagString(args.flags, 'out');
+    if (out !== undefined) {
+      writeFileSync(out, `${JSON.stringify(context, null, 2)}\n`, 'utf8');
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: true,
+          out,
+          schemaVersion: context.schemaVersion,
+          baseRevision: context.baseRevision,
+        });
+      } else {
+        process.stdout.write(
+          `草案上下文已写入：${out}（版本 ${context.version.name}，revision ${context.baseRevision}）\n`,
+        );
+      }
+      return;
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderDraftContext(context)}\n`);
   },
 
   /** 草案校验：只读当前状态并跑核心缺口规则，不发出任何命令。 */
