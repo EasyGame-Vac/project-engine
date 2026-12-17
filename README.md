@@ -314,6 +314,40 @@ node packages/cli/bin/rdhub.mjs align repair <版本> --out repair.json
 除 revision 外不改变任何状态。修复骨架只生成可审查的保守命令（含 `TODO:` 的需人补全），不会自动改树或自动完成。
 协议口径见 [实现决策](docs/实现决策.md) §37。
 
+### 范围决定：解释漂移，不是改范围
+
+```bash
+# 1. 读范围（只读）：子句 / 目标现状、未解释漂移、有效 / 失效决定与计数
+node packages/cli/bin/rdhub.mjs scope <版本>
+node packages/cli/bin/rdhub.mjs scope <版本> --json
+
+# 2. 写决定文件：快照必须与当前子句文本或目标名称一致
+cat > scope-change.json <<'JSON'
+{
+  "schemaVersion": "scope-change/v1",
+  "targetKind": "clause",
+  "targetId": "<子句 key>",
+  "targetSnapshot": "<当前子句文本>",
+  "resolution": "keep",
+  "reason": "本轮保留该子句，未覆盖部分另行跟进"
+}
+JSON
+
+# 3. 预演 / 记录：只追加 scope.changed，不改版本、目标、事项或预期
+node packages/cli/bin/rdhub.mjs scope record <版本> --from scope-change.json --dry-run
+node packages/cli/bin/rdhub.mjs scope record <版本> --from scope-change.json
+```
+
+`targetKind` 为 `clause` 时，`targetId` 是对账子句 key、`targetSnapshot` 是当前子句文本；为 `goal` 时，
+`targetId` 是目标 id、`targetSnapshot` 是当前目标名称。`resolution` 固定为
+`keep | drop | add | defer | replan`，只是决定标签，不会自动改树、增删目标或修改验收条件。
+
+决定只解释未覆盖子句 / 未映射目标（`explained`），**不把 `covered` / `mapped` 改成 true，也不改变承诺、
+目标、事项或预期**。它不是验收：不阻断也不替代 `complete`、`work close` 或版本 `ship`，`explained`
+不等于需求已验证。同一目标只取最新一条决定；重新对账或目标改名会让旧决定失效
+（`target_missing` / `snapshot_changed`），失效决定会显式展示并要求重新决定，不会被静默套用。
+协议口径见 [实现决策](docs/实现决策.md) §40。
+
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
 MCP 是新的对外接口，但只是**传输与工具发现**：它不新增门禁，也不提供绕过门禁的捷径；
