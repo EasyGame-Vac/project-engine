@@ -82,6 +82,7 @@ import {
   projectRiskDispositions,
   riskDispositionStatus,
   simulatePlan,
+  versionDraftClauseCoverage,
   versionDraftPlanId,
   versionDraftUpdatePlanId,
   type Alignment,
@@ -4982,9 +4983,17 @@ const handlers: Record<string, Handler> = {
         gaps,
       });
     } else {
+      const coverage = versionDraftClauseCoverage(state, draft);
+      const coverageLine =
+        `  子句覆盖：已服务 ${coverage.served.length}/${coverage.clauses.length}` +
+        (coverage.unserved.length === 0
+          ? ''
+          : `；未服务：${coverage.unserved.join('、')}`) +
+        '（声明是待复核映射，不是覆盖证明）';
       const lines = [
         `草案检查：${draft.draftId}（目标版本 ${draft.version}）`,
         `  目标：${draft.goals.length} 个  系统：${draft.systems.length} 个  事项：${draft.items.length} 个`,
+        coverageLine,
         renderDraftGaps(gaps),
       ];
       process.stdout.write(`${lines.join('\n')}\n`);

@@ -1,3 +1,8 @@
+import {
+  ALIGNMENT_CLAUSE_LIMIT,
+  isAlignmentKey,
+  latestAlignment,
+} from './alignment.js';
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
 import { findExpectation } from './evolution.js';
@@ -46,6 +51,11 @@ export interface VersionDraftGoal {
   kind: GoalKind;
   /** 要挂载的事项 key（也可写已存在的事项 id）。 */
   items: string[];
+  /**
+   * 该目标服务哪些版本子句（对账子句 key；没有对账时为 delivery）。
+   * 只是生成期注解：声明是待复核映射，不是覆盖证明，也不进入落地命令。
+   */
+  serves?: string[];
 }
 
 export interface VersionDraftSystem {
@@ -142,6 +152,36 @@ function stringList(value: unknown, field: string): string[] {
   return out;
 }
 
+/**
+ * serves 是可选注解：缺省保持缺省（旧草案兼容），声明时按对账子句 key 规则校验。
+ * 去重后最多 ALIGNMENT_CLAUSE_LIMIT 条。
+ */
+function parseServes(value: unknown, field: string): string[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) throw invalid(`${field} 必须是字符串数组`, { field });
+  const seen = new Set<string>();
+  const serves: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const key = requireText(value[index], `${field}[${index}]`, KEY_LIMIT);
+    if (!isAlignmentKey(key)) {
+      throw invalid(
+        `${field}[${index}] 不是合法子句 key：${key}（字母、数字、点、下划线、连字符，最长 64）`,
+        { field: `${field}[${index}]`, key },
+      );
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    serves.push(key);
+  }
+  if (serves.length > ALIGNMENT_CLAUSE_LIMIT) {
+    throw invalid(`${field} 最多 ${ALIGNMENT_CLAUSE_LIMIT} 条`, {
+      field,
+      length: serves.length,
+    });
+  }
+  return serves;
+}
+
 function parseCriterion(value: unknown, field: string): VersionDraftCriterion {
   if (typeof value === 'string') {
     return { description: requireText(value, field, CRITERION_LIMIT), required: true };
@@ -167,12 +207,14 @@ function parseGoal(value: unknown, index: number): VersionDraftGoal {
       value: kind,
     });
   }
+  const serves = parseServes(record['serves'], `${field}.serves`);
   return {
     key: requireText(record['key'], `${field}.key`, KEY_LIMIT),
     name: requireText(record['name'], `${field}.name`, NAME_LIMIT),
     content: requireText(record['content'], `${field}.content`, CONTENT_LIMIT),
     kind: kind ?? 'implementation',
     items: stringList(record['items'], `${field}.items`),
+    ...(serves === undefined ? {} : { serves }),
   };
 }
 
@@ -1202,6 +1244,9 @@ export type VersionDraftGapCode =
   | 'duplicate_key'
   | 'unknown_version'
   | 'missing_delivery'
+  | 'unknown_clause'
+  | 'goal_without_clause'
+  | 'clause_unserved'
   | 'goal_without_item'
   | 'item_without_goal'
   | 'item_without_system'
@@ -1222,6 +1267,9 @@ const GAP_ORDER: readonly VersionDraftGapCode[] = [
   'duplicate_key',
   'unknown_version',
   'missing_delivery',
+  'unknown_clause',
+  'goal_without_clause',
+  'clause_unserved',
   'goal_without_item',
   'item_without_goal',
   'item_without_system',
@@ -1239,6 +1287,9 @@ const GAP_SEVERITY: Readonly<Record<VersionDraftGapCode, 'blocking' | 'warning'>
   duplicate_key: 'blocking',
   unknown_version: 'blocking',
   missing_delivery: 'warning',
+  unknown_clause: 'warning',
+  goal_without_clause: 'warning',
+  clause_unserved: 'warning',
   goal_without_item: 'warning',
   item_without_goal: 'warning',
   item_without_system: 'warning',
@@ -1344,6 +1395,70 @@ function estimateWiringCommands(draft: VersionDraft): number {
 }
 
 /**
+ * 草案的 serves 声明对当前子句集的覆盖情况。
+ *
+ * - 子句集始终取最新对账：有对账用对账子句，否则退回 delivery 单子句；
+ *   对账是否过期不在这里另造规则（过期已有显式状态）；
+ * - 只读、纯函数；版本无法解析时返回空集合，由 check 的 unknown_version 报告；
+ * - 声明是待复核映射，不是覆盖证明：这里只描述缺口，不做门禁。
+ */
+export interface VersionDraftClauseCoverage {
+  /** 当前子句 key，固定排序。 */
+  clauses: string[];
+  /** 有目标 serves 声明的子句 key。 */
+  served: string[];
+  /** 没有目标 serves 声明的子句 key。 */
+  unserved: string[];
+  /** serves 里不存在于当前子句集的 key（去重、固定排序）。 */
+  unknown: string[];
+  /** 没有声明任何 serves 的目标 key。 */
+  goalsWithoutClause: string[];
+}
+
+export function versionDraftClauseCoverage(
+  state: ProjectState,
+  draft: VersionDraft,
+): VersionDraftClauseCoverage {
+  let version: VersionRecord | null = null;
+  try {
+    version = resolveVersion(state, draft.version);
+  } catch (error) {
+    if (!(error instanceof DomainError)) throw error;
+  }
+  if (version === null) {
+    return { clauses: [], served: [], unserved: [], unknown: [], goalsWithoutClause: [] };
+  }
+
+  const latest = latestAlignment(state, version.id);
+  const clauses =
+    latest === null
+      ? ['delivery']
+      : [...new Set(latest.clauses.map((clause) => clause.key))].sort(compareText);
+  const clauseSet = new Set(clauses);
+  const served = new Set<string>();
+  const unknown = new Set<string>();
+  const goalsWithoutClause: string[] = [];
+  for (const goal of draft.goals) {
+    const serves = goal.serves ?? [];
+    if (serves.length === 0) {
+      goalsWithoutClause.push(goal.key);
+      continue;
+    }
+    for (const key of serves) {
+      if (clauseSet.has(key)) served.add(key);
+      else unknown.add(key);
+    }
+  }
+  return {
+    clauses,
+    served: clauses.filter((key) => served.has(key)),
+    unserved: clauses.filter((key) => !served.has(key)),
+    unknown: [...unknown].sort(compareText),
+    goalsWithoutClause,
+  };
+}
+
+/**
  * 最小缺口集：只报告会让草案无法安全落地或值得注意的事实。
  * 纯函数：不写 state、不产生事件；blocking 由调用方决定是否阻止 apply。
  */
@@ -1399,6 +1514,30 @@ export function checkVersionDraft(
         'missing_delivery',
         `版本 ${version.name} 没有交付描述，草案也没有提供`,
         version.id,
+      );
+    }
+
+    // serves 覆盖：全部为 warning；声明是待复核映射，不是覆盖证明，不阻断 apply。
+    const coverage = versionDraftClauseCoverage(state, draft);
+    for (const key of coverage.unknown) {
+      push(
+        'unknown_clause',
+        `草案引用了不存在的子句：${key}；声明是待复核映射，不是覆盖证明，不阻断落地`,
+        key,
+      );
+    }
+    for (const goalKey of coverage.goalsWithoutClause) {
+      push(
+        'goal_without_clause',
+        `目标 ${goalKey} 没有声明 serves：无法确认它服务于哪个版本子句；声明是待复核映射，不是覆盖证明，不阻断落地`,
+        goalKey,
+      );
+    }
+    for (const key of coverage.unserved) {
+      push(
+        'clause_unserved',
+        `子句 ${key} 没有被任何目标声明服务；声明是待复核映射，不是覆盖证明，不阻断落地`,
+        key,
       );
     }
   }

@@ -29,6 +29,7 @@ import {
   parseDraftContextText,
   parseDraftText,
   previewDraftPhases,
+  summarizeDraft,
   summarizeDraftGaps,
 } from '../src/pages/draft';
 
@@ -130,6 +131,71 @@ describe('草案缺口摘要', () => {
     );
     expect(summary.canApply).toBe(false);
     expect(summary.firstBlocking).toBe(fromCore.find((entry) => entry.severity === 'blocking'));
+  });
+});
+
+describe('草案 serves 覆盖摘要', () => {
+  function recordAlignment(
+    svc: ProjectService,
+    versionId: string,
+    clauses: Array<{ key: string; text: string; goalIds: string[] }>,
+  ): void {
+    svc.dispatch({
+      type: 'record_alignment',
+      versionId,
+      promise: svc.state.versions[versionId]?.description ?? '',
+      clauses,
+      supportGoals: [],
+      reason: '核对版本交付与目标映射',
+    });
+  }
+
+  it('无对账时按 delivery 单子句统计，未服务子句原样列出', () => {
+    const svc = makeService();
+    const draft = parseVersionDraft({
+      draftId: 'coverage',
+      version: svc.rootId,
+      goals: [{ key: 'g', name: '目标', content: '内容' }],
+    });
+
+    const summary = summarizeDraft(svc.state, draft);
+    expect(summary.coverage).toEqual({
+      served: 0,
+      total: 1,
+      unserved: ['delivery'],
+      unknown: [],
+      goalsWithoutClause: ['g'],
+      label: '已服务子句 0/1',
+    });
+    // 覆盖缺口只是 warning，不影响应用门禁。
+    expect(summary.canApply).toBe(true);
+  });
+
+  it('有对账时统计已服务 / 未服务 / 未知子句', () => {
+    const svc = makeService();
+    recordAlignment(svc, svc.rootId, [
+      { key: 'c1', text: '子句一', goalIds: [] },
+      { key: 'c2', text: '子句二', goalIds: [] },
+    ]);
+    const draft = parseVersionDraft({
+      draftId: 'coverage-2',
+      version: svc.rootId,
+      goals: [
+        { key: 'g1', name: '目标一', content: '内容一', serves: ['c1', 'missing'] },
+        { key: 'g2', name: '目标二', content: '内容二' },
+      ],
+    });
+
+    const summary = summarizeDraft(svc.state, draft);
+    expect(summary.coverage).toEqual({
+      served: 1,
+      total: 2,
+      unserved: ['c2'],
+      unknown: ['missing'],
+      goalsWithoutClause: ['g2'],
+      label: '已服务子句 1/2',
+    });
+    expect(summary.canApply).toBe(true);
   });
 });
 

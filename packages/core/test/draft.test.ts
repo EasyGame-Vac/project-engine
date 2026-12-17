@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ALIGNMENT_CLAUSE_LIMIT,
   PLAN_COMMAND_LIMIT,
   checkVersionDraft,
   compileVersionDraftIncremental,
@@ -28,6 +29,21 @@ function planContext(planId: string, start = 1000) {
     clock: createSteppingClock(FIXED_START),
     actor: { id: 'draft-applier', type: 'agent' },
     plan: { id: planId, reason: '草案测试' },
+  });
+}
+
+function recordAlignment(
+  svc: ReturnType<typeof makeService>,
+  versionId: string,
+  clauses: Array<{ key: string; text: string; goalIds: string[] }>,
+): void {
+  svc.dispatch({
+    type: 'record_alignment',
+    versionId,
+    promise: svc.state.versions[versionId]?.description ?? '',
+    clauses,
+    supportGoals: [],
+    reason: '核对版本交付与目标映射',
   });
 }
 
@@ -458,7 +474,12 @@ describe('版本草案缺口检查', () => {
     const gaps = checkVersionDraft(state, exported);
     expect(gaps.filter(isBlockingDraftGap)).toEqual([]);
     expect(new Set(gaps.map((entry) => entry.code))).toEqual(
-      new Set(['item_without_goal', 'duplicate_existing_name']),
+      new Set([
+        'item_without_goal',
+        'duplicate_existing_name',
+        'goal_without_clause',
+        'clause_unserved',
+      ]),
     );
 
     // 同一 revision 输出稳定。
@@ -478,6 +499,132 @@ describe('版本草案缺口检查', () => {
     expect(state).toEqual(snapshot);
     expect(state.project.revision).toBe(revision);
     expect(state.events).toHaveLength(events);
+  });
+});
+
+describe('版本草案 serves 声明与覆盖检查', () => {
+  it('旧草案没有 serves：照常解析，缺省不写字段，check 不阻断', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+
+    expect(draft.goals[0]!.serves).toBeUndefined();
+    const gaps = checkVersionDraft(svc.state, draft);
+    expect(gaps.filter(isBlockingDraftGap)).toEqual([]);
+    expect(gaps.map((entry) => entry.code)).toContain('goal_without_clause');
+    // 没有对账时只有 delivery 单子句。
+    expect(
+      gaps
+        .filter((entry) => entry.code === 'clause_unserved')
+        .map((entry) => entry.entityKey),
+    ).toEqual(['delivery']);
+  });
+
+  it('serves 校验：合法 key 去重，非法 key / 超上限 fail fast', () => {
+    const parsed = parseVersionDraft({
+      draftId: 'serves',
+      version: 'v1',
+      goals: [
+        { key: 'g', name: '目标', content: '内容', serves: ['c1', 'c1', ' c2 '] },
+      ],
+    });
+    expect(parsed.goals[0]!.serves).toEqual(['c1', 'c2']);
+
+    const badKey = catchDomainError(() =>
+      parseVersionDraft({
+        draftId: 'bad-serves',
+        version: 'v',
+        goals: [{ key: 'g', name: 'G', content: 'C', serves: ['含 空格'] }],
+      }),
+    );
+    expect(badKey.code).toBe('INVALID_ARGUMENT');
+
+    const tooMany = catchDomainError(() =>
+      parseVersionDraft({
+        draftId: 'too-many-serves',
+        version: 'v',
+        goals: [
+          {
+            key: 'g',
+            name: 'G',
+            content: 'C',
+            serves: Array.from(
+              { length: ALIGNMENT_CLAUSE_LIMIT + 1 },
+              (_, index) => `c${index}`,
+            ),
+          },
+        ],
+      }),
+    );
+    expect(tooMany.code).toBe('INVALID_ARGUMENT');
+  });
+
+  it('有对账时按对账子句检查：unknown_clause / goal_without_clause / clause_unserved 都是 warning', () => {
+    const svc = makeService();
+    recordAlignment(svc, svc.rootId, [
+      { key: 'c1', text: '子句一', goalIds: [] },
+      { key: 'c2', text: '子句二', goalIds: [] },
+    ]);
+    const draft = parseVersionDraft({
+      draftId: 'coverage',
+      version: svc.rootId,
+      goals: [
+        { key: 'g1', name: '目标一', content: '内容一', serves: ['c1', 'missing'] },
+        { key: 'g2', name: '目标二', content: '内容二' },
+      ],
+    });
+
+    const gaps = checkVersionDraft(svc.state, draft);
+    const coverage = gaps.filter((entry) =>
+      ['unknown_clause', 'goal_without_clause', 'clause_unserved'].includes(entry.code),
+    );
+    expect(coverage.every((entry) => !isBlockingDraftGap(entry))).toBe(true);
+    expect(
+      gaps.filter((entry) => entry.code === 'unknown_clause').map((entry) => entry.entityKey),
+    ).toEqual(['missing']);
+    expect(
+      gaps
+        .filter((entry) => entry.code === 'goal_without_clause')
+        .map((entry) => entry.entityKey),
+    ).toEqual(['g2']);
+    expect(
+      gaps
+        .filter((entry) => entry.code === 'clause_unserved')
+        .map((entry) => entry.entityKey),
+    ).toEqual(['c2']);
+  });
+
+  it('无对账时 delivery 是唯一子句：serves delivery 即已服务', () => {
+    const svc = makeService();
+    const draft = parseVersionDraft({
+      draftId: 'delivery-only',
+      version: svc.rootId,
+      goals: [{ key: 'g', name: '目标', content: '内容', serves: ['delivery'] }],
+    });
+
+    const gaps = checkVersionDraft(svc.state, draft);
+    expect(
+      gaps.some((entry) =>
+        ['clause_unserved', 'unknown_clause', 'goal_without_clause'].includes(entry.code),
+      ),
+    ).toBe(false);
+  });
+
+  it('serves 只是生成期注解：diff 不算漂移，增量不产生命令，export 不臆造映射', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+    const state = applyDraft(svc, draft);
+    const withServes = parseVersionDraft({
+      ...draft,
+      goals: draft.goals.map((goal, index) =>
+        index === 0 ? { ...goal, serves: ['delivery'] } : goal,
+      ),
+    });
+
+    expect(diffVersionDraft(state, withServes).drifted).toEqual([]);
+    expect(compileVersionDraftIncremental(state, withServes)).toEqual([]);
+    expect(
+      exportVersionDraft(state, svc.rootId).goals.every((goal) => goal.serves === undefined),
+    ).toBe(true);
   });
 });
 

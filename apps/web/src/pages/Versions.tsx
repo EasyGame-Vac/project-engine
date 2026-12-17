@@ -2179,6 +2179,15 @@ export function VersionsPage({
 
                     <div className="version-accept-gaps">
                       <span>
+                        子句覆盖：{draftPreview.gaps.coverage.label}
+                        {draftPreview.gaps.coverage.unserved.length > 0
+                          ? ` · 未服务：${draftPreview.gaps.coverage.unserved.join('、')}`
+                          : ''}
+                      </span>
+                      <span className="muted small">
+                        声明是待复核映射，不是覆盖证明；覆盖缺口只是 warning，不阻止应用。
+                      </span>
+                      <span>
                         缺口 {draftPreview.gaps.total} 条 · blocking {draftPreview.gaps.blocking} / warning {draftPreview.gaps.warning}
                       </span>
                       {draftPreview.gaps.groups.map((group) =>

@@ -8,6 +8,7 @@ import {
   parseVersionDraft,
   planMetaOfEvent,
   simulatePlan,
+  versionDraftClauseCoverage,
   versionDraftPlanId,
   type Command,
   type DraftContext,
@@ -127,8 +128,48 @@ export function summarizeDraftGaps(gaps: readonly VersionDraftGap[]): DraftGapSu
   };
 }
 
-export function summarizeDraft(state: ProjectState, draft: VersionDraft): DraftGapSummary {
-  return summarizeDraftGaps(checkVersionDraft(state, draft));
+/** serves 覆盖摘要：只展示声明对当前子句集的映射，不把声明当成覆盖证明。 */
+export interface DraftClauseCoverageView {
+  /** 已服务子句数。 */
+  served: number;
+  /** 当前子句总数：有对账用对账子句，否则 delivery 单子句。 */
+  total: number;
+  /** 没有任何目标声明服务的子句 key。 */
+  unserved: string[];
+  /** serves 声明但不存在的子句 key。 */
+  unknown: string[];
+  /** 没有声明 serves 的目标 key。 */
+  goalsWithoutClause: string[];
+  /** 固定摘要文案：「已服务子句 x/y」。 */
+  label: string;
+}
+
+export function draftClauseCoverage(
+  state: ProjectState,
+  draft: VersionDraft,
+): DraftClauseCoverageView {
+  const coverage = versionDraftClauseCoverage(state, draft);
+  const served = coverage.served.length;
+  const total = coverage.clauses.length;
+  return {
+    served,
+    total,
+    unserved: coverage.unserved,
+    unknown: coverage.unknown,
+    goalsWithoutClause: coverage.goalsWithoutClause,
+    label: `已服务子句 ${served}/${total}`,
+  };
+}
+
+export interface DraftSummary extends DraftGapSummary {
+  coverage: DraftClauseCoverageView;
+}
+
+export function summarizeDraft(state: ProjectState, draft: VersionDraft): DraftSummary {
+  return {
+    ...summarizeDraftGaps(checkVersionDraft(state, draft)),
+    coverage: draftClauseCoverage(state, draft),
+  };
 }
 
 // ---------------------------------------------------------------------------
