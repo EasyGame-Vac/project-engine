@@ -239,7 +239,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定五个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定七个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -256,6 +256,8 @@ describe('MCP stdio 协议帧', () => {
       'item_brief',
       'record_progress',
       'record_evidence',
+      'declare_contract',
+      'ask_inquiry',
     ]);
     for (const tool of tools) {
       expect(typeof tool['description']).toBe('string');

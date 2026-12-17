@@ -4,11 +4,15 @@ import {
   HANDOFF_SCHEMA_VERSION,
   DomainError,
   ProjectService,
+  buildWorkBrief,
+  buildWorkContract,
   callAgentTool,
   listAgentTools,
   type AgentToolBackend,
   type AgentToolDispatchResult,
+  type AskInquiryOutput,
   type Command,
+  type DeclareContractOutput,
   type ItemBriefOutput,
   type NextWorkOutput,
   type ProjectContextOutput,
@@ -72,7 +76,23 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       'item_brief',
       'record_progress',
       'record_evidence',
+      'declare_contract',
+      'ask_inquiry',
     ]);
+    const names = new Set(first.map((tool) => tool.name));
+    for (const forbidden of [
+      'answer_inquiry',
+      'complete_node',
+      'change_status',
+      'cancel_node',
+      'delete_node',
+      'record_check',
+      'record_review',
+      'resolve_proposal',
+      'set_criterion_status',
+    ]) {
+      expect(names.has(forbidden)).toBe(false);
+    }
     for (const tool of first) {
       expect(tool.description.length).toBeGreaterThan(0);
       expect(tool.inputSchema['type']).toBe('object');
@@ -85,6 +105,18 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     expect(evidence.inputSchema['required']).toEqual(['item', 'uri']);
     const brief = first.find((tool) => tool.name === 'item_brief')!;
     expect(brief.inputSchema['required']).toEqual(['item']);
+    const contract = first.find((tool) => tool.name === 'declare_contract')!;
+    expect(contract.description).toContain('声明不是完成');
+    expect(contract.inputSchema['required']).toEqual([
+      'item',
+      'intent',
+      'criteria',
+      'stopConditions',
+      'reason',
+    ]);
+    const inquiry = first.find((tool) => tool.name === 'ask_inquiry')!;
+    expect(inquiry.description).toContain('问询不是门禁');
+    expect(inquiry.inputSchema['required']).toEqual(['question', 'options', 'reason']);
   });
 
   it('get_project_context 输出项目名、revision 与既有 handoff/v1 投影，同输入稳定', async () => {
@@ -620,5 +652,425 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     expect(briefAfter.brief.evidence.some((entry) => entry.uri === 'repo://docs/login-report')).toBe(
       true,
     );
+  });
+
+  it('declare_contract：按 id/唯一名称与条件 id/描述解析、去重并只 dispatch record_work_contract', async () => {
+    const svc = makeService('示例项目');
+    const item = addNode(svc, svc.rootId, '实现支付', {
+      status: 'in_progress',
+      criteria: [{ description: '下单成功' }, { description: '失败可重试' }],
+    });
+    const [first, second] = svc.state.items[item]!.criteria.map((criterion) => criterion.id);
+    const { backend, dispatch } = memoryBackend(svc);
+    const beforeItem = JSON.stringify(svc.state.items[item]);
+    const beforeRevision = svc.revision;
+
+    const result = (await callAgentTool(backend, 'declare_contract', {
+      item: '实现支付',
+      intent: '  完成支付主链路  ',
+      criteria: [` ${first} `, '失败可重试', second, '下单成功'],
+      stopConditions: ['  验收通过  ', '遇到阻塞'],
+      assumptions: ['  接口保持兼容  '],
+      reason: '  本回合先打通支付  ',
+    })) as DeclareContractOutput;
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0]?.[0]).toEqual({
+      type: 'record_work_contract',
+      itemId: item,
+      criteriaIds: [first, second],
+      intent: '完成支付主链路',
+      stopConditions: ['验收通过', '遇到阻塞'],
+      assumptions: ['接口保持兼容'],
+      reason: '本回合先打通支付',
+    });
+    expect(result.revision).toBe(beforeRevision + 1);
+    expect(result.itemId).toBe(item);
+    expect(result.criteriaIds).toEqual([first, second]);
+    expect(result.eventIds).toHaveLength(1);
+    expect(JSON.stringify(svc.state.items[item])).toBe(beforeItem);
+    expect(svc.state.items[item]?.status).toBe('in_progress');
+    expect(svc.state.items[item]?.criteria.map((criterion) => criterion.status)).toEqual([
+      'unknown',
+      'unknown',
+    ]);
+    const contract = buildWorkContract(svc.state, item);
+    expect(contract.status).toBe('open');
+    expect(contract.latest?.intent).toBe('完成支付主链路');
+    expect(contract.criteria.map((criterion) => criterion.id)).toEqual([first, second]);
+
+    const project_ = (await callAgentTool(backend, 'declare_contract', {
+      item,
+      intent: '再声明一次',
+      criteria: [first],
+      stopConditions: ['验收通过'],
+      reason: '无需假设',
+    })) as DeclareContractOutput;
+    expect(project_.criteriaIds).toEqual([first]);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(dispatch.mock.calls[1]?.[0]).not.toHaveProperty('assumptions');
+  });
+
+  it('declare_contract：跨事项条件、空文本与超限 fail fast 且不 dispatch', async () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项A', {
+      status: 'in_progress',
+      criteria: [{ description: 'A 条件' }],
+    });
+    const other = addNode(svc, svc.rootId, '事项B', {
+      status: 'in_progress',
+      criteria: [{ description: 'B 条件' }],
+    });
+    const criterion = svc.state.items[item]!.criteria[0]!.id;
+    const foreign = svc.state.items[other]!.criteria[0]!.id;
+    const { backend, dispatch } = memoryBackend(svc);
+    const before = svc.revision;
+
+    const base = {
+      item,
+      intent: '完成事项',
+      criteria: [criterion],
+      stopConditions: ['验收通过'],
+      reason: '记录契约',
+    };
+    const cases: Array<{ label: string; input: Record<string, unknown>; code: string }> = [
+      { label: '空事项', input: { ...base, item: '   ' }, code: 'INVALID_ARGUMENT' },
+      { label: '未知事项', input: { ...base, item: '不存在' }, code: 'NODE_NOT_FOUND' },
+      { label: '空意图', input: { ...base, intent: '  ' }, code: 'INVALID_ARGUMENT' },
+      { label: '意图超长', input: { ...base, intent: 'x'.repeat(501) }, code: 'INVALID_ARGUMENT' },
+      { label: '条件非数组', input: { ...base, criteria: criterion }, code: 'INVALID_ARGUMENT' },
+      { label: '条件为空', input: { ...base, criteria: [] }, code: 'INVALID_ARGUMENT' },
+      { label: '条件项为空', input: { ...base, criteria: ['  '] }, code: 'INVALID_ARGUMENT' },
+      {
+        label: '条件超过 20 条',
+        input: {
+          ...base,
+          criteria: Array.from({ length: 21 }, (_, index) => `不存在条件-${index}`),
+        },
+        code: 'NODE_NOT_FOUND',
+      },
+      {
+        label: '跨事项条件',
+        input: { ...base, criteria: [foreign] },
+        code: 'NODE_NOT_FOUND',
+      },
+      { label: '未知条件', input: { ...base, criteria: ['不存在'] }, code: 'NODE_NOT_FOUND' },
+      {
+        label: '停止条件为空',
+        input: { ...base, stopConditions: [] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '停止条件超 5 条',
+        input: {
+          ...base,
+          stopConditions: Array.from({ length: 6 }, (_, index) => `停止 ${index}`),
+        },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '停止条件空文本',
+        input: { ...base, stopConditions: ['  '] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '停止条件超长',
+        input: { ...base, stopConditions: ['x'.repeat(201)] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '假设超 5 条',
+        input: {
+          ...base,
+          assumptions: Array.from({ length: 6 }, (_, index) => `假设 ${index}`),
+        },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '假设空文本',
+        input: { ...base, assumptions: [' '] },
+        code: 'INVALID_ARGUMENT',
+      },
+      { label: '空原因', input: { ...base, reason: '  ' }, code: 'INVALID_ARGUMENT' },
+      { label: '原因超长', input: { ...base, reason: 'x'.repeat(2001) }, code: 'INVALID_ARGUMENT' },
+      { label: '额外参数', input: { ...base, extra: true }, code: 'INVALID_ARGUMENT' },
+    ];
+    for (const entry of cases) {
+      const error = await catchDomainError(() =>
+        callAgentTool(backend, 'declare_contract', entry.input),
+      );
+      expect(error.code, entry.label).toBe(entry.code);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(before);
+    expect(svc.state.items[item]?.criteria[0]?.status).toBe('unknown');
+  });
+
+  it('declare_contract：条件描述重复时要求用 id，解析后去重且数量上限按解析结果', async () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项', {
+      status: 'in_progress',
+      criteria: [{ description: '同名条件' }, { description: '同名条件' }],
+    });
+    const [first, second] = svc.state.items[item]!.criteria.map((criterion) => criterion.id);
+    const { backend, dispatch } = memoryBackend(svc);
+
+    const duplicate = await catchDomainError(() =>
+      callAgentTool(backend, 'declare_contract', {
+        item,
+        intent: '完成事项',
+        criteria: ['同名条件'],
+        stopConditions: ['验收通过'],
+        reason: '歧义描述',
+      }),
+    );
+    expect(duplicate.code).toBe('DUPLICATE');
+    expect(dispatch).not.toHaveBeenCalled();
+
+    const result = (await callAgentTool(backend, 'declare_contract', {
+      item,
+      intent: '完成事项',
+      criteria: [first, '同名条件'.replace('同名条件', second!), second!],
+      stopConditions: ['验收通过'],
+      reason: '重复输入去重',
+    })) as DeclareContractOutput;
+    expect(result.criteriaIds).toEqual([first, second]);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('ask_inquiry：事项级与项目级范围、字符串/对象选项并只 dispatch record_inquiry', async () => {
+    const svc = makeService('示例项目');
+    const item = addNode(svc, svc.rootId, '实现支付', {
+      status: 'in_progress',
+      criteria: [{ description: '下单成功' }],
+    });
+    const { backend, dispatch } = memoryBackend(svc);
+    const beforeItem = JSON.stringify(svc.state.items[item]);
+    const beforeRevision = svc.revision;
+
+    const itemResult = (await callAgentTool(backend, 'ask_inquiry', {
+      item: '实现支付',
+      question: '  支付失败时怎么重试？  ',
+      options: [
+        ' 立即重试 ',
+        { label: '人工介入', tradeoff: ' 多一步操作 ' },
+      ],
+      recommendationIndex: 1,
+      blocking: true,
+      reason: '  需要确认重试策略  ',
+    })) as AskInquiryOutput;
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0]?.[0]).toEqual({
+      type: 'record_inquiry',
+      scope: 'item',
+      scopeId: item,
+      question: '支付失败时怎么重试？',
+      options: [
+        { label: '立即重试' },
+        { label: '人工介入', tradeoff: '多一步操作' },
+      ],
+      recommendationIndex: 1,
+      blocking: true,
+    });
+    expect(itemResult).toEqual({
+      revision: beforeRevision + 1,
+      scope: 'item',
+      scopeId: item,
+      eventIds: [expect.any(String)],
+    });
+    expect(JSON.stringify(svc.state.items[item])).toBe(beforeItem);
+    expect(svc.state.items[item]?.status).toBe('in_progress');
+    expect(svc.state.items[item]?.criteria[0]?.status).toBe('unknown');
+
+    const globalResult = (await callAgentTool(backend, 'ask_inquiry', {
+      question: '这版先做支付还是搜索？',
+      options: ['支付', '搜索'],
+      reason: '确认优先级',
+    })) as AskInquiryOutput;
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(dispatch.mock.calls[1]?.[0]).toEqual({
+      type: 'record_inquiry',
+      scope: 'project',
+      question: '这版先做支付还是搜索？',
+      options: [{ label: '支付' }, { label: '搜索' }],
+      blocking: false,
+    });
+    expect(globalResult.scope).toBe('project');
+    expect(globalResult).not.toHaveProperty('scopeId');
+    expect(globalResult.revision).toBe(beforeRevision + 2);
+
+    const brief = buildWorkBrief(svc.state, item, { generatedAt: FIXED_NOW });
+    expect(brief.inquiries.entries.map((entry) => entry.question)).toEqual(
+      expect.arrayContaining(['支付失败时怎么重试？', '这版先做支付还是搜索？']),
+    );
+  });
+
+  it('ask_inquiry：重复选项、空文本、超限、越界建议与非法参数 fail fast 且不 dispatch', async () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '事项');
+    const { backend, dispatch } = memoryBackend(svc);
+    const before = svc.revision;
+    const base = {
+      item,
+      question: '问题？',
+      options: ['选项A', '选项B'],
+      reason: '需要决定',
+    };
+    const cases: Array<{ label: string; input: Record<string, unknown>; code: string }> = [
+      { label: '空事项', input: { ...base, item: '  ' }, code: 'INVALID_ARGUMENT' },
+      { label: '未知事项', input: { ...base, item: '不存在' }, code: 'NODE_NOT_FOUND' },
+      { label: '空问题', input: { ...base, question: '  ' }, code: 'INVALID_ARGUMENT' },
+      {
+        label: '问题超长',
+        input: { ...base, question: 'x'.repeat(2001) },
+        code: 'INVALID_ARGUMENT',
+      },
+      { label: '选项非数组', input: { ...base, options: '选项A' }, code: 'INVALID_ARGUMENT' },
+      { label: '选项为空', input: { ...base, options: [] }, code: 'INVALID_ARGUMENT' },
+      {
+        label: '选项超 5 条',
+        input: { ...base, options: ['1', '2', '3', '4', '5', '6'] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '选项标签重复（去空白后）',
+        input: { ...base, options: ['A', ' A '] },
+        code: 'DUPLICATE',
+      },
+      {
+        label: '对象标签重复',
+        input: { ...base, options: [{ label: 'A' }, { label: ' A ' }] },
+        code: 'DUPLICATE',
+      },
+      { label: '空标签', input: { ...base, options: ['  '] }, code: 'INVALID_ARGUMENT' },
+      {
+        label: '标签超长',
+        input: { ...base, options: ['x'.repeat(201)] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '对象缺标签',
+        input: { ...base, options: [{ tradeoff: '代价' }] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '取舍为空',
+        input: { ...base, options: [{ label: 'A', tradeoff: '  ' }] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '取舍超长',
+        input: { ...base, options: [{ label: 'A', tradeoff: 'x'.repeat(501) }] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '选项对象额外键',
+        input: { ...base, options: [{ label: 'A', note: 'x' }] },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '建议越界',
+        input: { ...base, recommendationIndex: 2 },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '建议为负',
+        input: { ...base, recommendationIndex: -1 },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '建议非整数',
+        input: { ...base, recommendationIndex: 0.5 },
+        code: 'INVALID_ARGUMENT',
+      },
+      { label: 'blocking 非布尔', input: { ...base, blocking: 'yes' }, code: 'INVALID_ARGUMENT' },
+      { label: '空原因', input: { ...base, reason: '  ' }, code: 'INVALID_ARGUMENT' },
+      { label: '原因超长', input: { ...base, reason: 'x'.repeat(2001) }, code: 'INVALID_ARGUMENT' },
+      { label: '额外参数', input: { ...base, extra: true }, code: 'INVALID_ARGUMENT' },
+    ];
+    for (const entry of cases) {
+      const error = await catchDomainError(() =>
+        callAgentTool(backend, 'ask_inquiry', entry.input),
+      );
+      expect(error.code, entry.label).toBe(entry.code);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(before);
+    expect(svc.state.items[item]?.status).toBe('not_started');
+  });
+
+  it('Demo：声明契约 → 提问询 → 开工包与回合契约同时可见，revision +2 且不改事项', async () => {
+    const svc = makeService('示例项目');
+    const version = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+    const item = addNode(svc, version, '实现登录', {
+      status: 'in_progress',
+      criteria: [{ description: '登录可用' }, { description: '失败有提示' }],
+    });
+    const [first, second] = svc.state.items[item]!.criteria.map((criterion) => criterion.id);
+    const { backend, dispatch } = memoryBackend(svc);
+    const beforeRevision = svc.revision;
+    const beforeItem = JSON.stringify(svc.state.items[item]);
+
+    await callAgentTool(backend, 'declare_contract', {
+      item: '实现登录',
+      intent: '打通登录主链路',
+      criteria: [first, '失败有提示'],
+      stopConditions: ['验收通过'],
+      assumptions: ['沿用现有会话存储'],
+      reason: '开工前声明本回合范围',
+    });
+    await callAgentTool(backend, 'ask_inquiry', {
+      item: '实现登录',
+      question: '失败提示放在登录页还是弹窗？',
+      options: ['登录页内联', { label: '弹窗', tradeoff: '遮挡表单' }],
+      recommendationIndex: 0,
+      blocking: false,
+      reason: '需要产品确认交互',
+    });
+
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(svc.revision).toBe(beforeRevision + 2);
+    expect(JSON.stringify(svc.state.items[item])).toBe(beforeItem);
+    expect(svc.state.items[item]?.status).toBe('in_progress');
+    expect(svc.state.items[item]?.criteria.map((criterion) => criterion.status)).toEqual([
+      'unknown',
+      'unknown',
+    ]);
+
+    const contract = buildWorkContract(svc.state, item);
+    expect(contract.status).toBe('open');
+    expect(contract.latest).toMatchObject({
+      intent: '打通登录主链路',
+      stopConditions: ['验收通过'],
+      assumptions: ['沿用现有会话存储'],
+      reason: '开工前声明本回合范围',
+    });
+    expect(contract.criteria.map((criterion) => criterion.id)).toEqual([first, second]);
+
+    const brief = (await callAgentTool(backend, 'item_brief', { item: '实现登录' })) as ItemBriefOutput;
+    expect(brief.revision).toBe(beforeRevision + 2);
+    expect(brief.brief.revision).toBe(beforeRevision + 2);
+    expect(brief.brief.inquiries.entries).toHaveLength(1);
+    expect(brief.brief.inquiries.entries[0]).toMatchObject({
+      question: '失败提示放在登录页还是弹窗？',
+      status: 'open',
+      scope: 'item',
+      scopeId: item,
+      recommendationIndex: 0,
+      blocking: false,
+    });
+    expect(brief.brief.inquiries.entries[0]?.options.map((option) => option.label)).toEqual([
+      '登录页内联',
+      '弹窗',
+    ]);
+
+    const work = (await callAgentTool(backend, 'next_work', { version })) as NextWorkOutput;
+    expect(work.revision).toBe(beforeRevision + 2);
+    expect(work.items[0]).toMatchObject({
+      id: item,
+      openInquiries: 1,
+      contractStatus: 'open',
+    });
   });
 });

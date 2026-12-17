@@ -1,11 +1,27 @@
 import { buildWorkBrief, containingVersionId, type WorkBrief } from './brief.js';
 import type { Command } from './commands.js';
-import { latestWorkContract, type WorkContractStatus } from './contract.js';
+import {
+  WORK_CONTRACT_ASSUMPTION_LIMIT,
+  WORK_CONTRACT_CRITERIA_LIMIT,
+  WORK_CONTRACT_INTENT_MAX_LENGTH,
+  WORK_CONTRACT_REASON_MAX_LENGTH,
+  WORK_CONTRACT_STOP_LIMIT,
+  WORK_CONTRACT_TEXT_MAX_LENGTH,
+  latestWorkContract,
+  type WorkContractStatus,
+} from './contract.js';
 import { ProjectCalculator } from './derived.js';
 import { DomainError } from './errors.js';
 import { childItemIds, descendantItemIds, itemParentId } from './graph.js';
 import { buildHandoff, defaultFocusVersionId, type Handoff } from './handoff.js';
-import { buildInquiries } from './inquiry.js';
+import {
+  INQUIRY_OPTION_LABEL_MAX_LENGTH,
+  INQUIRY_OPTION_LIMIT,
+  INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
+  INQUIRY_QUESTION_MAX_LENGTH,
+  INQUIRY_REASON_MAX_LENGTH,
+  buildInquiries,
+} from './inquiry.js';
 import type { ItemRecord, LifecycleStatus, ProjectState, VersionRecord } from './types.js';
 import { RISK_ITEM_TYPE } from './types.js';
 
@@ -80,11 +96,27 @@ export interface RecordEvidenceOutput {
   eventIds: string[];
 }
 
+export interface DeclareContractOutput {
+  revision: number;
+  itemId: string;
+  criteriaIds: string[];
+  eventIds: string[];
+}
+
+export interface AskInquiryOutput {
+  revision: number;
+  scope: 'project' | 'item';
+  scopeId?: string;
+  eventIds: string[];
+}
+
 const GET_PROJECT_CONTEXT_NAME = 'get_project_context';
 const NEXT_WORK_NAME = 'next_work';
 const ITEM_BRIEF_NAME = 'item_brief';
 const RECORD_PROGRESS_NAME = 'record_progress';
 const RECORD_EVIDENCE_NAME = 'record_evidence';
+const DECLARE_CONTRACT_NAME = 'declare_contract';
+const ASK_INQUIRY_NAME = 'ask_inquiry';
 
 const NEXT_WORK_DEFAULT_LIMIT = 10;
 const NEXT_WORK_MAX_LIMIT = 50;
@@ -223,6 +255,133 @@ export function listAgentTools(): AgentToolDefinition[] {
           },
         },
         required: ['item', 'uri'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: DECLARE_CONTRACT_NAME,
+      description:
+        '声明事项回合契约：按事项 id 或唯一名称解析，验收条件按 id 或唯一描述解析并去重；只构造 record_work_contract 命令并经由命令层写入。声明不是完成，不改变事项状态、验收条件或任何门禁。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          item: {
+            type: 'string',
+            minLength: 1,
+            description: '事项 id 或唯一名称。',
+          },
+          intent: {
+            type: 'string',
+            minLength: 1,
+            maxLength: WORK_CONTRACT_INTENT_MAX_LENGTH,
+            description: '本回合打算做什么（去空白后 1~500 字）。',
+          },
+          criteria: {
+            type: 'array',
+            items: { type: 'string', minLength: 1 },
+            minItems: 1,
+            maxItems: WORK_CONTRACT_CRITERIA_LIMIT,
+            description: '验收条件 id 或唯一描述（1~20 条，解析后去重）。',
+          },
+          stopConditions: {
+            type: 'array',
+            items: {
+              type: 'string',
+              minLength: 1,
+              maxLength: WORK_CONTRACT_TEXT_MAX_LENGTH,
+            },
+            minItems: 1,
+            maxItems: WORK_CONTRACT_STOP_LIMIT,
+            description: '停止条件（1~5 条，每条去空白后 1~200 字）。',
+          },
+          assumptions: {
+            type: 'array',
+            items: {
+              type: 'string',
+              minLength: 1,
+              maxLength: WORK_CONTRACT_TEXT_MAX_LENGTH,
+            },
+            maxItems: WORK_CONTRACT_ASSUMPTION_LIMIT,
+            description: '假设（0~5 条，每条去空白后 1~200 字）。',
+          },
+          reason: {
+            type: 'string',
+            minLength: 1,
+            maxLength: WORK_CONTRACT_REASON_MAX_LENGTH,
+            description: '声明契约的原因（去空白后 1~2000 字）。',
+          },
+        },
+        required: ['item', 'intent', 'criteria', 'stopConditions', 'reason'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: ASK_INQUIRY_NAME,
+      description:
+        '提出待回答问询：给了事项时范围为该事项，否则为项目；选项支持字符串或 { label, tradeoff? }。只构造 record_inquiry 命令并经由命令层写入。问询不是门禁，不改变事项状态、验收条件或任何裁决，也不回答问询。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          item: {
+            type: 'string',
+            minLength: 1,
+            description: '可选事项 id 或唯一名称；省略时范围为 project。',
+          },
+          question: {
+            type: 'string',
+            minLength: 1,
+            maxLength: INQUIRY_QUESTION_MAX_LENGTH,
+            description: '问题（去空白后 1~2000 字）。',
+          },
+          options: {
+            type: 'array',
+            minItems: 1,
+            maxItems: INQUIRY_OPTION_LIMIT,
+            items: {
+              oneOf: [
+                {
+                  type: 'string',
+                  minLength: 1,
+                  maxLength: INQUIRY_OPTION_LABEL_MAX_LENGTH,
+                },
+                {
+                  type: 'object',
+                  properties: {
+                    label: {
+                      type: 'string',
+                      minLength: 1,
+                      maxLength: INQUIRY_OPTION_LABEL_MAX_LENGTH,
+                    },
+                    tradeoff: {
+                      type: 'string',
+                      minLength: 1,
+                      maxLength: INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
+                    },
+                  },
+                  required: ['label'],
+                  additionalProperties: false,
+                },
+              ],
+            },
+            description: '1~5 条选项；标签去空白后唯一且 1~200 字，取舍 1~500 字。',
+          },
+          recommendationIndex: {
+            type: 'integer',
+            minimum: 0,
+            description: '可选的 0 基建议下标，必须在选项范围内。',
+          },
+          blocking: {
+            type: 'boolean',
+            description: '是否标记为阻塞性提醒（默认 false）；问询不是门禁。',
+          },
+          reason: {
+            type: 'string',
+            minLength: 1,
+            maxLength: INQUIRY_REASON_MAX_LENGTH,
+            description: '提出问询的原因（去空白后 1~2000 字）。',
+          },
+        },
+        required: ['question', 'options', 'reason'],
         additionalProperties: false,
       },
     },
@@ -619,6 +778,326 @@ async function recordEvidence(
   };
 }
 
+function boundedText(
+  value: unknown,
+  field: string,
+  tool: string,
+  maxLength: number,
+): string {
+  if (typeof value !== 'string') {
+    throw new DomainError('INVALID_ARGUMENT', `${field} 必须是非空字符串`, { tool, field });
+  }
+  const text = value.trim();
+  if (text.length === 0 || text.length > maxLength) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `${field} 去空白后必须是 1~${maxLength} 字符`,
+      { tool, field, length: text.length, limit: maxLength },
+    );
+  }
+  return text;
+}
+
+function textList(
+  value: unknown,
+  field: string,
+  tool: string,
+  minCount: number,
+  maxCount: number,
+  maxLength: number,
+): string[] {
+  if (!Array.isArray(value)) {
+    throw new DomainError('INVALID_ARGUMENT', `${field} 必须是字符串数组`, { tool, field });
+  }
+  if (value.length < minCount || value.length > maxCount) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `${field} 必须是 ${minCount}~${maxCount} 条`,
+      { tool, field, count: value.length, min: minCount, max: maxCount },
+    );
+  }
+  return value.map((entry, index) =>
+    boundedText(entry, `${field}[${index}]`, tool, maxLength),
+  );
+}
+
+function resolveContractCriteria(
+  item: ItemRecord,
+  rawCriteria: unknown,
+  tool: string,
+): string[] {
+  if (!Array.isArray(rawCriteria)) {
+    throw new DomainError('INVALID_ARGUMENT', 'criteria 必须是字符串数组', {
+      tool,
+      field: 'criteria',
+    });
+  }
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, entry] of rawCriteria.entries()) {
+    const field = `criteria[${index}]`;
+    if (typeof entry !== 'string' || entry.trim().length === 0) {
+      throw new DomainError('INVALID_ARGUMENT', `${field} 必须是非空字符串`, {
+        tool,
+        field,
+      });
+    }
+    const ref = entry.trim();
+    const byId = item.criteria.find((criterion) => criterion.id === ref);
+    let criterion = byId;
+    if (criterion === undefined) {
+      const byDescription = item.criteria.filter(
+        (candidate) => candidate.description === ref,
+      );
+      if (byDescription.length > 1) {
+        throw new DomainError(
+          'DUPLICATE',
+          `有 ${byDescription.length} 条验收条件描述为「${ref}」，请用条件 id 指定`,
+          {
+            tool,
+            field,
+            itemId: item.id,
+            candidates: byDescription.map((candidate) => ({
+              id: candidate.id,
+              description: candidate.description,
+            })),
+          },
+        );
+      }
+      if (byDescription.length === 0) {
+        throw new DomainError(
+          'NODE_NOT_FOUND',
+          `验收条件不存在或不属于该事项：${ref}`,
+          { tool, field, itemId: item.id, criterion: ref },
+        );
+      }
+      criterion = byDescription[0] as (typeof item.criteria)[number];
+    }
+    if (seen.has(criterion.id)) continue;
+    seen.add(criterion.id);
+    resolved.push(criterion.id);
+  }
+  if (resolved.length < 1 || resolved.length > WORK_CONTRACT_CRITERIA_LIMIT) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `criteria 去重后必须是 1~${WORK_CONTRACT_CRITERIA_LIMIT} 条`,
+      {
+        tool,
+        field: 'criteria',
+        count: resolved.length,
+        limit: WORK_CONTRACT_CRITERIA_LIMIT,
+      },
+    );
+  }
+  return resolved;
+}
+
+interface ParsedInquiryOption {
+  label: string;
+  tradeoff?: string;
+}
+
+function parseInquiryOptions(rawOptions: unknown, tool: string): ParsedInquiryOption[] {
+  if (!Array.isArray(rawOptions)) {
+    throw new DomainError('INVALID_ARGUMENT', 'options 必须是数组', {
+      tool,
+      field: 'options',
+    });
+  }
+  if (rawOptions.length < 1 || rawOptions.length > INQUIRY_OPTION_LIMIT) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `options 必须是 1~${INQUIRY_OPTION_LIMIT} 条`,
+      { tool, field: 'options', count: rawOptions.length, limit: INQUIRY_OPTION_LIMIT },
+    );
+  }
+  const labels = new Set<string>();
+  const options: ParsedInquiryOption[] = [];
+  for (const [index, raw] of rawOptions.entries()) {
+    const field = `options[${index}]`;
+    let rawLabel: unknown;
+    let rawTradeoff: unknown;
+    if (typeof raw === 'string') {
+      rawLabel = raw;
+    } else if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+      const record = raw as Record<string, unknown>;
+      for (const key of Object.keys(record)) {
+        if (key !== 'label' && key !== 'tradeoff') {
+          throw new DomainError('INVALID_ARGUMENT', `未知参数：${field}.${key}`, {
+            tool,
+            field: `${field}.${key}`,
+          });
+        }
+      }
+      rawLabel = record['label'];
+      rawTradeoff = record['tradeoff'];
+    } else {
+      throw new DomainError('INVALID_ARGUMENT', `${field} 必须是字符串或选项对象`, {
+        tool,
+        field,
+      });
+    }
+
+    const label = boundedText(
+      rawLabel,
+      `${field}.label`,
+      tool,
+      INQUIRY_OPTION_LABEL_MAX_LENGTH,
+    );
+    if (labels.has(label)) {
+      throw new DomainError('DUPLICATE', `选项标签重复：${label}`, { tool, field, label });
+    }
+    labels.add(label);
+
+    const option: ParsedInquiryOption = { label };
+    if (rawTradeoff !== undefined) {
+      option.tradeoff = boundedText(
+        rawTradeoff,
+        `${field}.tradeoff`,
+        tool,
+        INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
+      );
+    }
+    options.push(option);
+  }
+  return options;
+}
+
+async function declareContract(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<DeclareContractOutput> {
+  const tool = DECLARE_CONTRACT_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(
+    args,
+    ['item', 'intent', 'criteria', 'stopConditions', 'assumptions', 'reason'],
+    tool,
+  );
+
+  const itemRef = boundedText(args['item'], 'item', tool, Number.MAX_SAFE_INTEGER);
+  const intent = boundedText(args['intent'], 'intent', tool, WORK_CONTRACT_INTENT_MAX_LENGTH);
+  const rawCriteria = args['criteria'];
+  if (!Array.isArray(rawCriteria) || rawCriteria.length < 1) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `criteria 必须是 1~${WORK_CONTRACT_CRITERIA_LIMIT} 条字符串数组`,
+      { tool, field: 'criteria' },
+    );
+  }
+  const stopConditions = textList(
+    args['stopConditions'],
+    'stopConditions',
+    tool,
+    1,
+    WORK_CONTRACT_STOP_LIMIT,
+    WORK_CONTRACT_TEXT_MAX_LENGTH,
+  );
+  const assumptions =
+    args['assumptions'] === undefined
+      ? undefined
+      : textList(
+          args['assumptions'],
+          'assumptions',
+          tool,
+          0,
+          WORK_CONTRACT_ASSUMPTION_LIMIT,
+          WORK_CONTRACT_TEXT_MAX_LENGTH,
+        );
+  const reason = boundedText(args['reason'], 'reason', tool, WORK_CONTRACT_REASON_MAX_LENGTH);
+
+  const state = await backend.getState();
+  const item = resolveAgentItem(state, itemRef);
+  const criteriaIds = resolveContractCriteria(item, rawCriteria, tool);
+  const command: Command = {
+    type: 'record_work_contract',
+    itemId: item.id,
+    criteriaIds,
+    intent,
+    stopConditions,
+    ...(assumptions === undefined ? {} : { assumptions }),
+    reason,
+  };
+  const result = await backend.dispatch(command);
+  return {
+    revision: result.revision,
+    itemId: item.id,
+    criteriaIds,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
+async function askInquiry(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<AskInquiryOutput> {
+  const tool = ASK_INQUIRY_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(
+    args,
+    ['item', 'question', 'options', 'recommendationIndex', 'blocking', 'reason'],
+    tool,
+  );
+
+  let itemRef: string | undefined;
+  if (args['item'] !== undefined) {
+    itemRef = boundedText(args['item'], 'item', tool, Number.MAX_SAFE_INTEGER);
+  }
+  const question = boundedText(
+    args['question'],
+    'question',
+    tool,
+    INQUIRY_QUESTION_MAX_LENGTH,
+  );
+  const options = parseInquiryOptions(args['options'], tool);
+  let recommendationIndex: number | undefined;
+  if (args['recommendationIndex'] !== undefined) {
+    const value = args['recommendationIndex'];
+    if (
+      typeof value !== 'number' ||
+      !Number.isInteger(value) ||
+      value < 0 ||
+      value >= options.length
+    ) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `recommendationIndex 必须是 0~${options.length - 1} 的整数`,
+        { tool, field: 'recommendationIndex', optionCount: options.length },
+      );
+    }
+    recommendationIndex = value;
+  }
+  const rawBlocking = args['blocking'];
+  if (rawBlocking !== undefined && typeof rawBlocking !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'blocking 必须是布尔值', {
+      tool,
+      field: 'blocking',
+    });
+  }
+  const blocking = rawBlocking === true;
+  boundedText(args['reason'], 'reason', tool, INQUIRY_REASON_MAX_LENGTH);
+
+  const state = await backend.getState();
+  const item = itemRef === undefined ? undefined : resolveAgentItem(state, itemRef);
+  const scope = item === undefined ? 'project' : 'item';
+  const command: Command = {
+    type: 'record_inquiry',
+    scope,
+    ...(item === undefined ? {} : { scopeId: item.id }),
+    question,
+    options,
+    ...(recommendationIndex === undefined ? {} : { recommendationIndex }),
+    blocking,
+  };
+  const result = await backend.dispatch(command);
+  return {
+    revision: result.revision,
+    scope,
+    ...(item === undefined ? {} : { scopeId: item.id }),
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 /**
  * 调用 Agent 工具：领域拒绝以 DomainError 抛出，由协议层转成工具错误内容。
  */
@@ -638,6 +1117,10 @@ export async function callAgentTool(
       return recordProgress(backend, input);
     case RECORD_EVIDENCE_NAME:
       return recordEvidence(backend, input);
+    case DECLARE_CONTRACT_NAME:
+      return declareContract(backend, input);
+    case ASK_INQUIRY_NAME:
+      return askInquiry(backend, input);
     default:
       throw new DomainError('INVALID_ARGUMENT', `未知工具：${name}`, { tool: name });
   }
