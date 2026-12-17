@@ -142,9 +142,14 @@ node packages/cli/bin/rdhub.mjs plan apply demo-proposal
 
 `check` 在本地执行 `--` 后的命令，记录退出码与输出尾部（默认最多 2000 字符，`--no-output` 可关闭）；检查失败也会记录。它是检查事实，不是服务端的执行证明。
 
-### 版本草案：先检查，再落地
+### 版本草案：先拉上下文，再检查，最后落地
 
 ```bash
+# 0. 拉取 AI 拆解上下文（只读）：版本 / 子句 / 预期 / 已确认 Q&A / 记忆 / 未答问询 /
+#    现有树 / 空骨架 / 拆解规则与输出合同；默认文本摘要，--json 输出完整 JSON，--out 写文件
+node packages/cli/bin/rdhub.mjs draft context <版本>
+node packages/cli/bin/rdhub.mjs draft context <版本> --json --out context.json
+
 # 1. 把现有版本导出成可编辑草案（只读，默认 stdout；--out 写文件）
 node packages/cli/bin/rdhub.mjs draft export <版本> --out draft.json
 
@@ -159,8 +164,18 @@ node packages/cli/bin/rdhub.mjs draft apply draft.json --dry-run
 node packages/cli/bin/rdhub.mjs draft apply draft.json
 ```
 
+`draft context` 只提供输入：上下文、现有树与一个合法空骨架，**不会自动生成目标或事项，也不调用 LLM**；
+拆解仍由人或 Agent 完成，再写入草案文件。草案支持两个可选注解：
+
+- `baseRevision`：`draft export` 与 `draft context` 骨架写入当前项目 revision；`draft check` 在它与当前
+  revision 不一致时给 `stale_base` warning（不阻断，`draft apply` 仍按 `expectedRevision` 防并发覆盖）。
+- 目标的 `serves`：声明该目标服务哪些版本子句 key（有对账时为对账子句，没有对账时为 `delivery`）。
+  `draft check` 对未知子句、没有声明 `serves` 的目标、没有被任何目标服务的子句给
+  `unknown_clause / goal_without_clause / clause_unserved` warning。**声明是待复核映射，不是覆盖证明**：
+  它不进入落地命令，也不改变 `draft diff` 的结果。
+
 草案只编译现有命令，不替代验收门禁；两阶段不是原子的，失败时按「已落地 / 未落地阶段」报告，
-修好后重跑即可。协议口径见 [实现决策](docs/实现决策.md) §31。
+修好后重跑即可。协议口径见 [实现决策](docs/实现决策.md) §31、§41。
 
 ### 独立审查：先看包，再记结论
 
@@ -399,6 +414,7 @@ node packages/cli/bin/rdhub.mjs mcp --project <项目 id 或名称>
 | 只读 | `next_work` | `version?`、`limit?`（默认 10，1~50） | 当前版本可开工事项 |
 | 只读 | `item_brief` | `item`、`memoryLimit?` | 事项开工包 `brief/v1` |
 | 只读 | `check_plan` | `commands`、`intent?`、`target?`、`expectedRevision?` | 只审查命令序列，不写库 |
+| 只读 | `review_draft` | `draft` | 只读审查版本草案：结构校验后跑 `checkVersionDraft` / `diffVersionDraft`，并统计结构 / 接线两阶段命令数；不记录提案、不应用、不改项目 |
 | 安全写 | `record_progress` | `item`、`value`、`reason`、`expectedRevision?` | 构造 `set_progress` |
 | 安全写 | `record_evidence` | `item`、`uri`、`description?`、`criterionIds?` | 构造 `submit_evidence`；证据声明不等于验收通过 |
 | 安全写 | `declare_contract` | `item`、`intent`、`criteria`、`stopConditions`、`assumptions?`、`reason` | 构造 `record_work_contract`；声明不等于完成 |
