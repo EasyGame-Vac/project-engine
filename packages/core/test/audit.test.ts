@@ -3,6 +3,7 @@ import {
   AUDIT_ASSESSMENT_LIMIT,
   AUDIT_CONTEXT_SCHEMA_VERSION,
   AUDIT_DRAFT_SCHEMA_VERSION,
+  AUDIT_HINT_CODES,
   AUDIT_NOTE_LIMIT,
   ProjectService,
   buildAuditContext,
@@ -201,16 +202,155 @@ describe('核对上下文 audit-context/v1', () => {
       },
     });
     const byCommit = new Map(context.changes.map((change) => [change.commit, change.artifact]));
-    expect(byCommit.get(commit)).toEqual({ text: '0123', truncated: true, originalLength: 10 });
+    expect(byCommit.get(commit)).toEqual({
+      text: '0123',
+      truncated: true,
+      originalLength: 10,
+      keptLength: 4,
+    });
     const missing = byCommit.get('abcdef2');
     expect(missing).toBeDefined();
     expect('unavailable' in missing!).toBe(true);
     if ('unavailable' in missing!) expect(missing.unavailable).toContain('未注入');
     expect(context.artifacts).toEqual({ total: 2, available: 1, unavailable: 1, truncated: 1 });
 
-    expect(capAuditDiff('abc', 3)).toEqual({ text: 'abc', truncated: false, originalLength: 3 });
+    expect(capAuditDiff('abc', 3)).toEqual({
+      text: 'abc',
+      truncated: false,
+      originalLength: 3,
+      keptLength: 3,
+    });
     expect(catchDomainError(() => capAuditDiff('abc', 0)).code).toBe('INVALID_ARGUMENT');
     expect(catchDomainError(() => capAuditDiff('abc', 1.5)).code).toBe('INVALID_ARGUMENT');
+  });
+
+  it('每提交与总量预算：逐个扣减，截断显式，注入时的原长不丢', () => {
+    const { svc, itemId, commit } = richItem();
+    svc.dispatch({
+      type: 'record_change',
+      itemId,
+      commit: 'abcdef2',
+      summary: '补充样式',
+      files: [{ path: 'src/login.css', status: 'added' }],
+    });
+    const context = buildAuditContext(svc.state, itemId, {
+      generatedAt: svc.state.project.updatedAt,
+      artifacts: {
+        [commit]: capAuditDiff('0123456789', 100),
+        abcdef2: capAuditDiff('abcdefghij', 100),
+      },
+      diffBudget: { commitLimit: 4, totalLimit: 6 },
+    });
+
+    // 改动最新在前：abcdef2 先拿 4，余 2 再给 commit。
+    expect(context.changes.map((change) => change.commit)).toEqual(['abcdef2', commit]);
+    expect(context.changes[0]!.artifact).toEqual({
+      text: 'abcd',
+      truncated: true,
+      originalLength: 10,
+      keptLength: 4,
+    });
+    expect(context.changes[1]!.artifact).toEqual({
+      text: '01',
+      truncated: true,
+      originalLength: 10,
+      keptLength: 2,
+    });
+    expect(context.artifacts).toEqual({ total: 2, available: 2, unavailable: 0, truncated: 2 });
+
+    expect(
+      catchDomainError(() =>
+        buildAuditContext(svc.state, itemId, {
+          generatedAt: svc.state.project.updatedAt,
+          diffBudget: { commitLimit: 0 },
+        }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+  });
+
+  it('hints 固定 code 顺序，每条 heuristic: true 且带 closeHint；只读不改门禁', () => {
+    const { svc, itemId, criterionId } = richItem();
+
+    // 没有证据、没有检查的条件。
+    svc.dispatch({ type: 'add_criterion', nodeId: itemId, description: '空条件', required: true });
+    const bareCriterionId = svc.state.items[itemId]!.criteria[2]!.id;
+
+    // 检查失败的条件。
+    svc.dispatch({ type: 'add_criterion', nodeId: itemId, description: '失败检查', required: true });
+    const failedCriterionId = svc.state.items[itemId]!.criteria[3]!.id;
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: itemId,
+      criterionId: failedCriterionId,
+      command: 'pnpm test failed',
+      exitCode: 1,
+      output: '1 failed',
+    });
+
+    // 检查后条件口径变化：检查结论变为过期。
+    svc.dispatch({ type: 'add_criterion', nodeId: itemId, description: '过期检查', required: true });
+    const staleCriterionId = svc.state.items[itemId]!.criteria[4]!.id;
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: itemId,
+      criterionId: staleCriterionId,
+      command: 'pnpm test stale',
+      exitCode: 0,
+      output: 'ok',
+    });
+    svc.dispatch({
+      type: 'update_criterion',
+      nodeId: itemId,
+      criterionId: staleCriterionId,
+      description: '过期检查（口径已变）',
+    });
+
+    // 已落库的 pass 发现没有任何事实引用。
+    svc.dispatch({
+      type: 'record_review',
+      itemId,
+      verdict: 'approve',
+      reason: '通过但没有引用',
+      findings: [{ criterionId, status: 'pass', kind: 'other', note: '口头通过' }],
+    });
+
+    // 第二个改动没有注入 diff 工件。
+    svc.dispatch({
+      type: 'record_change',
+      itemId,
+      commit: 'abcdef2',
+      summary: '补充样式',
+      files: [{ path: 'src/login.css', status: 'added' }],
+    });
+
+    const before = JSON.stringify(svc.state);
+    const context = buildAuditContext(svc.state, itemId, {
+      generatedAt: svc.state.project.updatedAt,
+    });
+    expect(JSON.stringify(svc.state)).toBe(before);
+
+    expect(context.hints.map((hint) => hint.code)).toEqual([...AUDIT_HINT_CODES]);
+    for (const hint of context.hints) {
+      expect(hint.heuristic).toBe(true);
+      expect(hint.closeHint.length).toBeGreaterThan(0);
+      expect(hint.refs.length).toBeGreaterThan(0);
+    }
+    expect(context.hints.find((hint) => hint.code === 'no_evidence')!.refs).toContain(
+      bareCriterionId,
+    );
+    expect(context.hints.find((hint) => hint.code === 'check_failed')!.refs).toEqual([
+      failedCriterionId,
+    ]);
+    expect(context.hints.find((hint) => hint.code === 'check_stale')!.refs).toEqual([
+      staleCriterionId,
+    ]);
+    expect(context.hints.find((hint) => hint.code === 'diff_unavailable')!.refs).toEqual([
+      'abcdef1',
+      'abcdef2',
+    ]);
+    expect(
+      context.hints.find((hint) => hint.code === 'supported_without_citation')!.refs[0],
+    ).toContain(':');
   });
 });
 
@@ -351,14 +491,16 @@ describe('核对草案 audit-draft/v1', () => {
 
 describe('核对提案 audit propose', () => {
   it('合法草案只落一条 record_proposal：批准前事项 / 条件 / 其余实体零变化', () => {
-    const { svc, itemId, criterionId } = richItem();
+    const { svc, itemId, criterionId, evidenceId } = richItem();
     const before = JSON.stringify(svc.state);
     const eventsBefore = svc.state.events.length;
     const built = buildAuditProposalCommand(
       svc.state,
       {
         draft: validDraft(itemId, {
-          assessments: [{ criterionId, verdict: 'supported', note: '证据充分' }],
+          assessments: [
+            { criterionId, verdict: 'supported', note: '证据充分', evidenceIds: [evidenceId] },
+          ],
         }),
         proposalId: 'proposal:1',
       },
@@ -533,8 +675,45 @@ describe('核对提案 audit propose', () => {
     expect(svc.state.events.length).toBe(eventsBefore);
   });
 
+  it('supported 在存在可引用事实时必须引用；拒绝稳定且不落库', () => {
+    const { svc, itemId, criterionId, evidenceId } = richItem();
+    const eventsBefore = svc.state.events.length;
+
+    const uncited = catchDomainError(() =>
+      buildAuditProposalCommand(
+        svc.state,
+        {
+          draft: validDraft(itemId, {
+            assessments: [{ criterionId, verdict: 'supported', note: '看起来没问题' }],
+          }),
+          proposalId: 'p:uncited',
+        },
+        context(),
+      ),
+    );
+    expect(uncited.code).toBe('INVALID_ARGUMENT');
+    expect(uncited.message).toContain('必须引用至少一个事实');
+    expect(uncited.details['criterionId']).toBe(criterionId);
+    expect(svc.state.events.length).toBe(eventsBefore);
+
+    const cited = buildAuditProposalCommand(
+      svc.state,
+      {
+        draft: validDraft(itemId, {
+          assessments: [
+            { criterionId, verdict: 'supported', note: '证据充分', evidenceIds: [evidenceId] },
+          ],
+        }),
+        proposalId: 'p:cited',
+      },
+      context(),
+    );
+    expect(cited.ok).toBe(true);
+    expect(svc.state.events.length).toBe(eventsBefore);
+  });
+
   it('checkRevision 必须是最新检查；过期基线返回 VERSION_CONFLICT 且不落库', () => {
-    const { svc, itemId, criterionId } = richItem();
+    const { svc, itemId, criterionId, evidenceId } = richItem();
     const eventsBefore = svc.state.events.length;
     const check = buildAuditContext(svc.state, itemId, {
       generatedAt: svc.state.project.updatedAt,
@@ -568,7 +747,9 @@ describe('核对提案 audit propose', () => {
         {
           draft: validDraft(itemId, {
             baselineRevision: svc.state.project.revision - 1,
-            assessments: [{ criterionId, verdict: 'supported', note: 'a' }],
+            assessments: [
+              { criterionId, verdict: 'supported', note: 'a', evidenceIds: [evidenceId] },
+            ],
           }),
           proposalId: 'p:7',
         },
@@ -582,9 +763,11 @@ describe('核对提案 audit propose', () => {
   });
 
   it('草案 proposalId 优先于调用方 id；两者都没有时拒绝', () => {
-    const { svc, itemId, criterionId } = richItem();
+    const { svc, itemId, criterionId, evidenceId } = richItem();
     const draft = validDraft(itemId, {
-      assessments: [{ criterionId, verdict: 'supported', note: 'a' }],
+      assessments: [
+        { criterionId, verdict: 'supported', note: 'a', evidenceIds: [evidenceId] },
+      ],
     });
     const built = buildAuditProposalCommand(
       svc.state,

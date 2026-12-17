@@ -2,7 +2,13 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
-import { capAuditDiff, type AuditArtifactInput } from '@project-engine/core';
+import {
+  AUDIT_DIFF_COMMIT_LIMIT,
+  AUDIT_DIFF_TOTAL_LIMIT,
+  budgetAuditDiff,
+  capAuditDiff,
+  type AuditArtifactInput,
+} from '@project-engine/core';
 import { HubError } from './client.js';
 
 /**
@@ -377,12 +383,14 @@ export function readGitChange(inputRoot: string, rev?: string): GitChange {
  *
  * 非 git 仓库、未知 commit、git show 失败都返回不可用原因而不是抛错，
  * 让 audit context 仍然可用（工件不可用是显式事实，不是上下文失败）。
- * 输出经 capAuditDiff 截断；git 只在 CLI 本地执行，core 不认识 git。
+ * 输出经 capAuditDiff 截断到每提交上限（默认 AUDIT_DIFF_COMMIT_LIMIT）；
+ * 跨提交的总量预算由 core 的 buildAuditContext 统一分配。
+ * git 只在 CLI 本地执行，core 不认识 git。
  */
 export function readGitDiff(
   inputRoot: string,
   commit: string,
-  limit: number,
+  limit: number = AUDIT_DIFF_COMMIT_LIMIT,
 ): AuditArtifactInput {
   const root = resolve(inputRoot.trim());
   if (!existsSync(root) || !statSync(root).isDirectory()) {
@@ -411,4 +419,45 @@ export function readGitDiff(
     };
   }
   return capAuditDiff(shown.stdout, limit);
+}
+
+export interface ReadGitDiffsOptions {
+  /** 每个 commit 的上限；默认 AUDIT_DIFF_COMMIT_LIMIT。 */
+  commitLimit?: number;
+  /** 所有 commit 合计的上限；默认 AUDIT_DIFF_TOTAL_LIMIT。 */
+  totalLimit?: number;
+}
+
+/**
+ * 读取多个 commit 的 diff 工件，并在它们之间共享总量预算（只读）。
+ *
+ * 顺序按传入 commits；不可用工件不消耗预算；每个工件显式带
+ * truncated / originalLength / keptLength。重复 commit 只读一次。
+ */
+export function readGitDiffs(
+  inputRoot: string,
+  commits: readonly string[],
+  options: ReadGitDiffsOptions = {},
+): Record<string, AuditArtifactInput> {
+  const commitLimit = options.commitLimit ?? AUDIT_DIFF_COMMIT_LIMIT;
+  const totalLimit = options.totalLimit ?? AUDIT_DIFF_TOTAL_LIMIT;
+  if (!Number.isInteger(commitLimit) || commitLimit < 1) {
+    fail(`每提交 diff 上限必须是正整数：${String(commitLimit)}`);
+  }
+  if (!Number.isInteger(totalLimit) || totalLimit < 1) {
+    fail(`diff 总量上限必须是正整数：${String(totalLimit)}`);
+  }
+  let remaining = totalLimit;
+  const artifacts: Record<string, AuditArtifactInput> = {};
+  for (const commit of commits) {
+    if (commit in artifacts) continue;
+    const budgeted = budgetAuditDiff(
+      readGitDiff(inputRoot, commit, commitLimit),
+      commitLimit,
+      remaining,
+    );
+    artifacts[commit] = budgeted.artifact;
+    remaining -= budgeted.keptLength;
+  }
+  return artifacts;
 }

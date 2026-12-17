@@ -1,5 +1,7 @@
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { parseGitNameStatus, parseGitNumstat } from '../src/local.js';
+import { parseGitNameStatus, parseGitNumstat, readGitDiff, readGitDiffs } from '../src/local.js';
 
 describe('git 改动解析（固定输出）', () => {
   it('name-status：状态映射、重命名取新路径、删除', () => {
@@ -21,5 +23,23 @@ describe('git 改动解析（固定输出）', () => {
       { additions: null, deletions: null },
       { additions: 1, deletions: 0 },
     ]);
+  });
+});
+
+describe('diff 工件读取', () => {
+  it('根路径不存在时返回显式不可用原因，不抛错；总量预算不隐藏条目', () => {
+    const root = join(tmpdir(), 'rdhub-audit-diff-does-not-exist');
+    const artifact = readGitDiff(root, 'abcdef1');
+    expect('unavailable' in artifact).toBe(true);
+    if ('unavailable' in artifact) expect(artifact.unavailable).toContain('本地路径不存在');
+
+    const artifacts = readGitDiffs(root, ['abcdef1', 'abcdef2'], {
+      commitLimit: 5,
+      totalLimit: 8,
+    });
+    expect(Object.keys(artifacts)).toEqual(['abcdef1', 'abcdef2']);
+    for (const value of Object.values(artifacts)) {
+      expect('unavailable' in value).toBe(true);
+    }
   });
 });

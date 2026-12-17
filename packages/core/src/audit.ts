@@ -8,6 +8,9 @@
  * - 事项改动记录复用 change/v1（projectChanges）；
  * - 版本对账子句复用 alignment/v1（buildAlignment）；
  * - diff 工件由调用方注入（Record<commit, AuditArtifactInput>），core 不运行 git；
+ *   每提交与总量都有预算，截断显式给出 truncated / originalLength / keptLength；
+ * - hints 按固定 code 顺序汇总既有事实，每条 heuristic: true 且带 closeHint：
+ *   提示是启发式的，不是审查结论，不改变任何门禁；
  * - generatedAt 由调用方注入，不读系统时钟，同一 revision 输出稳定。
  *
  * audit-draft/v1 只做结构与引用校验：
@@ -81,8 +84,17 @@ export const AUDIT_INTENT_LIMIT = 2000;
 /** 提案 reason 上限；与 record_proposal 的 reason 校验一致。 */
 export const AUDIT_PROPOSAL_REASON_LIMIT = 500;
 
-/** 注入 diff 工件的默认字符上限；截断只影响展示，originalLength 保留原长。 */
-export const AUDIT_DIFF_LIMIT = 20000;
+/** 注入 diff 工件的每提交字符上限。 */
+export const AUDIT_DIFF_COMMIT_LIMIT = 20000;
+
+/** 一次核对上下文中所有 diff 工件的总量字符上限。 */
+export const AUDIT_DIFF_TOTAL_LIMIT = 100000;
+
+/**
+ * 旧的单工件上限；等价于每提交上限，保留导出以兼容既有调用方。
+ * @deprecated 使用 AUDIT_DIFF_COMMIT_LIMIT。
+ */
+export const AUDIT_DIFF_LIMIT = AUDIT_DIFF_COMMIT_LIMIT;
 
 /** 核对结论：通过 / 驳回；与 record_review 的 verdict 同一词表。 */
 export type AuditVerdict = 'approve' | 'reject';
@@ -113,6 +125,68 @@ export const AUDIT_ASSESSMENT_FINDING_STATUS: Record<
   unverifiable: 'blocked',
 };
 
+// ---------------------------------------------------------------------------
+// 启发式提示：固定 code 顺序，只指出注意力，不做结论、不改门禁
+// ---------------------------------------------------------------------------
+
+/**
+ * 提示 code 的固定顺序；hints 数组按这个顺序输出。
+ *
+ * 新增 code 只能追加到末尾，保证同一 revision 的既有顺序不变。
+ */
+export const AUDIT_HINT_CODES = [
+  'no_evidence',
+  'no_check',
+  'check_failed',
+  'check_stale',
+  'evidence_before_change',
+  'check_before_change',
+  'diff_unavailable',
+  'supported_without_citation',
+] as const;
+
+export type AuditHintCode = (typeof AUDIT_HINT_CODES)[number];
+
+/**
+ * 一条启发式提示。
+ *
+ * heuristic 恒为 true：这是确定性的注意力提示，不是审查结论；
+ * hints 不改变任何条件 / 证据 / 状态，也不进入任何门禁或提案校验。
+ */
+export interface AuditContextHint {
+  code: AuditHintCode;
+  heuristic: true;
+  /** 人读说明：命中了什么。 */
+  message: string;
+  /** 关闭方式：建议动作，不是自动执行。 */
+  closeHint: string;
+  /** 相关稳定 id（条件 / 发现 / commit），去重后固定排序。 */
+  refs: string[];
+}
+
+/** 每个 code 固定的关闭方式；不在提示里生成自由文本，保证可复现。 */
+export const AUDIT_HINT_CLOSE_HINTS: Readonly<Record<AuditHintCode, string>> = {
+  no_evidence: '补充该条件的证据：rdhub evidence add 或在核对草案中引用现有证据。',
+  no_check: '记录一次检查：rdhub check <事项> <条件> -- <命令>；草案只能引用已存的检查。',
+  check_failed: '先修复失败原因并重新检查；草案不能把失败的检查当作 supported 依据。',
+  check_stale: '条件已重置或事项已重开：重新检查后再核对，旧检查结论不再可信。',
+  evidence_before_change: '证据早于最近改动：确认改动后证据仍有效，必要时补交新证据或重新检查。',
+  check_before_change: '检查早于最近改动：在最新改动上重新检查，再引用检查 revision。',
+  diff_unavailable: '确认本地仓库与 commit：rdhub local path <目录>，并确认该改动已提交、可读取。',
+  supported_without_citation: 'supported 评估必须引用事实：证据 / 改动 / 最新检查 revision；先补引用或改判。',
+};
+
+const AUDIT_HINT_MESSAGES: Readonly<Record<AuditHintCode, string>> = {
+  no_evidence: '必要条件没有关联证据',
+  no_check: '必要条件没有检查记录',
+  check_failed: '最新检查未通过',
+  check_stale: '最新检查已过期',
+  evidence_before_change: '证据早于最近改动',
+  check_before_change: '检查早于最近改动',
+  diff_unavailable: 'diff 工件不可用',
+  supported_without_citation: 'supported 但没有事实引用',
+};
+
 function invalid(message: string, details: Record<string, unknown> = {}): DomainError {
   return new DomainError('INVALID_ARGUMENT', message, details);
 }
@@ -121,11 +195,18 @@ function invalid(message: string, details: Record<string, unknown> = {}): Domain
 // diff 工件：调用方注入文本，core 只负责确定性截断
 // ---------------------------------------------------------------------------
 
-/** 可用的 diff 工件：text 已按 limit 截断，originalLength 是截断前的长度。 */
+/**
+ * 可用的 diff 工件：text 已按预算截断。
+ *
+ * - originalLength 是读取时的原长（截断前）；
+ * - keptLength 是 text 的实际长度；
+ * - truncated 为 true 时 originalLength > keptLength，截断永远可解释。
+ */
 export interface AuditArtifactAvailable {
   text: string;
   truncated: boolean;
   originalLength: number;
+  keptLength: number;
 }
 
 /** 不可用的 diff 工件：必须给出原因（非 git 仓库 / 未知 commit / 未注入…）。 */
@@ -138,7 +219,7 @@ export type AuditArtifactInput = AuditArtifactAvailable | AuditArtifactUnavailab
 /**
  * 纯函数：把 diff 文本截断到 limit 字符（保留开头，diff 从文件头开始读）。
  *
- * limit 必须是正整数；返回值显式带上 truncated 与 originalLength，
+ * limit 必须是正整数；返回值显式带上 truncated / originalLength / keptLength，
  * 让「截断」可解释，而不是静默丢内容。
  */
 export function capAuditDiff(text: string, limit: number): AuditArtifactAvailable {
@@ -150,10 +231,68 @@ export function capAuditDiff(text: string, limit: number): AuditArtifactAvailabl
   }
   const originalLength = text.length;
   const truncated = originalLength > limit;
+  const kept = truncated ? text.slice(0, limit) : text;
   return {
-    text: truncated ? text.slice(0, limit) : text,
+    text: kept,
     truncated,
     originalLength,
+    keptLength: kept.length,
+  };
+}
+
+/** 单次核对上下文的 diff 预算；省略项使用默认常量。 */
+export interface AuditDiffBudget {
+  /** 每个 commit 的上限；默认 AUDIT_DIFF_COMMIT_LIMIT。 */
+  commitLimit?: number;
+  /** 所有 commit 合计的上限；默认 AUDIT_DIFF_TOTAL_LIMIT。 */
+  totalLimit?: number;
+}
+
+/** 一个工件按预算截断后的结果；keptLength 供调用方扣减总量。 */
+export interface AuditDiffBudgeted {
+  artifact: AuditArtifactInput;
+  keptLength: number;
+}
+
+function positiveLimit(value: number | undefined, fallback: number, field: string): number {
+  const limit = value ?? fallback;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw invalid(`${field} 必须是正整数：${String(limit)}`, { field, limit });
+  }
+  return limit;
+}
+
+/**
+ * 纯函数：按每提交上限与剩余总量预算截断一个已注入的 diff 工件。
+ *
+ * - 不可用工件原样返回，keptLength 为 0，不消耗预算；
+ * - 可用工件的 text 最多保留 min(commitLimit, remaining) 个字符；
+ * - truncated 合并注入时的截断标记与本次截断；originalLength 保持注入时的原长，
+ *   keptLength 是本次实际保留的长度：截断永远可解释，不静默。
+ */
+export function budgetAuditDiff(
+  artifact: AuditArtifactInput,
+  commitLimit: number,
+  remaining: number,
+): AuditDiffBudgeted {
+  if (!Number.isInteger(commitLimit) || commitLimit < 1) {
+    throw invalid(`每提交 diff 上限必须是正整数：${String(commitLimit)}`, { commitLimit });
+  }
+  if (!Number.isInteger(remaining) || remaining < 0) {
+    throw invalid(`剩余 diff 预算必须是非负整数：${String(remaining)}`, { remaining });
+  }
+  if ('unavailable' in artifact) return { artifact, keptLength: 0 };
+  const allowance = Math.min(commitLimit, remaining);
+  const text =
+    artifact.text.length > allowance ? artifact.text.slice(0, allowance) : artifact.text;
+  return {
+    artifact: {
+      text,
+      truncated: artifact.truncated || text.length < artifact.text.length,
+      originalLength: artifact.originalLength,
+      keptLength: text.length,
+    },
+    keptLength: text.length,
   };
 }
 
@@ -266,6 +405,8 @@ export interface AuditContext {
   version: AuditContextVersion | null;
   criteria: AuditContextCriterion[];
   changes: AuditContextChange[];
+  /** 启发式提示：按 AUDIT_HINT_CODES 固定顺序，每条 heuristic: true；不是审查结论。 */
+  hints: AuditContextHint[];
   artifacts: AuditContextArtifacts;
   draft: AuditDraftContract;
   boundary: AuditContextBoundary;
@@ -283,6 +424,8 @@ export interface BuildAuditContextOptions {
    * 缺失的 commit 显式标记不可用；core 不运行 git。
    */
   artifacts?: Record<string, AuditArtifactInput>;
+  /** 每提交与总量预算；省略时使用 AUDIT_DIFF_COMMIT_LIMIT / AUDIT_DIFF_TOTAL_LIMIT。 */
+  diffBudget?: AuditDiffBudget;
 }
 
 function draftContractOf(): AuditDraftContract {
@@ -321,10 +464,11 @@ function boundaryOf(): AuditContextBoundary {
     writes: [],
     clock: 'generatedAt 由调用方注入；不读系统时钟、不发网络请求。',
     facts:
-      '事项 / 版本承诺来自 brief/v1，条件 / 检查 / 发现 / 可证伪提示来自 review/v1，改动来自 change/v1，发现来自 finding/v1，对账子句来自 alignment/v1；本包不重算规则。',
+      '事项 / 版本承诺来自 brief/v1，条件 / 检查 / 发现 / 可证伪提示来自 review/v1，改动来自 change/v1，发现来自 finding/v1，对账子句来自 alignment/v1；本包不重算规则。检查输出只用 record_check 已存的尾部，不重跑命令。',
     artifacts:
-      'diff 工件由调用方读取并注入（Record<commit, AuditArtifactInput>）；core 不运行 git，缺失或不可用时显式给出原因。',
-    hints: '可证伪提示是启发式信号，不是审查结论。',
+      'diff 工件由调用方读取并注入（Record<commit, AuditArtifactInput>）；core 不运行 git。每提交与总量都有上限，截断显式给出 truncated / originalLength / keptLength；缺失或不可用时显式给出原因。',
+    hints:
+      '提示按 AUDIT_HINT_CODES 固定顺序汇总既有事实，每条 heuristic: true 并带 closeHint；是启发式信号，不是审查结论，不改变任何门禁。',
     draft: '草案只校验结构与引用；领域语义由命令层 execute / checkPlan / simulatePlan 校验。',
     apply: 'audit propose 只写提案；批准与应用是独立步骤，应用前事项 / 条件 / 其余实体不变。',
     conclusion: '核对是输入，不是审查结论：上下文只提供事实与线索，结论只能通过提案落成 review.recorded。',
@@ -361,6 +505,101 @@ function artifactSummary(changes: readonly AuditContextChange[]): AuditContextAr
     unavailable: changes.length - available,
     truncated,
   };
+}
+
+/** 解析时间；不可解析返回 null，绝不猜测先后。 */
+function timeOf(value: string | null): number | null {
+  if (value === null) return null;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+/** 可解析时间的最大值；全部不可解析时为 null。 */
+function latestTime(values: readonly string[]): number | null {
+  let latest: number | null = null;
+  for (const value of values) {
+    const at = timeOf(value);
+    if (at === null) continue;
+    latest = latest === null ? at : Math.max(latest, at);
+  }
+  return latest;
+}
+
+function sortedRefs(refs: Iterable<string>): string[] {
+  return [...new Set(refs)].sort((left, right) =>
+    left < right ? -1 : left > right ? 1 : 0,
+  );
+}
+
+/**
+ * 生成启发式提示。
+ *
+ * 纯函数、只读：
+ * - 每个 code 最多一条，顺序严格按 AUDIT_HINT_CODES；
+ * - refs 去重后固定排序，同一 revision 输出一致；
+ * - 只汇总既有事实（证据 / 检查 / 改动 / 工件 / 发现），不修改状态，也不判断条件是否真的满足。
+ */
+function buildAuditHints(
+  criteria: readonly AuditContextCriterion[],
+  changes: readonly AuditContextChange[],
+): AuditContextHint[] {
+  const refsByCode = new Map<AuditHintCode, Set<string>>();
+  const add = (code: AuditHintCode, ref: string): void => {
+    const refs = refsByCode.get(code) ?? new Set<string>();
+    refs.add(ref);
+    refsByCode.set(code, refs);
+  };
+  const latestChangeAt = timeOf(changes[0]?.recordedAt ?? null);
+
+  for (const criterion of criteria) {
+    const check = criterion.check;
+    if (criterion.evidence.length === 0) add('no_evidence', criterion.id);
+    if (check.outcome === 'none') add('no_check', criterion.id);
+    if (check.outcome === 'fail') add('check_failed', criterion.id);
+    if (check.outcome === 'stale') add('check_stale', criterion.id);
+
+    const evidenceAt = latestTime(criterion.evidence.map((entry) => entry.createdAt));
+    if (evidenceAt !== null && latestChangeAt !== null && evidenceAt < latestChangeAt) {
+      add('evidence_before_change', criterion.id);
+    }
+    const checkAt = timeOf(check.occurredAt);
+    if (checkAt !== null && latestChangeAt !== null && checkAt < latestChangeAt) {
+      add('check_before_change', criterion.id);
+    }
+
+    // 已落库的 pass 发现没有任何事实引用，或条件声称满足却没有证据 / 检查。
+    for (const finding of criterion.findings) {
+      if (
+        finding.findingStatus === 'pass' &&
+        finding.evidenceId === null &&
+        finding.changeId === null
+      ) {
+        add('supported_without_citation', finding.findingId);
+      }
+    }
+    if (
+      criterion.status === 'met' &&
+      criterion.evidence.length === 0 &&
+      check.revision === null
+    ) {
+      add('supported_without_citation', criterion.id);
+    }
+  }
+
+  for (const change of changes) {
+    if ('unavailable' in change.artifact) add('diff_unavailable', change.commit);
+  }
+
+  return AUDIT_HINT_CODES.filter((code) => (refsByCode.get(code)?.size ?? 0) > 0).map((code) => {
+    const refs = sortedRefs(refsByCode.get(code)!);
+    return {
+      code,
+      heuristic: true,
+      message: `${AUDIT_HINT_MESSAGES[code]}：${refs.join('、')}`,
+      closeHint: AUDIT_HINT_CLOSE_HINTS[code],
+      refs,
+    };
+  });
 }
 
 /**
@@ -400,16 +639,35 @@ export function buildAuditContext(
     (finding) => finding.itemId === brief.target.id,
   );
   const injected = options.artifacts ?? {};
+  const commitLimit = positiveLimit(
+    options.diffBudget?.commitLimit,
+    AUDIT_DIFF_COMMIT_LIMIT,
+    'diffBudget.commitLimit',
+  );
+  const totalLimit = positiveLimit(
+    options.diffBudget?.totalLimit,
+    AUDIT_DIFF_TOTAL_LIMIT,
+    'diffBudget.totalLimit',
+  );
+  let remainingDiff = totalLimit;
 
-  const changes: AuditContextChange[] = itemChanges.map((change) => ({
-    ...change,
-    files: change.files.map((file) => ({ ...file })),
-    stats: { ...change.stats },
-    actor: { ...change.actor },
-    artifact: injected[change.commit] ?? {
-      unavailable: `未注入 commit ${change.commit} 的 diff 工件`,
-    },
-  }));
+  const changes: AuditContextChange[] = itemChanges.map((change) => {
+    const budgeted = budgetAuditDiff(
+      injected[change.commit] ?? {
+        unavailable: `未注入 commit ${change.commit} 的 diff 工件`,
+      },
+      commitLimit,
+      remainingDiff,
+    );
+    remainingDiff -= budgeted.keptLength;
+    return {
+      ...change,
+      files: change.files.map((file) => ({ ...file })),
+      stats: { ...change.stats },
+      actor: { ...change.actor },
+      artifact: budgeted.artifact,
+    };
+  });
   const changeIds = changes.map((change) => change.changeId);
 
   const criteria: AuditContextCriterion[] = item.criteria
@@ -479,6 +737,7 @@ export function buildAuditContext(
     version,
     criteria,
     changes,
+    hints: buildAuditHints(criteria, changes),
     artifacts: artifactSummary(changes),
     draft: draftContractOf(),
     boundary: boundaryOf(),
@@ -878,6 +1137,41 @@ export function assertAuditDraftReferences(
             criterionId: assessment.criterionId,
             checkRevision: assessment.checkRevision,
             latestCheckRevision: check.revision,
+            assessmentIndex: index,
+          },
+        );
+      }
+      if (check.outcome === 'stale') {
+        throw invalid(
+          `checkRevision 指向已过期的检查：${assessment.criterionId} revision ${assessment.checkRevision}；重新检查后再核对`,
+          {
+            itemId: item.id,
+            criterionId: assessment.criterionId,
+            checkRevision: assessment.checkRevision,
+            checkOutcome: check.outcome,
+            assessmentIndex: index,
+          },
+        );
+      }
+    }
+
+    // supported 是「有事实支持」的结论：存在可引用事实时必须至少引用一个，
+    // 防止 AI 引用自己没看过的事实。没有任何可引用事实的简单事项保持可用。
+    if (assessment.verdict === 'supported') {
+      const cited =
+        (assessment.evidenceIds?.length ?? 0) > 0 ||
+        (assessment.changeIds?.length ?? 0) > 0 ||
+        assessment.checkRevision !== undefined;
+      const hasCitableFact =
+        criterion.evidenceIds.length > 0 ||
+        (checks.get(assessment.criterionId)?.revision ?? null) !== null ||
+        changes.size > 0;
+      if (!cited && hasCitableFact) {
+        throw invalid(
+          `supported 评估必须引用至少一个事实：evidenceIds / changeIds / checkRevision（条件 ${assessment.criterionId}）`,
+          {
+            itemId: item.id,
+            criterionId: assessment.criterionId,
             assessmentIndex: index,
           },
         );

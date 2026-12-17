@@ -1,7 +1,10 @@
 import {
+  AUDIT_HINT_CODES,
   REVIEW_FALSIFICATION_HINT_CODES,
   type AuditContextArtifacts,
   type AuditContextCriterion,
+  type AuditContextHint,
+  type AuditHintCode,
   type CriterionStatus,
   type ReviewFalsificationHintCode,
 } from '@project-engine/core';
@@ -63,36 +66,79 @@ export function groupAuditCriteria(
 // 可证伪提示分组
 // ---------------------------------------------------------------------------
 
-export const AUDIT_HINT_LABEL: Record<ReviewFalsificationHintCode, string> = {
+/** 页面提示码：核对上下文提示 + 既有可证伪提示。 */
+export type AuditHintViewCode = AuditHintCode | ReviewFalsificationHintCode;
+
+/**
+ * 页面固定提示顺序：先 AUDIT_HINT_CODES（与 core 完全一致），
+ * 再追加只存在于 review/v1 可证伪提示里的 code。
+ */
+export const AUDIT_HINT_ORDER: readonly AuditHintViewCode[] = [
+  ...AUDIT_HINT_CODES,
+  ...REVIEW_FALSIFICATION_HINT_CODES.filter(
+    (code) => !(AUDIT_HINT_CODES as readonly string[]).includes(code),
+  ),
+];
+
+export const AUDIT_HINT_LABEL: Record<AuditHintViewCode, string> = {
+  no_evidence: '没有证据',
   no_check: '没有检查',
   check_failed: '检查未通过',
   check_stale: '检查已过期',
+  evidence_before_change: '证据早于改动',
+  check_before_change: '检查早于改动',
+  diff_unavailable: 'diff 不可用',
+  supported_without_citation: 'supported 没有引用',
   change_after_review: '审查之后又有改动',
   no_review_with_change: '有改动但没有审查',
-  evidence_before_change: '证据早于改动',
 };
 
 export interface AuditHintGroup {
-  hint: ReviewFalsificationHintCode;
+  hint: AuditHintViewCode;
   label: string;
-  /** 触发该提示的条件；只带 id 与描述，不重新判断提示是否成立。 */
+  /** 触发该提示的条件 / 引用；只带 id 与描述，不重新判断提示是否成立。 */
   criteria: Array<{ id: string; description: string }>;
 }
 
+function isContextHint(
+  entry: AuditContextCriterion | AuditContextHint,
+): entry is AuditContextHint {
+  return 'code' in entry && 'heuristic' in entry;
+}
+
 /**
- * 按 core 的提示码分组，顺序沿用 REVIEW_FALSIFICATION_HINT_CODES。
- * 提示本身是启发式信号，不是审查结论；这里只聚合，不升级成结论。
+ * 按 core 的提示码分组，顺序固定为 AUDIT_HINT_ORDER。
+ *
+ * 输入既可以是逐条件的可证伪提示（review/v1），也可以是 context.hints
+ * （audit-context/v1）；两者都只聚合 core 给出的 code，不重新判断。
+ * 提示本身是启发式信号，不是审查结论。
  */
 export function groupAuditHints(
-  criteria: readonly AuditContextCriterion[],
+  entries: readonly AuditContextCriterion[] | readonly AuditContextHint[],
 ): AuditHintGroup[] {
-  return REVIEW_FALSIFICATION_HINT_CODES.map((hint) => ({
-    hint,
-    label: AUDIT_HINT_LABEL[hint],
-    criteria: criteria
-      .filter((criterion) => criterion.falsification?.hints.includes(hint))
-      .map((criterion) => ({ id: criterion.id, description: criterion.description })),
-  })).filter((group) => group.criteria.length > 0);
+  const byCode = new Map<AuditHintViewCode, Map<string, { id: string; description: string }>>();
+  const add = (code: AuditHintViewCode, entry: { id: string; description: string }): void => {
+    const grouped = byCode.get(code) ?? new Map<string, { id: string; description: string }>();
+    if (!grouped.has(entry.id)) grouped.set(entry.id, entry);
+    byCode.set(code, grouped);
+  };
+
+  for (const entry of entries) {
+    if (isContextHint(entry)) {
+      const refs = entry.refs.length === 0 ? [entry.code] : entry.refs;
+      for (const ref of refs) add(entry.code, { id: ref, description: entry.message });
+    } else {
+      for (const hint of entry.falsification?.hints ?? []) {
+        add(hint, { id: entry.id, description: entry.description });
+      }
+    }
+  }
+
+  return AUDIT_HINT_ORDER.filter((code) => (byCode.get(code)?.size ?? 0) > 0).map((code) => ({
+    hint: code,
+    label: AUDIT_HINT_LABEL[code],
+    criteria: [...byCode.get(code)!.values()],
+  }));
 }
 
 // ---------------------------------------------------------------------------
