@@ -7,6 +7,8 @@ import {
   buildHandoff,
   buildInbox,
   buildMissionBoard,
+  buildWorkBrief,
+  buildWorkReconcile,
   createSequentialIds,
   createSystemContext,
   draftMissionHandoff,
@@ -98,6 +100,7 @@ function expectConsistent(result: Inbox): void {
     blocked: 0,
     proposal: 0,
     inquiry: 0,
+    contract_deviation: 0,
   };
   for (const entry of result.entries) {
     expect(entry.closeHint.trim().length).toBeGreaterThan(0);
@@ -132,6 +135,7 @@ describe('判断队列 inbox/v1', () => {
         blocked: 0,
         proposal: 0,
         inquiry: 0,
+        contract_deviation: 0,
       },
     });
     // 没有可归类的闭环事件时是显式空数组。
@@ -1542,5 +1546,143 @@ describe('判断队列：待批提案', () => {
     expect(rejectedResolved?.message).toContain('提案已驳回');
     expect(rejectedResolved?.message).toContain('方案风险过高');
     expectConsistent(rejected);
+  });
+});
+
+
+describe('判断队列契约偏差 contract_deviation', () => {
+  type Service = ReturnType<typeof makeService>;
+
+  function setupContract(svc: Service) {
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '契约事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    const criterionId = addCriterion(svc, item, '契约条件');
+    svc.dispatch({
+      type: 'record_work_contract',
+      itemId: item,
+      criteriaIds: [criterionId],
+      intent: '完成这一回合',
+      stopConditions: ['验收通过'],
+      reason: '测试契约',
+    });
+    return { version, item, criterionId };
+  }
+
+  it('严重度映射固定：未确认 blocking / 已确认 info / warning；三个投影一致', () => {
+    const svc = makeService();
+    const { version, item, criterionId } = setupContract(svc);
+    // 契约之后有改动 → warning 偏差。
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'abcdef1',
+      summary: '契约后改动',
+      files: [{ path: 'src/a.ts' }],
+    });
+    svc.dispatch({
+      type: 'acknowledge_work_deviation',
+      itemId: item,
+      code: 'criterion_unmet',
+      entityId: criterionId,
+      reason: '接受未满足偏差',
+    });
+
+    const reconcile = buildWorkReconcile(svc.state, item);
+    const result = inbox(svc.state, { version });
+    const entries = result.entries.filter((entry) => entry.type === 'contract_deviation');
+    expect(entries.map((entry) => [entry.sourceId, entry.severity])).toEqual([
+      ['no_evidence', 'blocking'],
+      ['change_after_contract', 'warning'],
+      ['criterion_unmet', 'info'],
+    ]);
+    for (const entry of entries) {
+      expect(entry.versionId).toBe(version);
+      expect(entry.versionName).toBe('V1');
+      expect(entry.closeHint.trim().length).toBeGreaterThan(0);
+      expect(entry.message).toContain('契约偏差');
+    }
+    const byCode = new Map(entries.map((entry) => [entry.sourceId, entry]));
+    expect(byCode.get('criterion_unmet')?.message).toContain('接受未满足偏差');
+    expect(byCode.get('no_evidence')?.message).toContain(criterionId);
+    expect(byCode.get('no_evidence')?.closeHint).toContain('work ack');
+    expect(byCode.get('change_after_contract')?.closeHint).toContain('work ack');
+    // 已确认 blocking 降为 info 后不再属于 blocking 组。
+    expect(
+      entries.filter((entry) => entry.severity === 'blocking').map((entry) => entry.sourceId),
+    ).toEqual(['no_evidence']);
+    expect(result.counts.bySeverity.blocking).toBe(
+      result.entries.filter((entry) => entry.severity === 'blocking').length,
+    );
+
+    const brief = buildWorkBrief(svc.state, item, { generatedAt: GENERATED_AT });
+    expect(brief.contractDeviations.entries).toEqual(reconcile.deviations);
+    expect(brief.contractDeviations.entries.map((entry) => [entry.code, entry.acknowledged])).toEqual(
+      [
+        ['criterion_unmet', true],
+        ['no_evidence', false],
+        ['change_after_contract', false],
+      ],
+    );
+
+    const handoff = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+    const pending = handoff.pending.groups.flatMap((group) => group.entries);
+    const pendingOpen = pending.find((entry) => entry.sourceId === 'no_evidence');
+    const pendingAck = pending.find((entry) => entry.sourceId === 'criterion_unmet');
+    expect(pendingOpen?.severity).toBe('blocking');
+    expect(pendingAck?.severity).toBe('info');
+    expect(pendingOpen?.closeHint).toBe(byCode.get('no_evidence')?.closeHint);
+
+    // 确认 warning 偏差后降为 info，不再占 warning。
+    const change = reconcile.deviations.find((entry) => entry.code === 'change_after_contract')!;
+    svc.dispatch({
+      type: 'acknowledge_work_deviation',
+      itemId: item,
+      code: 'change_after_contract',
+      entityId: change.entityId,
+      reason: '确认改动',
+    });
+    const after = inbox(svc.state, { version }).entries.filter(
+      (entry) => entry.type === 'contract_deviation',
+    );
+    expect(after.find((entry) => entry.sourceId === 'change_after_contract')?.severity).toBe(
+      'info',
+    );
+    expectConsistent(inbox(svc.state, { version }));
+  });
+
+  it('无契约不刷屏；条目可关闭且在事实修复后消失', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '无契约事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    const criterionId = addCriterion(svc, item, '条件');
+    expect(
+      inbox(svc.state, { version }).entries.some((entry) => entry.type === 'contract_deviation'),
+    ).toBe(false);
+
+    svc.dispatch({
+      type: 'record_work_contract',
+      itemId: item,
+      criteriaIds: [criterionId],
+      intent: '完成',
+      stopConditions: ['验收通过'],
+      reason: '记录契约',
+    });
+    const withDeviation = inbox(svc.state, { version });
+    const devEntry = withDeviation.entries.find(
+      (entry) => entry.type === 'contract_deviation' && entry.sourceId === 'no_evidence',
+    )!;
+    expect(devEntry.closeHint).toContain('evidence');
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'repo://fixed.txt',
+      criterionIds: [criterionId],
+    });
+    expect(
+      inbox(svc.state, { version }).entries.some((entry) => entry.type === 'contract_deviation'),
+    ).toBe(false);
+    expectConsistent(inbox(svc.state, { version }));
   });
 });

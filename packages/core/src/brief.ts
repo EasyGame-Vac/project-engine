@@ -6,6 +6,7 @@ import {
   type AlignmentSupportGoalView,
   type AlignmentUnmappedGoal,
 } from './alignment.js';
+import { buildWorkReconcile, type WorkReconcileDeviation } from './contract.js';
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import { buildInquiries, type InquiryEntry } from './inquiry.js';
@@ -328,6 +329,24 @@ export interface BriefInquiries {
   truncated: boolean;
 }
 
+/** 开工包契约偏差默认上限：只带最需要关注的偏差，避免长契约淹没开工事实。 */
+export const BRIEF_CONTRACT_DEVIATION_LIMIT = 5;
+
+/**
+ * 开工包里的契约偏差：直接复用 reconcile/v1 投影，不重算规则。
+ *
+ * 固定 code 顺序并截断；确认不改变偏差是否出现，只带出 acknowledged 与理由。
+ * 没有契约（只会有 contract_missing 提示）或全部事实已修复时 entries 为空。
+ */
+export interface BriefContractDeviations {
+  contractId: string | null;
+  /** 当前契约下的偏差，按 reconcile/v1 固定顺序，最多 BRIEF_CONTRACT_DEVIATION_LIMIT 条。 */
+  entries: WorkReconcileDeviation[];
+  /** 截断前的偏差总数。 */
+  total: number;
+  truncated: boolean;
+}
+
 /** 单个变更集在开工包范围内的相关事件聚合。 */
 export interface BriefChangePlan {
   planId: string;
@@ -383,6 +402,8 @@ export interface WorkBrief {
   memory: BriefMemory;
   /** 当前节点、所属版本与项目范围内的未回答问询；只读提示，不改变任何门禁。 */
   inquiries: BriefInquiries;
+  /** 当前事项的契约偏差（含已确认）；只读提示，不重算 reconcile 规则。 */
+  contractDeviations: BriefContractDeviations;
   /** 自 sinceRevision 以来的相关变更；仅在调用方传入 sinceRevision 时出现。 */
   changes?: BriefChanges;
 }
@@ -597,6 +618,31 @@ function buildBriefInquiries(
     entries,
     total: matched.length,
     truncated: matched.length > entries.length,
+  };
+}
+
+/**
+ * 构建开工包契约偏差：直接消费 buildWorkReconcile，按固定 code 顺序截断。
+ *
+ * contract_missing 只是「尚未记录契约」的提示，不算偏差；因此无契约时为空。
+ * 已确认偏差仍保留（带 ack 状态与理由），只有事实修复后才从数组中消失。
+ */
+function buildBriefContractDeviations(
+  state: ProjectState,
+  itemId: string,
+): BriefContractDeviations {
+  const reconcile = buildWorkReconcile(state, itemId);
+  const deviations = reconcile.deviations.filter(
+    (deviation) => deviation.code !== 'contract_missing',
+  );
+  const entries = deviations.slice(0, BRIEF_CONTRACT_DEVIATION_LIMIT).map((deviation) => ({
+    ...deviation,
+  }));
+  return {
+    contractId: reconcile.contractId,
+    entries,
+    total: deviations.length,
+    truncated: deviations.length > entries.length,
   };
 }
 
@@ -1346,6 +1392,7 @@ export function buildWorkBrief(
     options.memoryLimit,
   );
   const inquiries = buildBriefInquiries(state, itemInquiryScope(state, item.id));
+  const contractDeviations = buildBriefContractDeviations(state, item.id);
 
   const brief: WorkBrief = {
     schemaVersion: BRIEF_SCHEMA_VERSION,
@@ -1384,6 +1431,7 @@ export function buildWorkBrief(
     context,
     memory,
     inquiries,
+    contractDeviations,
     ...(changes === undefined ? {} : { changes }),
   };
   // 未决清单依赖已构建的合同（验收条件 / 依赖 / 风险范围），最后再回填线程摘要。

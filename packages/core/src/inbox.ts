@@ -1,4 +1,5 @@
 import { containingVersionId, type BriefVersionQa } from './brief.js';
+import { buildWorkReconcile, type WorkReconcileDeviation } from './contract.js';
 import {
   deliveryShipStatus,
   projectDeliveryDecisions,
@@ -76,7 +77,9 @@ export const INBOX_PROJECT_SCOPE_NAME = '项目级' as const;
  * - delivery：处于 review 的版本缺少针对当前状态的 ship 裁决；
  * - blocked：进行中但被依赖阻塞的事项；
  * - proposal：待批提案（基线过期时为 blocking）；
- * - inquiry：未回答的问询（blocking 问询为 blocking，其余为 warning）。
+ * - inquiry：未回答的问询（blocking 问询为 blocking，其余为 warning）；
+ * - contract_deviation：回合契约对账偏差（未确认 blocking → blocking，已确认 → info，
+ *   未确认 warning → warning；contract_missing 只是提示，不进入队列）。
  */
 export type InboxEntryType =
   | 'finding'
@@ -87,7 +90,8 @@ export type InboxEntryType =
   | 'delivery'
   | 'blocked'
   | 'proposal'
-  | 'inquiry';
+  | 'inquiry'
+  | 'contract_deviation';
 
 /** 固定类型顺序。 */
 export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
@@ -100,6 +104,7 @@ export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
   'blocked',
   'proposal',
   'inquiry',
+  'contract_deviation',
 ];
 
 /** 默认条目上限：跨版本聚合可能很重，默认截断；--limit 可调整。 */
@@ -1007,6 +1012,53 @@ function reviewVerdictEntry(
 }
 
 /**
+ * 契约偏差严重度映射：固定规则，不重算 reconcile。
+ *
+ * 已确认偏差一律降为 info（不再占 blocking 名额）；未确认 blocking 保持 blocking，
+ * 未确认 warning 保持 warning。
+ */
+function contractDeviationSeverity(deviation: WorkReconcileDeviation): InboxSeverity {
+  if (deviation.acknowledged) return 'info';
+  if (deviation.severity === 'blocking') return 'blocking';
+  if (deviation.severity === 'warning') return 'warning';
+  return 'info';
+}
+
+/**
+ * 契约偏差条目：直接复用 reconcile/v1 的偏差，不在这里重新判定规则。
+ *
+ * entityId 带事项 / code / 来源实体，避免同一验收条件的多条偏差互相去重；
+ * 已确认偏差仍保留，消息里带确认理由，关闭提示始终指向修复事实或 work ack。
+ */
+function contractDeviationEntry(
+  state: ProjectState,
+  board: MissionBoard,
+  item: { id: string; name: string },
+  deviation: WorkReconcileDeviation,
+): InboxEntry {
+  const since = state.items[item.id]?.updatedAt ?? null;
+  const ackText = deviation.acknowledged
+    ? `；已确认：${deviation.ackReason ?? '（无理由）'}`
+    : '';
+  const ackHint =
+    !deviation.acknowledged && deviation.severity === 'blocking'
+      ? `；或确认偏差：rdhub work ack ${item.name} --code ${deviation.code} --entity ${deviation.entityId} --reason <原因>`
+      : '';
+  return {
+    entityId: `contract_deviation:${item.id}:${deviation.code}:${deviation.entityId}`,
+    type: 'contract_deviation',
+    severity: contractDeviationSeverity(deviation),
+    versionId: board.contract.target.id,
+    versionName: board.contract.target.name,
+    sourceId: deviation.code,
+    message: `事项「${item.name}」契约偏差 ${deviation.code}（来源 ${deviation.entityId}）：${deviation.message}${ackText}`,
+    closeHint: `${deviation.closeHint}${ackHint}`,
+    since,
+    ageDays: ageDaysOf(since, board.generatedAt),
+  };
+}
+
+/**
  * 未处置审查发现条目：直接复用 finding/v1 的 open 投影，不重算处置规则。
  *
  * - 只收 fail / blocked / concern；pass 表示条件已满足，不进入判断台；
@@ -1190,6 +1242,13 @@ function entriesOfBoard(
     if (item.status === 'in_progress' && calculator.blockedBy(itemId).length > 0) {
       entries.push(blockedEntry(state, calculator, board, itemId));
     }
+    if (item.status !== 'completed' && item.status !== 'cancelled') {
+      const reconcile = buildWorkReconcile(state, itemId);
+      for (const deviation of reconcile.deviations) {
+        if (deviation.code === 'contract_missing') continue;
+        entries.push(contractDeviationEntry(state, board, item, deviation));
+      }
+    }
     for (const finding of findingsByItem.get(itemId) ?? []) {
       reviewFindingEntries.push(reviewFindingEntry(state, board, finding));
     }
@@ -1275,6 +1334,7 @@ function countEntries(entries: readonly InboxEntry[]): InboxCounts {
     blocked: 0,
     proposal: 0,
     inquiry: 0,
+    contract_deviation: 0,
   };
   for (const entry of entries) {
     bySeverity[entry.severity] += 1;

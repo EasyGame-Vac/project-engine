@@ -1,11 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   BRIEF_CONTEXT_LIMIT,
+  BRIEF_CONTRACT_DEVIATION_LIMIT,
   BRIEF_SCHEMA_VERSION,
   DomainError,
   buildBrief,
+  buildHandoff,
+  buildInbox,
   buildVersionBrief,
   buildWorkBrief,
+  buildWorkReconcile,
   buildWorkThread,
   createSequentialIds,
   createSteppingClock,
@@ -1543,5 +1547,153 @@ describe('开工包问询 inquiries（只读提示）', () => {
     expect(versionAfter.gaps).toEqual(versionBefore.gaps);
     expect(versionAfter.nextAdvances).toEqual(versionBefore.nextAdvances);
     expect(after.inquiries.entries).toHaveLength(1);
+  });
+});
+
+
+describe('开工包契约偏差 contractDeviations（只读投影）', () => {
+  function contractFixture(svc: ReturnType<typeof makeService>, criteria: number) {
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '契约事项', { status: 'in_progress' });
+    const criterionIds: string[] = [];
+    for (let index = 0; index < criteria; index += 1) {
+      svc.dispatch({
+        type: 'add_criterion',
+        nodeId: item,
+        description: `条件 ${index}`,
+        required: true,
+      });
+      criterionIds.push(svc.state.items[item]!.criteria.at(-1)!.id);
+    }
+    return { version, item, criterionIds };
+  }
+
+  function recordContract(
+    svc: ReturnType<typeof makeService>,
+    itemId: string,
+    criteriaIds: string[],
+  ): void {
+    svc.dispatch({
+      type: 'record_work_contract',
+      itemId,
+      criteriaIds,
+      intent: '完成这一回合',
+      stopConditions: ['验收通过'],
+      reason: '测试契约',
+    });
+  }
+
+  it('无契约时为空；有契约时固定 code 顺序并带 ack 状态与理由；三个投影同口径', () => {
+    const svc = makeService();
+    const { version, item, criterionIds } = contractFixture(svc, 1);
+    const criterionId = criterionIds[0]!;
+
+    const before = brief(svc.state, item);
+    expect(before.contractDeviations).toEqual({
+      contractId: null,
+      entries: [],
+      total: 0,
+      truncated: false,
+    });
+
+    recordContract(svc, item, [criterionId]);
+    const reconcile = buildWorkReconcile(svc.state, item);
+    const due = brief(svc.state, item);
+    expect(due.contractDeviations.contractId).toBe(reconcile.contractId);
+    expect(due.contractDeviations.entries.map((entry) => entry.code)).toEqual([
+      'criterion_unmet',
+      'no_evidence',
+    ]);
+    expect(due.contractDeviations.entries).toEqual(reconcile.deviations);
+    expect(due.contractDeviations.entries.every((entry) => !entry.acknowledged)).toBe(true);
+    expect(due.contractDeviations.entries.every((entry) => entry.entityId === criterionId)).toBe(
+      true,
+    );
+
+    svc.dispatch({
+      type: 'acknowledge_work_deviation',
+      itemId: item,
+      code: 'criterion_unmet',
+      entityId: criterionId,
+      reason: '人已核对，接受未满足偏差',
+    });
+    const acknowledged = brief(svc.state, item);
+    const acked = acknowledged.contractDeviations.entries.find(
+      (entry) => entry.code === 'criterion_unmet',
+    )!;
+    expect(acked).toMatchObject({
+      acknowledged: true,
+      ackReason: '人已核对，接受未满足偏差',
+      entityId: criterionId,
+    });
+    // 已确认偏差仍带出；顺序与 reconcile 一致。
+    expect(acknowledged.contractDeviations.entries).toEqual(
+      buildWorkReconcile(svc.state, item).deviations,
+    );
+    expect(acknowledged.contractDeviations.total).toBe(2);
+
+    const queue = buildInbox(svc.state, { generatedAt: GENERATED_AT, version });
+    const queueEntries = queue.entries.filter((entry) => entry.type === 'contract_deviation');
+    const queueAck = queueEntries.find((entry) => entry.sourceId === 'criterion_unmet')!;
+    const queueOpen = queueEntries.find((entry) => entry.sourceId === 'no_evidence')!;
+    expect(queueAck.severity).toBe('info');
+    expect(queueAck.message).toContain('人已核对，接受未满足偏差');
+    expect(queueOpen.severity).toBe('blocking');
+    expect(queueOpen.closeHint).toContain('work ack');
+
+    const handoff = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+    const pending = handoff.pending.groups.flatMap((group) => group.entries);
+    expect(pending.some((entry) => entry.type === 'contract_deviation' && entry.severity === 'blocking')).toBe(
+      true,
+    );
+    // 同一偏差在 brief / inbox / handoff 的来源与关闭提示不漂移。
+    expect(queueOpen.message).toContain(reconcile.deviations[1]!.entityId);
+    expect(pending.find((entry) => entry.sourceId === 'no_evidence')?.closeHint).toBe(
+      queueOpen.closeHint,
+    );
+
+    // 补齐事实后偏差消失：三个投影都不再带出。
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'repo://fixed.txt',
+      criterionIds: [criterionId],
+    });
+    expect(brief(svc.state, item).contractDeviations).toEqual({
+      contractId: buildWorkReconcile(svc.state, item).contractId,
+      entries: [],
+      total: 0,
+      truncated: false,
+    });
+    expect(
+      buildInbox(svc.state, { generatedAt: GENERATED_AT, version }).entries.some(
+        (entry) => entry.type === 'contract_deviation',
+      ),
+    ).toBe(false);
+    expect(
+      buildHandoff(svc.state, { generatedAt: GENERATED_AT, version }).pending.groups.flatMap(
+        (group) => group.entries,
+      ).some((entry) => entry.type === 'contract_deviation'),
+    ).toBe(false);
+  });
+
+  it('固定上限截断并保留截断前总数；同一 revision 输出稳定', () => {
+    const svc = makeService();
+    const { item, criterionIds } = contractFixture(svc, 4);
+    recordContract(svc, item, criterionIds);
+
+    const first = brief(svc.state, item);
+    const second = brief(svc.state, item);
+    expect(first.contractDeviations.entries).toHaveLength(BRIEF_CONTRACT_DEVIATION_LIMIT);
+    expect(first.contractDeviations.total).toBe(8);
+    expect(first.contractDeviations.truncated).toBe(true);
+    expect(first.contractDeviations.entries.map((entry) => entry.code)).toEqual([
+      'criterion_unmet',
+      'criterion_unmet',
+      'criterion_unmet',
+      'criterion_unmet',
+      'no_evidence',
+    ]);
+    expect(second).toEqual(first);
   });
 });
