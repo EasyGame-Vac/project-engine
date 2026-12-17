@@ -7,9 +7,16 @@ import {
   ALIGNMENT_TEXT_MAX_LENGTH,
   alignmentVersionGoals,
   isAlignmentKey,
+  latestAlignment,
   type AlignmentMapClauseInput,
   type AlignmentMapSupportGoalInput,
 } from './alignment.js';
+import {
+  SCOPE_REASON_MAX_LENGTH,
+  SCOPE_RESOLUTIONS,
+  SCOPE_TARGET_KINDS,
+  scopeDecisions,
+} from './scope.js';
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
 import { CHECK_OUTPUT_LIMIT } from './checks.js';
 import {
@@ -135,6 +142,8 @@ import type {
   ProposalDiffSummary,
   ProposalResolutionDecision,
   RiskDispositionDecision,
+  ScopeResolution,
+  ScopeTargetKind,
   SystemRecord,
   VersionExpectationRecord,
   VersionRecord,
@@ -412,6 +421,21 @@ export type Command =
       clauses: AlignmentMapClauseInput[];
       /** 可选支撑目标；goalId 不得与子句引用重复。 */
       supportGoals?: AlignmentMapSupportGoalInput[];
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+    }
+  | {
+      type: 'record_scope_change';
+      /** 必须存在且未删除的版本。 */
+      versionId: string;
+      /** 目标种类：对账子句或版本目标。 */
+      targetKind: ScopeTargetKind;
+      /** 子句 key 或版本目标 id。 */
+      targetId: string;
+      /** 记录决定时的目标快照：子句文本 / 目标名称，必须与当前事实一致。 */
+      targetSnapshot: string;
+      /** keep | drop | add | defer | replan。 */
+      resolution: ScopeResolution;
       /** 去空白后 1–2000 字。 */
       reason: string;
     }
@@ -3000,6 +3024,172 @@ export function execute(
               supportGoals,
               reason,
               reviewedRevision: state.project.revision,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_scope_change': {
+      // 范围决定是事实：只追加一条 scope.changed，不改版本、目标、事项或预期。
+      const version = state.versions[command.versionId];
+      if (version === undefined || version.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `版本不存在或已删除：${command.versionId}`, {
+          versionId: command.versionId,
+        });
+      }
+
+      const targetKind = command.targetKind;
+      if (!(SCOPE_TARGET_KINDS as readonly string[]).includes(targetKind)) {
+        throw new DomainError('INVALID_ARGUMENT', `未知目标种类：${String(targetKind)}`, {
+          targetKind,
+          allowed: [...SCOPE_TARGET_KINDS],
+        });
+      }
+      const targetId = typeof command.targetId === 'string' ? command.targetId.trim() : '';
+      if (targetId.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '范围决定的目标 id 不能为空', {
+          versionId: version.id,
+          targetKind,
+        });
+      }
+      const targetSnapshot =
+        typeof command.targetSnapshot === 'string' ? command.targetSnapshot.trim() : '';
+      if (targetSnapshot.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '范围决定的目标快照不能为空', {
+          versionId: version.id,
+          targetKind,
+          targetId,
+        });
+      }
+      const resolution = command.resolution;
+      if (!(SCOPE_RESOLUTIONS as readonly string[]).includes(resolution)) {
+        throw new DomainError('INVALID_ARGUMENT', `未知范围决定：${String(resolution)}`, {
+          resolution,
+          allowed: [...SCOPE_RESOLUTIONS],
+        });
+      }
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > SCOPE_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `范围决定理由去空白后必须是 1–${SCOPE_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: SCOPE_REASON_MAX_LENGTH },
+        );
+      }
+
+      if (targetKind === 'clause') {
+        const latest = latestAlignment(state, version.id);
+        if (latest === null) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `版本尚未记录对账，不能对子句记录范围决定：${version.name}`,
+            { versionId: version.id, targetKind, targetId },
+          );
+        }
+        const clause = latest.clauses.find((entry) => entry.key === targetId);
+        if (clause === undefined) {
+          throw new DomainError(
+            'NODE_NOT_FOUND',
+            `最新对账中不存在子句：${targetId}（版本 ${version.name}）`,
+            { versionId: version.id, targetKind, targetId },
+          );
+        }
+        if (clause.text !== targetSnapshot) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `子句快照不匹配：${targetId} 当前文本为「${clause.text}」`,
+            {
+              versionId: version.id,
+              targetKind,
+              targetId,
+              targetSnapshot,
+              current: clause.text,
+            },
+          );
+        }
+      } else {
+        const goal = state.goals?.[targetId];
+        if (goal === undefined) {
+          throw new DomainError('NODE_NOT_FOUND', `目标不存在：${targetId}`, {
+            versionId: version.id,
+            targetKind,
+            targetId,
+          });
+        }
+        if (goal.scope !== 'version' || goal.versionId !== version.id) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `目标不属于该版本：${targetId}（版本 ${version.name}）`,
+            {
+              versionId: version.id,
+              targetKind,
+              targetId,
+              goalScope: goal.scope,
+              goalVersionId: goal.versionId,
+            },
+          );
+        }
+        if (goal.status === 'cancelled') {
+          throw new DomainError('INVALID_ARGUMENT', `目标已取消：${targetId}`, {
+            versionId: version.id,
+            targetId,
+            status: goal.status,
+          });
+        }
+        if (goal.name !== targetSnapshot) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `目标快照不匹配：${targetId} 当前名称为「${goal.name}」`,
+            {
+              versionId: version.id,
+              targetKind,
+              targetId,
+              targetSnapshot,
+              current: goal.name,
+            },
+          );
+        }
+      }
+
+      const duplicate = scopeDecisions(state).find(
+        (entry) =>
+          entry.versionId === version.id &&
+          entry.targetKind === targetKind &&
+          entry.targetId === targetId &&
+          entry.resolution === resolution &&
+          entry.targetSnapshot === targetSnapshot,
+      );
+      if (duplicate !== undefined) {
+        throw new DomainError(
+          'DUPLICATE',
+          `同一目标同一结论的重复决定：${targetKind}:${targetId} → ${resolution}`,
+          {
+            versionId: version.id,
+            targetKind,
+            targetId,
+            resolution,
+            decisionId: duplicate.decisionId,
+          },
+        );
+      }
+
+      return commit(
+        state,
+        [
+          draftEvent(
+            'scope.changed',
+            version.id,
+            {
+              decisionId: ctx.ids.next('scope-decision'),
+              versionId: version.id,
+              targetKind,
+              targetId,
+              targetSnapshot,
+              resolution,
+              reason,
             },
             reason,
           ),

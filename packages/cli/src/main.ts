@@ -21,6 +21,9 @@ import {
   PROPOSAL_COMMAND_LIMIT,
   REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
+  SCOPE_CHANGE_SCHEMA_VERSION,
+  SCOPE_RESOLUTIONS,
+  SCOPE_TARGET_KINDS,
   WORK_RECONCILE_CODES,
   ProjectCalculator,
   assertProposalApplicable,
@@ -35,6 +38,7 @@ import {
   buildMissionBoard,
   buildProjectMemory,
   buildReviewPacket,
+  buildScope,
   buildVersionRetro,
   buildWorkContract,
   buildWorkEpisode,
@@ -84,6 +88,8 @@ import {
   type AlignmentMapClauseInput,
   type AlignmentMapSupportGoalInput,
   type AlignmentPacket,
+  type Scope,
+  type ScopeChangeFile,
   type Command,
   type NodeStatus,
   type PlanCheckFinding,
@@ -177,6 +183,10 @@ const HELP = `研发中台 CLI（rdhub）
   align repair <版本> [--out <文件>] [--dry-run] [--json]
                                        对账修复骨架：uncovered 子句 / unmapped 目标 → 可审查命令（先预演）；
                                        骨架不是业务决策，TODO 必须由人补全后再 apply
+  scope [<版本>] [--json]              范围投影 scope/v1：子句 / 目标现状、未解释漂移、
+                                       每个目标的最新决定、失效决定与影响计数（只读）
+  scope record <版本> --from <文件> [--dry-run] [--json]
+                                       记录范围决定：只追加 scope.changed；--dry-run 只预演不落库
   risk dispose <风险> accept|mitigate|watch --reason <原因> [--review-at YYYY-MM-DD] [--json]
                                        记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
   risk dispositions [--risk <风险>] [--json]
@@ -1870,6 +1880,159 @@ function renderAlignment(alignment: Alignment): string {
   return lines.join('\n');
 }
 
+function decisionLine(view: Scope['decisions'][number]): string {
+  const snapshot = view.targetSnapshot ?? '（未知快照）';
+  const resolution = view.resolution ?? '（未知结论）';
+  const reason = view.reason ?? '（无理由）';
+  const invalid = view.valid ? '' : ` · 失效：${view.invalidReason}`;
+  return (
+    `  - ${view.targetKind}:${view.targetId} → ${resolution}${invalid}\n` +
+    `      快照：${snapshot}\n` +
+    `      理由：${reason} · ${view.actorId}/${view.actorType} · revision ${view.projectRevision} · ${view.recordedAt}`
+  );
+}
+
+/** 范围投影的人读输出：事实仍如实展示，决定只标记「已解释」，失效决定单独列出。 */
+function renderScope(scope: Scope): string {
+  const lines: string[] = [];
+  lines.push(
+    `范围（${scope.schemaVersion}）：${scope.version.name}（${scope.version.id}）[${scope.version.status}] · revision ${scope.revision} · 生成于 ${scope.generatedAt}`,
+  );
+  lines.push(`交付：${scope.version.delivery || '（未填写）'}`);
+  lines.push(`预期：${scope.version.expectation ?? '（未设置）'}`);
+  lines.push(
+    `对账：${scope.alignment.status}` +
+      (scope.alignment.staleReasons.length === 0
+        ? ''
+        : `（${scope.alignment.staleReasons.join(' / ')}）`) +
+      (scope.alignment.alignmentId === null
+        ? ' · 尚无对账记录'
+        : ` · ${scope.alignment.alignmentId} · ${scope.alignment.recordedAt} · ${scope.alignment.actorId}`),
+  );
+  lines.push(
+    `计数：子句 ${scope.counts.clauses}（覆盖 ${scope.counts.covered} / 未覆盖 ${scope.counts.uncovered}；已解释 ${scope.counts.explainedClauses} / 未解释 ${scope.counts.unexplainedClauses}） · ` +
+      `目标 ${scope.counts.goals}（已映射 ${scope.counts.mappedGoals} / 未映射 ${scope.counts.unmappedGoals}；已解释 ${scope.counts.explainedGoals} / 未解释 ${scope.counts.unexplainedGoals}） · ` +
+      `决定 ${scope.counts.decisions}（失效 ${scope.counts.invalidDecisions}） · 漂移 ${scope.counts.drift}`,
+  );
+  lines.push(
+    `决定分布：keep ${scope.counts.byResolution.keep} / drop ${scope.counts.byResolution.drop} / add ${scope.counts.byResolution.add} / defer ${scope.counts.byResolution.defer} / replan ${scope.counts.byResolution.replan}`,
+  );
+
+  lines.push(`子句（${scope.clauses.length}）：`);
+  if (scope.clauses.length === 0) lines.push('  （无：先运行 rdhub align record <文件>）');
+  for (const clause of scope.clauses) {
+    const marks = [clause.covered ? 'covered' : 'uncovered'];
+    if (clause.decision !== null) marks.push(`已解释 ${clause.decision.resolution}`);
+    if (clause.invalidDecision !== null) {
+      marks.push(`失效决定 ${clause.invalidDecision.invalidReason}`);
+    }
+    lines.push(`  - ${clause.key} [${marks.join(' · ')}] ${clause.text}`);
+    if (clause.decision !== null) {
+      lines.push(
+        `      决定：${clause.decision.resolution} · 理由：${clause.decision.reason} · ${clause.decision.actorId}/${clause.decision.actorType} · revision ${clause.decision.projectRevision}`,
+      );
+    }
+    if (clause.invalidDecision !== null) {
+      lines.push(
+        `      失效：${clause.invalidDecision.invalidReason} · ${clause.invalidDecision.resolution} · 快照「${clause.invalidDecision.targetSnapshot ?? '（未知）'}」 · 理由：${clause.invalidDecision.reason}`,
+      );
+    }
+  }
+
+  lines.push(`目标（${scope.goals.length}）：`);
+  if (scope.goals.length === 0) lines.push('  （无）');
+  for (const goal of scope.goals) {
+    const marks = [goal.mapped ? 'mapped' : 'unmapped'];
+    if (goal.decision !== null) marks.push(`已解释 ${goal.decision.resolution}`);
+    if (goal.invalidDecision !== null) {
+      marks.push(`失效决定 ${goal.invalidDecision.invalidReason}`);
+    }
+    lines.push(
+      `  - ${goal.id} ${goal.name} [${goal.kind}/${goal.status} · ${marks.join(' · ')}]`,
+    );
+    if (goal.decision !== null) {
+      lines.push(
+        `      决定：${goal.decision.resolution} · 理由：${goal.decision.reason} · ${goal.decision.actorId}/${goal.decision.actorType} · revision ${goal.decision.projectRevision}`,
+      );
+    }
+    if (goal.invalidDecision !== null) {
+      lines.push(
+        `      失效：${goal.invalidDecision.invalidReason} · ${goal.invalidDecision.resolution} · 快照「${goal.invalidDecision.targetSnapshot ?? '（未知）'}」 · 理由：${goal.invalidDecision.reason}`,
+      );
+    }
+  }
+
+  lines.push(`未解释漂移（${scope.drift.length}）：`);
+  if (scope.drift.length === 0) lines.push('  （无）');
+  for (const entry of scope.drift) {
+    lines.push(`  - [${entry.kind}] ${entry.targetKind}:${entry.targetId} ${entry.snapshot}`);
+  }
+
+  lines.push(`有效决定（${scope.decisions.length}，每个目标只取最新一条）：`);
+  if (scope.decisions.length === 0) lines.push('  （无）');
+  for (const view of scope.decisions) lines.push(decisionLine(view));
+
+  lines.push(`失效决定（${scope.invalidDecisions.length}，目标消失或快照变化，不静默套用）：`);
+  if (scope.invalidDecisions.length === 0) lines.push('  （无）');
+  for (const view of scope.invalidDecisions) lines.push(decisionLine(view));
+
+  return lines.join('\n');
+}
+
+/** 解析范围决定文件的结构；目标存在性 / 快照 / 重复等语义由命令层校验。 */
+function parseScopeChangeFile(file: string): ScopeChangeFile {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+  } catch (error) {
+    fail(`无法读取范围决定文件 ${file}：${String(error)}`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    fail('范围决定文件必须是 JSON 对象');
+  }
+  const record = parsed as Record<string, unknown>;
+  const schemaVersion = record['schemaVersion'];
+  if (schemaVersion !== undefined && schemaVersion !== SCOPE_CHANGE_SCHEMA_VERSION) {
+    fail(
+      `范围决定文件 schemaVersion 必须是 ${SCOPE_CHANGE_SCHEMA_VERSION}：${String(schemaVersion)}`,
+    );
+  }
+  const versionId = record['versionId'];
+  if (versionId !== undefined && typeof versionId !== 'string') {
+    fail('范围决定文件 versionId 必须是字符串');
+  }
+  const targetKind = record['targetKind'];
+  if (
+    typeof targetKind !== 'string' ||
+    !(SCOPE_TARGET_KINDS as readonly string[]).includes(targetKind)
+  ) {
+    fail(`范围决定文件 targetKind 必须是 ${SCOPE_TARGET_KINDS.join(' | ')}`);
+  }
+  const targetId = typeof record['targetId'] === 'string' ? record['targetId'].trim() : '';
+  if (targetId.length === 0) fail('范围决定文件必须包含非空 targetId');
+  const targetSnapshot =
+    typeof record['targetSnapshot'] === 'string' ? record['targetSnapshot'].trim() : '';
+  if (targetSnapshot.length === 0) fail('范围决定文件必须包含非空 targetSnapshot');
+  const resolution = record['resolution'];
+  if (
+    typeof resolution !== 'string' ||
+    !(SCOPE_RESOLUTIONS as readonly string[]).includes(resolution)
+  ) {
+    fail(`范围决定文件 resolution 必须是 ${SCOPE_RESOLUTIONS.join(' | ')}`);
+  }
+  const reason = record['reason'];
+  if (typeof reason !== 'string') fail('范围决定文件必须包含 reason 字符串');
+  return {
+    ...(schemaVersion === undefined ? {} : { schemaVersion: SCOPE_CHANGE_SCHEMA_VERSION }),
+    ...(versionId === undefined ? {} : { versionId }),
+    targetKind: targetKind as ScopeChangeFile['targetKind'],
+    targetId,
+    targetSnapshot,
+    resolution: resolution as ScopeChangeFile['resolution'],
+    reason,
+  };
+}
+
 /** 解析映射文件的结构；长度 / 唯一性 / 目标归属等语义由命令层校验。 */
 function parseAlignmentMapFile(file: string): AlignmentMap {
   let parsed: unknown;
@@ -2811,6 +2974,104 @@ const handlers: Record<string, Handler> = {
       );
     }
     process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 范围：只读 scope/v1 投影，或记录一条范围决定（只追加 scope.changed）。
+   * generatedAt 注入 project.updatedAt，同一 revision 连续执行输出一致。
+   */
+  async scope(ctx, args) {
+    if (args.positionals[0] === 'record') {
+      const ref = args.positionals[1];
+      if (!ref) {
+        fail('用法：rdhub scope record <版本> --from <文件> [--dry-run] [--json]');
+      }
+      const file = flagString(args.flags, 'from');
+      if (!file) fail('缺少 --from <文件>');
+      const change = parseScopeChangeFile(file);
+      const { project, state, model } = await loadModel(ctx, args);
+      const version = resolveNode(model, ref);
+      if (state.versions[version.id] === undefined) fail(`scope record 只支持版本：${ref}`);
+      if (change.versionId !== undefined) {
+        const fileVersion = resolveNode(model, change.versionId);
+        if (fileVersion.id !== version.id) {
+          fail(`--from 文件里的 versionId 与命令版本不一致：${change.versionId} ≠ ${ref}`);
+        }
+      }
+      const command: Command = {
+        type: 'record_scope_change',
+        versionId: version.id,
+        targetKind: change.targetKind,
+        targetId: change.targetId,
+        targetSnapshot: change.targetSnapshot,
+        resolution: change.resolution,
+        reason: change.reason,
+      };
+      if (flagBool(args.flags, 'dry-run')) {
+        const simulation = simulatePlan(
+          state,
+          [command],
+          createSystemContext({ actor: { id: 'scope-record', type: 'agent' } }),
+        );
+        if (!simulation.ok) {
+          const failure = simulation.failure!;
+          fail(`范围决定预演失败：${failure.code} ${failure.message}`);
+        }
+        const event = [...simulation.state.events]
+          .reverse()
+          .find((entry) => entry.type === 'scope.changed');
+        const scopeChange = event?.payload ?? {};
+        if (flagBool(args.flags, 'json')) {
+          print({ ok: true, dryRun: true, revision: simulation.finalRevision, scopeChange });
+          return;
+        }
+        process.stdout.write(
+          `范围决定预演通过（不落库）：${version.name}（${version.id}）\n` +
+            `${change.targetKind}:${change.targetId} → ${change.resolution}\n` +
+            `理由：${change.reason}\n` +
+            `revision：${simulation.finalRevision}（未写入）\n`,
+        );
+        return;
+      }
+      const result = await sendCommand(ctx, project.id, command);
+      const event = (
+        result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+      ).find((entry) => entry.type === 'scope.changed');
+      const scopeChange = event?.payload ?? {};
+      if (flagBool(args.flags, 'json')) {
+        print({ ok: true, revision: result.revision, scopeChange });
+        return;
+      }
+      process.stdout.write(
+        `已记录范围决定：${version.name}（${version.id}） · revision ${result.revision}\n` +
+          `${change.targetKind}:${change.targetId} → ${change.resolution}\n` +
+          `理由：${change.reason}\n` +
+          '提示：决定只解释漂移，不删除任何对账事实；rdhub scope 可读回。\n',
+      );
+      return;
+    }
+
+    const ref = args.positionals[0] ?? flagString(args.flags, 'version');
+    const { state, model } = await loadModel(ctx, args);
+    let versionId: string;
+    if (ref !== undefined) {
+      versionId = resolveNode(model, ref).id;
+    } else {
+      const versions = Object.values(state.versions ?? {}).filter(
+        (entry) => entry.deletedAt === null,
+      );
+      if (versions.length !== 1) {
+        fail('请指定版本：rdhub scope <版本> [--json]（或用 --version）');
+      }
+      versionId = versions[0]!.id;
+    }
+    if (state.versions[versionId] === undefined) fail(`不是版本：${ref ?? versionId}`);
+    const scope = buildScope(state, versionId, { generatedAt: state.project.updatedAt });
+    if (flagBool(args.flags, 'json')) {
+      print(scope);
+      return;
+    }
+    process.stdout.write(`${renderScope(scope)}\n`);
   },
 
   /**
@@ -6380,7 +6641,7 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'inquiry', 'align']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'inquiry', 'align', 'scope']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }
@@ -6392,6 +6653,10 @@ async function main(): Promise<void> {
     second !== 'repair'
   ) {
     key = 'align';
+  }
+  // scope 默认是单段命令（scope [<版本>]）；只有 scope record 才是子命令。
+  if (first === 'scope' && second !== undefined && second !== 'record') {
+    key = 'scope';
   }
   // work 默认是单段命令（work <事项>）；只有 work close / work contract / work ack 才是子命令。
   if (first === 'work' && (second === 'close' || second === 'contract' || second === 'ack')) {

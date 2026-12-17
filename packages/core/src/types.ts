@@ -278,6 +278,7 @@ export type DomainEventType =
   | 'inquiry.recorded'
   | 'inquiry.answered'
   | 'alignment.recorded'
+  | 'scope.changed'
   | 'work.contract_recorded'
   | 'work.deviation_acknowledged';
 
@@ -493,6 +494,32 @@ export interface AlignmentRecordedPayload {
   reason: string;
   /** 记录时被对账的 revision；事件自身提交后项目 revision 为 +1。 */
   reviewedRevision: number;
+}
+
+// ---------------------------------------------------------------------------
+// 范围决定：scope.changed 事件的 payload 与 scope/v1 投影
+// ---------------------------------------------------------------------------
+
+/** 范围决定的目标种类：对账子句或版本目标。 */
+export type ScopeTargetKind = 'clause' | 'goal';
+
+/** 范围决定：保留 / 放弃 / 新增 / 延后 / 重新规划。 */
+export type ScopeResolution = 'keep' | 'drop' | 'add' | 'defer' | 'replan';
+
+/**
+ * scope.changed 事件 payload。
+ *
+ * 只追加决定事实，不改版本、目标、事项或预期；决定不删除任何对账事实。
+ * targetSnapshot 是记录决定时的目标快照：子句存文本，目标存名称。
+ */
+export interface ScopeChangePayload {
+  decisionId: string;
+  versionId: string;
+  targetKind: ScopeTargetKind;
+  targetId: string;
+  targetSnapshot: string;
+  resolution: ScopeResolution;
+  reason: string;
 }
 
 // ---------------------------------------------------------------------------

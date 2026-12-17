@@ -460,6 +460,18 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     reason: z.string().trim().min(1).max(2000),
   }),
   z.object({
+    type: z.literal('record_scope_change'),
+    versionId: z.string().min(1),
+    // 与 core 同口径：clause | goal；目标存在性 / 快照 / 跨版本归属由命令层校验。
+    targetKind: z.enum(['clause', 'goal']),
+    targetId: z.string().trim().min(1),
+    targetSnapshot: z.string().trim().min(1),
+    // 与 core 同口径：keep | drop | add | defer | replan。
+    resolution: z.enum(['keep', 'drop', 'add', 'defer', 'replan']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+  }),
+  z.object({
     type: z.literal('record_work_contract'),
     itemId: z.string().min(1),
     // 与 core 同口径：1–20 条；去重 / 条件归属由命令层校验。
