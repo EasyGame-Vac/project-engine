@@ -271,6 +271,55 @@ node packages/cli/bin/rdhub.mjs judge delivery propose <版本> --from delivery-
 提案只是事实，批准只授权这份命令集，应用后才产生审查 / 裁决事件。`hold` 不会自动解除。
 协议口径见 [实现决策](docs/实现决策.md) §42。
 
+### 记忆维护：复核 → 草案 → 提案 → 人批准 / 应用
+
+```bash
+# 1. 只读复核：事件窗口、有效结论、开放假设、计数 / 截断、启发式提示与草案合同
+node packages/cli/bin/rdhub.mjs memory review --since 0 --limit 50
+node packages/cli/bin/rdhub.mjs memory review --version <版本> --json
+
+# 2. 记录一条待审查假设（走命令层）
+node packages/cli/bin/rdhub.mjs memory add "会话可以复用" --kind assumption --scope project --reason "暂定"
+
+# 3. 写 memory-draft/v1：operations 只允许 record_conclusion / retract_conclusion /
+#    record_assumption_review；每操作 evidence 必须是 1~20 个现有 eventId
+cat > memory-draft.json <<'JSON'
+{
+  "schemaVersion": "memory-draft/v1",
+  "reason": "整理登录记忆",
+  "operations": [
+    {
+      "type": "record_assumption_review",
+      "conclusionId": "<假设 id>",
+      "status": "confirmed",
+      "reason": "实现验证可复用",
+      "evidence": ["<eventId>"]
+    }
+  ]
+}
+JSON
+
+# 4. 预演：结构 + eventId 引用 + 命令层预演，不落库
+node packages/cli/bin/rdhub.mjs memory propose --from memory-draft.json --dry-run
+
+# 5. 成案：只写一条 record_proposal，不批准、不应用
+node packages/cli/bin/rdhub.mjs memory propose --from memory-draft.json
+
+# 6. 人裁决：批准只授权，应用后才追加记忆事件
+node packages/cli/bin/rdhub.mjs plan approve <提案> --reason "同意这组记忆维护"
+node packages/cli/bin/rdhub.mjs plan apply <提案>
+
+# 7. 读回
+node packages/cli/bin/rdhub.mjs assumptions
+node packages/cli/bin/rdhub.mjs memory --status all
+```
+
+`memory review` 是只读投影：`--since` 只过滤事件窗口，`--version` 只过滤结论与假设，`--limit`
+（默认 50）逐节截断，计数与事件摘要仍覆盖全量。`memory propose` 的草案每操作最多 20 个 evidence、
+整份最多 49 个操作，evidence 必须是本项目现有 eventId，并写进 reason 后缀
+`[evidence: ...]`。**AI 成案不是结论，人裁决才是事实**：提案不执行内嵌命令，也不替代审查 / 验收、
+不改变事项状态；命令层门禁不变。协议口径见 [实现决策](docs/实现决策.md) §43。
+
 ### 改动记录：提交事实，不是验收
 
 ```bash
@@ -463,6 +512,8 @@ node packages/cli/bin/rdhub.mjs mcp --project <项目 id 或名称>
 | 安全写 | `ask_inquiry` | `question`、`options`、`reason`、`item?`、`recommendationIndex?`、`blocking?` | 构造 `record_inquiry`；问询不是门禁 |
 | 安全写 | `record_change` | `item`、`commit`、`summary`、`files`、`totals?` | 构造 `record_change` |
 | 提案 | `propose_plan` | `commands`、`reason`、`proposalId`、`planId?`、`intent?`、`expectedRevision?` | 先 `checkPlan`，再只记录提案；不批准、不应用 |
+| 只读 | `memory_review` | `version?`、`since?`、`limit?` | 记忆复核 `memory-review/v1`：窗口、结论、假设、计数与截断；不写库 |
+| 提案 | `propose_memory` | `draft` | 记忆草案 `memory-draft/v1` 只落一条提案；不批准、不应用 |
 
 - **边界**：MCP 只是传输与工具发现，不新增门禁；Agent 仍受现有提案门禁与验收门禁约束。
   工具清单不包含 `complete_node` / `cancel_node` / `delete_node` / 批准或应用提案等不可逆入口；
