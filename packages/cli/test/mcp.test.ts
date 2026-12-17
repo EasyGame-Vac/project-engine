@@ -239,7 +239,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回两个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定五个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -250,7 +250,13 @@ describe('MCP stdio 协议帧', () => {
     });
     if (!response || !('result' in response)) throw new Error('期望 tools/list result');
     const tools = (response.result as { tools: Array<Record<string, unknown>> }).tools;
-    expect(tools.map((tool) => tool['name'])).toEqual(['get_project_context', 'record_progress']);
+    expect(tools.map((tool) => tool['name'])).toEqual([
+      'get_project_context',
+      'next_work',
+      'item_brief',
+      'record_progress',
+      'record_evidence',
+    ]);
     for (const tool of tools) {
       expect(typeof tool['description']).toBe('string');
       const schema = tool['inputSchema'] as Record<string, unknown>;
@@ -347,7 +353,7 @@ describe('MCP stdio 协议帧', () => {
     expect(frames[1]).toEqual({ jsonrpc: '2.0', id: 2, result: {} });
   });
 
-  it('固定会话 Demo：initialize → tools/list → get_project_context → record_progress → get_project_context', async () => {
+  it('固定会话 Demo：initialize → tools/list → get_project_context → next_work → item_brief → record_evidence → get_project_context', async () => {
     const { svc, itemId, backend, dispatch } = makeProject();
     const initialRevision = svc.revision;
     const requests = [
@@ -373,27 +379,44 @@ describe('MCP stdio 协议帧', () => {
         jsonrpc: '2.0',
         id: 4,
         method: 'tools/call',
-        params: {
-          name: 'record_progress',
-          arguments: {
-            item: '实现登录',
-            value: 0.5,
-            reason: '完成一半',
-            expectedRevision: initialRevision,
-          },
-        },
+        params: { name: 'next_work', arguments: {} },
       },
       {
         jsonrpc: '2.0',
         id: 5,
         method: 'tools/call',
+        params: { name: 'item_brief', arguments: { item: '实现登录' } },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'record_evidence',
+          arguments: {
+            item: '实现登录',
+            uri: '  repo://docs/login-report  ',
+            description: '登录测试报告',
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
         params: { name: 'get_project_context', arguments: {} },
+      },
+      {
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: { name: 'item_brief', arguments: { item: '实现登录' } },
       },
     ];
     const input = `${requests.map((request) => JSON.stringify(request)).join('\n')}\n`;
     const { frames, text } = await runChunks(backend, [input]);
 
-    expect(frames).toHaveLength(5);
+    expect(frames).toHaveLength(8);
     expect(text.endsWith('\n')).toBe(true);
     expect(frames[0]).toMatchObject({
       id: 1,
@@ -414,28 +437,50 @@ describe('MCP stdio 协议帧', () => {
     const beforeItem = beforeHandoff.next.readyItems.find((entry) => entry.id === itemId);
     expect(beforeItem?.progress).toBeNull();
 
-    const written = toolPayload(frames[3] as JsonRpcResponse);
+    const work = toolPayload(frames[3] as JsonRpcResponse);
+    expect(work.isError).toBe(false);
+    expect(work.parsed['revision']).toBe(initialRevision);
+    const workItems = work.parsed['items'] as Array<{ id: string }>;
+    expect(workItems.map((entry) => entry.id)).toEqual([itemId]);
+
+    const briefBefore = toolPayload(frames[4] as JsonRpcResponse);
+    expect(briefBefore.isError).toBe(false);
+    const briefBeforeData = briefBefore.parsed['brief'] as {
+      target: { id: string };
+      evidence: Array<{ uri: string }>;
+    };
+    expect(briefBeforeData.target.id).toBe(itemId);
+    expect(briefBeforeData.evidence).toEqual([]);
+
+    const written = toolPayload(frames[5] as JsonRpcResponse);
     expect(written.isError).toBe(false);
     expect(written.parsed['revision']).toBe(initialRevision + 1);
     expect(written.parsed['itemId']).toBe(itemId);
-    expect(written.parsed['value']).toBe(0.5);
     expect(Array.isArray(written.parsed['eventIds'])).toBe(true);
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(dispatch.mock.calls[0]?.[0]).toEqual({
-      type: 'set_progress',
+      type: 'submit_evidence',
       nodeId: itemId,
-      value: 0.5,
-      reason: '完成一半',
+      uri: 'repo://docs/login-report',
+      description: '登录测试报告',
     });
-    expect(dispatch.mock.calls[0]?.[1]).toBe(initialRevision);
 
-    const after = toolPayload(frames[4] as JsonRpcResponse);
+    const after = toolPayload(frames[6] as JsonRpcResponse);
     expect(after.isError).toBe(false);
     expect(after.parsed['revision']).toBe(initialRevision + 1);
     const afterHandoff = after.parsed['handoff'] as typeof beforeHandoff;
     expect(afterHandoff.revision).toBe(initialRevision + 1);
     const afterItem = afterHandoff.next.readyItems.find((entry) => entry.id === itemId);
-    expect(afterItem?.progress).toBe(0.5);
+    expect(afterItem?.progress).toBeNull();
+
+    const briefAfter = toolPayload(frames[7] as JsonRpcResponse);
+    expect(briefAfter.isError).toBe(false);
+    const briefAfterData = briefAfter.parsed['brief'] as {
+      evidence: Array<{ uri: string; description: string }>;
+    };
+    expect(briefAfterData.evidence).toContainEqual(
+      expect.objectContaining({ uri: 'repo://docs/login-report', description: '登录测试报告' }),
+    );
   });
 });
 

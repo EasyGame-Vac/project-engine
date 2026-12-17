@@ -162,7 +162,7 @@ export interface BuildHandoffOptions {
  * 与 inbox 的 activeVersions 同一口径（排除根锚点），但接手包始终需要一个版本焦点，
  * 因此没有活跃版本时显式使用项目根，而不是给出空结果。
  */
-function defaultFocusVersionId(state: ProjectState): string {
+export function defaultFocusVersionId(state: ProjectState): string {
   const active = Object.values(state.versions)
     .filter(
       (version) =>
