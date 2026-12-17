@@ -229,6 +229,48 @@ node packages/cli/bin/rdhub.mjs finding resolve <findingId> --resolution fixed -
 `completed_item_open_finding` warning，处置后消失，不改变 blocking 或版本 `ship` 裁决。
 协议口径见 [实现决策](docs/实现决策.md) §35。
 
+### 判断回合：AI 成案，人裁决
+
+```bash
+# 1. 读判断请求（只读）：review 事项逐条给出必要条件的证据 / 检查 / 最近改动 / 历史发现 / 可证伪提示；
+#    非 review 明确返回 decision:null 与原因，不伪造请求
+node packages/cli/bin/rdhub.mjs judge <事项>
+node packages/cli/bin/rdhub.mjs judge <事项> --json
+
+# 2. 预审草案落成提案：只写 record_proposal（内含 record_review），不执行审查
+cat > review-draft.json <<'JSON'
+{
+  "verdict": "reject",
+  "reason": "报告没有覆盖边界",
+  "findings": [
+    { "criterionId": "<条件 id>", "status": "fail", "kind": "evidence", "note": "缺少边界用例" }
+  ],
+  "intent": "预审：补齐边界证据"
+}
+JSON
+node packages/cli/bin/rdhub.mjs judge propose <事项> --from review-draft.json --dry-run
+node packages/cli/bin/rdhub.mjs judge propose <事项> --from review-draft.json
+
+# 3. 人批准并应用：应用后才追加 review.recorded；Web 预审面板的「接受」= 批准 + 应用
+node packages/cli/bin/rdhub.mjs plan approve <提案> --reason "同意记录这次预审"
+node packages/cli/bin/rdhub.mjs plan apply <提案>
+
+# 4. 版本交付判断：blocking / warning、ship 状态与 allowed 的 ship / hold（只读）
+node packages/cli/bin/rdhub.mjs judge delivery <版本>
+
+# 5. 交付裁决草案同理：{"decision":"ship|hold","reason":"..."} → 提案 → 批准 → 应用
+node packages/cli/bin/rdhub.mjs judge delivery propose <版本> --from delivery-draft.json
+```
+
+`judgment/v1` 只组合既有投影（开工包、审查包、发现、交付审查、对账、范围、记忆），不新增表或事件：
+事项判断字段是 `item / decision / reason / sources`，版本判断用 `targetKind: "version"` 判别并给出
+`delivery / alignment / scope / memory / inquiries / ship / allowed`。MCP 对应工具为 `judge_item`、
+`judge_delivery`（只读）与 `propose_review`（只写提案）。
+
+**边界**：AI 成案不是结论，人裁决才是事实。判断包不阻断任何命令，也不替代验收、审查或交付裁决；
+提案只是事实，批准只授权这份命令集，应用后才产生审查 / 裁决事件。`hold` 不会自动解除。
+协议口径见 [实现决策](docs/实现决策.md) §42。
+
 ### 改动记录：提交事实，不是验收
 
 ```bash
