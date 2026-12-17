@@ -1,14 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DELIVERY_SCHEMA_VERSION,
   JUDGMENT_SCHEMA_VERSION,
+  SCOPE_SCHEMA_VERSION,
+  assertProposalApplicable,
+  buildDeliveryJudgment,
+  buildDeliveryProposalCommand,
   buildJudgment,
   buildReviewProposalCommand,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  deliveryShipStatus,
+  parseDeliveryDraft,
   parseReviewDraft,
   projectChanges,
   projectFindings,
+  simulatePlan,
   type Judgment,
 } from '../src/index.js';
 import {
@@ -522,6 +530,278 @@ describe('结构化预审草案 → 提案', () => {
       verdict: 'approve',
       reason: '通过',
       findings: [{ criterionId: 'c1', status: 'pass' }],
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 版本交付判断：同一模式的第二个判断类型
+// ---------------------------------------------------------------------------
+
+function addVersion(svc: Service, name = 'V0.1'): string {
+  return addNode(svc, svc.state.project.rootId, name, { type: 'version' });
+}
+
+/** 应用提案的上下文：与 CLI plan apply 同口径，带 plan 元信息。 */
+function applyContext(proposal: { planId: string; reason: string }) {
+  return createSystemContext({
+    ids: createSequentialIds(20_000),
+    clock: createSteppingClock(FIXED_START),
+    actor: { id: 'applier', type: 'user' },
+    plan: { id: proposal.planId, reason: proposal.reason },
+  });
+}
+
+describe('版本交付判断包 judgment/v1（targetKind=version）', () => {
+  it('组合 delivery/v1、对账、范围、记忆与未答问询；只读且输出稳定', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'update_node',
+      nodeId: version,
+      patch: { goal: '这一版交付范围' },
+    });
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '这一版可以交付',
+    });
+    const goalId = svc.dispatch({
+      type: 'create_goal',
+      name: '目标 A',
+      content: '目标 A 的内容',
+      scope: 'version',
+      versionId: version,
+    })[0]!.nodeId!;
+    svc.dispatch({
+      type: 'record_alignment',
+      versionId: version,
+      promise: '这一版交付范围',
+      clauses: [
+        { key: 'c1', text: '已覆盖子句', goalIds: [goalId] },
+        { key: 'c2', text: '未覆盖子句', goalIds: [] },
+      ],
+      supportGoals: [],
+      reason: '核对版本交付与目标映射',
+    });
+    addNode(svc, version, '版本内事项', { status: 'in_progress' });
+
+    const before = svc.state;
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const first = buildDeliveryJudgment(svc.state, version, { generatedAt: GENERATED_AT });
+    const second = buildDeliveryJudgment(svc.state, 'V0.1', { generatedAt: GENERATED_AT });
+
+    expect(second).toEqual(first);
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+    // 只读：不产生事件、不推进 revision、不替换 state。
+    expect(svc.state).toBe(before);
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+
+    expect(first.schemaVersion).toBe(JUDGMENT_SCHEMA_VERSION);
+    expect(first.targetKind).toBe('version');
+    expect(first.sources).toEqual({
+      delivery: 'delivery/v1',
+      brief: 'brief/v1',
+      scope: 'scope/v1',
+    });
+    expect(first.delivery.schemaVersion).toBe(DELIVERY_SCHEMA_VERSION);
+    expect(first.scope.schemaVersion).toBe(SCOPE_SCHEMA_VERSION);
+
+    // blocking / warning 带关闭提示；未完成事项来自 delivery/v1 固定规则。
+    const blocking = first.delivery.blocking.find((entry) => entry.code === 'unfinished_items');
+    expect(blocking).toBeDefined();
+    expect(blocking!.closeHint.length).toBeGreaterThan(0);
+    expect(
+      [...first.delivery.blocking, ...first.delivery.warning].every(
+        (entry) => entry.closeHint.length > 0,
+      ),
+    ).toBe(true);
+
+    // 对账、范围、记忆与问询直接来自各自投影。
+    expect(first.alignment.counts.clauses).toBe(2);
+    expect(first.alignment.counts.covered).toBe(1);
+    expect(first.scope.version.id).toBe(version);
+    expect(first.scope.alignment.alignmentId).not.toBeNull();
+    expect(first.memory.versionId).toBe(version);
+    expect(first.memory.entries.map((entry) => entry.kind)).toContain('version_expectation');
+    expect(first.inquiries.entries).toEqual([]);
+
+    // 当前 revision 没有 ship 裁决；两种裁决都允许由人记录。
+    expect(first.ship).toMatchObject({ state: 'missing', current: false, latest: null });
+    expect(first.ship.message).toContain('没有 ship 裁决');
+    expect(first.allowed.ship.allowed).toBe(true);
+    expect(first.allowed.hold.allowed).toBe(true);
+    // blocking 只作为 ship 的注意事项，不改变命令层合法性。
+    expect(first.allowed.ship.reasons.join(' ')).toContain('blocking');
+    expect(first.reason).toContain('ship');
+    expect(first.reason).toContain('hold');
+  });
+
+  it('hold 记录后判断包明确 hold，并且后续写入不会自动解除', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'hold',
+      reason: '阻塞未清',
+    });
+
+    const held = buildDeliveryJudgment(svc.state, version, { generatedAt: GENERATED_AT });
+    expect(held.ship.state).toBe('hold');
+    expect(held.ship.current).toBe(false);
+    expect(held.ship.latest?.decision).toBe('hold');
+    expect(held.ship.message).toContain('不会自动解除');
+    expect(held.allowed.ship.allowed).toBe(true);
+    expect(held.allowed.ship.reasons.join(' ')).toContain('不会自动解除');
+
+    // 其它写入推进 revision：hold 仍是 hold，只有人能重新裁决。
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '补充预期',
+    });
+    const after = buildDeliveryJudgment(svc.state, version, { generatedAt: GENERATED_AT });
+    expect(after.ship.state).toBe('hold');
+    expect(after.ship.latest?.eventId).toBe(held.ship.latest?.eventId);
+  });
+
+  it('已取消 / 已完成版本不允许记录裁决；非版本目标 fail fast', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'cancel_node', nodeId: version, reason: '不再交付' });
+    const cancelled = buildDeliveryJudgment(svc.state, version, { generatedAt: GENERATED_AT });
+    expect(cancelled.allowed.ship.allowed).toBe(false);
+    expect(cancelled.allowed.hold.allowed).toBe(false);
+    expect(cancelled.allowed.ship.reasons.join(' ')).toContain('已取消');
+    expect(cancelled.reason).toContain('不能记录交付裁决');
+
+    const item = addNode(svc, svc.state.project.rootId, '普通事项');
+    expect(
+      catchDomainError(() =>
+        buildDeliveryJudgment(svc.state, item, { generatedAt: GENERATED_AT }),
+      ).code,
+    ).toBe('NODE_NOT_FOUND');
+    expect(
+      catchDomainError(() =>
+        buildDeliveryJudgment(svc.state, '不存在的版本', { generatedAt: GENERATED_AT }),
+      ).code,
+    ).toBe('NODE_NOT_FOUND');
+  });
+});
+
+describe('交付裁决草案 → record_delivery 提案', () => {
+  it('合法草案只生成一条 record_proposal（内含 record_delivery）；应用后只追加 delivery.recorded，不改版本状态或目标', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'in_progress' });
+    svc.dispatch({
+      type: 'create_goal',
+      name: '目标 A',
+      content: '目标 A 的内容',
+      scope: 'version',
+      versionId: version,
+    });
+    const beforeVersion = svc.state.versions[version]!;
+    const beforeGoals = svc.state.goals;
+
+    const built = buildDeliveryProposalCommand(
+      svc.state,
+      {
+        version,
+        draft: {
+          decision: 'hold',
+          reason: '阻塞未清',
+          proposalId: 'proposal:delivery-1',
+          intent: '先暂缓交付',
+        },
+      },
+      proposalContext(),
+    );
+    expect(built.ok).toBe(true);
+    if (!built.ok) throw new Error('合法草案必须生成提案');
+
+    expect(built.command.type).toBe('record_proposal');
+    expect(built.command.commands).toEqual([built.deliveryCommand]);
+    expect(built.deliveryCommand).toMatchObject({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'hold',
+      reason: '阻塞未清',
+    });
+    // 内嵌命令只记录裁决事实：预演 diff 必须为零。
+    expect(built.diff).toEqual({ added: 0, updated: 0, removed: 0 });
+    expect(built.blocking).toBe(0);
+
+    const eventCount = svc.state.events.length;
+    svc.dispatch(built.command);
+    expect(svc.state.events.at(-1)!.type).toBe('plan.proposed');
+
+    // 人批准后应用：只执行内嵌的 record_delivery。
+    svc.dispatch({
+      type: 'resolve_proposal',
+      proposalId: built.proposalId,
+      decision: 'approve',
+    });
+    const proposal = assertProposalApplicable(svc.state, built.proposalId);
+    const applied = simulatePlan(svc.state, proposal.commands, applyContext(proposal));
+    expect(applied.ok).toBe(true);
+
+    const appended = applied.state.events.slice(eventCount).map((event) => event.type);
+    expect(appended).toEqual(['plan.proposed', 'plan.approved', 'delivery.recorded']);
+    // 版本状态与目标零变化：裁决只追加事件。
+    expect(applied.state.versions[version]).toEqual(beforeVersion);
+    expect(applied.state.goals).toEqual(beforeGoals);
+
+    const status = deliveryShipStatus(applied.state, version);
+    expect(status.state).toBe('hold');
+    expect(status.latest?.decision).toBe('hold');
+    expect(status.latest?.reason).toBe('阻塞未清');
+  });
+
+  it('草案校验：decision / reason / 未知字段 / 提案 id / 基线 / 目标种类都 fail fast', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, svc.state.project.rootId, '普通事项');
+    const error = (draft: unknown, versionRef = version) =>
+      catchDomainError(() =>
+        buildDeliveryProposalCommand(svc.state, { version: versionRef, draft }, proposalContext()),
+      );
+
+    const badDecision = error({ decision: 'maybe', reason: '原因' });
+    expect(badDecision.code).toBe('INVALID_ARGUMENT');
+    expect(badDecision.message).toContain('decision');
+
+    const emptyReason = error({ decision: 'ship', reason: '   ' });
+    expect(emptyReason.code).toBe('INVALID_ARGUMENT');
+    expect(emptyReason.message).toContain('reason');
+
+    const unknown = error({ decision: 'ship', reason: '原因', extra: true });
+    expect(unknown.code).toBe('INVALID_ARGUMENT');
+    expect(unknown.message).toContain('extra');
+
+    const missingProposalId = error({ decision: 'ship', reason: '原因' });
+    expect(missingProposalId.code).toBe('INVALID_ARGUMENT');
+    expect(missingProposalId.message).toContain('提案 id');
+
+    const stale = error({
+      decision: 'ship',
+      reason: '原因',
+      proposalId: 'proposal:stale',
+      baselineRevision: svc.revision - 1,
+    });
+    expect(stale.code).toBe('VERSION_CONFLICT');
+    expect(svc.state.events.filter((event) => event.type === 'plan.proposed')).toHaveLength(0);
+
+    const notVersion = error({ decision: 'ship', reason: '原因', proposalId: 'p' }, item);
+    expect(notVersion.code).toBe('NODE_NOT_FOUND');
+
+    // 结构解析只去空白，不改 decision。
+    expect(parseDeliveryDraft({ decision: 'ship', reason: '  通过  ' })).toEqual({
+      decision: 'ship',
+      reason: '通过',
     });
   });
 });

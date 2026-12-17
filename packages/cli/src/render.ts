@@ -1,4 +1,6 @@
 import type {
+  DeliveryJudgment,
+  DeliveryJudgmentOption,
   ItemReadModel,
   Judgment,
   JudgmentCriterion,
@@ -153,6 +155,52 @@ export function renderJudgment(judgment: Judgment): string[] {
         } · 审查于 ${decision.latestReview.reviewedRevision ?? '未知'}`,
   );
   lines.push(`  审查历史：${decision.history.length} 条`);
+  return lines;
+}
+
+// ---------------------------------------------------------------------------
+// 版本交付判断：同一判断模式的第二个类型（judgment/v1，targetKind=version）
+// ---------------------------------------------------------------------------
+
+function deliveryOptionLine(label: 'ship' | 'hold', option: DeliveryJudgmentOption): string {
+  const head = `  ${label}：${option.allowed ? '允许' : '不允许'}`;
+  return option.reasons.length === 0 ? head : `${head}（${option.reasons.join('；')}）`;
+}
+
+/**
+ * 稳定文本渲染：字段全部来自 core 的版本判断包（与 MCP / Web 同源）。
+ * blocking / warning 逐条带关闭提示；ship 状态与 allowed 原样展示，不重新判定。
+ */
+export function renderDeliveryJudgment(judgment: DeliveryJudgment): string[] {
+  const { delivery } = judgment;
+  const lines: string[] = [
+    `交付判断：${judgment.version.name}（${judgment.version.id}）  ${judgment.schemaVersion} · ${judgment.version.status} · revision ${judgment.revision}`,
+    `  原因：${judgment.reason}`,
+    `  来源：delivery ${judgment.sources.delivery} · brief ${judgment.sources.brief} · scope ${judgment.sources.scope}`,
+    `  ship 裁决：${judgment.ship.state}${judgment.ship.current ? '（当前 revision 有效）' : ''} · ${judgment.ship.message}`,
+    deliveryOptionLine('ship', judgment.allowed.ship),
+    deliveryOptionLine('hold', judgment.allowed.hold),
+    `  审查：${delivery.ready ? 'ready' : 'not ready'} · blocking ${delivery.counts.blocking} / warning ${delivery.counts.warning}`,
+  ];
+  const entries = [...delivery.blocking, ...delivery.warning];
+  if (entries.length === 0) lines.push('    （没有交付审查条目）');
+  for (const entry of entries) {
+    lines.push(`    [${entry.severity}] ${entry.code} ${entry.message}`);
+    lines.push(`      关闭：${entry.closeHint}`);
+  }
+  const alignment = judgment.alignment;
+  lines.push(
+    `  对账：${alignment.status} · 子句 ${alignment.counts.clauses}（covered ${alignment.counts.covered}）· 未映射目标 ${alignment.counts.unmappedGoals}${alignment.truncated ? '（已截断）' : ''}`,
+  );
+  lines.push(
+    `  范围：未解释漂移 ${judgment.scope.drift.length} · 有效决定 ${judgment.scope.decisions.length} · 失效决定 ${judgment.scope.invalidDecisions.length}`,
+  );
+  lines.push(
+    `  记忆：${judgment.memory.total} 条${judgment.memory.truncated ? '（已截断）' : ''}`,
+  );
+  lines.push(
+    `  未答问询：${judgment.inquiries.total} 条${judgment.inquiries.truncated ? '（已截断）' : ''}`,
+  );
   return lines;
 }
 

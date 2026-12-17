@@ -1,14 +1,26 @@
 import {
   BRIEF_SCHEMA_VERSION,
+  buildVersionBrief,
   buildWorkBrief,
+  type BriefAlignment,
   type BriefContractDeviations,
   type BriefEvidence,
   type BriefGap,
   type BriefInquiries,
+  type BriefMemory,
   type BriefVersionQa,
   type WorkBrief,
 } from './brief.js';
 import { execute, type Command } from './commands.js';
+import {
+  DELIVERY_SCHEMA_VERSION,
+  buildDeliveryReview,
+  deliveryShipStatus,
+  type DeliveryDecisionRecord,
+  type DeliveryReview,
+  type DeliveryShipState,
+  type DeliveryShipStatus,
+} from './delivery-review.js';
 import type { DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import { FINDING_SCHEMA_VERSION, projectFindings, type FindingRecord } from './findings.js';
@@ -33,8 +45,10 @@ import {
   type ReviewVerdict,
 } from './review.js';
 import type { CommandContext } from './runtime.js';
+import { SCOPE_SCHEMA_VERSION, buildScope, type Scope } from './scope.js';
 import type {
   CriterionStatus,
+  DeliveryDecision,
   LifecycleStatus,
   ProjectState,
   ProposalDiffSummary,
@@ -287,6 +301,220 @@ export function buildJudgment(
     gaps: brief.gaps,
   };
   return { ...base, decision, reason: decision.reason };
+}
+
+// ---------------------------------------------------------------------------
+// 版本交付判断：同一判断模式的第二个类型（delivery/v1 + 对账 + 范围 + 记忆 + 问询）
+// ---------------------------------------------------------------------------
+
+/**
+ * 版本判断包的来源投影版本。
+ *
+ * 每个分节只消费既有投影：交付审查与裁决口径来自 delivery/v1，
+ * 对账 / 记忆 / 未答问询来自 brief/v1，范围决定与漂移来自 scope/v1。
+ */
+export interface DeliveryJudgmentSources {
+  delivery: typeof DELIVERY_SCHEMA_VERSION;
+  brief: typeof BRIEF_SCHEMA_VERSION;
+  scope: typeof SCOPE_SCHEMA_VERSION;
+}
+
+/** 一个可记录裁决的选项：是否允许，以及裁决前必须知道的原因。 */
+export interface DeliveryJudgmentOption {
+  /** 与命令层同一口径：已取消 / 已完成版本不允许记录任何交付裁决。 */
+  allowed: boolean;
+  /** 不允许的原因，或允许但必须知晓的条件；空数组表示没有附加说明。 */
+  reasons: string[];
+}
+
+/**
+ * 当前 ship 裁决口径：直接复用 deliveryShipStatus，不重新比较 revision。
+ *
+ * hold 是人的明确表态：后续任何写入都不会自动解除，只有人再次记录裁决才会改变。
+ */
+export interface DeliveryJudgmentShip {
+  state: DeliveryShipState;
+  /** 当前 revision 是否已有有效 ship 裁决（state === 'current'）。 */
+  current: boolean;
+  /** 最新裁决；从未记录为 null。 */
+  latest: DeliveryDecisionRecord | null;
+  /** 人读说明：只描述 state，不重新判定。 */
+  message: string;
+}
+
+/**
+ * 版本交付判断包 judgment/v1（targetKind=version）。
+ *
+ * 与事项判断共用 judgment/v1 协议版本，但字段是新增的一组，不改动 Judgment。
+ * 只读投影：不新增表或事件，不复制任何规则；同一 revision 与 generatedAt 输出稳定。
+ */
+export interface DeliveryJudgment {
+  schemaVersion: typeof JUDGMENT_SCHEMA_VERSION;
+  /** 判别字段：事项判断没有这个字段，保持向后兼容。 */
+  targetKind: 'version';
+  generatedAt: string;
+  projectId: string;
+  revision: number;
+  version: {
+    id: string;
+    name: string;
+    status: LifecycleStatus;
+  };
+  /** delivery/v1 原样：blocking / warning 条目（含 closeHint）、ready 与最新裁决视图。 */
+  delivery: DeliveryReview;
+  /** brief/v1 对账摘要：承诺、子句、未映射目标与计数。 */
+  alignment: BriefAlignment;
+  /** scope/v1：范围决定、未解释漂移与对账摘要。 */
+  scope: Scope;
+  /** 版本范围内的有效记忆；只读提示。 */
+  memory: BriefMemory;
+  /** 版本范围内的未回答问询；只读提示。 */
+  inquiries: BriefInquiries;
+  /** 当前 revision 的 ship 裁决状态。 */
+  ship: DeliveryJudgmentShip;
+  /** 人可以记录的两种裁决：允许与否及原因；裁决仍由人独立做出。 */
+  allowed: {
+    ship: DeliveryJudgmentOption;
+    hold: DeliveryJudgmentOption;
+  };
+  /** 一句话说明为什么现在需要判断。 */
+  reason: string;
+  sources: DeliveryJudgmentSources;
+}
+
+/** ship 裁决状态的人读说明；只描述 deliveryShipStatus 的结果。 */
+function shipStatusMessage(status: DeliveryShipStatus, revision: number): string {
+  const latest = status.latest;
+  const reason =
+    latest === null || latest.reason === null || latest.reason.length === 0
+      ? ''
+      : `：${latest.reason}`;
+  switch (status.state) {
+    case 'missing':
+      return `尚未记录交付裁决：当前 revision ${revision} 没有 ship 裁决`;
+    case 'hold':
+      return `交付被 hold 暂缓${reason}；hold 不会自动解除，只有人重新记录裁决才会改变`;
+    case 'stale':
+      return `上次 ship 裁决记录于 revision ${
+        latest?.projectRevision ?? '未知'
+      }，已不对应当前 revision ${revision}`;
+    case 'current':
+      return `当前 revision ${revision} 已有 ship 裁决${reason}`;
+  }
+}
+
+/**
+ * 允许的裁决：与命令层同口径（已取消 / 已完成版本拒绝），
+ * 并把 blocking、hold 不自动解除等必须知晓的条件列成原因，不改变合法性。
+ */
+function deliveryJudgmentOptions(
+  versionStatus: LifecycleStatus,
+  review: DeliveryReview,
+  ship: DeliveryJudgmentShip,
+): DeliveryJudgment['allowed'] {
+  const statusReason =
+    versionStatus === 'cancelled'
+      ? '版本已取消：命令层拒绝记录交付裁决'
+      : versionStatus === 'completed'
+        ? '版本已完成：命令层拒绝记录交付裁决'
+        : null;
+  const allowed = statusReason === null;
+
+  const shipReasons: string[] = [];
+  if (statusReason !== null) shipReasons.push(statusReason);
+  if (review.blocking.length > 0) {
+    shipReasons.push(
+      `${review.blocking.length} 条 blocking 未关闭：ship 会记录「已知阻塞仍然交付」，必须在原因里说明依据`,
+    );
+  }
+  if (ship.state === 'hold') {
+    shipReasons.push('当前仍被 hold：只有人记录 ship 才能解除，不会自动解除');
+  }
+  if (ship.state === 'current') {
+    shipReasons.push('当前 revision 已有 ship 裁决：再次记录会追加一条新裁决');
+  }
+
+  const holdReasons: string[] = [];
+  if (statusReason !== null) holdReasons.push(statusReason);
+  if (review.ready) holdReasons.push('审查没有 blocking：hold 只用于人主动暂缓');
+  if (ship.state === 'hold') {
+    holdReasons.push('已处于 hold：hold 不会自动解除，只有人再次裁决才会改变');
+  }
+
+  return {
+    ship: { allowed, reasons: shipReasons },
+    hold: { allowed, reasons: holdReasons },
+  };
+}
+
+/**
+ * 生成版本交付判断包。
+ *
+ * 纯函数、只读：
+ * - 版本按 id / 唯一名称解析（复用版本开工包），不存在 / 已删除 / 重名直接抛错；
+ * - delivery/v1 给出 blocking / warning 与关闭提示，ship 状态复用 deliveryShipStatus；
+ * - 对账 / 记忆 / 未答问询来自 brief/v1，范围来自 scope/v1，不复制规则；
+ * - allowed 只表达命令层是否允许，并把必须知晓的条件写进原因；
+ * - generatedAt 由调用方注入，所有列表沿用原投影的固定排序。
+ */
+export function buildDeliveryJudgment(
+  state: ProjectState,
+  target: string,
+  options: BuildJudgmentOptions,
+): DeliveryJudgment {
+  const briefOptions = {
+    generatedAt: options.generatedAt,
+    ...(options.derived === undefined ? {} : { derived: options.derived }),
+    ...(options.versionQa === undefined ? {} : { versionQa: options.versionQa }),
+  };
+  const brief = buildVersionBrief(state, target, briefOptions);
+  const versionId = brief.target.id;
+  const version = state.versions[versionId];
+  if (version === undefined) {
+    throw new DomainError(
+      'INVARIANT_VIOLATION',
+      `版本开工包指向不存在的版本：${versionId}`,
+      { versionId },
+    );
+  }
+
+  const delivery = buildDeliveryReview(state, versionId, briefOptions);
+  const scope = buildScope(state, versionId, { generatedAt: options.generatedAt });
+  const shipStatus = deliveryShipStatus(state, versionId);
+  const ship: DeliveryJudgmentShip = {
+    state: shipStatus.state,
+    current: shipStatus.state === 'current',
+    latest: shipStatus.latest,
+    message: shipStatusMessage(shipStatus, state.project.revision),
+  };
+  const allowed = deliveryJudgmentOptions(version.status, delivery, ship);
+  const reason =
+    allowed.ship.allowed || allowed.hold.allowed
+      ? `版本「${version.name}」处于 ${version.status}：等待人记录 ship / hold 交付裁决` +
+        `（blocking ${delivery.counts.blocking} / warning ${delivery.counts.warning}）`
+      : `版本「${version.name}」状态为 ${version.status}：不能记录交付裁决`;
+
+  return {
+    schemaVersion: JUDGMENT_SCHEMA_VERSION,
+    targetKind: 'version',
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    version: { id: version.id, name: version.name, status: version.status },
+    delivery,
+    alignment: brief.alignment,
+    scope,
+    memory: brief.memory,
+    inquiries: brief.inquiries,
+    ship,
+    allowed,
+    reason,
+    sources: {
+      delivery: DELIVERY_SCHEMA_VERSION,
+      brief: BRIEF_SCHEMA_VERSION,
+      scope: SCOPE_SCHEMA_VERSION,
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -643,6 +871,185 @@ export function buildReviewProposalCommand(
     ok: true,
     command: built.command,
     reviewCommand,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    blocking: built.blocking,
+    warning: built.warning,
+    findings: built.findings,
+    diff: built.diff,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 结构化交付裁决草案 → record_delivery 命令 → record_proposal 提案
+// ---------------------------------------------------------------------------
+
+const DELIVERY_DRAFT_FIELDS = [
+  'decision',
+  'reason',
+  'proposalId',
+  'planId',
+  'baselineRevision',
+  'intent',
+] as const;
+
+/**
+ * 交付裁决草案（文件 / MCP 参数的 JSON 形状）。
+ *
+ * 只描述「要记录的裁决」与提案元信息，不直接写事实：
+ * - decision / reason 构成一条 record_delivery；
+ * - proposalId / planId / baselineRevision / intent 是可选的提案信封字段；
+ * - 版本状态、原因长度与提案规则全部由命令层校验，这里只做结构解析。
+ */
+export interface DeliveryDraft {
+  decision: DeliveryDecision;
+  /** 裁决原因，去空白后 1–2000 字；同时作为提案原因（提案上限 500 字）。 */
+  reason: string;
+  proposalId?: string;
+  planId?: string;
+  baselineRevision?: number;
+  intent?: string;
+}
+
+/** 解析并校验交付裁决草案的结构；未知字段、缺字段、类型错误一律 INVALID_ARGUMENT。 */
+export function parseDeliveryDraft(value: unknown): DeliveryDraft {
+  const record = draftRecord(value, '草案');
+  assertDraftFields(record, DELIVERY_DRAFT_FIELDS, '草案');
+
+  const decision = record['decision'];
+  if (decision !== 'ship' && decision !== 'hold') {
+    throw draftInvalid(`decision 非法：${String(decision)}（可选 ship / hold）`, {
+      field: 'decision',
+      decision,
+    });
+  }
+  const reason = draftText(record, 'reason', 'reason');
+  const proposalId = optionalDraftText(record, 'proposalId', 'proposalId');
+  const planId = optionalDraftText(record, 'planId', 'planId');
+  const baselineRevision = optionalDraftRevision(record);
+  const intent = optionalDraftText(record, 'intent', 'intent');
+
+  return {
+    decision,
+    reason,
+    ...(proposalId === undefined ? {} : { proposalId }),
+    ...(planId === undefined ? {} : { planId }),
+    ...(baselineRevision === undefined ? {} : { baselineRevision }),
+    ...(intent === undefined ? {} : { intent }),
+  };
+}
+
+export interface BuildDeliveryProposalInput {
+  /** 版本 id 或唯一名称。 */
+  version: string;
+  /** 草案 JSON；结构见 DeliveryDraft。 */
+  draft: unknown;
+  /** 草案没有 proposalId 时使用；两者都没有则拒绝。 */
+  proposalId?: string;
+}
+
+export interface DeliveryProposalSummary {
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  blocking: number;
+  warning: number;
+  findings: PlanCheckFinding[];
+}
+
+export type BuildDeliveryProposalResult =
+  | (DeliveryProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** command 内嵌的唯一命令：record_delivery。 */
+      deliveryCommand: Extract<Command, { type: 'record_delivery' }>;
+      diff: ProposalDiffSummary;
+    })
+  | (DeliveryProposalSummary & { ok: false });
+
+/**
+ * 把结构化交付裁决草案落成提案命令。
+ *
+ * 分工：
+ * - 草案结构由 parseDeliveryDraft 校验；
+ * - 版本按 id / 唯一名称解析；
+ * - record_delivery 的版本状态 / 原因等规则由命令层在预演中校验（不复制规则）；
+ * - 提案本身复用 buildRecordProposalCommand：既有 checkPlan 预演 + 事实 diff；
+ * - baselineRevision 过期时返回 VERSION_CONFLICT（与提案批准口径一致）。
+ *
+ * 纯函数：不修改 state、不写事件；批准与应用仍由人完成，应用后只追加 delivery.recorded。
+ */
+export function buildDeliveryProposalCommand(
+  state: ProjectState,
+  input: BuildDeliveryProposalInput,
+  context: CommandContext,
+): BuildDeliveryProposalResult {
+  const draft = parseDeliveryDraft(input.draft);
+  const target = resolvePlanTarget(state, input.version);
+  if (target.kind !== 'version') {
+    throw new DomainError('NODE_NOT_FOUND', `不是版本：${target.id}`, {
+      version: input.version,
+      kind: target.kind,
+    });
+  }
+
+  const deliveryCommand: Extract<Command, { type: 'record_delivery' }> = {
+    type: 'record_delivery',
+    versionId: target.id,
+    decision: draft.decision,
+    reason: draft.reason,
+  };
+
+  // 复用命令层校验：版本状态与原因长度只在 commands.ts 维护一套规则。
+  execute(state, deliveryCommand, context);
+
+  const proposalId = (draft.proposalId ?? input.proposalId ?? '').trim();
+  if (proposalId.length === 0) {
+    throw draftInvalid('缺少提案 id：草案 proposalId 或调用方生成的 proposalId');
+  }
+  const planId = draft.planId ?? proposalId;
+  const baselineRevision = draft.baselineRevision ?? state.project.revision;
+
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason: draft.reason,
+      ...(draft.intent === undefined ? {} : { intent: draft.intent }),
+      commands: [deliveryCommand],
+      expectedRevision: baselineRevision,
+    },
+    context,
+  );
+
+  if (!built.ok) {
+    const stale = built.findings.find((finding) => finding.code === 'baseline_stale');
+    if (stale !== undefined) {
+      throw new DomainError('VERSION_CONFLICT', stale.message, {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        currentRevision: state.project.revision,
+      });
+    }
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      blocking: built.blocking,
+      warning: built.warning,
+      findings: built.findings,
+    };
+  }
+
+  return {
+    ok: true,
+    command: built.command,
+    deliveryCommand,
     proposalId: built.proposalId,
     planId: built.planId,
     baselineRevision: built.baselineRevision,

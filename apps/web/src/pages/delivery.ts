@@ -4,6 +4,7 @@ import {
   type DeliveryDecision,
   type DeliveryDecisionRecord,
   type DeliveryEntry,
+  type DeliveryJudgment,
   type DeliveryReview,
   type DeliverySeverity,
 } from '@project-engine/core';
@@ -324,5 +325,62 @@ export function deliveryHistoryView(
         record.reviewedRevision !== null &&
         record.projectRevision === currentRevision,
     })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 版本交付判断包：页面只读展示，不重算规则、不代做裁决
+// ---------------------------------------------------------------------------
+
+/** 判断包中页面实际消费的字段；完整包见 core 的 DeliveryJudgment。 */
+export type DeliveryJudgmentFacts = Pick<DeliveryJudgment, 'delivery' | 'ship' | 'allowed'>;
+
+export interface DeliveryJudgmentOptionView {
+  decision: DeliveryDecision;
+  label: string;
+  allowed: boolean;
+  reasons: string[];
+}
+
+export interface DeliveryJudgmentView {
+  /** 交付审查结论（复用 deliveryConclusion）。 */
+  conclusion: string;
+  /** ship 裁决状态文案（复用 deliveryDecisionStatus）。 */
+  shipLabel: string;
+  shipDetail: string;
+  /** 当前 revision 是否已有 ship 裁决。 */
+  shipCurrent: boolean;
+  /** 固定 ship → hold 顺序。 */
+  options: DeliveryJudgmentOptionView[];
+  /** blocking → warning，逐条保留完整关闭提示。 */
+  entries: DeliveryEntryView[];
+  blocking: number;
+  warning: number;
+}
+
+/**
+ * 版本判断包的只读摘要：
+ *
+ * 只读取 core 已算好的 delivery / ship / allowed，不重新判定 ready、严重度或状态；
+ * 页面据此展示 blocking / warning、关闭提示与允许的裁决，真正的裁决仍在既有表单里由人提交。
+ */
+export function deliveryJudgmentView(judgment: DeliveryJudgmentFacts): DeliveryJudgmentView {
+  const status = deliveryDecisionStatus(judgment.delivery);
+  return {
+    conclusion: deliveryConclusion(judgment.delivery),
+    shipLabel: status.label,
+    shipDetail: status.detail,
+    shipCurrent: judgment.ship.current,
+    options: (['ship', 'hold'] as const).map((decision) => ({
+      decision,
+      label: deliveryDecisionLabel(decision),
+      allowed: judgment.allowed[decision].allowed,
+      reasons: [...judgment.allowed[decision].reasons],
+    })),
+    entries: [...judgment.delivery.blocking, ...judgment.delivery.warning].map(
+      deliveryEntryView,
+    ),
+    blocking: judgment.delivery.counts.blocking,
+    warning: judgment.delivery.counts.warning,
   };
 }

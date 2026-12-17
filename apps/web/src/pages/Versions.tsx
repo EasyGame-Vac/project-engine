@@ -2,7 +2,7 @@ import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   SCOPE_REASON_MAX_LENGTH,
-  buildDeliveryReview,
+  buildDeliveryJudgment,
   buildDraftContext,
   buildScope,
   buildVersionRetro,
@@ -29,6 +29,7 @@ import { createGoalProgressResolver } from '../lib/goal-progress';
 import { flattenItems } from '../data/workspace';
 import { allVersionViews, canWrite, copyText, entityName, isDefectEntity, matches, nodeOptions, type PageProps } from './shared';
 import { summarizeRetro } from './retro';
+import { deliveryJudgmentView } from './delivery';
 import {
   ALIGNMENT_STATUS_LABEL,
   ALIGNMENT_STALE_REASON_LABEL,
@@ -279,13 +280,17 @@ export function VersionsPage({
         : null,
     [state, selected?.id],
   );
-  // 交付审查 warning 直接消费 core delivery/v1 投影，页面只列展示，不重算规则。
-  const deliveryWarnings = useMemo(
+  // 交付判断包直接消费 core judgment/v1（版本）：页面只做只读摘要，不重算 blocking / 裁决状态。
+  const deliveryJudgment = useMemo(
     () =>
       selected
-        ? buildDeliveryReview(state, selected.id, { generatedAt: state.project.updatedAt }).warning
-        : [],
+        ? buildDeliveryJudgment(state, selected.id, { generatedAt: state.project.updatedAt })
+        : null,
     [state, selected?.id],
+  );
+  const deliveryJudgmentCard = useMemo(
+    () => (deliveryJudgment === null ? null : deliveryJudgmentView(deliveryJudgment)),
+    [deliveryJudgment],
   );
   // 范围面板与 CLI 同源：只读 core 的 scope/v1 投影，页面不重算漂移或失效。
   const scope = useMemo(
@@ -1284,20 +1289,61 @@ export function VersionsPage({
                 </div>
 
                 <div className="version-accept-expect version-review-warnings">
-                  <span>交付审查提醒 {deliveryWarnings.length} 条</span>
-                  {deliveryWarnings.length === 0 ? (
-                    <p className="muted small">（没有交付审查提醒）</p>
+                  <span>
+                    交付判断
+                    {deliveryJudgmentCard
+                      ? ` · blocking ${deliveryJudgmentCard.blocking} / warning ${deliveryJudgmentCard.warning}`
+                      : ''}
+                  </span>
+                  {deliveryJudgmentCard === null || deliveryJudgment === null ? (
+                    <p className="muted small">（没有选中版本）</p>
                   ) : (
-                    <ul className="mission-list">
-                      {deliveryWarnings.map((entry) => (
-                        <li key={`${entry.code}-${entry.entityId}-${entry.message}`}>
-                          <Tag tone="warn">提醒</Tag>
-                          <code>{entry.code}</code>
-                          <span>{entry.message}</span>
-                          <span className="muted small">关闭：{entry.closeHint}</span>
-                        </li>
-                      ))}
-                    </ul>
+                    <>
+                      <p className="muted small">
+                        ship 裁决：{deliveryJudgmentCard.shipLabel}
+                        {deliveryJudgmentCard.shipCurrent ? ' · 当前 revision 有效' : ''} ·{' '}
+                        {deliveryJudgmentCard.shipDetail}
+                      </p>
+                      <p className="muted small">
+                        允许：
+                        {deliveryJudgmentCard.options.map((option) => (
+                          <span key={option.decision}>
+                            {option.decision} {option.allowed ? '是' : '否'}
+                            {option.reasons.length > 0
+                              ? `（${option.reasons.join('；')}）`
+                              : ''}{' '}
+                          </span>
+                        ))}
+                      </p>
+                      <p className="muted small">
+                        对账 {deliveryJudgment.alignment.status} · 未解释漂移{' '}
+                        {deliveryJudgment.scope.drift.length} · 记忆 {deliveryJudgment.memory.total} ·
+                        未答问询 {deliveryJudgment.inquiries.total}
+                      </p>
+                      {deliveryJudgmentCard.entries.length === 0 ? (
+                        <p className="muted small">（没有交付审查条目）</p>
+                      ) : (
+                        <ul className="mission-list">
+                          {deliveryJudgmentCard.entries.map((entry) => (
+                            <li
+                              key={`${entry.entry.code}-${entry.entry.entityId}-${entry.entry.message}`}
+                            >
+                              <Tag tone={entry.entry.severity === 'blocking' ? 'danger' : 'warn'}>
+                                {entry.entry.severity === 'blocking' ? '阻塞' : '提醒'}
+                              </Tag>
+                              <code>{entry.entry.code}</code>
+                              <span title={entry.messageFull}>{entry.message}</span>
+                              <span className="muted small" title={entry.closeHintFull}>
+                                关闭：{entry.closeHint}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      <p className="muted small">
+                        裁决仍由人在任务台的交付裁决表单独立提交；这里只读，hold 不会自动解除。
+                      </p>
+                    </>
                   )}
                 </div>
 

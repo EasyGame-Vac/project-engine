@@ -31,6 +31,8 @@ import {
   buildAlignmentPacket,
   buildBrief,
   buildDeliveryReview,
+  buildDeliveryJudgment,
+  buildDeliveryProposalCommand,
   buildDraftContext,
   buildHandoff,
   buildInbox,
@@ -147,7 +149,7 @@ import { HubClient, HubError, type ProjectListItem } from './client.js';
 import { configPath, loadConfig, readConfigFile, saveConfig, type CliConfig } from './config.js';
 import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, readGitChange, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
 import { createHubAgentBackend, runMcpServer } from './mcp.js';
-import { renderJudgment, renderPlanDiff, renderTree } from './render.js';
+import { renderJudgment, renderDeliveryJudgment, renderPlanDiff, renderTree } from './render.js';
 import { registerAuxNodes, resolveNode, resolveProject } from './resolve.js';
 
 const HELP = `研发中台 CLI（rdhub）
@@ -203,6 +205,11 @@ const HELP = `研发中台 CLI（rdhub）
                                         把结构化预审草案落成提案：校验草案并生成一条 record_proposal
                                         （内含一条 record_review），复用 plan 检查与事实 diff；
                                         --dry-run 只校验与预演，不落库；批准与应用仍由人完成
+  judge delivery <版本> [--json]      版本交付判断包：组合 delivery/v1、对账、范围、记忆与未答问询，
+                                      给出 blocking / warning 与关闭提示、当前 ship 裁决与允许的 ship/hold（只读）
+  judge delivery propose <版本> --from <文件> [--dry-run] [--json]
+                                      把交付裁决草案落成提案：校验草案并生成一条 record_proposal
+                                      （内含一条 record_delivery）；--dry-run 只校验与预演，不落库
   review record <事项> --verdict approve|reject --reason <原因>
          [--finding <条件 id|描述>:<pass|fail|blocked|concern>[:<kind>:<说明>]]...
                                        记录审查结论：只追加 review.recorded 并快照当时条件状态；
@@ -3453,6 +3460,140 @@ const handlers: Record<string, Handler> = {
       '  批准：rdhub plan approve ' + built.proposalId,
     ];
     process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 版本交付判断：只读判断包；propose 子命令把交付裁决草案落成提案。
+   * 裁决仍由人在任务台表单（或 delivery record）独立做出。
+   */
+  async 'judge delivery'(ctx, args) {
+    if (args.positionals[0] === 'propose') {
+      const ref = args.positionals[1];
+      const file = flagString(args.flags, 'from');
+      if (!ref || file === undefined) {
+        fail('用法：rdhub judge delivery propose <版本> --from <文件> [--dry-run] [--json]');
+      }
+      let draft: unknown;
+      try {
+        draft = JSON.parse(readFileSync(file, 'utf8'));
+      } catch (error) {
+        fail(`无法读取交付裁决草案：${error instanceof Error ? error.message : String(error)}`);
+      }
+
+      const { project, state, model } = await loadModel(ctx, args);
+      const version = resolveNode(model, ref);
+      const dryRun = flagBool(args.flags, 'dry-run');
+
+      let built: ReturnType<typeof buildDeliveryProposalCommand>;
+      try {
+        built = buildDeliveryProposalCommand(
+          state,
+          { version: version.id, draft, proposalId: `proposal:${randomUUID()}` },
+          createSystemContext({ actor: { id: 'judge-delivery-propose', type: 'agent' } }),
+        );
+      } catch (error) {
+        failDomain(error);
+      }
+
+      if (!built.ok) {
+        if (flagBool(args.flags, 'json')) {
+          print({
+            ok: false,
+            dryRun,
+            proposalId: built.proposalId,
+            planId: built.planId,
+            baselineRevision: built.baselineRevision,
+            blocking: built.blocking,
+            warning: built.warning,
+            findings: built.findings,
+          });
+        } else {
+          const lines = [
+            `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+          ];
+          for (const finding of built.findings) {
+            const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+            lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+          }
+          lines.push('修正后重新运行 judge delivery propose；不会记录半成品提案。');
+          process.stdout.write(`${lines.join('\n')}\n`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const summary = {
+        ok: true,
+        dryRun,
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        version: { id: version.id, name: version.name },
+        delivery: {
+          decision: built.deliveryCommand.decision,
+          reason: built.deliveryCommand.reason,
+        },
+        check: { blocking: built.blocking, warning: built.warning },
+        diff: built.diff,
+      };
+
+      if (dryRun) {
+        if (flagBool(args.flags, 'json')) {
+          print({ ...summary, revision: null });
+          return;
+        }
+        const lines = [
+          '交付裁决草案可落成提案（未写入）：',
+          `  版本：${version.name}（${version.id}）`,
+          `  裁决：${built.deliveryCommand.decision} · ${built.deliveryCommand.reason}`,
+          `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+          `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+          `  命令：1 条（record_delivery）  blocking ${built.blocking} / warning ${built.warning}`,
+          `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+          '  去掉 --dry-run 即写入提案；批准与应用仍由人完成。',
+        ];
+        process.stdout.write(`${lines.join('\n')}\n`);
+        return;
+      }
+
+      const result = await ctx.client.commandBatch(project.id, {
+        commands: [built.command],
+        expectedRevision: state.project.revision,
+      });
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+        return;
+      }
+      const lines = [
+        `提案已记录：${built.proposalId}`,
+        `  版本：${version.name}（${version.id}）`,
+        `  裁决：${built.deliveryCommand.decision} · ${built.deliveryCommand.reason}`,
+        `  变更集：${built.planId}`,
+        `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+        `  命令：1 条（record_delivery）  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  批准：rdhub plan approve ' + built.proposalId,
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub judge delivery <版本> [--json]');
+    const { project, state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    const generatedAt = state.project.updatedAt;
+    const base = buildDeliveryJudgment(state, version.id, { generatedAt });
+    const versionQa = await ctx.client.listVersionQa(project.id, base.version.id);
+    const judgment =
+      versionQa.length === 0
+        ? base
+        : buildDeliveryJudgment(state, version.id, { generatedAt, versionQa });
+    if (flagBool(args.flags, 'json')) {
+      print(judgment);
+      return;
+    }
+    process.stdout.write(`${renderDeliveryJudgment(judgment).join('\n')}\n`);
   },
 
   /**
@@ -6940,6 +7081,8 @@ async function main(): Promise<void> {
   if (first === 'finding' && second === 'resolve') key = 'finding resolve';
   // judge 默认是单段只读命令；只有 judge propose 才是写入子命令。
   if (first === 'judge' && second === 'propose') key = 'judge propose';
+  // judge delivery 是版本判断；其后的 propose 由处理器自己分派。
+  if (first === 'judge' && second === 'delivery') key = 'judge delivery';
   // mission 默认是单段命令（mission <版本>）；只有 mission plan 才是变更集子命令。
   if (first === 'mission' && second === 'plan') key = 'mission plan';
   // active <事项> on|off 的第二个参数是事项名，只有 active system 才是双段命令。

@@ -6,6 +6,7 @@ import {
   SCOPE_TARGET_KINDS,
   buildScope,
   buildJudgment,
+  buildDeliveryJudgment,
   buildReviewProposalCommand,
   callAgentTool,
   checkVersionDraft,
@@ -20,6 +21,7 @@ import {
   type AgentToolDefinition,
   type AgentToolDispatchResult,
   type Command,
+  type DeliveryJudgment,
   type ErrorCode,
   type Judgment,
   type ProjectState,
@@ -336,6 +338,32 @@ const JUDGMENT_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const JUDGE_DELIVERY_NAME = 'judge_delivery';
+
+/**
+ * 版本交付判断工具：只读判断包。字段全部来自 core 的 buildDeliveryJudgment
+ * （内部组合 delivery/v1、brief/v1 与 scope/v1）；MCP 不复制规则、不记录裁决。
+ */
+const DELIVERY_JUDGMENT_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: JUDGE_DELIVERY_NAME,
+    description:
+      '读取版本交付判断包 judgment/v1（targetKind=version）：组合 delivery/v1、版本对账摘要、scope/v1、版本记忆与未答问询，只读。给出 blocking / warning 条目与关闭提示、当前 revision 的 ship 裁决状态，以及是否允许记录 ship / hold；hold 不会自动解除，裁决仍由人独立做出。不记录裁决、不产生事件、不改 revision。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '版本 id 或唯一名称。',
+        },
+      },
+      required: ['version'],
+      additionalProperties: false,
+    },
+  },
+];
+
 const PROPOSE_REVIEW_NAME = 'propose_review';
 
 /**
@@ -378,6 +406,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...SCOPE_TOOL_DEFINITIONS,
     ...DRAFT_TOOL_DEFINITIONS,
     ...JUDGMENT_TOOL_DEFINITIONS,
+    ...DELIVERY_JUDGMENT_TOOL_DEFINITIONS,
     ...REVIEW_PROPOSAL_TOOL_DEFINITIONS,
   ];
 }
@@ -650,6 +679,26 @@ async function judgeItem(backend: AgentToolBackend, input: unknown): Promise<Jud
   return buildJudgment(state, item, { generatedAt: backend.now() });
 }
 
+/**
+ * 版本交付判断：只读 getState 后调用 core 的 buildDeliveryJudgment，与 CLI judge delivery / Web 同源。
+ * 未知版本由 core Fail Fast；hold 状态与 allowed 原样返回，MCP 不自动解除也不代做裁决。
+ */
+async function judgeDelivery(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<DeliveryJudgment> {
+  const args = input as Record<string, unknown>;
+  const version = args['version'];
+  if (typeof version !== 'string' || version.trim().length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', 'version 必须是非空字符串', {
+      tool: JUDGE_DELIVERY_NAME,
+      field: 'version',
+    });
+  }
+  const state = await backend.getState();
+  return buildDeliveryJudgment(state, version, { generatedAt: backend.now() });
+}
+
 interface ProposeReviewOutput {
   ok: true;
   dryRun: boolean;
@@ -769,6 +818,8 @@ async function callTool(
       output = await reviewDraft(backend, args);
     } else if (name === JUDGE_ITEM_NAME) {
       output = await judgeItem(backend, args);
+    } else if (name === JUDGE_DELIVERY_NAME) {
+      output = await judgeDelivery(backend, args);
     } else if (name === PROPOSE_REVIEW_NAME) {
       output = await proposeReview(backend, args);
     } else {

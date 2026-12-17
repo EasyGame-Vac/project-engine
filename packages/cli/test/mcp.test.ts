@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   DomainError,
   ProjectService,
+  buildDeliveryJudgment,
   buildJudgment,
   buildScope,
   createSequentialIds,
@@ -287,7 +288,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定十五个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定十六个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -313,6 +314,7 @@ describe('MCP stdio 协议帧', () => {
       'record_scope_decision',
       'review_draft',
       'judge_item',
+      'judge_delivery',
       'propose_review',
     ]);
     for (const tool of tools) {
@@ -360,6 +362,40 @@ describe('MCP stdio 协议帧', () => {
     expect(svc.revision).toBe(reviewRevision);
     expect(svc.revision).toBeGreaterThan(revision);
     expect(svc.state.events.length).toBeGreaterThan(eventCount);
+  });
+
+  it('judge_delivery 与 core buildDeliveryJudgment 同源：只读，hold 不自动解除', async () => {
+    const { svc, backend } = makeProject();
+    const session = createMcpSession(backend);
+    const versionId = svc.rootId;
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const frame = toolPayload(await callToolFrame(session, 'judge_delivery', { version: versionId }));
+    expect(frame.isError).toBe(false);
+    expect(frame.parsed).toEqual(
+      JSON.parse(
+        JSON.stringify(buildDeliveryJudgment(svc.state, versionId, { generatedAt: FIXED_NOW })),
+      ) as Record<string, unknown>,
+    );
+    expect(frame.parsed['targetKind']).toBe('version');
+    expect(frame.parsed['ship']).toMatchObject({ state: 'missing', current: false });
+
+    // 记录 hold 后工具原样返回 hold，不自动解除。
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId,
+      decision: 'hold',
+      reason: '暂缓',
+    });
+    const held = toolPayload(
+      await callToolFrame(session, 'judge_delivery', { version: versionId }, 2),
+    );
+    expect((held.parsed['ship'] as Record<string, unknown>)['state']).toBe('hold');
+
+    // 只读：工具调用不产生额外事件、不推进 revision。
+    expect(svc.state.events.length).toBe(eventCount + 1);
+    expect(svc.revision).toBe(revision + 1);
   });
 
   it('tools/call 领域错误与未知工具返回 isError:true 的 text 内容，不是 JSON-RPC error', async () => {

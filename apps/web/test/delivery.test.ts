@@ -15,6 +15,7 @@ import {
   deliveryDecisionWarning,
   deliveryEntryView,
   deliveryHistoryView,
+  deliveryJudgmentView,
   groupDeliveryEntries,
   sortDeliveryHistory,
   summarizeDelivery,
@@ -384,5 +385,62 @@ describe('交付裁决历史', () => {
       '未知',
     ]);
     expect(history.entries[1]?.reason).toBe('（未记录原因）');
+  });
+});
+
+describe('版本交付判断包摘要', () => {
+  const ship = {
+    state: 'hold' as const,
+    current: false,
+    latest: null,
+    message: '交付被 hold 暂缓：hold 不会自动解除',
+  };
+  const allowed = {
+    ship: { allowed: true, reasons: ['1 条 blocking 未关闭'] },
+    hold: { allowed: true, reasons: ['已处于 hold'] },
+  };
+
+  it('复用审查与裁决文案：blocking 在前，保留完整关闭提示与 allowed 原因', () => {
+    const view = deliveryJudgmentView({
+      delivery: review({
+        blocking: [entry()],
+        warning: [entry({ severity: 'warning', entityId: 'w2', message: '提醒' })],
+        decision: decision({
+          decision: 'hold',
+          reason: '暂缓',
+          current: false,
+          stale: true,
+        }),
+      }),
+      ship,
+      allowed,
+    });
+
+    expect(view.blocking).toBe(1);
+    expect(view.warning).toBe(1);
+    expect(view.entries.map((item) => item.entry.severity)).toEqual(['blocking', 'warning']);
+    expect(view.entries[0]?.closeHintFull).toBe('rdhub mission v1 查看未完成事项');
+    expect(view.shipLabel).toBe('暂缓（hold）');
+    expect(view.shipCurrent).toBe(false);
+    expect(view.options.map((option) => [option.decision, option.allowed])).toEqual([
+      ['ship', true],
+      ['hold', true],
+    ]);
+    expect(view.options[0]?.reasons).toEqual(['1 条 blocking 未关闭']);
+  });
+
+  it('ship 对应当前 revision 时明确标记为有效', () => {
+    const view = deliveryJudgmentView({
+      delivery: review({ decision: decision({ current: true, stale: false }) }),
+      ship: { state: 'current', current: true, latest: null, message: '当前 revision 已有 ship 裁决' },
+      allowed: {
+        ship: { allowed: true, reasons: [] },
+        hold: { allowed: true, reasons: [] },
+      },
+    });
+
+    expect(view.shipCurrent).toBe(true);
+    expect(view.shipLabel).toBe('有效（ship）');
+    expect(view.conclusion).toBe('没有可审查的交付条目');
   });
 });
