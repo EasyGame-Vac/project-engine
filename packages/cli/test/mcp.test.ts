@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   DomainError,
   ProjectService,
+  buildScope,
   createSequentialIds,
   createSteppingClock,
   type AgentToolBackend,
@@ -58,6 +59,52 @@ function makeProject() {
     now: () => FIXED_NOW,
   };
   return { svc, itemId, backend, dispatch };
+}
+
+function makeScopeProject() {
+  const project = makeProject();
+  const { svc } = project;
+  const versionId = svc.rootId;
+  svc.dispatch({
+    type: 'update_node',
+    nodeId: versionId,
+    patch: { goal: '这一版交付范围' },
+  });
+  const goalId = svc.dispatch({
+    type: 'create_goal',
+    name: '目标 A',
+    content: '目标 A 的内容',
+    scope: 'version',
+    versionId,
+  })[0]!.nodeId!;
+  svc.dispatch({
+    type: 'record_alignment',
+    versionId,
+    promise: '这一版交付范围',
+    clauses: [
+      { key: 'c1', text: '已覆盖子句', goalIds: [goalId] },
+      { key: 'c2', text: '未覆盖子句', goalIds: [] },
+    ],
+    supportGoals: [],
+    reason: '核对版本交付与目标映射',
+  });
+  return { ...project, versionId, goalId };
+}
+
+async function callToolFrame(
+  session: ReturnType<typeof createMcpSession>,
+  name: string,
+  args: Record<string, unknown>,
+  id: number | string = 1,
+): Promise<JsonRpcResponse> {
+  const response = await session.handleMessage({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: { name, arguments: args },
+  });
+  if (response === null) throw new Error(`工具 ${name} 没有响应`);
+  return response;
 }
 
 async function runChunks(
@@ -239,7 +286,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定十个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定十二个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -261,6 +308,8 @@ describe('MCP stdio 协议帧', () => {
       'record_change',
       'check_plan',
       'propose_plan',
+      'get_scope_context',
+      'record_scope_decision',
     ]);
     for (const tool of tools) {
       expect(typeof tool['description']).toBe('string');
@@ -486,6 +535,273 @@ describe('MCP stdio 协议帧', () => {
     expect(briefAfterData.evidence).toContainEqual(
       expect.objectContaining({ uri: 'repo://docs/login-report', description: '登录测试报告' }),
     );
+  });
+});
+
+describe('MCP 范围工具', () => {
+  it('get_scope_context 与 buildScope 同源，版本按 id / 唯一名称解析且只读', async () => {
+    const { svc, backend, dispatch, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const expected = buildScope(svc.state, versionId, {
+      generatedAt: svc.state.project.updatedAt,
+    });
+
+    const byId = toolPayload(
+      await callToolFrame(session, 'get_scope_context', { version: versionId }, 1),
+    );
+    expect(byId.isError).toBe(false);
+    expect(byId.parsed).toEqual(expected);
+
+    const versionName = svc.state.versions[versionId]!.name;
+    const byName = toolPayload(
+      await callToolFrame(session, 'get_scope_context', { version: versionName }, 2),
+    );
+    expect(byName.isError).toBe(false);
+    expect(byName.parsed).toEqual(expected);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('get_scope_context 参数校验：缺版本 / limit 非正整数是协议错误，未知版本是工具错误', async () => {
+    const { backend, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+
+    const missingVersion = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'get_scope_context', arguments: {} },
+    });
+    expect(missingVersion).toMatchObject({
+      id: 1,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+
+    for (const limit of [0, -1, 1.5, '2']) {
+      const badLimit = await session.handleMessage({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'get_scope_context', arguments: { version: versionId, limit } },
+      });
+      expect(badLimit).toMatchObject({
+        id: 2,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+
+    const unknownVersion = toolPayload(
+      await callToolFrame(session, 'get_scope_context', { version: '不存在' }, 3),
+    );
+    expect(unknownVersion.isError).toBe(true);
+    expect(unknownVersion.parsed['code']).toBe('NODE_NOT_FOUND');
+    expect(unknownVersion.parsed['details']).toMatchObject({ target: '不存在' });
+  });
+
+  it('get_scope_context 的 limit 只截断决定历史，不改变事实与计数', async () => {
+    const { svc, backend, versionId } = makeScopeProject();
+    for (const [targetId, targetSnapshot] of [
+      ['c1', '已覆盖子句'],
+      ['c2', '未覆盖子句'],
+    ] as const) {
+      svc.dispatch({
+        type: 'record_scope_change',
+        versionId,
+        targetKind: 'clause',
+        targetId,
+        targetSnapshot,
+        resolution: 'keep',
+        reason: `解释 ${targetId}`,
+      });
+    }
+    const session = createMcpSession(backend);
+
+    const limited = toolPayload(
+      await callToolFrame(session, 'get_scope_context', { version: versionId, limit: 1 }, 1),
+    );
+    expect(limited.isError).toBe(false);
+    expect(limited.parsed['decisions']).toHaveLength(1);
+    expect(limited.parsed['invalidDecisions']).toHaveLength(0);
+    expect((limited.parsed['counts'] as { decisions: number }).decisions).toBe(2);
+    expect((limited.parsed['clauses'] as unknown[])).toHaveLength(2);
+    expect((limited.parsed['goals'] as unknown[])).toHaveLength(1);
+
+    const full = toolPayload(
+      await callToolFrame(session, 'get_scope_context', { version: versionId }, 2),
+    );
+    expect(full.parsed['decisions']).toHaveLength(2);
+  });
+
+  it('record_scope_decision 只构造 record_scope_change：快照来自投影，expectedRevision 原样传递', async () => {
+    const { svc, backend, dispatch, versionId, goalId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const beforeVersion = JSON.parse(JSON.stringify(svc.state.versions[versionId])) as unknown;
+    const beforeGoal = JSON.parse(JSON.stringify(svc.state.goals[goalId])) as unknown;
+    const beforeExpectations = JSON.parse(JSON.stringify(svc.state.expectations)) as unknown;
+
+    const clause = toolPayload(
+      await callToolFrame(
+        session,
+        'record_scope_decision',
+        {
+          version: versionId,
+          targetKind: 'clause',
+          target: 'c2',
+          resolution: 'defer',
+          reason: '  本轮先延后  ',
+          expectedRevision: revision,
+        },
+        1,
+      ),
+    );
+    expect(clause.isError).toBe(false);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0]?.[0]).toEqual({
+      type: 'record_scope_change',
+      versionId,
+      targetKind: 'clause',
+      targetId: 'c2',
+      targetSnapshot: '未覆盖子句',
+      resolution: 'defer',
+      reason: '  本轮先延后  ',
+    });
+    expect(dispatch.mock.calls[0]?.[1]).toBe(revision);
+    expect(clause.parsed).toMatchObject({
+      revision: revision + 1,
+      versionId,
+      targetKind: 'clause',
+      targetId: 'c2',
+      targetSnapshot: '未覆盖子句',
+      resolution: 'defer',
+    });
+
+    const goal = toolPayload(
+      await callToolFrame(
+        session,
+        'record_scope_decision',
+        {
+          version: versionId,
+          targetKind: 'goal',
+          target: goalId,
+          resolution: 'keep',
+          reason: '目标仍在范围内',
+        },
+        2,
+      ),
+    );
+    expect(goal.isError).toBe(false);
+    expect(dispatch.mock.calls[1]?.[0]).toMatchObject({
+      type: 'record_scope_change',
+      targetKind: 'goal',
+      targetId: goalId,
+      targetSnapshot: '目标 A',
+    });
+
+    expect(svc.state.versions[versionId]).toEqual(beforeVersion);
+    expect(svc.state.goals[goalId]).toEqual(beforeGoal);
+    expect(svc.state.expectations).toEqual(beforeExpectations);
+    expect(svc.revision).toBe(revision + 2);
+  });
+
+  it('record_scope_decision 的业务拒绝以 isError:true 文本 JSON 返回且不落库', async () => {
+    const { svc, backend, versionId, goalId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const otherVersionId = svc.dispatch({
+      type: 'create_node',
+      parentId: svc.rootId,
+      input: { name: '另一个版本', type: 'version' },
+    }).find((event) => event.type === 'version.created')!.nodeId!;
+    const otherGoalId = svc.dispatch({
+      type: 'create_goal',
+      name: '别的版本目标',
+      content: '不属于当前版本',
+      scope: 'version',
+      versionId: otherVersionId,
+    })[0]!.nodeId!;
+    const revision = svc.revision;
+
+    const cases: Array<{ label: string; args: Record<string, unknown>; code: string }> = [
+      {
+        label: '未知版本',
+        args: { version: '不存在', targetKind: 'clause', target: 'c1', resolution: 'keep', reason: 'x' },
+        code: 'NODE_NOT_FOUND',
+      },
+      {
+        label: '失效快照',
+        args: {
+          version: versionId,
+          targetKind: 'clause',
+          target: 'c1',
+          targetSnapshot: '旧文本',
+          resolution: 'keep',
+          reason: 'x',
+        },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '跨版本目标',
+        args: {
+          version: versionId,
+          targetKind: 'goal',
+          target: otherGoalId,
+          targetSnapshot: '别的版本目标',
+          resolution: 'keep',
+          reason: 'x',
+        },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '未知目标类型',
+        args: { version: versionId, targetKind: 'item', target: goalId, resolution: 'keep', reason: 'x' },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '未知结论',
+        args: { version: versionId, targetKind: 'goal', target: goalId, resolution: 'approve', reason: 'x' },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '修订号冲突',
+        args: {
+          version: versionId,
+          targetKind: 'goal',
+          target: goalId,
+          resolution: 'keep',
+          reason: 'x',
+          expectedRevision: revision - 1,
+        },
+        code: 'VERSION_CONFLICT',
+      },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'record_scope_decision', entry.args, index + 1),
+      );
+      expect(payload.isError, entry.label).toBe(true);
+      expect(payload.parsed['code'], entry.label).toBe(entry.code);
+      expect(typeof payload.parsed['message'], entry.label).toBe('string');
+      expect(payload.parsed['details'], entry.label).toBeTruthy();
+      expect(svc.revision, entry.label).toBe(revision);
+    }
+  });
+
+  it('record_scope_decision 缺必填参数是协议错误', async () => {
+    const { backend, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const response = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'record_scope_decision',
+        arguments: { version: versionId, targetKind: 'clause' },
+      },
+    });
+    expect(response).toMatchObject({
+      id: 1,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
   });
 });
 

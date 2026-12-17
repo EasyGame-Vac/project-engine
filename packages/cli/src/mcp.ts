@@ -1,11 +1,21 @@
 import type { Readable, Writable } from 'node:stream';
 import {
   DomainError,
+  SCOPE_REASON_MAX_LENGTH,
+  SCOPE_RESOLUTIONS,
+  SCOPE_TARGET_KINDS,
+  buildScope,
   callAgentTool,
   listAgentTools,
   type AgentToolBackend,
   type AgentToolDefinition,
   type AgentToolDispatchResult,
+  type Command,
+  type ProjectState,
+  type Scope,
+  type ScopeResolution,
+  type ScopeTargetKind,
+  type VersionRecord,
 } from '@project-engine/core';
 import { HubClient, HubError } from './client.js';
 
@@ -177,6 +187,251 @@ function toolSuccessResult(output: unknown): ToolCallResult {
   };
 }
 
+const GET_SCOPE_CONTEXT_NAME = 'get_scope_context';
+const RECORD_SCOPE_DECISION_NAME = 'record_scope_decision';
+
+/**
+ * 范围工具是本 MCP 入口的薄扩展：读只调用 core 的 buildScope（scope/v1），
+ * 写只构造 record_scope_change 并交给命令层；MCP 不新增权限、门禁或第二套规则。
+ */
+const SCOPE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: GET_SCOPE_CONTEXT_NAME,
+    description:
+      '读取版本范围上下文 scope/v1：交付与预期、对账摘要、子句 / 目标现状、未解释漂移、有效与失效决定、影响计数。只读；与 CLI `rdhub scope` 同源，不额外计算严重度或门禁。limit 只截断决定历史（decisions / invalidDecisions），不改变事实与计数。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '版本 id 或唯一名称。',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description:
+            '决定历史条数上限（正整数，decisions / invalidDecisions 各自截断）；省略时不截断。',
+        },
+      },
+      required: ['version'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: RECORD_SCOPE_DECISION_NAME,
+    description:
+      '记录一条范围决定：只构造 record_scope_change 并交给命令层，只追加 scope.changed。不批准、不应用提案，不改树、版本预期或门禁；目标存在性、跨版本归属、快照是否失效等全部由命令层校验。targetSnapshot 省略时取当前 scope/v1 投影快照，提供时原样交给命令层。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '版本 id 或唯一名称。',
+        },
+        targetKind: {
+          type: 'string',
+          enum: [...SCOPE_TARGET_KINDS],
+          description: '目标类型：clause（对账子句）或 goal（版本目标）。',
+        },
+        target: {
+          type: 'string',
+          minLength: 1,
+          description: '目标 id：子句 key 或版本目标 id。',
+        },
+        targetSnapshot: {
+          type: 'string',
+          minLength: 1,
+          description: '可选目标快照（子句文本 / 目标名称）；省略时取当前投影。',
+        },
+        resolution: {
+          type: 'string',
+          enum: [...SCOPE_RESOLUTIONS],
+          description: '决定结论：keep / drop / add / defer / replan。',
+        },
+        reason: {
+          type: 'string',
+          minLength: 1,
+          maxLength: SCOPE_REASON_MAX_LENGTH,
+          description: `决定理由（去空白后 1~${SCOPE_REASON_MAX_LENGTH} 字）。`,
+        },
+        expectedRevision: {
+          type: 'integer',
+          minimum: 0,
+          description: '可选乐观并发基线；与当前 revision 不一致时由命令层拒绝。',
+        },
+      },
+      required: ['version', 'targetKind', 'target', 'resolution', 'reason'],
+      additionalProperties: false,
+    },
+  },
+];
+
+function mcpToolDefinitions(): AgentToolDefinition[] {
+  return [...listAgentTools(), ...SCOPE_TOOL_DEFINITIONS];
+}
+
+function requireScopeString(value: unknown, field: string, tool: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', `${field} 必须是非空字符串`, { tool, field });
+  }
+  return value;
+}
+
+function optionalScopeLimit(value: unknown, tool: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new DomainError('INVALID_ARGUMENT', 'limit 必须是正整数', { tool, limit: value });
+  }
+  return value;
+}
+
+function optionalExpectedRevision(value: unknown, tool: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new DomainError('INVALID_ARGUMENT', 'expectedRevision 必须是非负整数', {
+      tool,
+      field: 'expectedRevision',
+    });
+  }
+  return value;
+}
+
+/** 与核心 Agent 工具同口径：版本按 id，再按唯一名称解析。 */
+function resolveScopeVersion(state: ProjectState, ref: string): VersionRecord {
+  const target = ref.trim();
+  const byId = state.versions[target];
+  if (byId !== undefined) {
+    if (byId.deletedAt === null) return byId;
+    throw new DomainError('NODE_NOT_FOUND', `版本已删除：${target}`, {
+      target,
+      deleted: true,
+    });
+  }
+  const matches = Object.values(state.versions)
+    .filter((version) => version.deletedAt === null && version.name === target)
+    .sort((left, right) => left.id.localeCompare(right.id));
+  if (matches.length === 1) return matches[0] as VersionRecord;
+  if (matches.length > 1) {
+    throw new DomainError('DUPLICATE', `有 ${matches.length} 个版本叫「${target}」，请用 id 指定`, {
+      target,
+      candidates: matches.map((version) => ({ id: version.id, name: version.name })),
+    });
+  }
+  throw new DomainError('NODE_NOT_FOUND', `版本不存在：${target}`, { target });
+}
+
+function snapshotOfTarget(
+  scope: Scope,
+  targetKind: ScopeTargetKind,
+  targetId: string,
+): string | null {
+  if (targetKind === 'clause') {
+    return scope.clauses.find((clause) => clause.key === targetId)?.text ?? null;
+  }
+  return scope.goals.find((goal) => goal.id === targetId)?.name ?? null;
+}
+
+async function getScopeContext(backend: AgentToolBackend, input: unknown): Promise<Scope> {
+  const tool = GET_SCOPE_CONTEXT_NAME;
+  const args = input as Record<string, unknown>;
+  const versionRef = requireScopeString(args['version'], 'version', tool);
+  const limit = optionalScopeLimit(args['limit'], tool);
+
+  const state = await backend.getState();
+  const version = resolveScopeVersion(state, versionRef);
+  const scope = buildScope(state, version.id, { generatedAt: state.project.updatedAt });
+  if (limit === undefined) return scope;
+  return {
+    ...scope,
+    decisions: scope.decisions.slice(0, limit),
+    invalidDecisions: scope.invalidDecisions.slice(0, limit),
+  };
+}
+
+interface RecordScopeDecisionOutput {
+  revision: number;
+  versionId: string;
+  targetKind: ScopeTargetKind;
+  targetId: string;
+  targetSnapshot: string;
+  resolution: ScopeResolution;
+  eventIds: string[];
+}
+
+async function recordScopeDecision(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<RecordScopeDecisionOutput> {
+  const tool = RECORD_SCOPE_DECISION_NAME;
+  const args = input as Record<string, unknown>;
+  const versionRef = requireScopeString(args['version'], 'version', tool);
+
+  const rawTargetKind = args['targetKind'];
+  if (
+    typeof rawTargetKind !== 'string' ||
+    !(SCOPE_TARGET_KINDS as readonly string[]).includes(rawTargetKind)
+  ) {
+    throw new DomainError('INVALID_ARGUMENT', `未知目标种类：${String(rawTargetKind)}`, {
+      tool,
+      targetKind: rawTargetKind,
+      allowed: [...SCOPE_TARGET_KINDS],
+    });
+  }
+  const targetKind = rawTargetKind as ScopeTargetKind;
+
+  const targetId = requireScopeString(args['target'], 'target', tool).trim();
+
+  const rawResolution = args['resolution'];
+  if (
+    typeof rawResolution !== 'string' ||
+    !(SCOPE_RESOLUTIONS as readonly string[]).includes(rawResolution)
+  ) {
+    throw new DomainError('INVALID_ARGUMENT', `未知范围决定：${String(rawResolution)}`, {
+      tool,
+      resolution: rawResolution,
+      allowed: [...SCOPE_RESOLUTIONS],
+    });
+  }
+  const resolution = rawResolution as ScopeResolution;
+
+  const reason = requireScopeString(args['reason'], 'reason', tool);
+  const expectedRevision = optionalExpectedRevision(args['expectedRevision'], tool);
+
+  const state = await backend.getState();
+  const version = resolveScopeVersion(state, versionRef);
+
+  let targetSnapshot: string;
+  if (args['targetSnapshot'] !== undefined) {
+    targetSnapshot = requireScopeString(args['targetSnapshot'], 'targetSnapshot', tool);
+  } else {
+    const scope = buildScope(state, version.id, { generatedAt: state.project.updatedAt });
+    // 找不到目标时不做第二套判断：用目标 id 占位，让命令层给出权威拒绝。
+    targetSnapshot = snapshotOfTarget(scope, targetKind, targetId) ?? targetId;
+  }
+
+  const command: Command = {
+    type: 'record_scope_change',
+    versionId: version.id,
+    targetKind,
+    targetId,
+    targetSnapshot,
+    resolution,
+    reason,
+  };
+  const result = await backend.dispatch(command, expectedRevision);
+  return {
+    revision: result.revision,
+    versionId: version.id,
+    targetKind,
+    targetId,
+    targetSnapshot,
+    resolution,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -190,7 +445,7 @@ async function callTool(
     throw new McpProtocolError(JSON_RPC_ERROR_CODES.invalidParams, 'arguments 必须是对象');
   }
   const args = (rawArguments as Record<string, unknown> | undefined) ?? {};
-  const tool = listAgentTools().find((candidate) => candidate.name === name);
+  const tool = mcpToolDefinitions().find((candidate) => candidate.name === name);
   if (tool !== undefined) {
     const validationError = validateAgainstSchema(tool.inputSchema, args, 'arguments');
     if (validationError !== null) {
@@ -198,7 +453,12 @@ async function callTool(
     }
   }
   try {
-    const output = await callAgentTool(backend, name, args);
+    const output =
+      name === GET_SCOPE_CONTEXT_NAME
+        ? await getScopeContext(backend, args)
+        : name === RECORD_SCOPE_DECISION_NAME
+          ? await recordScopeDecision(backend, args)
+          : await callAgentTool(backend, name, args);
     return toolSuccessResult(output);
   } catch (error) {
     return toolErrorResult(error);
@@ -272,7 +532,7 @@ async function dispatchMessage(
     }
 
     if (method === 'tools/list') {
-      return resultResponse(id, { tools: listAgentTools() });
+      return resultResponse(id, { tools: mcpToolDefinitions() });
     }
 
     if (method === 'tools/call') {
