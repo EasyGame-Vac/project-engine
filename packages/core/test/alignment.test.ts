@@ -7,6 +7,7 @@ import {
   ALIGNMENT_STALE_REASONS,
   buildAlignment,
   buildAlignmentPacket,
+  buildScope,
   createSequentialIds,
   createSystemContext,
   draftAlignmentRepair,
@@ -20,6 +21,7 @@ import { addNode, catchDomainError, makeService } from './helpers.js';
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
 type RecordAlignmentCommand = Extract<Command, { type: 'record_alignment' }>;
+type RecordScopeCommand = Extract<Command, { type: 'record_scope_change' }>;
 
 function addVersion(
   svc: ProjectService,
@@ -56,6 +58,23 @@ function recordAlignment(
     clauses: [{ key: 'clause-1', text: '第一条子句', goalIds: [] }],
     supportGoals: [],
     reason: '核对版本交付与目标映射',
+    ...overrides,
+  })[0]!;
+}
+
+function recordScope(
+  svc: ProjectService,
+  versionId: string,
+  overrides: Partial<RecordScopeCommand> = {},
+): DomainEvent {
+  return svc.dispatch({
+    type: 'record_scope_change',
+    versionId,
+    targetKind: 'clause',
+    targetId: 'clause-1',
+    targetSnapshot: '第一条子句',
+    resolution: 'keep',
+    reason: '有意的范围调整',
     ...overrides,
   })[0]!;
 }
@@ -484,9 +503,16 @@ describe('对账 alignment/v1', () => {
       clauses: 0,
       covered: 0,
       uncovered: 0,
+      explainedClauses: 0,
+      unexplainedClauses: 0,
       mappedGoals: 0,
       unmappedGoals: 1,
+      explainedGoals: 0,
+      unexplainedGoals: 1,
       supportGoals: 0,
+      decisions: 0,
+      invalidDecisions: 0,
+      drift: 1,
     });
 
     recordAlignment(svc, version);
@@ -567,9 +593,154 @@ describe('对账 alignment/v1', () => {
           { id: goalA, name: '目标 A', status: 'draft', exists: true, cancelled: false },
         ],
         covered: true,
+        explained: true,
+        decision: null,
+        invalidDecision: null,
         note: null,
       },
     ]);
+  });
+
+  it('范围决定解释漂移但不改写事实：explained / decision / counts 与 scope 一致', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1', '交付 A');
+    const goalA = addGoal(svc, version, '目标 A');
+    const goalB = addGoal(svc, version, '目标 B');
+    recordAlignment(svc, version, {
+      clauses: [
+        { key: 'c1', text: '已覆盖子句', goalIds: [goalA] },
+        { key: 'c2', text: '未覆盖子句', goalIds: [] },
+      ],
+    });
+    recordScope(svc, version, {
+      targetId: 'c2',
+      targetSnapshot: '未覆盖子句',
+      resolution: 'keep',
+      reason: '有意的范围调整',
+    });
+    recordScope(svc, version, {
+      targetKind: 'goal',
+      targetId: goalB,
+      targetSnapshot: '目标 B',
+      resolution: 'defer',
+      reason: '下一版再做',
+    });
+
+    const before = JSON.stringify(svc.state);
+    const alignment = buildAlignment(svc.state, version, { generatedAt: GENERATED_AT });
+    const scope = buildScope(svc.state, version, { generatedAt: GENERATED_AT });
+
+    const clause = alignment.clauses.find((entry) => entry.key === 'c2')!;
+    // 原始事实仍是未覆盖，决定只附加解释。
+    expect(clause.covered).toBe(false);
+    expect(clause.explained).toBe(true);
+    expect(clause.decision).toMatchObject({
+      targetKind: 'clause',
+      targetId: 'c2',
+      resolution: 'keep',
+      reason: '有意的范围调整',
+      valid: true,
+      invalidReason: null,
+    });
+    expect(clause.decision?.decisionId).toEqual(expect.any(String));
+    expect(clause.invalidDecision).toBeNull();
+
+    const goal = alignment.unmappedGoals.find((entry) => entry.id === goalB)!;
+    // 仍然列在未映射目标里，不把决定写成已映射。
+    expect(goal).toMatchObject({ id: goalB, explained: true });
+    expect(goal.decision).toMatchObject({ targetKind: 'goal', resolution: 'defer' });
+
+    expect(alignment.counts).toMatchObject({
+      clauses: 2,
+      covered: 1,
+      uncovered: 1,
+      explainedClauses: 1,
+      unexplainedClauses: 0,
+      mappedGoals: 1,
+      unmappedGoals: 1,
+      explainedGoals: 1,
+      unexplainedGoals: 0,
+      decisions: 2,
+      invalidDecisions: 0,
+      drift: 0,
+    });
+    // 同一决定在 scope 与 alignment 上口径一致。
+    expect(scope.counts).toMatchObject({
+      covered: alignment.counts.covered,
+      uncovered: alignment.counts.uncovered,
+      explainedClauses: alignment.counts.explainedClauses,
+      unexplainedClauses: alignment.counts.unexplainedClauses,
+      mappedGoals: alignment.counts.mappedGoals,
+      unmappedGoals: alignment.counts.unmappedGoals,
+      explainedGoals: alignment.counts.explainedGoals,
+      unexplainedGoals: alignment.counts.unexplainedGoals,
+      invalidDecisions: alignment.counts.invalidDecisions,
+      drift: alignment.counts.drift,
+    });
+    expect(buildAlignment(svc.state, version, { generatedAt: GENERATED_AT })).toEqual(alignment);
+    expect(JSON.stringify(svc.state)).toBe(before);
+  });
+
+  it('失效决定显式失效、不解释漂移，并保留原始未覆盖 / 未映射事实', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1', '交付 A');
+    const goal = addGoal(svc, version, '目标 A');
+    recordAlignment(svc, version, {
+      clauses: [{ key: 'c1', text: '旧子句', goalIds: [] }],
+    });
+    recordScope(svc, version, {
+      targetId: 'c1',
+      targetSnapshot: '旧子句',
+      resolution: 'keep',
+    });
+    recordScope(svc, version, {
+      targetKind: 'goal',
+      targetId: goal,
+      targetSnapshot: '目标 A',
+      resolution: 'add',
+    });
+
+    // 重新对账 + 目标改名：两条旧决定都快照失效。
+    recordAlignment(svc, version, {
+      clauses: [{ key: 'c1', text: '新子句', goalIds: [] }],
+    });
+    svc.dispatch({ type: 'update_goal', goalId: goal, patch: { name: '目标 A 改名' } });
+
+    const alignment = buildAlignment(svc.state, version, { generatedAt: GENERATED_AT });
+    const clause = alignment.clauses.find((entry) => entry.key === 'c1')!;
+    expect(clause.covered).toBe(false);
+    expect(clause.explained).toBe(false);
+    expect(clause.decision).toBeNull();
+    expect(clause.invalidDecision).toMatchObject({
+      targetId: 'c1',
+      resolution: 'keep',
+      valid: false,
+      invalidReason: 'snapshot_changed',
+    });
+
+    const goalView = alignment.unmappedGoals.find((entry) => entry.id === goal)!;
+    expect(goalView.explained).toBe(false);
+    expect(goalView.decision).toBeNull();
+    expect(goalView.invalidDecision).toMatchObject({
+      targetId: goal,
+      resolution: 'add',
+      valid: false,
+      invalidReason: 'snapshot_changed',
+    });
+
+    expect(alignment.counts).toMatchObject({
+      covered: 0,
+      uncovered: 1,
+      explainedClauses: 0,
+      unexplainedClauses: 1,
+      mappedGoals: 0,
+      unmappedGoals: 1,
+      explainedGoals: 0,
+      unexplainedGoals: 1,
+      decisions: 0,
+      invalidDecisions: 2,
+      drift: 2,
+    });
   });
 });
 

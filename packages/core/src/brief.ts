@@ -1,5 +1,5 @@
 import {
-  buildAlignment,
+  effectiveScope,
   type AlignmentClauseView,
   type AlignmentCounts,
   type AlignmentStatus,
@@ -1642,16 +1642,18 @@ export function buildBrief(
 }
 
 /**
- * 对账分节：直接复用 alignment/v1 投影，只做展示上限，不重算状态或过期原因。
+ * 对账分节：直接复用 effectiveScope（alignment / inbox 同一口径），只做展示上限，
+ * 不重算状态、过期原因或决定匹配。
  *
  * promise 取最近一条记录的承诺（记录时的版本交付）；没有记录时为 null。
+ * counts 同时带出原始 covered / unmapped 与已解释 / 未解释 / 失效决定数。
  */
 function buildBriefAlignment(
   state: ProjectState,
   versionId: string,
   generatedAt: string,
 ): BriefAlignment {
-  const alignment = buildAlignment(state, versionId, { generatedAt });
+  const alignment = effectiveScope(state, versionId, { generatedAt });
   const clauses = alignment.clauses.slice(0, BRIEF_ALIGNMENT_LIMIT);
   return {
     status: alignment.status,

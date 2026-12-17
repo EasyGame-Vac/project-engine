@@ -28,6 +28,8 @@ import type {
   ItemRecord,
   LifecycleStatus,
   ProjectState,
+  ScopeResolution,
+  ScopeTargetKind,
   VersionRecord,
 } from './types.js';
 
@@ -397,7 +399,17 @@ export interface AlignmentClauseView {
   text: string;
   goalIds: string[];
   goals: AlignmentGoalFact[];
+  /** 原始事实：至少一个引用目标仍存在且非取消。 */
   covered: boolean;
+  /**
+   * 是否已解释：已覆盖，或有有效的范围决定。
+   * 绝不表示需求已验证，也不把未覆盖写成已覆盖。
+   */
+  explained: boolean;
+  /** 有效的范围决定；没有时为 null。 */
+  decision: AlignmentDecisionView | null;
+  /** 最新但已失效的范围决定；没有时为 null。 */
+  invalidDecision: AlignmentDecisionView | null;
   note: string | null;
 }
 
@@ -409,12 +421,68 @@ export interface AlignmentSupportGoalView {
   exists: boolean;
 }
 
-/** 版本内非取消但未被任何子句 / 支撑目标引用的目标。 */
+/** 决定失效原因：目标已不在当前事实中，或目标快照已变化。 */
+export type AlignmentDecisionInvalidReason = 'target_missing' | 'snapshot_changed';
+
+/**
+ * 范围决定视图：附在事实上，不修改事实。
+ *
+ * valid=false 时 invalidReason 说明为什么不再适用；绝不静默继承旧决定。
+ */
+export interface AlignmentDecisionView {
+  decisionId: string;
+  targetKind: ScopeTargetKind;
+  targetId: string;
+  targetSnapshot: string;
+  resolution: ScopeResolution;
+  reason: string;
+  valid: boolean;
+  invalidReason: AlignmentDecisionInvalidReason | null;
+  eventId: string;
+  projectRevision: number;
+  recordedAt: string;
+}
+
+/** 版本目标的当前视图：mapped 是原始事实，explained 只附加决定语义。 */
+export interface AlignmentGoalView {
+  id: string;
+  name: string;
+  status: LifecycleStatus;
+  kind: GoalKind;
+  mapped: boolean;
+  explained: boolean;
+  decision: AlignmentDecisionView | null;
+  invalidDecision: AlignmentDecisionView | null;
+}
+
+/**
+ * 版本内非取消但未被任何子句 / 支撑目标引用的目标。
+ *
+ * 即使 explained=true 也仍然列出：决定只解释漂移，不把目标写成已映射。
+ */
 export interface AlignmentUnmappedGoal {
   id: string;
   name: string;
   status: LifecycleStatus;
   kind: GoalKind;
+  explained: boolean;
+  decision: AlignmentDecisionView | null;
+  invalidDecision: AlignmentDecisionView | null;
+}
+
+/** 原始漂移种类：未覆盖子句 / 未映射目标。 */
+export type AlignmentDriftKind = 'uncovered_clause' | 'unmapped_goal';
+
+/** 一条原始漂移及决定是否解释它；explained 不改变 kind / 事实。 */
+export interface AlignmentDrift {
+  kind: AlignmentDriftKind;
+  targetKind: ScopeTargetKind;
+  targetId: string;
+  snapshot: string;
+  /** 有有效的范围决定解释；原始事实仍是未覆盖 / 未映射。 */
+  explained: boolean;
+  decision: AlignmentDecisionView | null;
+  invalidDecision: AlignmentDecisionView | null;
 }
 
 /**
@@ -440,12 +508,51 @@ export interface AlignmentRecord {
 export interface AlignmentCounts {
   /** 记录里的子句数。 */
   clauses: number;
+  /** 原始事实：至少一个引用目标存在且非取消。 */
   covered: number;
   uncovered: number;
+  /** uncovered 中被有效决定解释的数量（uncovered = explainedClauses + unexplainedClauses）。 */
+  explainedClauses: number;
+  unexplainedClauses: number;
   /** 当前版本目标中被引用的数量（mappedGoals + unmappedGoals = 当前目标数）。 */
   mappedGoals: number;
   unmappedGoals: number;
+  /** unmapped 中被有效决定解释的数量（unmappedGoals = explainedGoals + unexplainedGoals）。 */
+  explainedGoals: number;
+  unexplainedGoals: number;
   supportGoals: number;
+  /** 每个目标最新一条有效决定的数量。 */
+  decisions: number;
+  /** 最新但已失效的决定数量（不静默套用）。 */
+  invalidDecisions: number;
+  /** 未解释漂移数（未覆盖子句 + 未映射目标）。 */
+  drift: number;
+}
+
+/**
+ * 有效范围：对账原始事实 + 范围决定。
+ *
+ * alignment / brief / inbox 三个消费面都从这里取数，不各自重算匹配规则。
+ * 事实字段（covered / mapped / unmappedGoals）保持原样，决定只解释、不覆盖。
+ */
+export interface EffectiveScope {
+  version: AlignmentPacketVersion;
+  status: AlignmentStatus;
+  staleReasons: AlignmentStaleReason[];
+  clauses: AlignmentClauseView[];
+  /** 当前版本全部非取消目标：mapped 是事实，explained 只是附加语义。 */
+  goals: AlignmentGoalView[];
+  /** goals 中未映射的子集；explained=true 的条目也保留。 */
+  unmappedGoals: AlignmentUnmappedGoal[];
+  supportGoals: AlignmentSupportGoalView[];
+  /** 原始漂移，固定顺序先子句（按 key）后目标（按 id）。 */
+  drift: AlignmentDrift[];
+  /** 每个目标最新一条有效决定，固定按目标种类 / id 排序。 */
+  decisions: AlignmentDecisionView[];
+  /** 每个目标最新一条但已失效的决定。 */
+  invalidDecisions: AlignmentDecisionView[];
+  counts: AlignmentCounts;
+  latest: AlignmentRecord | null;
 }
 
 /** alignment/v1 固定输出。 */
@@ -639,48 +746,252 @@ function staleReasonsOf(
   return reasons;
 }
 
+const ALIGNMENT_SCOPE_RESOLUTIONS: readonly ScopeResolution[] = [
+  'keep',
+  'drop',
+  'add',
+  'defer',
+  'replan',
+];
+
+function scopeTargetKindOf(value: unknown): ScopeTargetKind | null {
+  return value === 'clause' || value === 'goal' ? value : null;
+}
+
+function scopeResolutionOf(value: unknown): ScopeResolution | null {
+  return typeof value === 'string' &&
+    (ALIGNMENT_SCOPE_RESOLUTIONS as readonly string[]).includes(value)
+    ? (value as ScopeResolution)
+    : null;
+}
+
+/** scope.changed 的最小读回结构：只保留决定本身与事件锚点。 */
+interface AlignmentDecisionRecord {
+  decisionId: string;
+  versionId: string;
+  targetKind: ScopeTargetKind;
+  targetId: string;
+  targetSnapshot: string;
+  resolution: ScopeResolution;
+  reason: string;
+  eventId: string;
+  projectRevision: number;
+  recordedAt: string;
+}
+
 /**
- * 构建 alignment/v1 对账投影。
+ * 解析单条 scope.changed；关键字段损坏时返回 null（整条跳过）。
+ * 与 scope/v1 同口径，不伪造默认值。
+ */
+function decisionRecordOfEvent(event: DomainEvent): AlignmentDecisionRecord | null {
+  if (event.type !== 'scope.changed') return null;
+  const payload = event.payload ?? {};
+  const decisionId = nonEmptyTextOf(payload['decisionId']);
+  const versionId = nonEmptyTextOf(payload['versionId']);
+  const targetKind = scopeTargetKindOf(payload['targetKind']);
+  const targetId = nonEmptyTextOf(payload['targetId']);
+  const targetSnapshot = nonEmptyTextOf(payload['targetSnapshot']);
+  const resolution = scopeResolutionOf(payload['resolution']);
+  const reason = nonEmptyTextOf(payload['reason']);
+  if (
+    decisionId === null ||
+    versionId === null ||
+    targetKind === null ||
+    targetId === null ||
+    targetSnapshot === null ||
+    resolution === null ||
+    reason === null
+  ) {
+    return null;
+  }
+  return {
+    decisionId,
+    versionId,
+    targetKind,
+    targetId,
+    targetSnapshot,
+    resolution,
+    reason,
+    eventId: event.eventId,
+    projectRevision: event.projectRevision,
+    recordedAt: event.occurredAt,
+  };
+}
+
+function decisionKey(
+  record: Pick<AlignmentDecisionRecord, 'targetKind' | 'targetId'>,
+): string {
+  return `${record.targetKind}\u0000${record.targetId}`;
+}
+
+function compareText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function decisionTargetOrder(kind: ScopeTargetKind): number {
+  return kind === 'clause' ? 0 : 1;
+}
+
+/**
+ * 指定版本每个目标的最新一条决定：revision 倒序取第一条，不静默回退旧决定。
+ * 输出固定先子句后目标、同类按 id。
+ */
+function latestDecisionRecordsOfVersion(
+  state: ProjectState,
+  versionId: string,
+): AlignmentDecisionRecord[] {
+  const events = Array.isArray(state.events) ? state.events : [];
+  const indexed: Array<{ record: AlignmentDecisionRecord; index: number }> = [];
+  events.forEach((event, index) => {
+    if (event.projectId !== state.project.id) return;
+    const record = decisionRecordOfEvent(event);
+    if (record === null || record.versionId !== versionId) return;
+    indexed.push({ record, index });
+  });
+  indexed.sort(
+    (left, right) =>
+      right.record.projectRevision - left.record.projectRevision || right.index - left.index,
+  );
+  const seen = new Set<string>();
+  const result: AlignmentDecisionRecord[] = [];
+  for (const entry of indexed) {
+    const key = decisionKey(entry.record);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(entry.record);
+  }
+  return result.sort(
+    (left, right) =>
+      decisionTargetOrder(left.targetKind) - decisionTargetOrder(right.targetKind) ||
+      compareText(left.targetId, right.targetId),
+  );
+}
+
+/** 决定是否仍对应当前事实：目标消失或快照变化都显式失效。 */
+function decisionInvalidReasonOf(
+  state: ProjectState,
+  versionId: string,
+  latest: AlignmentRecord | null,
+  record: AlignmentDecisionRecord,
+): AlignmentDecisionInvalidReason | null {
+  if (record.targetKind === 'clause') {
+    const clause = latest?.clauses.find((entry) => entry.key === record.targetId);
+    if (clause === undefined) return 'target_missing';
+    if (clause.text !== record.targetSnapshot) return 'snapshot_changed';
+    return null;
+  }
+  const goal = state.goals?.[record.targetId];
+  if (
+    goal === undefined ||
+    goal.scope !== 'version' ||
+    goal.versionId !== versionId ||
+    goal.status === 'cancelled'
+  ) {
+    return 'target_missing';
+  }
+  if (goal.name !== record.targetSnapshot) return 'snapshot_changed';
+  return null;
+}
+
+function decisionViewOf(
+  record: AlignmentDecisionRecord,
+  invalidReason: AlignmentDecisionInvalidReason | null,
+): AlignmentDecisionView {
+  return {
+    decisionId: record.decisionId,
+    targetKind: record.targetKind,
+    targetId: record.targetId,
+    targetSnapshot: record.targetSnapshot,
+    resolution: record.resolution,
+    reason: record.reason,
+    valid: invalidReason === null,
+    invalidReason,
+    eventId: record.eventId,
+    projectRevision: record.projectRevision,
+    recordedAt: record.recordedAt,
+  };
+}
+
+/**
+ * 构建有效范围：alignment / brief / inbox 共用的唯一口径。
  *
  * 纯函数、只读：
  * - 只读本项目事件流与当前目标状态，不修改 state、不产生事件；
- * - 坏 payload 跳过，旧 payload 缺失字段保持 null / 空数组；
- * - covered 只表示至少一个引用目标仍存在且非取消，不证明映射语义正确；
- * - unmappedGoals 只列版本内非取消目标，固定按 id 排序。
+ * - 事实字段保持原样：covered / mapped / unmappedGoals 不被决定改写；
+ * - 有效决定只标记 explained 并附 decision；失效决定附 invalidDecision，绝不套用；
+ * - 漂移固定先子句（按 key）后目标（按 id），同一 revision 输出稳定。
  */
-export function buildAlignment(
+export function effectiveScope(
   state: ProjectState,
   versionId: string,
   options: BuildAlignmentOptions,
-): Alignment {
+): EffectiveScope {
   const version = resolveVersion(state, versionId);
   const latest = latestAlignment(state, version.id);
   const staleReasons = staleReasonsOf(state, version, latest);
 
+  const decisionViews = latestDecisionRecordsOfVersion(state, version.id).map((record) =>
+    decisionViewOf(record, decisionInvalidReasonOf(state, version.id, latest, record)),
+  );
+  const byTarget = new Map<string, AlignmentDecisionView>();
+  for (const view of decisionViews) byTarget.set(decisionKey(view), view);
+
+  const decisionFor = (targetKind: ScopeTargetKind, targetId: string) => {
+    const view = byTarget.get(decisionKey({ targetKind, targetId })) ?? null;
+    return {
+      decision: view !== null && view.valid ? view : null,
+      invalidDecision: view !== null && !view.valid ? view : null,
+    };
+  };
+
   const clauses: AlignmentClauseView[] =
     latest === null
       ? []
-      : latest.clauses.map((clause) => {
-          const goals = clause.goalIds.map((goalId) => goalFactOf(state, goalId));
-          return {
-            key: clause.key,
-            text: clause.text,
-            goalIds: [...clause.goalIds],
-            goals,
-            covered: goals.some((goal) => goal.exists && !goal.cancelled),
-            note: clause.note,
-          };
-        });
+      : latest.clauses
+          .map((clause) => {
+            const goals = clause.goalIds.map((goalId) => goalFactOf(state, goalId));
+            const covered = goals.some((goal) => goal.exists && !goal.cancelled);
+            const { decision, invalidDecision } = decisionFor('clause', clause.key);
+            return {
+              key: clause.key,
+              text: clause.text,
+              goalIds: [...clause.goalIds],
+              goals,
+              covered,
+              explained: covered || decision !== null,
+              decision,
+              invalidDecision,
+              note: clause.note,
+            };
+          })
+          .sort((left, right) => compareText(left.key, right.key));
 
   const referenced = latest === null ? new Set<string>() : referencedGoalIds(latest);
-  const current = alignmentVersionGoals(state, version.id);
-  const unmappedGoals: AlignmentUnmappedGoal[] = current
-    .filter((goal) => !referenced.has(goal.id))
+  const goals: AlignmentGoalView[] = alignmentVersionGoals(state, version.id).map((goal) => {
+    const mapped = referenced.has(goal.id);
+    const { decision, invalidDecision } = decisionFor('goal', goal.id);
+    return {
+      id: goal.id,
+      name: goal.name,
+      status: goal.status,
+      kind: goal.kind,
+      mapped,
+      explained: mapped || decision !== null,
+      decision,
+      invalidDecision,
+    };
+  });
+
+  const unmappedGoals: AlignmentUnmappedGoal[] = goals
+    .filter((goal) => !goal.mapped)
     .map((goal) => ({
       id: goal.id,
       name: goal.name,
       status: goal.status,
       kind: goal.kind,
+      explained: goal.explained,
+      decision: goal.decision,
+      invalidDecision: goal.invalidDecision,
     }));
 
   const supportGoals: AlignmentSupportGoalView[] =
@@ -696,30 +1007,101 @@ export function buildAlignment(
           };
         });
 
+  const drift: AlignmentDrift[] = [];
+  for (const clause of clauses) {
+    if (clause.covered) continue;
+    drift.push({
+      kind: 'uncovered_clause',
+      targetKind: 'clause',
+      targetId: clause.key,
+      snapshot: clause.text,
+      explained: clause.decision !== null,
+      decision: clause.decision,
+      invalidDecision: clause.invalidDecision,
+    });
+  }
+  for (const goal of goals) {
+    if (goal.mapped) continue;
+    drift.push({
+      kind: 'unmapped_goal',
+      targetKind: 'goal',
+      targetId: goal.id,
+      snapshot: goal.name,
+      explained: goal.decision !== null,
+      decision: goal.decision,
+      invalidDecision: goal.invalidDecision,
+    });
+  }
+
   const covered = clauses.filter((clause) => clause.covered).length;
+  const explainedClauses = clauses.filter(
+    (clause) => !clause.covered && clause.decision !== null,
+  ).length;
+  const mappedGoals = goals.filter((goal) => goal.mapped).length;
+  const explainedGoals = goals.filter((goal) => !goal.mapped && goal.decision !== null).length;
+  const decisions = decisionViews.filter((view) => view.valid);
+  const invalidDecisions = decisionViews.filter((view) => !view.valid);
   const counts: AlignmentCounts = {
     clauses: clauses.length,
     covered,
     uncovered: clauses.length - covered,
-    mappedGoals: current.filter((goal) => referenced.has(goal.id)).length,
-    unmappedGoals: unmappedGoals.length,
+    explainedClauses,
+    unexplainedClauses: clauses.length - covered - explainedClauses,
+    mappedGoals,
+    unmappedGoals: goals.length - mappedGoals,
+    explainedGoals,
+    unexplainedGoals: goals.length - mappedGoals - explainedGoals,
     supportGoals: supportGoals.length,
+    decisions: decisions.length,
+    invalidDecisions: invalidDecisions.length,
+    drift: drift.filter((entry) => !entry.explained).length,
   };
 
+  return {
+    version: versionTargetOf(state, version),
+    status: latest === null ? 'missing' : staleReasons.length === 0 ? 'current' : 'stale',
+    staleReasons,
+    clauses,
+    goals,
+    unmappedGoals,
+    supportGoals,
+    drift,
+    decisions,
+    invalidDecisions,
+    counts,
+    latest,
+  };
+}
+
+/**
+ * 构建 alignment/v1 对账投影。
+ *
+ * 纯函数、只读：
+ * - 只读本项目事件流与当前目标状态，不修改 state、不产生事件；
+ * - 坏 payload 跳过，旧 payload 缺失字段保持 null / 空数组；
+ * - covered 只表示至少一个引用目标仍存在且非取消，不证明映射语义正确；
+ * - explained 只附加范围决定的解释，绝不把未覆盖写成已覆盖；
+ * - unmappedGoals 只列版本内非取消目标，固定按 id 排序。
+ */
+export function buildAlignment(
+  state: ProjectState,
+  versionId: string,
+  options: BuildAlignmentOptions,
+): Alignment {
+  const effective = effectiveScope(state, versionId, options);
   return {
     schemaVersion: ALIGNMENT_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
     projectId: state.project.id,
     revision: state.project.revision,
-    version: versionTargetOf(state, version),
-    status:
-      latest === null ? 'missing' : staleReasons.length === 0 ? 'current' : 'stale',
-    staleReasons,
-    clauses,
-    unmappedGoals,
-    supportGoals,
-    counts,
-    latest,
+    version: effective.version,
+    status: effective.status,
+    staleReasons: effective.staleReasons,
+    clauses: effective.clauses,
+    unmappedGoals: effective.unmappedGoals,
+    supportGoals: effective.supportGoals,
+    counts: effective.counts,
+    latest: effective.latest,
   };
 }
 
@@ -762,7 +1144,8 @@ export function draftAlignmentRepair(state: ProjectState, versionId: string): Co
 
   const commands: Command[] = [];
   for (const clause of alignment.clauses) {
-    if (clause.covered) continue;
+    // 已解释的漂移不再生成修复命令：决定已经说明它是有意的范围调整。
+    if (clause.covered || clause.explained) continue;
     commands.push({
       type: 'create_goal',
       scope: 'version',
@@ -777,6 +1160,7 @@ export function draftAlignmentRepair(state: ProjectState, versionId: string): Co
 
   const clauseKeys = alignment.clauses.map((clause) => clause.key).join(', ');
   for (const goal of alignment.unmappedGoals) {
+    if (goal.explained) continue;
     const record = state.goals?.[goal.id];
     if (record === undefined) continue;
     const todo = `${ALIGNMENT_REPAIR_TODO_PREFIX}确认是否服务承诺：${clauseKeys}`;

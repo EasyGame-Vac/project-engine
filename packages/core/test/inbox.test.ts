@@ -101,6 +101,7 @@ function expectConsistent(result: Inbox): void {
     proposal: 0,
     inquiry: 0,
     contract_deviation: 0,
+    scope_drift: 0,
   };
   for (const entry of result.entries) {
     expect(entry.closeHint.trim().length).toBeGreaterThan(0);
@@ -136,6 +137,7 @@ describe('判断队列 inbox/v1', () => {
         proposal: 0,
         inquiry: 0,
         contract_deviation: 0,
+        scope_drift: 0,
       },
     });
     // 没有可归类的闭环事件时是显式空数组。
@@ -1684,5 +1686,120 @@ describe('判断队列契约偏差 contract_deviation', () => {
       inbox(svc.state, { version }).entries.some((entry) => entry.type === 'contract_deviation'),
     ).toBe(false);
     expectConsistent(inbox(svc.state, { version }));
+  });
+});
+
+describe('判断队列范围漂移 scope_drift', () => {
+  type Service = ReturnType<typeof makeService>;
+
+  function addVersionGoal(svc: Service, versionId: string, name: string): string {
+    return svc.dispatch({
+      type: 'create_goal',
+      name,
+      content: `${name} 的内容`,
+      scope: 'version',
+      versionId,
+    })[0]!.nodeId!;
+  }
+
+  function recordAlignment(
+    svc: Service,
+    versionId: string,
+    clauses: Array<{ key: string; text: string; goalIds: string[] }>,
+  ): void {
+    svc.dispatch({
+      type: 'record_alignment',
+      versionId,
+      promise: svc.state.versions[versionId]!.description,
+      clauses,
+      supportGoals: [],
+      reason: '测试对账',
+    });
+  }
+
+  function recordScope(
+    svc: Service,
+    versionId: string,
+    targetKind: 'clause' | 'goal',
+    targetId: string,
+    targetSnapshot: string,
+    resolution: 'keep' | 'drop' | 'add' | 'defer' | 'replan',
+  ): void {
+    svc.dispatch({
+      type: 'record_scope_change',
+      versionId,
+      targetKind,
+      targetId,
+      targetSnapshot,
+      resolution,
+      reason: '测试范围决定',
+    });
+  }
+
+  it('只有未解释漂移进入队列；已解释漂移不入队；失效决定 warning 且提示重新决定', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    const goalA = addVersionGoal(svc, version, '目标 A');
+    const goalB = addVersionGoal(svc, version, '目标 B');
+    recordAlignment(svc, version, [
+      { key: 'c1', text: '已覆盖子句', goalIds: [goalA] },
+      { key: 'c2', text: '未覆盖子句', goalIds: [] },
+    ]);
+
+    const first = inbox(svc.state, { version });
+    const firstDrift = first.entries.filter((entry) => entry.type === 'scope_drift');
+    expect(firstDrift.map((entry) => [entry.sourceId, entry.severity])).toEqual([
+      ['uncovered_clause', 'warning'],
+      ['unmapped_goal', 'warning'],
+    ]);
+    expect(firstDrift.map((entry) => entry.entityId)).toEqual([
+      `scope_drift:${version}:clause:c2`,
+      `scope_drift:${version}:goal:${goalB}`,
+    ]);
+    expect(firstDrift.every((entry) => entry.closeHint.trim().length > 0)).toBe(true);
+    // 同一 revision 输出稳定。
+    expect(inbox(svc.state, { version })).toEqual(first);
+    expectConsistent(first);
+
+    // 只解释子句：目标漂移仍然进入队列。
+    recordScope(svc, version, 'clause', 'c2', '未覆盖子句', 'keep');
+    expect(
+      inbox(svc.state, { version })
+        .entries.filter((entry) => entry.type === 'scope_drift')
+        .map((entry) => entry.sourceId),
+    ).toEqual(['unmapped_goal']);
+
+    // 再解释目标：未解释漂移清空，不重复刷屏。
+    recordScope(svc, version, 'goal', goalB, '目标 B', 'defer');
+    expect(
+      inbox(svc.state, { version }).entries.filter((entry) => entry.type === 'scope_drift'),
+    ).toEqual([]);
+
+    // 重新对账 + 目标改名：两条决定失效，各自一条 warning 并要求重新决定。
+    recordAlignment(svc, version, [
+      { key: 'c1', text: '已覆盖子句', goalIds: [goalA] },
+      { key: 'c2', text: '未覆盖子句（修订）', goalIds: [] },
+    ]);
+    svc.dispatch({ type: 'update_goal', goalId: goalB, patch: { name: '目标 B 改名' } });
+
+    const invalid = inbox(svc.state, { version });
+    const invalidDrift = invalid.entries.filter((entry) => entry.type === 'scope_drift');
+    expect(invalidDrift).toHaveLength(2);
+    expect(invalidDrift.every((entry) => entry.sourceId === 'invalid_decision')).toBe(true);
+    expect(invalidDrift.every((entry) => entry.severity === 'warning')).toBe(true);
+    expect(invalidDrift.every((entry) => entry.closeHint.includes('重新决定'))).toBe(true);
+    expect(invalidDrift.map((entry) => entry.entityId)).toEqual([
+      `scope_decision:${version}:clause:c2`,
+      `scope_decision:${version}:goal:${goalB}`,
+    ]);
+    expectConsistent(invalid);
+  });
+
+  it('没有对账记录时不产生范围漂移条目：先对账，才有可解释的漂移', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    addVersionGoal(svc, version, '目标 A');
+    const result = inbox(svc.state, { version });
+    expect(result.entries.some((entry) => entry.type === 'scope_drift')).toBe(false);
   });
 });

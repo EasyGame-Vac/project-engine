@@ -1,3 +1,4 @@
+import { effectiveScope } from './alignment.js';
 import { containingVersionId, type BriefVersionQa } from './brief.js';
 import { buildWorkReconcile, type WorkReconcileDeviation } from './contract.js';
 import {
@@ -79,7 +80,9 @@ export const INBOX_PROJECT_SCOPE_NAME = '项目级' as const;
  * - proposal：待批提案（基线过期时为 blocking）；
  * - inquiry：未回答的问询（blocking 问询为 blocking，其余为 warning）；
  * - contract_deviation：回合契约对账偏差（未确认 blocking → blocking，已确认 → info，
- *   未确认 warning → warning；contract_missing 只是提示，不进入队列）。
+ *   未确认 warning → warning；contract_missing 只是提示，不进入队列）；
+ * - scope_drift：对账漂移的范围决定状态（只有未解释漂移 → warning；
+ *   失效决定 → warning 并提示重新决定；已解释漂移不进入队列）。
  */
 export type InboxEntryType =
   | 'finding'
@@ -91,7 +94,8 @@ export type InboxEntryType =
   | 'blocked'
   | 'proposal'
   | 'inquiry'
-  | 'contract_deviation';
+  | 'contract_deviation'
+  | 'scope_drift';
 
 /** 固定类型顺序。 */
 export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
@@ -105,6 +109,7 @@ export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
   'proposal',
   'inquiry',
   'contract_deviation',
+  'scope_drift',
 ];
 
 /** 默认条目上限：跨版本聚合可能很重，默认截断；--limit 可调整。 */
@@ -1058,6 +1063,73 @@ function contractDeviationEntry(
   };
 }
 
+/** 未解释漂移固定 warning：提醒复核，不冒充 blocking 门禁。 */
+const INBOX_SCOPE_DRIFT_SEVERITY: InboxSeverity = 'warning';
+
+/** 失效决定固定 warning：需要重新决定，但不阻断任何命令。 */
+const INBOX_SCOPE_DECISION_SEVERITY: InboxSeverity = 'warning';
+
+/**
+ * 范围漂移条目：复用 alignment/v1 的 effectiveScope，不在这里重算决定匹配。
+ *
+ * 固定规则：
+ * - 只有未解释漂移进入队列（warning）；已解释漂移仍保留在对账投影里，不重复刷屏；
+ * - 失效决定单独一条 warning，关闭方式明确要求重新决定；
+ * - 没有对账记录时不产生条目：先有对账，才有可解释的漂移。
+ */
+function scopeDriftEntries(
+  state: ProjectState,
+  board: MissionBoard,
+  generatedAt: string,
+): InboxEntry[] {
+  const version = board.contract.target;
+  const effective = effectiveScope(state, version.id, { generatedAt });
+  if (effective.latest === null) return [];
+  const since = effective.latest.recordedAt;
+  const entries: InboxEntry[] = [];
+
+  for (const drift of effective.drift) {
+    // 已解释漂移不重复刷屏；失效决定由下面的「需要重新决定」条目统一提示。
+    if (drift.explained || drift.invalidDecision !== null) continue;
+    const clause = drift.kind === 'uncovered_clause';
+    entries.push({
+      entityId: `scope_drift:${version.id}:${drift.targetKind}:${drift.targetId}`,
+      type: 'scope_drift',
+      severity: INBOX_SCOPE_DRIFT_SEVERITY,
+      versionId: version.id,
+      versionName: version.name,
+      sourceId: drift.kind,
+      message: clause
+        ? `版本「${version.name}」对账子句「${drift.snapshot}」（${drift.targetId}）未覆盖任何当前有效目标，且没有范围决定解释`
+        : `版本「${version.name}」目标「${drift.snapshot}」（${drift.targetId}）未被任何对账子句或支撑目标引用，且没有范围决定解释`,
+      closeHint: clause
+        ? `rdhub scope ${version.name} 查看漂移；rdhub align record <文件> 重新对账，或 rdhub scope record ${version.name} --from <文件> 记录范围决定`
+        : `rdhub scope ${version.name} 查看漂移；为目标补充子句引用后 rdhub align record <文件>，或 rdhub scope record ${version.name} --from <文件> 记录范围决定`,
+      since,
+      ageDays: ageDaysOf(since, generatedAt),
+    });
+  }
+
+  for (const decision of effective.invalidDecisions) {
+    entries.push({
+      entityId: `scope_decision:${version.id}:${decision.targetKind}:${decision.targetId}`,
+      type: 'scope_drift',
+      severity: INBOX_SCOPE_DECISION_SEVERITY,
+      versionId: version.id,
+      versionName: version.name,
+      sourceId: 'invalid_decision',
+      message: `版本「${version.name}」的范围决定 ${decision.decisionId}（${decision.targetKind} ${decision.targetId} → ${decision.resolution}）已失效（${
+        decision.invalidReason === 'target_missing' ? '目标已不存在' : '目标快照已变化'
+      }）：需要重新决定`,
+      closeHint: `rdhub scope ${version.name} 查看失效决定：需要重新决定；rdhub scope record ${version.name} --from <文件>`,
+      since: decision.recordedAt,
+      ageDays: ageDaysOf(decision.recordedAt, generatedAt),
+    });
+  }
+
+  return entries;
+}
+
 /**
  * 未处置审查发现条目：直接复用 finding/v1 的 open 投影，不重算处置规则。
  *
@@ -1199,6 +1271,9 @@ function entriesOfBoard(
     entries.push(findingEntry(state, board, finding));
   }
 
+  // 对账漂移与范围决定：与 alignment / brief 共用 effectiveScope，不重算匹配规则。
+  entries.push(...scopeDriftEntries(state, board, options.generatedAt));
+
   for (const qa of options.versionQa ?? []) {
     const entry = qaEntry(state, board, qa);
     if (entry !== null) entries.push(entry);
@@ -1335,6 +1410,7 @@ function countEntries(entries: readonly InboxEntry[]): InboxCounts {
     proposal: 0,
     inquiry: 0,
     contract_deviation: 0,
+    scope_drift: 0,
   };
   for (const entry of entries) {
     bySeverity[entry.severity] += 1;

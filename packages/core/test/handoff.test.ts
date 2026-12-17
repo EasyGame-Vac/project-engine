@@ -353,3 +353,68 @@ describe('接手包 pending 契约偏差', () => {
     ).toBe(false);
   });
 });
+
+describe('接手包 pending 范围漂移', () => {
+  it('消费同一 scope_drift 条目：未解释漂移 warning，已解释漂移不入队', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    svc.dispatch({ type: 'set_version_expectation', versionId: version, expectation: 'V1 预期' });
+    const goal = svc.dispatch({
+      type: 'create_goal',
+      name: '目标 A',
+      content: '目标 A 的内容',
+      scope: 'version',
+      versionId: version,
+    })[0]!.nodeId!;
+    svc.dispatch({
+      type: 'record_alignment',
+      versionId: version,
+      promise: svc.state.versions[version]!.description,
+      clauses: [{ key: 'c1', text: '未覆盖子句', goalIds: [] }],
+      supportGoals: [],
+      reason: '测试对账',
+    });
+
+    const options = { generatedAt: GENERATED_AT, version, limit: 50 };
+    const inbox = buildInbox(svc.state, options);
+    const handoff = buildHandoff(svc.state, options);
+    const inboxDrift = inbox.entries.filter((entry) => entry.type === 'scope_drift');
+    const pendingDrift = handoff.pending.groups
+      .flatMap((group) => group.entries)
+      .filter((entry) => entry.type === 'scope_drift');
+
+    // 接手包不另算：pending 里的条目与 inbox 完全一致。
+    expect(pendingDrift).toEqual(inboxDrift);
+    expect(pendingDrift.map((entry) => entry.entityId)).toEqual([
+      `scope_drift:${version}:clause:c1`,
+      `scope_drift:${version}:goal:${goal}`,
+    ]);
+    expect(pendingDrift.every((entry) => entry.severity === 'warning')).toBe(true);
+
+    svc.dispatch({
+      type: 'record_scope_change',
+      versionId: version,
+      targetKind: 'clause',
+      targetId: 'c1',
+      targetSnapshot: '未覆盖子句',
+      resolution: 'keep',
+      reason: '有意调整',
+    });
+    svc.dispatch({
+      type: 'record_scope_change',
+      versionId: version,
+      targetKind: 'goal',
+      targetId: goal,
+      targetSnapshot: '目标 A',
+      resolution: 'defer',
+      reason: '下版再做',
+    });
+
+    const explainedHandoff = buildHandoff(svc.state, options);
+    expect(
+      explainedHandoff.pending.groups
+        .flatMap((group) => group.entries)
+        .filter((entry) => entry.type === 'scope_drift'),
+    ).toEqual([]);
+  });
+});

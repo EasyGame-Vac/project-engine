@@ -504,9 +504,16 @@ describe('版本开工包对账分节 alignment', () => {
         clauses: 0,
         covered: 0,
         uncovered: 0,
+        explainedClauses: 0,
+        unexplainedClauses: 0,
         mappedGoals: 0,
         unmappedGoals: 0,
+        explainedGoals: 0,
+        unexplainedGoals: 0,
         supportGoals: 0,
+        decisions: 0,
+        invalidDecisions: 0,
+        drift: 0,
       },
     });
   });
@@ -539,9 +546,16 @@ describe('版本开工包对账分节 alignment', () => {
       clauses: 7,
       covered: 0,
       uncovered: 7,
+      explainedClauses: 0,
+      unexplainedClauses: 7,
       mappedGoals: 1,
       unmappedGoals: 6,
+      explainedGoals: 0,
+      unexplainedGoals: 6,
       supportGoals: 1,
+      decisions: 0,
+      invalidDecisions: 0,
+      drift: 13,
     });
 
     // 对账只是提示：缺口、下一步、可开工 / 被阻塞与进度都不变。
@@ -550,6 +564,107 @@ describe('版本开工包对账分节 alignment', () => {
     expect(after.readyItems).toEqual(before.readyItems);
     expect(after.blockedItems).toEqual(before.blockedItems);
     expect(after.progress).toEqual(before.progress);
+  });
+
+  it('范围决定带出已解释数与失效决定数：只读，不改变缺口 / 下一步 / 可开工', () => {
+    const svc = makeService();
+    const version = addVersionWithDelivery(svc, 'V0.1', '这一版交付对账');
+    const goalA = addVersionGoal(svc, version, '目标 A');
+    const goalB = addVersionGoal(svc, version, '目标 B');
+    recordAlignment(svc, version, [
+      { key: 'c1', text: '已覆盖子句', goalIds: [goalA] },
+      { key: 'c2', text: '未覆盖子句', goalIds: [] },
+    ]);
+
+    const before = versionBrief(svc.state, version);
+    svc.dispatch({
+      type: 'record_scope_change',
+      versionId: version,
+      targetKind: 'clause',
+      targetId: 'c2',
+      targetSnapshot: '未覆盖子句',
+      resolution: 'keep',
+      reason: '有意的范围调整',
+    });
+    svc.dispatch({
+      type: 'record_scope_change',
+      versionId: version,
+      targetKind: 'goal',
+      targetId: goalB,
+      targetSnapshot: '目标 B',
+      resolution: 'defer',
+      reason: '下一版再做',
+    });
+
+    const explained = versionBrief(svc.state, version);
+    expect(explained.alignment.counts).toMatchObject({
+      covered: 1,
+      uncovered: 1,
+      explainedClauses: 1,
+      unexplainedClauses: 0,
+      mappedGoals: 1,
+      unmappedGoals: 1,
+      explainedGoals: 1,
+      unexplainedGoals: 0,
+      decisions: 2,
+      invalidDecisions: 0,
+      drift: 0,
+    });
+    const clause = explained.alignment.clauses.find((entry) => entry.key === 'c2')!;
+    // 原始事实仍是未覆盖；explained 不是「已覆盖」。
+    expect(clause).toMatchObject({ covered: false, explained: true });
+    expect(clause.decision).toMatchObject({ resolution: 'keep', valid: true });
+    expect(
+      explained.alignment.unmappedGoals.find((entry) => entry.id === goalB),
+    ).toMatchObject({ explained: true });
+
+    // 只读提示：门禁相关分节完全不变。
+    expect(explained.gaps).toEqual(before.gaps);
+    expect(explained.nextAdvances).toEqual(before.nextAdvances);
+    expect(explained.readyItems).toEqual(before.readyItems);
+    expect(explained.blockedItems).toEqual(before.blockedItems);
+    expect(explained.progress).toEqual(before.progress);
+
+    // 已解释漂移不进入判断队列的 scope_drift 条目，接手包 pending 同口径。
+    const queue = buildInbox(svc.state, { generatedAt: GENERATED_AT, version });
+    expect(queue.entries.filter((entry) => entry.type === 'scope_drift')).toEqual([]);
+    const handoff = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+    expect(
+      handoff.pending.groups
+        .flatMap((group) => group.entries)
+        .filter((entry) => entry.type === 'scope_drift'),
+    ).toEqual([]);
+
+    // 重新对账 + 目标改名：旧决定失效，摘要带出失效决定数并提示重新决定。
+    recordAlignment(svc, version, [
+      { key: 'c1', text: '已覆盖子句', goalIds: [goalA] },
+      { key: 'c2', text: '未覆盖子句（修订）', goalIds: [] },
+    ]);
+    svc.dispatch({ type: 'update_goal', goalId: goalB, patch: { name: '目标 B 改名' } });
+
+    const invalid = versionBrief(svc.state, version);
+    expect(invalid.alignment.counts).toMatchObject({
+      covered: 1,
+      uncovered: 1,
+      explainedClauses: 0,
+      unexplainedClauses: 1,
+      mappedGoals: 1,
+      unmappedGoals: 1,
+      explainedGoals: 0,
+      unexplainedGoals: 1,
+      decisions: 0,
+      invalidDecisions: 2,
+      drift: 2,
+    });
+
+    const invalidQueue = buildInbox(svc.state, { generatedAt: GENERATED_AT, version });
+    const scopeDrift = invalidQueue.entries.filter((entry) => entry.type === 'scope_drift');
+    expect(scopeDrift).toHaveLength(2);
+    expect(scopeDrift.every((entry) => entry.severity === 'warning')).toBe(true);
+    expect(scopeDrift.every((entry) => entry.sourceId === 'invalid_decision')).toBe(true);
+    expect(scopeDrift.every((entry) => entry.closeHint.includes('重新决定'))).toBe(true);
+    expect(invalid.gaps).toEqual(before.gaps);
+    expect(invalid.readyItems).toEqual(before.readyItems);
   });
 });
 
