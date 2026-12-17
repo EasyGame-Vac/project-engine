@@ -125,6 +125,7 @@ import {
   type WorkBrief,
   type WorkContract,
   type WorkEpisode,
+  type WorkReconcile,
   type WorkThread,
 } from '@project-engine/core';
 import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/schema';
@@ -728,6 +729,27 @@ function renderWorkContract(contract: WorkContract): string[] {
   return lines;
 }
 
+/** 回合对账分节：固定 code 顺序、来源实体与关闭提示；只读，不重判规则。 */
+function renderWorkReconcile(reconcile: WorkReconcile): string[] {
+  const lines: string[] = [];
+  lines.push(
+    `回合对账（${reconcile.schemaVersion}）：blocking ${reconcile.counts.blocking} · warning ${reconcile.counts.warning} · info ${reconcile.counts.info} · ready ${
+      reconcile.ready ? '是' : '否'
+    }`,
+  );
+  if (reconcile.deviations.length === 0) {
+    lines.push('  （无偏差）');
+    return lines;
+  }
+  for (const deviation of reconcile.deviations) {
+    lines.push(
+      `  - [${deviation.severity}] ${deviation.code} · entity=${deviation.entityId} · ${deviation.message}`,
+    );
+    lines.push(`      关闭：${deviation.closeHint}`);
+  }
+  return lines;
+}
+
 /** 工作回合的人读分节；--json 时才输出完整协议。 */
 function renderWorkEpisode(episode: WorkEpisode, workContract: WorkContract): string {
   const lines: string[] = [];
@@ -877,6 +899,9 @@ function renderWorkEpisode(episode: WorkEpisode, workContract: WorkContract): st
   lines.push('');
 
   lines.push(...renderWorkContract(workContract));
+  lines.push('');
+
+  lines.push(...renderWorkReconcile(episode.reconcile));
   lines.push('');
 
   lines.push(`待决问题：${episode.openQuestions.length} 条`);
@@ -3898,7 +3923,11 @@ const handlers: Record<string, Handler> = {
         ...(goal === undefined ? {} : { goal }),
       });
     } catch (error) {
-      if (error instanceof DomainError) fail(error.message);
+      if (error instanceof DomainError) {
+        // 契约偏差是 accept 门禁：保留原错误码与结构化偏差，CLI 错误里直接指向 work 对账。
+        if (error.code === 'WORK_CONTRACT_DEVIATION') failDomain(error);
+        fail(error.message);
+      }
       throw error;
     }
 

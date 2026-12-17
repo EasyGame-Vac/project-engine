@@ -11,6 +11,7 @@ import {
 import { changesForItem, projectChanges, type ChangeRecord } from './changes.js';
 import { projectChecks, type CriterionCheck } from './checks.js';
 import type { Command } from './commands.js';
+import { buildWorkReconcile, type WorkReconcile } from './contract.js';
 import { DomainError } from './errors.js';
 import {
   ACTIONABLE_FINDING_STATUSES,
@@ -245,6 +246,8 @@ export interface WorkEpisode {
    * 只增字段：完整回合明细仍用 thread 命令；这里只放 id、状态与一句话。
    */
   thread: WorkThreadSummary;
+  /** 回合对账：契约承诺与当前事实的偏差；blocking 门禁只作用于 accept。 */
+  reconcile: WorkReconcile;
 }
 
 export interface BuildWorkEpisodeOptions extends BuildWorkBriefOptions {
@@ -743,6 +746,31 @@ export function draftWorkVerdictPlan(
       );
     }
 
+    const reconcile = buildWorkReconcile(state, item.id);
+    const blockingDeviations = reconcile.deviations.filter(
+      (deviation) => deviation.severity === 'blocking',
+    );
+    if (blockingDeviations.length > 0) {
+      const deviationText = blockingDeviations
+        .map(
+          (deviation) =>
+            `${deviation.code}@${deviation.entityId} ${deviation.message}（关闭：${deviation.closeHint}）`,
+        )
+        .join('；');
+      throw new DomainError(
+        'WORK_CONTRACT_DEVIATION',
+        `存在未确认的契约阻断偏差，不能接受完成：${deviationText}。` +
+          `请运行 rdhub work ${item.name} 查看对账并补齐事实，或改判 --verdict rework|redirect`,
+        {
+          itemId: item.id,
+          verdict: input.verdict,
+          contractId: reconcile.contractId,
+          codes: [...new Set(blockingDeviations.map((deviation) => deviation.code))],
+          deviations: blockingDeviations,
+        },
+      );
+    }
+
     const review = buildReview(state, contract);
     if (!review.readyToComplete) {
       throw new DomainError(
@@ -1079,5 +1107,6 @@ export function buildWorkEpisode(
     openQuestions: openQuestionsOf(contract, review),
     openInquiries: openInquiriesOf(state, contract.target.id, versionId),
     thread,
+    reconcile: buildWorkReconcile(state, contract.target.id),
   };
 }

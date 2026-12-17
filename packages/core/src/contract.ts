@@ -13,6 +13,9 @@
 import { changesForItem } from './changes.js';
 import { projectChecks } from './checks.js';
 import { DomainError } from './errors.js';
+import { openActionableFindingsFor } from './findings.js';
+import { itemParentId } from './graph.js';
+import { buildInquiries } from './inquiry.js';
 import type {
   CriterionStatus,
   DomainEvent,
@@ -318,5 +321,217 @@ export function buildWorkContract(state: ProjectState, itemId: string): WorkCont
     latest: latest === null ? null : latestOf(latest),
     criteria,
     changesSince: changesSinceOf(state, item.id, latest?.projectRevision ?? null),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 回合对账 reconcile/v1：把契约承诺与当前事实放在同一张桌上
+// ---------------------------------------------------------------------------
+
+/** 回合对账协议版本；只读投影，不新增事件或存储。 */
+export const WORK_RECONCILE_SCHEMA_VERSION = 'reconcile/v1' as const;
+
+/** 对账偏差严重度：只有 blocking 阻断 accept，warning 只展示，info 仅提示。 */
+export type WorkReconcileSeverity = 'blocking' | 'warning' | 'info';
+
+/** 固定偏差 code；数组顺序就是同一 revision 下的输出顺序。 */
+export const WORK_RECONCILE_CODES = [
+  'criterion_unmet',
+  'no_evidence',
+  'check_failed',
+  'check_stale',
+  'change_after_contract',
+  'open_finding',
+  'unanswered_inquiry',
+  'contract_missing',
+] as const;
+
+export type WorkReconcileCode = (typeof WORK_RECONCILE_CODES)[number];
+
+/** 固定严重度表：blocking 是契约内条件的硬事实缺口，其余先只展示。 */
+export const WORK_RECONCILE_SEVERITY: Record<WorkReconcileCode, WorkReconcileSeverity> = {
+  criterion_unmet: 'blocking',
+  no_evidence: 'blocking',
+  check_failed: 'blocking',
+  check_stale: 'blocking',
+  change_after_contract: 'warning',
+  open_finding: 'warning',
+  unanswered_inquiry: 'warning',
+  contract_missing: 'info',
+};
+
+/** 一条契约偏差：来源实体、短说明与关闭提示。 */
+export interface WorkReconcileDeviation {
+  code: WorkReconcileCode;
+  severity: WorkReconcileSeverity;
+  /** 需要处理或复核的实体 id（事项、验收条件、改动、发现或问询）。 */
+  entityId: string;
+  message: string;
+  closeHint: string;
+}
+
+export interface WorkReconcileCounts {
+  blocking: number;
+  warning: number;
+  info: number;
+  total: number;
+}
+
+/** reconcile/v1 固定输出。 */
+export interface WorkReconcile {
+  schemaVersion: typeof WORK_RECONCILE_SCHEMA_VERSION;
+  projectId: string;
+  itemId: string;
+  revision: number;
+  contractStatus: WorkContractStatus;
+  contractId: string | null;
+  deviations: WorkReconcileDeviation[];
+  counts: WorkReconcileCounts;
+  /** 没有 blocking 偏差时为 true；info / warning 不影响 ready。 */
+  ready: boolean;
+}
+
+function versionIdOf(state: ProjectState, itemId: string): string | null {
+  const seen = new Set<string>([itemId]);
+  let cursor = itemParentId(state, itemId);
+  while (cursor !== null && !seen.has(cursor)) {
+    seen.add(cursor);
+    const version = state.versions[cursor];
+    if (version !== undefined) return version.deletedAt === null ? cursor : null;
+    cursor = state.items[cursor] === undefined ? null : itemParentId(state, cursor);
+  }
+  return null;
+}
+
+const WORK_RECONCILE_CODE_RANK: Record<WorkReconcileCode, number> = Object.fromEntries(
+  WORK_RECONCILE_CODES.map((code, index) => [code, index]),
+) as Record<WorkReconcileCode, number>;
+
+/**
+ * 构建 reconcile/v1 纯投影：契约承诺 vs 当前事实。
+ *
+ * 只读、不产生事件：
+ * - 没有契约时只给一条 contract_missing(info)，accept 维持原行为；
+ * - blocking 只覆盖契约内条件的硬事实缺口（未满足、无证据、检查失败 / 过期）；
+ * - 契约后的改动、未处置发现、未回答问询先按 warning；
+ * - 固定 code 顺序，再按 entityId / message 排序，同一 revision 输出稳定。
+ */
+export function buildWorkReconcile(state: ProjectState, itemId: string): WorkReconcile {
+  const contract = buildWorkContract(state, itemId);
+  const item = state.items[contract.itemId]!;
+  const deviations: WorkReconcileDeviation[] = [];
+
+  if (contract.status === 'none' || contract.latest === null) {
+    deviations.push({
+      code: 'contract_missing',
+      severity: WORK_RECONCILE_SEVERITY.contract_missing,
+      entityId: item.id,
+      message: `事项「${item.name}」尚未记录回合契约：承诺与事实尚未对账`,
+      closeHint: `记录回合契约：rdhub work contract ${item.name} --criterion <id> --intent <文本> --stop <文本> --reason <原因>`,
+    });
+  } else {
+    for (const criterion of contract.criteria) {
+      const label = `${criterion.description}（${criterion.id}）`;
+      if (criterion.status !== 'met') {
+        deviations.push({
+          code: 'criterion_unmet',
+          severity: WORK_RECONCILE_SEVERITY.criterion_unmet,
+          entityId: criterion.id,
+          message: `契约验收条件未满足（${criterion.status}）：${label}`,
+          closeHint: `补齐验收条件事实（先补证据再标记满足）：rdhub evidence ${item.name} --criterion ${criterion.id} --uri <链接>；rdhub criterion met ${item.name} ${criterion.id}`,
+        });
+      }
+      if (criterion.evidenceCount === 0) {
+        deviations.push({
+          code: 'no_evidence',
+          severity: WORK_RECONCILE_SEVERITY.no_evidence,
+          entityId: criterion.id,
+          message: `契约验收条件缺少证据：${label}`,
+          closeHint: `补证据：rdhub evidence ${item.name} --criterion ${criterion.id} --uri <链接>`,
+        });
+      }
+      if (criterion.latestCheck === 'fail') {
+        deviations.push({
+          code: 'check_failed',
+          severity: WORK_RECONCILE_SEVERITY.check_failed,
+          entityId: criterion.id,
+          message: `契约验收条件的检查未通过：${label}`,
+          closeHint: `重跑检查：rdhub check ${item.name} --criterion ${criterion.id} -- <命令>`,
+        });
+      }
+      if (criterion.latestCheck === 'stale') {
+        deviations.push({
+          code: 'check_stale',
+          severity: WORK_RECONCILE_SEVERITY.check_stale,
+          entityId: criterion.id,
+          message: `契约验收条件的检查已过期：${label}`,
+          closeHint: `重跑检查：rdhub check ${item.name} --criterion ${criterion.id} -- <命令>`,
+        });
+      }
+    }
+
+    for (const change of changesForItem(state, item.id)) {
+      if (change.recordedRevision <= contract.latest.revision) continue;
+      deviations.push({
+        code: 'change_after_contract',
+        severity: WORK_RECONCILE_SEVERITY.change_after_contract,
+        entityId: change.changeId,
+        message: `契约（revision ${contract.latest.revision}）之后有改动（revision ${change.recordedRevision}）：${change.summary}`,
+        closeHint: `确认改动后继续：rdhub work ack ${item.name} --reason <原因>`,
+      });
+    }
+
+    for (const finding of openActionableFindingsFor(state, item.id)) {
+      deviations.push({
+        code: 'open_finding',
+        severity: WORK_RECONCILE_SEVERITY.open_finding,
+        entityId: finding.findingId,
+        message: `未处置审查发现（${finding.findingStatus}，条件 ${finding.criterionId}）：${finding.note}`,
+        closeHint: `处置发现：rdhub finding resolve ${finding.findingId} --resolution <fixed|accepted|deferred|invalid> --reason <原因>`,
+      });
+    }
+
+    const versionId = versionIdOf(state, item.id);
+    const eventCount = Array.isArray(state.events) ? state.events.length : 0;
+    const openInquiries = buildInquiries(state, {
+      status: 'open',
+      limit: eventCount + 1,
+    }).entries.filter(
+      (entry) =>
+        entry.scope === 'project' ||
+        (entry.scope === 'item' && entry.scopeId === item.id) ||
+        (entry.scope === 'version' && versionId !== null && entry.scopeId === versionId),
+    );
+    for (const inquiry of openInquiries) {
+      deviations.push({
+        code: 'unanswered_inquiry',
+        severity: WORK_RECONCILE_SEVERITY.unanswered_inquiry,
+        entityId: inquiry.id,
+        message: `未回答问询：${inquiry.question}`,
+        closeHint: `回答问询：rdhub inquiry answer ${inquiry.id} --option <n>|--text <回答> --reason <原因>`,
+      });
+    }
+  }
+
+  deviations.sort(
+    (left, right) =>
+      WORK_RECONCILE_CODE_RANK[left.code] - WORK_RECONCILE_CODE_RANK[right.code] ||
+      left.entityId.localeCompare(right.entityId) ||
+      left.message.localeCompare(right.message),
+  );
+
+  const counts: WorkReconcileCounts = { blocking: 0, warning: 0, info: 0, total: deviations.length };
+  for (const deviation of deviations) counts[deviation.severity] += 1;
+
+  return {
+    schemaVersion: WORK_RECONCILE_SCHEMA_VERSION,
+    projectId: state.project.id,
+    itemId: item.id,
+    revision: state.project.revision,
+    contractStatus: contract.status,
+    contractId: contract.latest?.contractId ?? null,
+    deviations,
+    counts,
+    ready: counts.blocking === 0,
   };
 }
