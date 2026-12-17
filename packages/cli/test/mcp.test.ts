@@ -4,6 +4,7 @@ import {
   DomainError,
   MEMORY_DRAFT_SCHEMA_VERSION,
   ProjectService,
+  buildAuditContext,
   buildDeliveryJudgment,
   buildJudgment,
   buildMemoryReview,
@@ -291,7 +292,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定十八个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定二十个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -321,7 +322,15 @@ describe('MCP stdio 协议帧', () => {
       'judge_item',
       'judge_delivery',
       'propose_review',
+      'audit_context',
+      'propose_audit',
     ]);
+    // 只有读取 / 提案入口：不暴露完成、批准或应用工具。
+    expect(
+      tools
+        .map((tool) => String(tool['name']))
+        .filter((name) => /complete|approve|apply/.test(name)),
+    ).toEqual([]);
     for (const tool of tools) {
       expect(typeof tool['description']).toBe('string');
       const schema = tool['inputSchema'] as Record<string, unknown>;
@@ -1146,6 +1155,218 @@ describe('MCP 预审提案工具', () => {
     expect(invalid.parsed['code']).toBe('INVALID_ARGUMENT');
     expect(dispatch).not.toHaveBeenCalled();
     expect(svc.revision).toBe(revision);
+  });
+});
+
+describe('MCP 核对工具', () => {
+  function makeAuditProject() {
+    const project = makeProject();
+    project.svc.dispatch({
+      type: 'add_criterion',
+      nodeId: project.itemId,
+      description: '测试通过',
+      required: true,
+    });
+    const criterionId = project.svc.state.items[project.itemId]!.criteria[0]!.id;
+    return { ...project, criterionId };
+  }
+
+  function auditDraft(itemId: string, criterionId: string, proposalId: string) {
+    return {
+      item: itemId,
+      reason: '核对测试通过',
+      verdict: 'approve',
+      assessments: [{ criterionId, verdict: 'supported', note: '证据充分' }],
+      proposalId,
+    };
+  }
+
+  it('audit_context 与 buildAuditContext 同源：只读，不产生事件、不推进 revision', async () => {
+    const { svc, itemId, backend, dispatch } = makeAuditProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildAuditContext(svc.state, itemId, { generatedAt: svc.state.project.updatedAt }),
+      ),
+    ) as Record<string, unknown>;
+
+    const byId = toolPayload(await callToolFrame(session, 'audit_context', { item: itemId }, 1));
+    expect(byId.isError).toBe(false);
+    expect(byId.parsed).toEqual(expected);
+    expect(byId.parsed['schemaVersion']).toBe('audit-context/v1');
+    expect(byId.parsed['boundary']).toMatchObject({ readOnly: true, writes: [] });
+
+    const byName = toolPayload(
+      await callToolFrame(session, 'audit_context', { item: '实现登录' }, 2),
+    );
+    expect(byName.isError).toBe(false);
+    expect(byName.parsed).toEqual(expected);
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('audit_context 未知事项是工具错误，缺参数是协议错误', async () => {
+    const { svc, backend } = makeAuditProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const unknown = toolPayload(
+      await callToolFrame(session, 'audit_context', { item: '不存在' }, 1),
+    );
+    expect(unknown.isError).toBe(true);
+    expect(unknown.parsed['code']).toBe('NODE_NOT_FOUND');
+    expect(typeof unknown.parsed['message']).toBe('string');
+    expect(unknown.parsed['details']).toBeTruthy();
+
+    const missing = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'audit_context', arguments: {} },
+    });
+    expect(missing).toMatchObject({
+      id: 2,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('propose_audit dryRun 只校验不落库，返回提案摘要', async () => {
+    const { svc, itemId, backend, dispatch, criterionId } = makeAuditProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_audit',
+        { draft: auditDraft(itemId, criterionId, 'proposal:mcp-audit-dry'), dryRun: true },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: true,
+      proposalId: 'proposal:mcp-audit-dry',
+      planId: 'proposal:mcp-audit-dry',
+      baselineRevision: revision,
+      itemId,
+      blocking: 0,
+      warning: 0,
+      diff: { added: 0, updated: 0, removed: 0 },
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  it('propose_audit 只写一条 record_proposal（内含 record_review），不执行审查命令', async () => {
+    const { svc, itemId, backend, dispatch, criterionId } = makeAuditProject();
+    const session = createMcpSession(backend);
+    const beforeItem = svc.state.items[itemId]!;
+    const revision = svc.revision;
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_audit',
+        { draft: auditDraft(itemId, criterionId, 'proposal:mcp-audit') },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: false,
+      proposalId: 'proposal:mcp-audit',
+      planId: 'proposal:mcp-audit',
+      baselineRevision: revision,
+      itemId,
+      revision: revision + 1,
+    });
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands).toHaveLength(1);
+    expect(sent.commands[0]!.type).toBe('record_review');
+
+    expect(svc.state.events.filter((event) => event.type === 'plan.proposed')).toHaveLength(1);
+    expect(svc.state.events.filter((event) => event.type === 'review.recorded')).toHaveLength(0);
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: 'proposal:mcp-audit', status: 'proposed' },
+    ]);
+    // 提案不是执行：事项对象不变。
+    expect(svc.state.items[itemId]).toBe(beforeItem);
+    expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('propose_audit 业务拒绝以 isError:true 的 { code, message, details } 返回且不写库', async () => {
+    const { svc, itemId, backend, dispatch, criterionId } = makeAuditProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const cases: Array<{ label: string; draft: Record<string, unknown>; code: string }> = [
+      {
+        label: '未知条件',
+        draft: {
+          ...auditDraft(itemId, criterionId, 'proposal:mcp-audit-missing'),
+          assessments: [{ criterionId: 'criterion_missing', verdict: 'supported', note: 'x' }],
+        },
+        code: 'NODE_NOT_FOUND',
+      },
+      {
+        label: '基线过期',
+        draft: {
+          ...auditDraft(itemId, criterionId, 'proposal:mcp-audit-stale'),
+          baselineRevision: revision - 1,
+        },
+        code: 'VERSION_CONFLICT',
+      },
+      {
+        label: '空评估',
+        draft: {
+          item: itemId,
+          reason: '空评估',
+          verdict: 'approve',
+          assessments: [],
+          proposalId: 'proposal:mcp-audit-empty',
+        },
+        code: 'INVALID_ARGUMENT',
+      },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'propose_audit', { draft: entry.draft }, index + 1),
+      );
+      expect(payload.isError, entry.label).toBe(true);
+      expect(payload.parsed['code'], entry.label).toBe(entry.code);
+      expect(typeof payload.parsed['message'], entry.label).toBe('string');
+      expect(payload.parsed['details'], entry.label).toBeTruthy();
+      expect(svc.revision, entry.label).toBe(revision);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const missingDraft = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'propose_audit', arguments: {} },
+    });
+    expect(missingDraft).toMatchObject({
+      id: 10,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
   });
 });
 

@@ -4,6 +4,8 @@ import {
   SCOPE_REASON_MAX_LENGTH,
   SCOPE_RESOLUTIONS,
   SCOPE_TARGET_KINDS,
+  buildAuditContext,
+  buildAuditProposalCommand,
   buildScope,
   buildJudgment,
   buildDeliveryJudgment,
@@ -20,6 +22,7 @@ import {
   type AgentToolBackend,
   type AgentToolDefinition,
   type AgentToolDispatchResult,
+  type AuditContext,
   type Command,
   type DeliveryJudgment,
   type ErrorCode,
@@ -400,6 +403,55 @@ const REVIEW_PROPOSAL_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const AUDIT_CONTEXT_NAME = 'audit_context';
+const PROPOSE_AUDIT_NAME = 'propose_audit';
+
+/**
+ * 核对工具：读只调用 core 的 buildAuditContext，写只把 audit-draft/v1
+ * 构造成一条 record_proposal（内含唯一一条 record_review）并交给命令层；
+ * MCP 不复制规则，也不提供批准 / 应用 / 完成入口。
+ */
+const AUDIT_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: AUDIT_CONTEXT_NAME,
+    description:
+      '读取核对上下文 audit-context/v1：事项事实与验收、版本承诺与对账、逐条件的证据 / 检查 / 发现 / 可证伪提示、事项改动与 diff 工件摘要。只读；与 CLI `rdhub audit context` 同源。MCP 不运行 git，diff 工件未注入时显式标记 unavailable。不写库、不产生事件、不改 revision。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        item: {
+          type: 'string',
+          minLength: 1,
+          description: '事项 id 或唯一名称。',
+        },
+      },
+      required: ['item'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: PROPOSE_AUDIT_NAME,
+    description:
+      '把核对草案落成提案：audit-draft/v1 编译成一条 record_review，再包成一条 record_proposal，复用既有 checkPlan 预演与事实 diff，最后由命令层写入。草案结构与引用由 core 校验；只记录提案，不执行内嵌的 record_review，不批准、不应用。dryRun 时只校验并返回摘要，不写入。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        draft: {
+          type: 'object',
+          description:
+            '核对草案对象（audit-draft/v1：{ item, reason, verdict, assessments, intent?, baselineRevision?, proposalId?, planId? }）。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '可选：只校验并返回提案摘要，不写入。',
+        },
+      },
+      required: ['draft'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -408,6 +460,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...JUDGMENT_TOOL_DEFINITIONS,
     ...DELIVERY_JUDGMENT_TOOL_DEFINITIONS,
     ...REVIEW_PROPOSAL_TOOL_DEFINITIONS,
+    ...AUDIT_TOOL_DEFINITIONS,
   ];
 }
 
@@ -788,6 +841,109 @@ async function proposeReview(
   };
 }
 
+/**
+ * 核对上下文：只读 getState 后调用 core 的 buildAuditContext，与 CLI 同口径。
+ * MCP 不运行 git，diff 工件不注入（由上下文显式标记不可用）；不写库、不改 revision。
+ */
+async function auditContext(backend: AgentToolBackend, input: unknown): Promise<AuditContext> {
+  const args = input as Record<string, unknown>;
+  const itemRef = requireScopeString(args['item'], 'item', AUDIT_CONTEXT_NAME);
+  const state = await backend.getState();
+  return buildAuditContext(state, itemRef, { generatedAt: state.project.updatedAt });
+}
+
+interface ProposeAuditOutput {
+  ok: true;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  itemId: string;
+  blocking: number;
+  warning: number;
+  diff: ProposalDiffSummary;
+  /** 写入后的 revision；dryRun 时为 null。 */
+  revision: number | null;
+  eventIds: string[];
+}
+
+/**
+ * 核对提案：只构造并（可选）写入 record_proposal，不执行内嵌的 record_review。
+ * 草案校验与 plan 检查复用 core 的 buildAuditProposalCommand，MCP 不新增规则或门禁。
+ */
+async function proposeAudit(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeAuditOutput> {
+  const tool = PROPOSE_AUDIT_NAME;
+  const args = input as Record<string, unknown>;
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', { tool, field: 'dryRun' });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+  const built = buildAuditProposalCommand(
+    state,
+    { draft: args['draft'], proposalId: context.ids.next('proposal') },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        itemId: built.itemId,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      itemId: built.itemId,
+      blocking: built.blocking,
+      warning: built.warning,
+      diff: built.diff,
+      revision: null,
+      eventIds: [],
+    };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ok: true,
+    dryRun: false,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    itemId: built.itemId,
+    blocking: built.blocking,
+    warning: built.warning,
+    diff: built.diff,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -822,6 +978,10 @@ async function callTool(
       output = await judgeDelivery(backend, args);
     } else if (name === PROPOSE_REVIEW_NAME) {
       output = await proposeReview(backend, args);
+    } else if (name === AUDIT_CONTEXT_NAME) {
+      output = await auditContext(backend, args);
+    } else if (name === PROPOSE_AUDIT_NAME) {
+      output = await proposeAudit(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }
