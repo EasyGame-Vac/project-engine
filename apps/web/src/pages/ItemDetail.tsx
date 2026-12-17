@@ -1,20 +1,32 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   FINDING_RESOLUTIONS,
   buildJudgment,
   buildReviewPacket,
   changesForItem,
+  createSystemContext,
   isItemActive,
   listGoals,
   listProgressRecords,
   type Command,
   type GoalRecord,
   type ItemReadModel,
+  type ProposalRecord,
 } from '@project-engine/core';
 import { DetailBar } from '../components/DetailBar';
 import { NodeDialog } from '../components/NodeDialog';
 import { Tag } from '../components/Pills';
 import { createGoalProgressResolver } from '../lib/goal-progress';
+import { api } from '../lib/api';
+import { ProposalDetail, inboxErrorText } from './Inbox';
+import {
+  acceptProposal,
+  itemPreReviewProposals,
+  proposalCurrentFacts,
+  proposalResolutionCommand,
+  proposalReviewViews,
+  reviewsAppliedSince,
+} from './proposal';
 import {
   CHANGE_EMPTY_TEXT,
   changeErrorText,
@@ -301,6 +313,7 @@ export function ItemDetailPage({
   onNavigate,
   onBack,
   onUpdateNode,
+  onReload,
   selectedNodeId,
 }: PageProps) {
   const state = workspace.service.state;
@@ -412,6 +425,50 @@ export function ItemDetailPage({
   const [editName, setEditName] = useState('');
   const [splittingId, setSplittingId] = useState<string | null>(null);
   const [splitName, setSplitName] = useState('');
+  const [proposalRejectReasons, setProposalRejectReasons] = useState<Record<string, string>>({});
+  const [proposalBusy, setProposalBusy] = useState<string | null>(null);
+  const [proposalError, setProposalError] = useState<string | null>(null);
+  const [proposalNotice, setProposalNotice] = useState<string | null>(null);
+  const [appliedProposal, setAppliedProposal] = useState<{
+    proposalId: string;
+    startRevision: number;
+    revision: number;
+  } | null>(null);
+
+  // 待处理预审提案来自 core 的提案投影；页面只按事项收窄，不重算状态。
+  const preReviewProposals = useMemo(
+    () => (selectedNodeId ? itemPreReviewProposals(state, selectedNodeId) : []),
+    [state, selectedNodeId],
+  );
+  const proposalContext = useMemo(
+    () => createSystemContext({ actor: { id: me.id, type: 'user' } }),
+    [me.id],
+  );
+  // 预审视图与「与当前事实的差异」都由 core 投影 / 预演计算，不在页面复制规则。
+  const preReviewViews = useMemo(
+    () =>
+      preReviewProposals.map((proposal) => ({
+        proposal,
+        reviews: proposalReviewViews(state, proposal),
+        current: proposalCurrentFacts(state, proposal, proposalContext),
+      })),
+    [preReviewProposals, state, proposalContext],
+  );
+  // 应用后新产生的审查直接读 review/v1，不解析批量结果拼发现。
+  const appliedReviews = useMemo(
+    () =>
+      appliedProposal === null || !selectedNodeId
+        ? []
+        : reviewsAppliedSince(state, selectedNodeId, appliedProposal.startRevision),
+    [state, appliedProposal, selectedNodeId],
+  );
+
+  useEffect(() => {
+    // 切换事项后旧提案的结果不再属于当前页面；只清展示，不改服务端事实。
+    setProposalError(null);
+    setProposalNotice(null);
+    setAppliedProposal(null);
+  }, [selectedNodeId]);
 
   if (!node) {
     return (
@@ -421,6 +478,84 @@ export function ItemDetailPage({
       </div>
     );
   }
+
+  /**
+   * 接受预审提案：未批准时先提交既有批准命令，再用批准后的 revision 走既有 plan apply。
+   * 失败原样展示服务端 code / 原因；不自动重试，也不在前端改提案状态。
+   */
+  const acceptProposalAction = (proposal: ProposalRecord) => {
+    if (proposalBusy !== null || !writable) return;
+    setProposalBusy(`${proposal.proposalId}:accept`);
+    setProposalError(null);
+    setProposalNotice(null);
+    setAppliedProposal(null);
+    void (async () => {
+      try {
+        const outcome = await acceptProposal(
+          { commandBatch: (body) => api.commandBatch(state.project.id, body) },
+          proposal,
+          state.project.revision,
+        );
+        setAppliedProposal({
+          proposalId: proposal.proposalId,
+          startRevision: outcome.applied.startRevision,
+          revision: outcome.applied.revision,
+        });
+        setProposalNotice(
+          `已接受提案 ${proposal.proposalId}：revision ${outcome.applied.startRevision} → ${outcome.applied.revision}；审查与发现以刷新后的结果为准。`,
+        );
+        setTab('reviews');
+      } catch (caught) {
+        setProposalError(inboxErrorText(caught));
+      } finally {
+        setProposalBusy(null);
+      }
+      // 无论成功失败都刷新：成功读回审查，失败纠正可能落后的本地状态；不自动重试。
+      await onReload().catch((caught: unknown) => setProposalError(inboxErrorText(caught)));
+    })();
+  };
+
+  /**
+   * 驳回预审提案：走既有 resolve_proposal（plan reject），理由必填。
+   * 空理由在本地先被拒绝，服务端仍会再校验一次。
+   */
+  const rejectProposalAction = (proposal: ProposalRecord) => {
+    if (proposalBusy !== null || !writable) return;
+    const reason = proposalRejectReasons[proposal.proposalId] ?? '';
+    let command: Command;
+    try {
+      command = proposalResolutionCommand(proposal.proposalId, 'reject', reason);
+    } catch (caught) {
+      setProposalError(caught instanceof Error ? caught.message : String(caught));
+      setProposalNotice(null);
+      return;
+    }
+    setProposalBusy(`${proposal.proposalId}:reject`);
+    setProposalError(null);
+    setProposalNotice(null);
+    void (async () => {
+      try {
+        const result = await api.commandBatch(state.project.id, {
+          commands: [command],
+          expectedRevision: state.project.revision,
+        });
+        setProposalNotice(
+          `已驳回提案 ${proposal.proposalId}：revision ${result.startRevision} → ${result.revision}；没有记录审查。`,
+        );
+        setProposalRejectReasons((current) => {
+          const next = { ...current };
+          delete next[proposal.proposalId];
+          return next;
+        });
+      } catch (caught) {
+        setProposalError(inboxErrorText(caught));
+      } finally {
+        setProposalBusy(null);
+      }
+      // 刷新失败只提示，不覆盖服务端裁决结果；不自动重试。
+      await onReload().catch((caught: unknown) => setProposalError(inboxErrorText(caught)));
+    })();
+  };
 
   const docLinks: { url: string; title?: string }[] = Array.isArray(node.metadata['docLinks'])
     ? (node.metadata['docLinks'] as { url: string; title?: string }[]).filter(
@@ -890,6 +1025,252 @@ export function ItemDetailPage({
       </div>
     );
 
+  /**
+   * 预审提案裁决面：展示 AI 当时看到的同一份事实（裁决 / 发现 / 差异），
+   * 接受只走既有 plan apply，驳回只走既有 plan reject；不在这里重算合法性。
+   */
+  const preReviewPanel = (
+    <div className="panel">
+      <div className="between">
+        <h2>预审提案 ({preReviewViews.length})</h2>
+        <span className="muted small">
+          接受 = 批准（如未批准）+ 应用；驳回 = 记录 plan.rejected
+        </span>
+      </div>
+      <p className="muted small">
+        提案、检查与命令都来自事件事实；接受只应用提案自己的命令，不改变事项状态，
+        也不替代验收门禁。合法性与基线冲突由服务端命令层判断。
+      </p>
+      {preReviewViews.length === 0 ? (
+        <p className="muted small">暂无待处理的预审提案。</p>
+      ) : (
+        <ul className="plan-proposal-list">
+          {preReviewViews.map(({ proposal, reviews, current }) => {
+            const acceptBusy = proposalBusy === `${proposal.proposalId}:accept`;
+            const rejectBusy = proposalBusy === `${proposal.proposalId}:reject`;
+            return (
+              <li key={proposal.proposalId} className="plan-proposal-item">
+                <ProposalDetail proposal={proposal} currentRevision={state.project.revision} />
+
+                {proposal.resolution === null ? null : (
+                  <p className="muted small">
+                    裁决：
+                    {proposal.resolution.decision === 'approve' ? '已批准' : '已驳回'} · revision{' '}
+                    {proposal.resolution.projectRevision} ·{' '}
+                    {proposal.resolution.reason ?? '（未记录原因）'}
+                  </p>
+                )}
+
+                <section className="proposal-section">
+                  <h4>预审裁决与发现</h4>
+                  {reviews.length === 0 ? (
+                    <p className="muted small">提案里没有 record_review 命令。</p>
+                  ) : (
+                    reviews.map((review, index) => (
+                      <div key={`${review.itemId}-${index}`} className="proposal-review-view">
+                        <p>
+                          <Tag tone={review.verdict === 'approve' ? 'ok' : 'danger'}>
+                            {review.verdictLabel}
+                          </Tag>{' '}
+                          <code>{review.itemId}</code>
+                        </p>
+                        <p>{review.reason}</p>
+                        {review.findings.length === 0 ? (
+                          <p className="muted small">没有发现。</p>
+                        ) : (
+                          <ul className="proposal-findings">
+                            {review.findings.map((finding) => (
+                              <li
+                                key={finding.criterionId}
+                                className={`proposal-finding is-${
+                                  finding.status === 'fail' || finding.status === 'blocked'
+                                    ? 'blocking'
+                                    : 'warning'
+                                }`}
+                              >
+                                <Tag
+                                  tone={
+                                    finding.status === 'pass'
+                                      ? 'ok'
+                                      : finding.status === 'fail' ||
+                                          finding.status === 'blocked'
+                                        ? 'danger'
+                                        : 'warn'
+                                  }
+                                >
+                                  {finding.statusLabel}
+                                </Tag>
+                                <span>{finding.kindLabel}</span>
+                                <strong>
+                                  {finding.description ??
+                                    `未知条件（${finding.criterionId}）`}
+                                </strong>
+                                <span className="muted small">
+                                  当前条件：
+                                  {finding.criterionExists
+                                    ? (finding.currentStatus ?? '未知')
+                                    : '不存在'}
+                                </span>
+                                {finding.note.length === 0 ? null : (
+                                  <span>{finding.note}</span>
+                                )}
+                                {finding.evidenceId === null ? null : (
+                                  <code className="proposal-finding-entity">
+                                    证据 {finding.evidenceId}
+                                    {finding.evidenceKnown === false ? '（未知）' : ''}
+                                  </code>
+                                )}
+                                {finding.changeId === null ? null : (
+                                  <code className="proposal-finding-entity">
+                                    改动 {finding.changeId}
+                                    {finding.changeKnown === false ? '（未知）' : ''}
+                                  </code>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </section>
+
+                <section className="proposal-section">
+                  <h4>与当前事实的差异</h4>
+                  <p className="muted small">
+                    提案记录于 revision {current.recordedRevision}（基线{' '}
+                    {current.baselineRevision}），当前 revision {current.currentRevision}
+                    {current.revisionDrift === 0
+                      ? '，没有前进'
+                      : `，已前进 ${current.revisionDrift}`}
+                    。
+                  </p>
+                  {current.baselineExpired ? (
+                    <p className="notice notice-warn">
+                      基线已过期：接受会返回服务端 VERSION_CONFLICT，请重新提案。
+                    </p>
+                  ) : null}
+                  {current.preview.kind === 'ok' ? (
+                    <p className="muted small">
+                      按当前事实可预演：{current.preview.steps} 条命令；实体变更 +
+                      {current.preview.diff.summary.added} ~
+                      {current.preview.diff.summary.updated} -
+                      {current.preview.diff.summary.removed}
+                      {current.preview.diffMatchesRecorded
+                        ? '（与提案记录的差异一致）'
+                        : `（提案记录 +${proposal.diff.added} ~${proposal.diff.updated} -${proposal.diff.removed}，当前事实已变化）`}
+                    </p>
+                  ) : current.preview.kind === 'failed' ? (
+                    <p className="notice notice-warn">
+                      按当前事实预演失败：第 {current.preview.failure.index + 1} 条{' '}
+                      {current.preview.failure.type}（{current.preview.failure.code}）：
+                      {current.preview.failure.message}
+                    </p>
+                  ) : (
+                    <p className="notice notice-warn">
+                      {current.preview.code}：{current.preview.message}
+                    </p>
+                  )}
+                </section>
+
+                {writable ? (
+                  <div className="proposal-action-form">
+                    <label className="field">
+                      <span>
+                        驳回原因<em className="required">驳回时必填</em>
+                      </span>
+                      <textarea
+                        rows={2}
+                        value={proposalRejectReasons[proposal.proposalId] ?? ''}
+                        disabled={proposalBusy !== null}
+                        placeholder="说明为什么驳回这份预审…"
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setProposalRejectReasons((current) => ({
+                            ...current,
+                            [proposal.proposalId]: value,
+                          }));
+                          setProposalError(null);
+                        }}
+                      />
+                    </label>
+                    <div className="proposal-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={proposalBusy !== null}
+                        onClick={() => acceptProposalAction(proposal)}
+                      >
+                        {acceptBusy
+                          ? '接受中…'
+                          : proposal.status === 'proposed'
+                            ? '接受（批准并应用）'
+                            : '应用已批准提案'}
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost"
+                        disabled={proposalBusy !== null || proposal.status !== 'proposed'}
+                        onClick={() => rejectProposalAction(proposal)}
+                      >
+                        {rejectBusy ? '驳回中…' : '驳回提案'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="notice notice-warn">只读成员可以查看提案，但不能裁决。</p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {proposalError === null ? null : <p className="notice notice-warn">{proposalError}</p>}
+      {proposalNotice === null ? null : <p className="notice notice-ok">{proposalNotice}</p>}
+
+      {appliedProposal === null ? null : (
+        <section className="plan-result">
+          <div className="panel-head">
+            <h3>应用结果：{appliedProposal.proposalId}</h3>
+            <span className="plan-badge is-applied">已落库</span>
+          </div>
+          <p className="muted small">
+            revision {appliedProposal.startRevision} → {appliedProposal.revision}
+            ；以下审查与发现从应用后的状态读回。
+          </p>
+          {appliedReviews.length === 0 ? (
+            <p className="muted small">还没有读回新审查：刷新后重试。</p>
+          ) : (
+            <ul className="proposal-findings">
+              {appliedReviews.map((review) => (
+                <li
+                  key={review.reviewId ?? `review-${review.projectRevision}`}
+                  className="proposal-finding"
+                >
+                  <Tag tone={review.verdict === 'approve' ? 'ok' : 'danger'}>
+                    {review.verdictLabel}
+                  </Tag>
+                  <span className="muted small">
+                    revision {review.projectRevision} · {review.reviewId ?? '未知审查 id'}
+                  </span>
+                  <span>{review.reason ?? '（未记录原因）'}</span>
+                  {review.findings.map((finding) => (
+                    <span key={finding.criterionId} className="muted small">
+                      {finding.statusLabel} · {finding.kindLabel} ·{' '}
+                      {finding.description ?? `未知条件（${finding.criterionId}）`}
+                      {finding.note.length === 0 ? '' : ` · ${finding.note}`}
+                    </span>
+                  ))}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+    </div>
+  );
+
   const inquiryPanel = (
     <div className="panel">
       <div className="between">
@@ -1183,6 +1564,7 @@ export function ItemDetailPage({
         {tab !== 'history' && tab !== 'changes' && tab !== 'reviews' ? goalPanel : null}
         {tab !== 'goals' && tab !== 'changes' && tab !== 'reviews' ? timeline : null}
         {tab !== 'goals' && tab !== 'history' && tab !== 'reviews' ? changeTimeline : null}
+        {tab === 'all' || tab === 'reviews' ? preReviewPanel : null}
         {tab === 'all' || tab === 'reviews' ? judgmentPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewFindingsPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewPanel : null}
