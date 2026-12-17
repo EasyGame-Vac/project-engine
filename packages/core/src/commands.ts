@@ -29,6 +29,8 @@ import {
   WORK_DEVIATION_ACK_REASON_MAX_LENGTH,
   WORK_RECONCILE_CODES,
   buildWorkReconcile,
+  latestWorkContract,
+  unacknowledgedBlockingDeviations,
   type WorkReconcileCode,
 } from './contract.js';
 import { findExpectation, requireGoal, requireVersion } from './evolution.js';
@@ -855,6 +857,29 @@ export function execute(
           `实体当前为 ${entity.status}，需先提交验收（change_status → review）才能完成`,
           { nodeId: entity.id, status: entity.status },
         );
+      }
+      if (kindOf(state, entity.id) === 'item' && latestWorkContract(state, entity.id) !== null) {
+        const blocking = unacknowledgedBlockingDeviations(state, entity.id);
+        if (blocking.deviations.length > 0) {
+          const deviationText = blocking.deviations
+            .map(
+              (deviation) =>
+                `${deviation.code}@${deviation.entityId} ${deviation.message}（关闭：${deviation.closeHint}）`,
+            )
+            .join('；');
+          throw new DomainError(
+            'WORK_CONTRACT_DEVIATION',
+            `存在未确认的契约阻断偏差，不能接受完成：${deviationText}。` +
+              `请运行 rdhub work ${entity.name} 查看对账并补齐事实，或改判 --verdict rework|redirect`,
+            {
+              nodeId: entity.id,
+              itemId: entity.id,
+              contractId: blocking.contractId,
+              codes: [...blocking.codes],
+              deviations: blocking.deviations,
+            },
+          );
+        }
       }
       const calc = new ProjectCalculator(state);
       const acceptance = calc.acceptance(entity.id);

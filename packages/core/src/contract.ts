@@ -510,6 +510,32 @@ const WORK_RECONCILE_CODE_RANK: Record<WorkReconcileCode, number> = Object.fromE
   WORK_RECONCILE_CODES.map((code, index) => [code, index]),
 ) as Record<WorkReconcileCode, number>;
 
+/** 未确认的 blocking 偏差摘要：命令层门禁消费的数据，不复制对账规则。 */
+export interface UnacknowledgedBlockingDeviations {
+  contractId: string | null;
+  codes: WorkReconcileCode[];
+  deviations: WorkReconcileDeviation[];
+}
+
+/**
+ * 当前契约下未确认的 blocking 偏差；复用 buildWorkReconcile，不另写规则。
+ * 无契约时 reconcile 只有 contract_missing(info)，因此返回空列表。
+ */
+export function unacknowledgedBlockingDeviations(
+  state: ProjectState,
+  itemId: string,
+): UnacknowledgedBlockingDeviations {
+  const reconcile = buildWorkReconcile(state, itemId);
+  const deviations = reconcile.deviations.filter(
+    (deviation) => deviation.severity === 'blocking' && !deviation.acknowledged,
+  );
+  return {
+    contractId: reconcile.contractId,
+    codes: [...new Set(deviations.map((deviation) => deviation.code))],
+    deviations,
+  };
+}
+
 /**
  * 构建 reconcile/v1 纯投影：契约承诺 vs 当前事实。
  *

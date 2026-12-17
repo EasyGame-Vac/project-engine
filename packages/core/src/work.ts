@@ -11,7 +11,11 @@ import {
 import { changesForItem, projectChanges, type ChangeRecord } from './changes.js';
 import { projectChecks, type CriterionCheck } from './checks.js';
 import type { Command } from './commands.js';
-import { buildWorkReconcile, type WorkReconcile } from './contract.js';
+import {
+  buildWorkReconcile,
+  unacknowledgedBlockingDeviations,
+  type WorkReconcile,
+} from './contract.js';
 import { DomainError } from './errors.js';
 import {
   ACTIONABLE_FINDING_STATUSES,
@@ -746,12 +750,9 @@ export function draftWorkVerdictPlan(
       );
     }
 
-    const reconcile = buildWorkReconcile(state, item.id);
-    const blockingDeviations = reconcile.deviations.filter(
-      (deviation) => deviation.severity === 'blocking' && !deviation.acknowledged,
-    );
-    if (blockingDeviations.length > 0) {
-      const deviationText = blockingDeviations
+    const blocking = unacknowledgedBlockingDeviations(state, item.id);
+    if (blocking.deviations.length > 0) {
+      const deviationText = blocking.deviations
         .map(
           (deviation) =>
             `${deviation.code}@${deviation.entityId} ${deviation.message}（关闭：${deviation.closeHint}）`,
@@ -764,9 +765,9 @@ export function draftWorkVerdictPlan(
         {
           itemId: item.id,
           verdict: input.verdict,
-          contractId: reconcile.contractId,
-          codes: [...new Set(blockingDeviations.map((deviation) => deviation.code))],
-          deviations: blockingDeviations,
+          contractId: blocking.contractId,
+          codes: [...blocking.codes],
+          deviations: blocking.deviations,
         },
       );
     }

@@ -1712,4 +1712,82 @@ describe('回合对账 reconcile/v1 与 accept 门禁', () => {
       { type: 'complete_node', nodeId: item, reason: '确认 warning 后仍不阻断' },
     ]);
   });
+
+  it('直接 complete_node 与批量预演同样被未确认 blocking 偏差阻断；ack 后放行', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '命令层门禁事项');
+    const criterionId = addOptionalCriterion(svc, item, '可选条件');
+    recordContract(svc, item, criterionId);
+    submitForReview(svc, item);
+
+    const reconcile = episode(svc.state, item).reconcile;
+    const workError = catchDomainError(() =>
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '想直接接受' }),
+    );
+    expect(workError.code).toBe('WORK_CONTRACT_DEVIATION');
+    expect(workError.details['codes']).toEqual(['criterion_unmet', 'no_evidence']);
+    expect(workError.details['deviations']).toEqual(reconcile.deviations);
+    expect(workError.details['contractId']).toBe(reconcile.contractId);
+
+    const before = JSON.stringify(svc.state);
+    const direct = catchDomainError(() => svc.dispatch({ type: 'complete_node', nodeId: item }));
+    expect(direct.code).toBe('WORK_CONTRACT_DEVIATION');
+    expect(direct.details['codes']).toEqual(workError.details['codes']);
+    expect(direct.details['deviations']).toEqual(workError.details['deviations']);
+    expect(direct.details['contractId']).toBe(workError.details['contractId']);
+    expect(JSON.stringify(svc.state)).toBe(before);
+
+    // 提案批量预演同样在 complete_node 这一步失败，不能借预演绕过。
+    const simulated = simulatePlan(
+      svc.state,
+      [{ type: 'complete_node', nodeId: item }],
+      planContext(svc.state, 'P-complete-gate'),
+    );
+    expect(simulated.ok).toBe(false);
+    expect(simulated.failure?.code).toBe('WORK_CONTRACT_DEVIATION');
+    expect(simulated.failure?.details['codes']).toEqual(workError.details['codes']);
+    expect(simulated.failure?.details['deviations']).toEqual(workError.details['deviations']);
+    expect(simulated.failure?.details['contractId']).toBe(workError.details['contractId']);
+    expect(JSON.stringify(svc.state)).toBe(before);
+
+    // 全部 blocking 偏差确认后，直接命令继续走原验收门禁并通过。
+    for (const deviation of reconcile.deviations) {
+      svc.dispatch({
+        type: 'acknowledge_work_deviation',
+        itemId: item,
+        code: deviation.code,
+        entityId: deviation.entityId,
+        reason: `确认偏差 ${deviation.code}`,
+      });
+    }
+    const events = svc.dispatch({ type: 'complete_node', nodeId: item });
+    expect(events.map((event) => event.type)).toEqual(['item.completed']);
+    expect(svc.state.items[item]!.status).toBe('completed');
+  });
+
+  it('无契约时直接 complete_node 行为不变；系统与版本的完成不受影响', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.rootId, '无契约事项');
+    submitForReview(svc, item);
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+    expect(svc.state.items[item]!.status).toBe('completed');
+
+    const system = addNode(svc, svc.rootId, '系统', { type: 'system' });
+    svc.dispatch({ type: 'change_status', nodeId: system, to: 'in_progress' });
+    svc.dispatch({ type: 'change_status', nodeId: system, to: 'review' });
+    svc.dispatch({ type: 'complete_node', nodeId: system });
+    expect(svc.state.systems[system]!.status).toBe('completed');
+
+    const version = addNode(svc, svc.rootId, '版本', { type: 'version' });
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'in_progress' });
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '验收通过后交付',
+    });
+    svc.dispatch({ type: 'complete_node', nodeId: version });
+    expect(svc.state.versions[version]!.status).toBe('completed');
+  });
 });
