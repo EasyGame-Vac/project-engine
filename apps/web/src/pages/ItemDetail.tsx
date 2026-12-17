@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  DomainError,
   FINDING_RESOLUTIONS,
+  buildAuditContext,
+  buildAuditProposalCommand,
   buildJudgment,
   buildReviewPacket,
   changesForItem,
@@ -8,6 +11,7 @@ import {
   isItemActive,
   listGoals,
   listProgressRecords,
+  type BuildAuditProposalResult,
   type Command,
   type GoalRecord,
   type ItemReadModel,
@@ -48,7 +52,16 @@ import {
   type FindingResolutionForm,
   type FindingView,
 } from './findings';
-import { reviewErrorText, reviewHistoryView } from './review';
+import {
+  AUDIT_CRITERION_STATUS_LABEL,
+  AUDIT_HINT_LABEL,
+  auditArtifactSummary,
+  auditDraftPreviewText,
+  groupAuditCriteria,
+  groupAuditHints,
+  parseAuditDraftText,
+} from './audit';
+import { reviewErrorText, reviewHistoryView, REVIEW_FINDING_STATUS_LABEL, reviewFindingKindLabel } from './review';
 import {
   inquiryAgeText,
   inquiryAnsweredText,
@@ -58,10 +71,21 @@ import {
   inquiryScopeText,
   itemInquiries,
 } from './inquiry';
-import { canWrite, type PageProps } from './shared';
+import {
+  CHECK_OUTCOME_LABEL,
+  canWrite,
+  checkDetails,
+  checkOutputSummary,
+  type PageProps,
+} from './shared';
 
 function flatten(node: ItemReadModel): ItemReadModel[] {
   return [node, ...node.children.flatMap(flatten)];
+}
+
+/** 提案 id 只需在项目内唯一；随机片段避免同一毫秒内重复。 */
+function newAuditProposalId(): string {
+  return `proposal:web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function stamp(iso: string): string {
@@ -366,6 +390,26 @@ export function ItemDetailPage({
     if (!selectedNodeId || !state.items[selectedNodeId]) return null;
     return buildJudgment(state, selectedNodeId, { generatedAt: state.project.updatedAt });
   }, [state, selectedNodeId]);
+  // 证据核对上下文来自 core 的 audit-context/v1（与 CLI `rdhub audit context` 同一函数）；
+  // 非 review 事项不构建，分节显示显式空态。diff 工件在 Web 无法读取，全部显式不可用。
+  const auditContext = useMemo(() => {
+    if (!selectedNodeId) return null;
+    const item = state.items[selectedNodeId];
+    if (item === undefined || item.status !== 'review') return null;
+    return buildAuditContext(state, item.id, { generatedAt: state.project.updatedAt });
+  }, [state, selectedNodeId]);
+  const auditGroups = useMemo(
+    () => (auditContext === null ? [] : groupAuditCriteria(auditContext.criteria)),
+    [auditContext],
+  );
+  const auditHintGroups = useMemo(
+    () => (auditContext === null ? [] : groupAuditHints(auditContext.criteria)),
+    [auditContext],
+  );
+  const auditArtifacts = useMemo(
+    () => (auditContext === null ? null : auditArtifactSummary(auditContext.artifacts)),
+    [auditContext],
+  );
   // 审查发现来自 core 的 finding/v1 投影；已处置切换只改筛选，不重算规则。
   const findings = useMemo(
     () =>
@@ -434,6 +478,13 @@ export function ItemDetailPage({
     startRevision: number;
     revision: number;
   } | null>(null);
+  const [auditDraftText, setAuditDraftText] = useState('');
+  const [auditDraftError, setAuditDraftError] = useState<string | null>(null);
+  const [auditPreview, setAuditPreview] = useState<{
+    revision: number;
+    result: BuildAuditProposalResult;
+  } | null>(null);
+  const [auditNotice, setAuditNotice] = useState<string | null>(null);
 
   // 待处理预审提案来自 core 的提案投影；页面只按事项收窄，不重算状态。
   const preReviewProposals = useMemo(
@@ -468,6 +519,10 @@ export function ItemDetailPage({
     setProposalError(null);
     setProposalNotice(null);
     setAppliedProposal(null);
+    setAuditDraftText('');
+    setAuditDraftError(null);
+    setAuditPreview(null);
+    setAuditNotice(null);
   }, [selectedNodeId]);
 
   if (!node) {
@@ -555,6 +610,58 @@ export function ItemDetailPage({
       // 刷新失败只提示，不覆盖服务端裁决结果；不自动重试。
       await onReload().catch((caught: unknown) => setProposalError(inboxErrorText(caught)));
     })();
+  };
+
+  /**
+   * 预演核对草案：JSON → core 的 buildAuditProposalCommand（与 CLI `audit propose` 同一函数）。
+   * 只读：结构、引用与领域规则都在 core / 命令层校验，页面不复制第二套。
+   */
+  const previewAuditProposal = () => {
+    if (auditContext === null) return;
+    const parsed = parseAuditDraftText(auditDraftText);
+    if (!parsed.ok) {
+      setAuditPreview(null);
+      setAuditDraftError(parsed.message);
+      setAuditNotice(null);
+      return;
+    }
+    try {
+      const result = buildAuditProposalCommand(
+        state,
+        { draft: parsed.draft, proposalId: newAuditProposalId() },
+        createSystemContext({ actor: { id: me.id, type: 'user' } }),
+      );
+      setAuditPreview({ revision: state.project.revision, result });
+      setAuditDraftError(null);
+      setAuditNotice(null);
+    } catch (caught) {
+      setAuditPreview(null);
+      setAuditDraftError(
+        caught instanceof DomainError
+          ? `${caught.code}：${caught.message}`
+          : caught instanceof Error
+            ? caught.message
+            : String(caught),
+      );
+      setAuditNotice(null);
+    }
+  };
+
+  /** 记录提案：只提交预演得到的既有 record_proposal 命令，走页面统一的 onCommand。 */
+  const recordAuditProposal = () => {
+    if (auditPreview === null || !auditPreview.result.ok || !writable) return;
+    if (auditPreview.revision !== state.project.revision) {
+      setAuditDraftError(
+        `revision 已从 ${auditPreview.revision} 前进到 ${state.project.revision}，请重新预演`,
+      );
+      return;
+    }
+    onCommand(auditPreview.result.command);
+    setAuditNotice(
+      `已提交提案 ${auditPreview.result.proposalId}；批准与应用在「预审提案」中进行。`,
+    );
+    setAuditPreview(null);
+    setAuditDraftError(null);
   };
 
   const docLinks: { url: string; title?: string }[] = Array.isArray(node.metadata['docLinks'])
@@ -1024,6 +1131,325 @@ export function ItemDetailPage({
         )}
       </div>
     );
+
+  /**
+   * 证据核对分节：条件 / 证据 / 检查 / 改动全部来自 audit-context/v1；
+   * 草案预演与提案命令来自 buildAuditProposalCommand（与 CLI `audit propose` 同源）。
+   * 页面只负责分组、文案与输入，不重算任何审查规则。
+   */
+  const auditPanel = (
+    <div className="panel">
+      <div className="between">
+        <h2>证据核对</h2>
+        {auditContext === null ? null : (
+          <span className="muted small">
+            {auditContext.schemaVersion} · revision {auditContext.revision}
+          </span>
+        )}
+      </div>
+      <p className="muted small">
+        与 CLI `rdhub audit context` 同源：条件、证据、检查、发现与改动只读展示；
+        草案只通过提案落库，不直接改事项。
+      </p>
+
+      {node.status !== 'review' ? (
+        <p className="muted small">
+          该事项不在 review 状态（当前 {node.status}），没有可核对的验收证据。
+        </p>
+      ) : auditContext === null ? (
+        <p className="muted small">核对上下文不可用。</p>
+      ) : (
+        <>
+          {auditContext.version === null ? (
+            <p className="muted small">不在版本内：没有版本承诺与对账子句。</p>
+          ) : (
+            <p className="muted small">
+              版本 {auditContext.version.name} · 对账 {auditContext.version.status} · 子句{' '}
+              {auditContext.version.clauses.length} 条（覆盖 {auditContext.version.counts.covered} /
+              未覆盖 {auditContext.version.counts.uncovered} / 未解释漂移{' '}
+              {auditContext.version.counts.drift}）
+            </p>
+          )}
+
+          <h4>条件 ({auditContext.criteria.length})</h4>
+          {auditContext.criteria.length === 0 ? (
+            <p className="muted small">没有必要的验收条件。</p>
+          ) : (
+            auditGroups.map((group) => (
+              <section key={group.status}>
+                <p className="muted small">
+                  <Tag
+                    tone={
+                      group.status === 'met'
+                        ? 'ok'
+                        : group.status === 'unmet'
+                          ? 'danger'
+                          : 'warn'
+                    }
+                  >
+                    {group.label}
+                  </Tag>{' '}
+                  {group.criteria.length} 条
+                </p>
+                <ul className="finding-list">
+                  {group.criteria.map((criterion) => {
+                    const check = criterion.check;
+                    const hints = criterion.falsification?.hints ?? [];
+                    const evidenceText =
+                      criterion.evidenceIds.length === 0
+                        ? '无关联证据'
+                        : criterion.evidence.length === 0
+                          ? `引用 ${criterion.evidenceIds.length} 条证据，但都不可解析`
+                          : `${criterion.evidence
+                              .map((entry) => `${entry.uri}（${entry.id}）`)
+                              .join('、')}${
+                              criterion.evidenceIds.length === criterion.evidence.length
+                                ? ''
+                                : `（另有 ${
+                                    criterion.evidenceIds.length - criterion.evidence.length
+                                  } 条不可解析）`
+                            }`;
+                    return (
+                      <li key={criterion.id}>
+                        <div className="finding-head">
+                          <Tag
+                            tone={
+                              criterion.status === 'met'
+                                ? 'ok'
+                                : criterion.status === 'unmet'
+                                  ? 'danger'
+                                  : 'warn'
+                            }
+                          >
+                            {AUDIT_CRITERION_STATUS_LABEL[criterion.status]}
+                          </Tag>
+                          <Tag
+                            tone={
+                              check.outcome === 'fail'
+                                ? 'danger'
+                                : check.outcome === 'stale'
+                                  ? 'warn'
+                                  : 'neutral'
+                            }
+                          >
+                            检查 {CHECK_OUTCOME_LABEL[check.outcome]}
+                          </Tag>
+                          <strong>{criterion.description}</strong>
+                          <code className="finding-id">{criterion.id}</code>
+                        </div>
+                        <p className="muted small">证据：{evidenceText}</p>
+                        <p className="muted small">
+                          检查：{CHECK_OUTCOME_LABEL[check.outcome]} · {checkDetails(check)}
+                          {check.command === null ? '' : ` · ${check.command}`}
+                        </p>
+                        {check.output === null || check.output.length === 0 ? null : (
+                          <details>
+                            <summary className="muted small">
+                              输出尾部 · {checkOutputSummary(check.output) ?? '（空）'}
+                            </summary>
+                            <pre className="mono">{check.output}</pre>
+                          </details>
+                        )}
+                        <p className="muted small">
+                          发现：{criterion.findings.length} 条
+                          {criterion.findings.length === 0 ? '（无）' : ''}
+                        </p>
+                        {criterion.findings.length === 0 ? null : (
+                          <ul>
+                            {criterion.findings.map((finding) => (
+                              <li key={finding.findingId} className="muted small">
+                                {REVIEW_FINDING_STATUS_LABEL[finding.findingStatus]} ·{' '}
+                                {reviewFindingKindLabel(finding.kind)} ·{' '}
+                                {finding.status === 'open' ? '未处置' : '已处置'} ·{' '}
+                                {finding.note.trim().length === 0 ? '（无说明）' : finding.note}
+                                {finding.evidenceId === null
+                                  ? ''
+                                  : ` · 证据 ${finding.evidenceId}`}
+                                {finding.changeId === null ? '' : ` · 改动 ${finding.changeId}`}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        <p className="muted small">
+                          可证伪提示：
+                          {hints.length === 0
+                            ? '无'
+                            : hints.map((hint) => AUDIT_HINT_LABEL[hint]).join(' / ')}
+                        </p>
+                        <p className="muted small">
+                          相关改动：{criterion.changeIds.length} 条（见下表）
+                        </p>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            ))
+          )}
+
+          <h4>可证伪提示分组 ({auditHintGroups.length})</h4>
+          {auditHintGroups.length === 0 ? (
+            <p className="muted small">没有可证伪提示。</p>
+          ) : (
+            <ul className="finding-list">
+              {auditHintGroups.map((group) => (
+                <li key={group.hint}>
+                  <div className="finding-head">
+                    <Tag tone="warn">{group.label}</Tag>
+                    <code className="finding-id">{group.hint}</code>
+                  </div>
+                  <p className="muted small">
+                    {group.criteria
+                      .map((entry) => `${entry.description}（${entry.id}）`)
+                      .join('、')}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <h4>改动与 diff 工件 ({auditContext.changes.length})</h4>
+          <p className="muted small">{auditArtifacts?.label}</p>
+          {auditContext.changes.length === 0 ? (
+            <p className="muted small">该事项还没有改动记录。</p>
+          ) : (
+            <ul className="finding-list">
+              {auditContext.changes.map((change) => (
+                <li key={change.changeId}>
+                  <div className="timeline-head">
+                    <code>{shortCommit(change.commit)}</code>
+                    <span>{change.summary.length === 0 ? '（未填写摘要）' : change.summary}</span>
+                    <Tag tone="neutral">revision {change.recordedRevision}</Tag>
+                    <span className="muted small">{changeStatsText(change.stats)}</span>
+                  </div>
+                  {'unavailable' in change.artifact ? (
+                    <p className="muted small">diff 不可用：{change.artifact.unavailable}</p>
+                  ) : (
+                    <details>
+                      <summary className="muted small">
+                        diff 工件 · {change.artifact.text.length} 字
+                        {change.artifact.truncated
+                          ? `（已截断，原 ${change.artifact.originalLength} 字）`
+                          : ''}
+                      </summary>
+                      <pre className="mono">{change.artifact.text}</pre>
+                    </details>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <h4>核对草案</h4>
+          <p className="muted small">
+            结构与引用由 core 校验（{auditContext.draft.schemaVersion}）：先预演，再记录提案。
+          </p>
+          <label className="field">
+            <span>草案 JSON</span>
+            <textarea
+              rows={8}
+              value={auditDraftText}
+              placeholder={
+                '{"item":"事项 id 或唯一名称","reason":"核对理由","verdict":"approve","assessments":[{"criterionId":"条件 id","verdict":"supported","note":"证据说明"}]}'
+              }
+              onChange={(event) => {
+                setAuditDraftText(event.target.value);
+                setAuditDraftError(null);
+                setAuditNotice(null);
+                setAuditPreview(null);
+              }}
+            />
+          </label>
+          <p className="muted small">预览：{auditDraftPreviewText(auditDraftText)}</p>
+          <p className="muted small">
+            上限：评估 {auditContext.draft.limits.assessments} 条 · note{' '}
+            {auditContext.draft.limits.note} 字 · intent {auditContext.draft.limits.intent} 字 ·
+            提案 reason {auditContext.draft.limits.proposalReason} 字。
+          </p>
+          <div className="proposal-actions">
+            <button
+              type="button"
+              disabled={auditDraftText.trim().length === 0}
+              onClick={previewAuditProposal}
+            >
+              预演
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={
+                !writable ||
+                auditPreview === null ||
+                !auditPreview.result.ok ||
+                auditPreview.revision !== state.project.revision
+              }
+              onClick={recordAuditProposal}
+            >
+              记录提案
+            </button>
+          </div>
+          {writable ? null : (
+            <p className="muted small">只读成员可以预演，但不能记录提案。</p>
+          )}
+          {auditDraftError === null ? null : (
+            <p className="notice notice-warn">{auditDraftError}</p>
+          )}
+          {auditNotice === null ? null : <p className="notice notice-ok">{auditNotice}</p>}
+          {auditPreview === null ? null : (
+            <section className="plan-result">
+              <div className="panel-head">
+                <h3>预演：{auditPreview.result.proposalId}</h3>
+                <span
+                  className={`plan-badge${auditPreview.result.ok ? ' is-applied' : ''}`}
+                >
+                  {auditPreview.result.ok ? '可记录' : '未通过'}
+                </span>
+              </div>
+              <p className="muted small">
+                基线 revision {auditPreview.result.baselineRevision} · 预演时当前{' '}
+                {auditPreview.revision} · 现在 {state.project.revision} · blocking{' '}
+                {auditPreview.result.blocking} / warning {auditPreview.result.warning}
+              </p>
+              {auditPreview.revision === state.project.revision ? null : (
+                <p className="notice notice-warn">revision 已变化：重新预演后再记录。</p>
+              )}
+              {auditPreview.result.ok ? (
+                <p className="muted small">
+                  record_review：{auditPreview.result.reviewCommand.verdict} ·{' '}
+                  {(auditPreview.result.reviewCommand.findings ?? []).length} 条发现 · diff +
+                  {auditPreview.result.diff.added} ~{auditPreview.result.diff.updated} -
+                  {auditPreview.result.diff.removed}
+                </p>
+              ) : null}
+              {auditPreview.result.findings.length === 0 ? (
+                <p className="muted small">没有检查发现。</p>
+              ) : (
+                <ul className="proposal-findings">
+                  {auditPreview.result.findings.map((finding, index) => (
+                    <li
+                      key={`${finding.code}-${finding.commandIndex ?? 'plan'}-${index}`}
+                      className={`proposal-finding is-${
+                        finding.severity === 'blocking' ? 'blocking' : 'warning'
+                      }`}
+                    >
+                      <Tag tone={finding.severity === 'blocking' ? 'danger' : 'warn'}>
+                        {finding.severity}
+                      </Tag>
+                      <span>{finding.code}</span>
+                      {finding.commandIndex === null ? null : (
+                        <span className="muted small">第 {finding.commandIndex + 1} 条</span>
+                      )}
+                      <span>{finding.message}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
+        </>
+      )}
+    </div>
+  );
 
   /**
    * 预审提案裁决面：展示 AI 当时看到的同一份事实（裁决 / 发现 / 差异），
@@ -1566,6 +1992,7 @@ export function ItemDetailPage({
         {tab !== 'goals' && tab !== 'history' && tab !== 'reviews' ? changeTimeline : null}
         {tab === 'all' || tab === 'reviews' ? preReviewPanel : null}
         {tab === 'all' || tab === 'reviews' ? judgmentPanel : null}
+        {tab === 'all' || tab === 'reviews' ? auditPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewFindingsPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewPanel : null}
         {tab === 'all' ? inquiryPanel : null}
