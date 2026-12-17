@@ -249,6 +249,40 @@ node packages/cli/bin/rdhub.mjs inquiry answer <问询 id> --option 1 --reason "
 事项完成，不改变状态、验收条件、证据或进度；只有已回答的问询会进入 `memory/v1`（未回答的不进入）。
 协议口径见 [实现决策](docs/实现决策.md) §36。
 
+### 回合契约与对账：规则算偏差，人做判断，ack 留理由
+
+```bash
+# 1. 记录本回合契约：只追加 work.contract_recorded，不改事项 / 条件 / 状态
+node packages/cli/bin/rdhub.mjs work contract <事项> \
+  --criterion <条件 id> --intent "完成登录校验" \
+  --stop "验收通过" --reason "本回合范围"
+
+# 2. 读工作回合与 reconcile/v1 对账（只读）：契约、验收审查、偏差 code / 严重度 / 关闭提示
+node packages/cli/bin/rdhub.mjs work <事项>
+
+# 3. 确认一条当前偏差：只追加 work.deviation_acknowledged，必须命中当前契约偏差
+node packages/cli/bin/rdhub.mjs work ack <事项> \
+  --code criterion_unmet --entity <条件 id> --reason "已人工核对，接受该偏差"
+
+# 4. 预演 / 执行接受：存在未确认 blocking 偏差时返回 WORK_CONTRACT_DEVIATION
+node packages/cli/bin/rdhub.mjs work close <事项> --verdict accept --reason "验收通过" --dry-run
+node packages/cli/bin/rdhub.mjs work close <事项> --verdict accept --reason "验收通过"
+
+# 5. 不受偏差阻断的改判路径：redirect 需要 --goal
+node packages/cli/bin/rdhub.mjs work close <事项> --verdict rework --reason "先补证据"
+node packages/cli/bin/rdhub.mjs work close <事项> --verdict redirect --goal "先打通登录" --reason "调整方向"
+```
+
+`reconcile/v1` 是只读投影：`blocking`（验收条件未满足 / 缺证据 / 检查失败 / 检查过期）、`warning`（契约后改动 /
+未处置发现 / 未回答问询）与 `info`（无契约）。`counts` 按原始严重度统计，ack 不改变严重度；`ready` 只表示
+没有未确认的 `blocking` 偏差，不是完成或验收通过。无契约只给 `contract_missing`（info），不阻断。
+
+`work ack` 必须命中当前契约下现有的偏差（`--code` + `--entity`），原因去空白后 1–2000 字；重复确认保留历史、
+最新一条生效；重新记录契约会生成新 `contractId`，旧确认不再适用。ack 不是完成：只留决定理由，不改变事项状态、
+验收条件、证据或进度。未确认 `blocking` 偏差会阻断 `work close --verdict accept` 与 `complete_node`
+（`WORK_CONTRACT_DEVIATION`）；`rework` / `redirect` 不受阻，且确认后仍须通过原有审查与验收门禁。
+契约意图、停止条件与假设是否真的被遵守仍由人与审查判断。协议口径见 [实现决策](docs/实现决策.md) §39。
+
 ### 对账：AI 判断的可复核记录，不是验收门禁
 
 ```bash
