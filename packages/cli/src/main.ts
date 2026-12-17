@@ -39,6 +39,8 @@ import {
   buildInquiries,
   buildIntakeContext,
   buildJudgment,
+  buildMemoryProposalCommand,
+  buildMemoryReview,
   buildMissionBoard,
   buildProjectMemory,
   buildReviewPacket,
@@ -123,6 +125,7 @@ import {
   type IntakeContext,
   type IntakeEntityKind,
   type MemoryEntry,
+  type MemoryReview,
   type MissionBoard,
   type MissionFinding,
   type ProjectMemory,
@@ -246,6 +249,11 @@ const HELP = `研发中台 CLI（rdhub）
              [--id <实体>] [--supersedes <id,...>] [--reason <原因>]
                                        记录一条显式结论（走命令层，留下事件）
   memory retract <结论 id> --reason <原因>  撤回一条有效结论（必须给出原因）
+  memory review [--since <revision>] [--version <版本>] [--limit N] [--json]
+                                       记忆复核：窗口事件 + 有效结论 + 开放假设 + 草案输出合同（只读）
+  memory propose --from <文件> [--dry-run] [--json]
+                                       把 memory-draft/v1 草案落成一条 record_proposal；
+                                       evidence 必须是 eventId；--dry-run 只校验与预演，不落库
   assumptions [--status open|confirmed|refuted] [--json]
                                        假设审查视图：假设结论 + 最新审查与历史（只读）
   assumption review <假设 id> --status confirmed|refuted --reason <原因> [--evidence <uri>]
@@ -2337,6 +2345,110 @@ function renderMemory(memory: ProjectMemory): string {
   return lines.join('\n');
 }
 
+const MEMORY_REVIEW_ASSUMPTION_LABEL: Record<'open' | 'confirmed' | 'refuted' | 'retracted', string> = {
+  open: '待审查',
+  confirmed: '已确认',
+  refuted: '已推翻',
+  retracted: '已撤回',
+};
+
+/** 记忆复核的人读输出：窗口 / 计数 / 有效结论 / 开放假设 / 事件摘要 / 草案合同。 */
+function renderMemoryReview(review: MemoryReview): string {
+  const lines: string[] = [];
+  lines.push(
+    `记忆复核：${review.schemaVersion} · revision ${review.revision} · 生成于 ${review.generatedAt}`,
+  );
+  lines.push(
+    `过滤：版本=${review.filter.versionId ?? '全部'} · since=${review.filter.sinceRevision ?? '全部'} · 上限=${review.filter.limit}`,
+  );
+  const events = review.truncation.events;
+  lines.push(
+    `窗口：revision ${review.window.fromRevision ?? '（无事件）'}..${review.window.toRevision} · 事件 ${review.counts.events} 条` +
+      (events.truncated ? `（只显示最近 ${events.kept} 条）` : ''),
+  );
+  const conclusions = review.counts.conclusions;
+  lines.push(
+    `结论：${conclusions.total} 条（有效 ${conclusions.active} / 已被取代 ${conclusions.superseded} / 已撤回 ${conclusions.retracted}）` +
+      (review.truncation.conclusions.truncated
+        ? ` · 有效只显示前 ${review.conclusions.length} 条`
+        : ''),
+  );
+  const assumptions = review.counts.assumptions;
+  lines.push(
+    `假设：${assumptions.total} 条（待审查 ${assumptions.open} / 已确认 ${assumptions.confirmed} / 已推翻 ${assumptions.refuted} / 已撤回 ${assumptions.retracted}）` +
+      (review.truncation.assumptions.truncated
+        ? ` · 开放只显示前 ${review.assumptions.length} 条`
+        : ''),
+  );
+
+  lines.push('');
+  lines.push(`有效结论（${review.conclusions.length}）：`);
+  if (review.conclusions.length === 0) lines.push('  （无）');
+  for (const entry of review.conclusions) {
+    const kindLabel =
+      entry.kind === 'conclusion' && entry.conclusionKind !== null
+        ? `${MEMORY_KIND_LABEL[entry.kind]}/${entry.conclusionKind}`
+        : MEMORY_KIND_LABEL[entry.kind];
+    lines.push(`  - [${kindLabel}] ${entry.text}`);
+    lines.push(
+      `      id：${entry.id} · 范围：${entry.scope ?? '（未知）'}` +
+        (entry.scopeId === null ? '' : `/${entry.scopeId}`),
+    );
+  }
+
+  lines.push('');
+  lines.push(`开放假设（${review.assumptions.length}）：`);
+  if (review.assumptions.length === 0) lines.push('  （无）');
+  for (const entry of review.assumptions) {
+    lines.push(`  - [${MEMORY_REVIEW_ASSUMPTION_LABEL.open}] ${entry.text}`);
+    lines.push(
+      `      id：${entry.conclusionId} · 范围：${entry.scope ?? '（未知）'}` +
+        (entry.scopeId === null ? '' : `/${entry.scopeId}`),
+    );
+  }
+
+  lines.push('');
+  lines.push('事件摘要：');
+  if (review.eventCounts.length === 0) lines.push('  （无）');
+  for (const entry of review.eventCounts) {
+    lines.push(`  - ${entry.type} × ${entry.count}`);
+  }
+
+  lines.push('');
+  lines.push(`最近事件（${review.events.length}，最近在前）：`);
+  if (review.events.length === 0) lines.push('  （无）');
+  for (const event of review.events) {
+    lines.push(
+      `  - r${event.projectRevision} ${event.type} · ${event.eventId} · ${event.occurredAt}` +
+        (event.entityId === null ? '' : ` · ${event.entityId}`),
+    );
+    if (event.reason !== null) lines.push(`      reason：${event.reason}`);
+  }
+
+  lines.push('');
+  lines.push('草案合同：');
+  lines.push(
+    `  协议：${review.outputContract.schemaVersion} · 操作：${review.outputContract.operations.join(' / ')}`,
+  );
+  lines.push(
+    `  上限：操作 ${review.outputContract.limits.operations} / 每操作 evidence ${review.outputContract.limits.evidence} / reason ${review.outputContract.limits.reason}`,
+  );
+  lines.push(`  evidence：${review.outputContract.evidence}`);
+  lines.push(`  后缀：${review.outputContract.reasonSuffix}`);
+  lines.push(`  校验：${review.outputContract.check}`);
+  lines.push(`  提案：${review.outputContract.propose}`);
+  lines.push(`  批准：${review.outputContract.approve}`);
+  lines.push(`  应用：${review.outputContract.apply}`);
+
+  lines.push('');
+  lines.push('边界：');
+  lines.push(`  只读：${review.boundary.readOnly ? '是' : '否'} · 写入：${review.boundary.writes.length === 0 ? '无' : review.boundary.writes.join(', ')}`);
+  lines.push(`  窗口：${review.boundary.window}`);
+  lines.push(`  版本：${review.boundary.version}`);
+  lines.push(`  草案：${review.boundary.draft}`);
+  return lines.join('\n');
+}
+
 const ASSUMPTION_STATUS_LABEL: Record<AssumptionStatus, string> = {
   open: '待审查',
   confirmed: '已确认',
@@ -4323,6 +4435,152 @@ const handlers: Record<string, Handler> = {
       reason,
     });
     print({ ok: true, conclusionId, revision: result.revision });
+  },
+
+  /**
+   * 记忆复核：只读投影，窗口 / 截断 / 计数 / 有效结论 / 开放假设 / 事件摘要。
+   * generatedAt 注入 project.updatedAt，同一 revision 输出稳定。
+   */
+  async 'memory review'(ctx, args) {
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+    const sinceRaw = flagString(args.flags, 'since');
+    if (args.flags['since'] !== undefined && sinceRaw === undefined) {
+      fail('--since 需要 revision');
+    }
+    const since = sinceRaw === undefined ? undefined : Number(sinceRaw);
+    if (since !== undefined && (!Number.isInteger(since) || since < 0)) {
+      fail(`--since 必须是非负整数：${sinceRaw}`);
+    }
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      fail(`--limit 必须是正整数：${limitRaw}`);
+    }
+
+    const { state } = await loadModel(ctx, args);
+    let review: MemoryReview;
+    try {
+      review = buildMemoryReview(state, {
+        generatedAt: state.project.updatedAt,
+        ...(version === undefined ? {} : { version }),
+        ...(since === undefined ? {} : { since }),
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(review);
+      return;
+    }
+    process.stdout.write(`${renderMemoryReview(review)}\n`);
+  },
+
+  /**
+   * 记忆提案：memory-draft/v1 → 一条 record_proposal。
+   * 结构 / eventId 引用由 core 校验；领域规则复用命令层预演；--dry-run 不落库。
+   */
+  async 'memory propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub memory propose --from <文件> [--dry-run] [--json]');
+    }
+    let draft: unknown;
+    try {
+      draft = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取记忆草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof buildMemoryProposalCommand>;
+    try {
+      built = buildMemoryProposalCommand(
+        state,
+        { draft, proposalId: `proposal:${randomUUID()}` },
+        createSystemContext({ actor: { id: 'memory-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 memory propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '记忆草案可落成提案（未写入）：',
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
   /**
@@ -7075,8 +7333,16 @@ async function main(): Promise<void> {
   if (first === 'work' && (second === 'close' || second === 'contract' || second === 'ack')) {
     key = `work ${second}`;
   }
-  // memory 默认是单段只读命令；memory add / memory retract 才是写入子命令。
-  if (first === 'memory' && (second === 'add' || second === 'retract')) key = `memory ${second}`;
+  // memory 默认是单段只读命令；memory add / memory retract / review / propose 才是写入 / 子命令。
+  if (
+    first === 'memory' &&
+    (second === 'add' ||
+      second === 'retract' ||
+      second === 'review' ||
+      second === 'propose')
+  ) {
+    key = `memory ${second}`;
+  }
   // finding 默认是单段只读命令；只有 finding resolve 才是处置子命令。
   if (first === 'finding' && second === 'resolve') key = 'finding resolve';
   // judge 默认是单段只读命令；只有 judge propose 才是写入子命令。
