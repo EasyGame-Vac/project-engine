@@ -1,12 +1,15 @@
 import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
+  SCOPE_REASON_MAX_LENGTH,
   buildDeliveryReview,
+  buildScope,
   buildVersionRetro,
   evaluateVersion,
   findExpectation,
   listGoals,
   listProgressRecords,
+  type ScopeDecisionView,
   type VersionDraftPhase,
 } from '@project-engine/core';
 import { EntityLink, openEntity } from '../components/EntityLink';
@@ -26,6 +29,23 @@ import { flattenItems } from '../data/workspace';
 import { allVersionViews, canWrite, entityName, isDefectEntity, matches, nodeOptions, type PageProps } from './shared';
 import { summarizeRetro } from './retro';
 import {
+  ALIGNMENT_STATUS_LABEL,
+  ALIGNMENT_STALE_REASON_LABEL,
+  alignmentStatusTone,
+} from './alignment';
+import {
+  SCOPE_TARGET_KIND_LABEL,
+  scopeDecisionCommand,
+  scopeDecisionDisplay,
+  scopeDecisionFormError,
+  scopeExplainedDrift,
+  scopePanelEmpty,
+  scopeResolutionOptions,
+  scopeTargetKindOptions,
+  scopeTargetOptions,
+  type ScopeDecisionForm,
+} from './scope';
+import {
   DRAFT_PHASE_LABEL,
   compileDraftPhase,
   draftApplyBlockedReason,
@@ -38,7 +58,7 @@ import {
   type DraftFailureView,
 } from './draft';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -76,8 +96,8 @@ const goalLabel = (name: string) => name.replace(/^v\d+(?:\.\d+)*\s*/i, '');
 
 /** 版本管理：单个版本为目标 / 推进记录 / 实现事项 / 预期的聚合视图。 */
 export function VersionsPage({
-  workspace, me, query, onQuery, onCreateNode, onUpdateNode, onCommand, onNavigate, onOpenSystem,
-  followedGoalIds, onToggleGoalFollow, selectedNodeId, onReload,
+  workspace, me, query, onQuery, onCreateNode, onUpdateNode, onCommand, onRunCommands,
+  onNavigate, onOpenSystem, followedGoalIds, onToggleGoalFollow, selectedNodeId, onReload,
 }: PageProps) {
   const state = workspace.service.state;
   const versions = useMemo(() => allVersionViews(workspace), [workspace]);
@@ -121,6 +141,14 @@ export function VersionsPage({
   const [draftBusy, setDraftBusy] = useState(false);
   const [draftFailure, setDraftFailure] = useState<DraftFailureView | null>(null);
   const [draftOutcome, setDraftOutcome] = useState<DraftOutcome | null>(null);
+  const [scopeForm, setScopeForm] = useState<ScopeDecisionForm>({
+    targetKind: 'clause',
+    targetId: '',
+    resolution: 'keep',
+    reason: '',
+  });
+  const [scopeBusy, setScopeBusy] = useState(false);
+  const [scopeError, setScopeError] = useState<string | null>(null);
   const writable = canWrite(me.role);
 
   const selected = versions.find((v) => v.id === versionId) ?? versions[0] ?? null;
@@ -255,6 +283,28 @@ export function VersionsPage({
         : [],
     [state, selected?.id],
   );
+  // 范围面板与 CLI 同源：只读 core 的 scope/v1 投影，页面不重算漂移或失效。
+  const scope = useMemo(
+    () =>
+      selected
+        ? buildScope(state, selected.id, { generatedAt: state.project.updatedAt })
+        : null,
+    [state, selected?.id],
+  );
+  useEffect(() => {
+    if (!scope) return;
+    const kind = scope.clauses.length > 0 ? 'clause' : 'goal';
+    const first = scopeTargetOptions(scope, kind)[0] ?? null;
+    setScopeForm({
+      targetKind: kind,
+      targetId: first?.targetId ?? '',
+      resolution: 'keep',
+      reason: '',
+    });
+    setScopeError(null);
+    // 只跟版本切换重置；revision 变化（提交后刷新）时保留正在编辑的理由。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scope?.version.id]);
 
   // 版本维度独立数据：体验场景与 Q&A
   const projectId = state.project.id;
@@ -930,11 +980,45 @@ export function VersionsPage({
     }
   };
 
+  // 表单选项与快照全部来自 scope/v1 投影；select 的当前值也要在投影里存在。
+  const scopeClauseOptions = scope ? scopeTargetOptions(scope, 'clause') : [];
+  const scopeGoalOptions = scope ? scopeTargetOptions(scope, 'goal') : [];
+  const scopeTargets = scopeForm.targetKind === 'clause' ? scopeClauseOptions : scopeGoalOptions;
+  const scopeTargetId = scopeTargets.some((option) => option.targetId === scopeForm.targetId)
+    ? scopeForm.targetId
+    : (scopeTargets[0]?.targetId ?? '');
+  const scopeDraft: ScopeDecisionForm = { ...scopeForm, targetId: scopeTargetId };
+  const scopeExplained = scope ? scopeExplainedDrift(scope) : [];
+  const scopeEmpty = scope ? scopePanelEmpty(scope) : null;
+  const scopeKindChoices = scopeTargetKindOptions();
+  const scopeResolutionChoices = scopeResolutionOptions();
+
+  const submitScopeDecision = () => {
+    if (!scope) return;
+    const invalid = scopeDecisionFormError(scope, scopeDraft);
+    if (invalid !== null) {
+      setScopeError(invalid);
+      return;
+    }
+    setScopeBusy(true);
+    setScopeError(null);
+    void onRunCommands([scopeDecisionCommand(scope, scopeDraft)])
+      .then(() => {
+        setScopeForm((current) => ({ ...current, reason: '' }));
+      })
+      .catch((caught: unknown) => {
+        setScopeError(caught instanceof Error ? caught.message : String(caught));
+      })
+      .finally(() => {
+        setScopeBusy(false);
+      });
+  };
+
   const nameOf = (id: string | null) => (id ? entityName(state, id) : '—');
 
   /** 搜索时给出「匹配 / 总数」，避免页签计数和筛选结果看起来互相矛盾。 */
   const filterSummary = ((): { label: string; matched: number; total: number } | null => {
-    if (!query.trim() || tab === 'overview' || tab === 'draft') return null;
+    if (!query.trim() || tab === 'overview' || tab === 'scope' || tab === 'draft') return null;
     if (tab === 'scenarios') return { label: '个体验场景', matched: visibleScenarios.length, total: scenarios.length };
     if (tab === 'goals') return { label: '个目标', matched: goals.length, total: versionGoals.length };
     if (tab === 'items') return { label: '个实现事项', matched: visibleItems.length, total: versionItems.length };
@@ -948,7 +1032,7 @@ export function VersionsPage({
         page="versions"
         query={query}
         onQuery={onQuery}
-        searchable={tab !== 'overview' && tab !== 'draft'}
+        searchable={tab !== 'overview' && tab !== 'scope' && tab !== 'draft'}
         searchPlaceholder={
           tab === 'goals'
             ? '搜索版本目标'
@@ -1045,6 +1129,9 @@ export function VersionsPage({
                 {relatedReady && (qaOpen ?? 0) > 0 ? (
                   <span className="tab-count is-warn">{qaOpen} 待确认</span>
                 ) : null}
+              </button>
+              <button type="button" className={tab === 'scope' ? 'tab active' : 'tab'} onClick={() => setTab('scope')}>
+                范围 <span className={`tab-count${(scope?.counts.drift ?? 0) > 0 ? ' is-warn' : ''}`}>{scope ? scope.counts.drift : '—'}</span>
               </button>
               <button type="button" className={tab === 'draft' ? 'tab active' : 'tab'} onClick={() => setTab('draft')}>
                 草案
@@ -1744,6 +1831,214 @@ export function VersionsPage({
               </section>
             ) : null}
 
+            {tab === 'scope' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>范围</h2>
+                    <p className="muted small">
+                      范围决定只记录事实，不删除对账内容；这里直接消费 core 的 scope/v1 投影，不重算匹配或严重度。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {scope ? `${scope.schemaVersion} · revision ${scope.revision}` : '—'}
+                    </span>
+                    {!writable ? <Tag tone="neutral">只读</Tag> : null}
+                  </div>
+                </div>
+
+                {scope === null ? (
+                  <p className="muted small">还没有选中版本。</p>
+                ) : (
+                  <>
+                    <div className="version-accept-list">
+                      <div>
+                        <span>交付承诺</span>
+                        <b title={scope.version.delivery}>{scope.version.delivery || '（未填写版本交付）'}</b>
+                      </div>
+                      <div>
+                        <span>对账承诺</span>
+                        <b title={scope.alignment.promise ?? undefined}>
+                          {scope.alignment.promise ?? '（尚无对账）'}
+                        </b>
+                      </div>
+                      <div>
+                        <span>对账状态</span>
+                        <b>
+                          <Tag tone={alignmentStatusTone(scope.alignment.status)}>
+                            {ALIGNMENT_STATUS_LABEL[scope.alignment.status]}
+                          </Tag>
+                          {scope.alignment.staleReasons.length > 0 ? (
+                            <span className="muted small">
+                              {' '}
+                              {scope.alignment.staleReasons
+                                .map((reason) => ALIGNMENT_STALE_REASON_LABEL[reason])
+                                .join('、')}
+                            </span>
+                          ) : null}
+                        </b>
+                      </div>
+                      <div>
+                        <span>未解释漂移</span>
+                        <b className={scope.drift.length > 0 ? 'is-warn-text' : undefined}>
+                          {scope.drift.length}
+                        </b>
+                      </div>
+                      <div>
+                        <span>已解释漂移</span>
+                        <b>{scopeExplained.length}</b>
+                      </div>
+                      <div>
+                        <span>有效决定</span>
+                        <b>{scope.decisions.length}</b>
+                      </div>
+                      <div>
+                        <span>失效决定</span>
+                        <b className={scope.invalidDecisions.length > 0 ? 'is-warn-text' : undefined}>
+                          {scope.invalidDecisions.length}
+                        </b>
+                      </div>
+                    </div>
+
+                    {scopeEmpty ? (
+                      <div className="version-accept-gaps">
+                        <span>{scopeEmpty.title}</span>
+                        <p className="muted small">{scopeEmpty.detail}</p>
+                      </div>
+                    ) : null}
+
+                    <h3 className="scenario-section-title">未解释漂移（{scope.drift.length}）</h3>
+                    {scope.drift.length === 0 ? (
+                      <p className="muted small">（没有未解释漂移）</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {scope.drift.map((entry) => (
+                          <li key={`${entry.targetKind}:${entry.targetId}`}>
+                            <Tag tone="warn">{SCOPE_TARGET_KIND_LABEL[entry.targetKind]}</Tag>
+                            <code>{entry.targetId}</code>
+                            <span>{entry.snapshot}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">已解释漂移（{scopeExplained.length}）</h3>
+                    {scopeExplained.length === 0 ? (
+                      <p className="muted small">（没有已解释漂移）</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {scopeExplained.map((entry) => {
+                          const display = scopeDecisionDisplay(entry.decision);
+                          return (
+                            <li key={`${entry.targetKind}:${entry.targetId}`}>
+                              <Tag tone="ok">已解释</Tag>
+                              <span>{SCOPE_TARGET_KIND_LABEL[entry.targetKind]}</span>
+                              <code>{entry.targetId}</code>
+                              <span>{entry.snapshot}</span>
+                              <span className="muted small">
+                                {display.resolutionLabel} · {display.reason} · {display.actorId} ·{' '}
+                                {formatDateTime(display.recordedAt)}
+                              </span>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">决定历史（{scope.decisions.length}）</h3>
+                    <ScopeDecisionTable views={scope.decisions} />
+
+                    <h3 className="scenario-section-title">失效决定（{scope.invalidDecisions.length}）</h3>
+                    {scope.invalidDecisions.length === 0 ? (
+                      <p className="muted small">（没有失效决定）</p>
+                    ) : (
+                      <ScopeDecisionTable views={scope.invalidDecisions} />
+                    )}
+
+                    {writable ? (
+                      <div className="qa-form version-qa-form">
+                        <h2>记录范围决定</h2>
+                        <div className="form-grid">
+                          <label className="field">
+                            <span>目标类型</span>
+                            <select
+                              value={scopeDraft.targetKind}
+                              onChange={(event) => {
+                                const targetKind = event.target.value as ScopeDecisionForm['targetKind'];
+                                const first = scopeTargetOptions(scope, targetKind)[0] ?? null;
+                                setScopeForm({ ...scopeForm, targetKind, targetId: first?.targetId ?? '' });
+                              }}
+                            >
+                              {scopeKindChoices.map((option) => (
+                                <option key={option.value} value={option.value}>{option.label}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="field">
+                            <span>目标</span>
+                            <select
+                              value={scopeTargetId}
+                              disabled={scopeTargets.length === 0}
+                              onChange={(event) => setScopeForm({ ...scopeForm, targetId: event.target.value })}
+                            >
+                              {scopeTargets.length === 0 ? (
+                                <option value="">（当前没有可决定的目标）</option>
+                              ) : null}
+                              {scopeTargets.map((option) => (
+                                <option key={option.targetId} value={option.targetId}>
+                                  {option.label}（{option.stateLabel}）
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="field">
+                            <span>结论</span>
+                            <select
+                              value={scopeDraft.resolution}
+                              onChange={(event) => setScopeForm({
+                                ...scopeForm,
+                                resolution: event.target.value as ScopeDecisionForm['resolution'],
+                              })}
+                            >
+                              {scopeResolutionChoices.map((option) => (
+                                <option key={option.value} value={option.value}>
+                                  {option.label}（{option.value}）
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="field field-wide">
+                            <span>理由（必填，去空白后 1–{SCOPE_REASON_MAX_LENGTH} 字）</span>
+                            <textarea
+                              rows={3}
+                              value={scopeForm.reason}
+                              onChange={(event) => setScopeForm({ ...scopeForm, reason: event.target.value })}
+                              placeholder="为什么保留 / 放弃 / 新增 / 推迟 / 重规划这个范围"
+                            />
+                          </label>
+                        </div>
+                        <p className="muted small">
+                          提交只构造一条 record_scope_change：目标快照取自当前 scope/v1 投影，页面不重算匹配，也不提供批量操作。
+                        </p>
+                        {scopeError ? <p className="notice notice-warn">{scopeError}</p> : null}
+                        <div className="modal-actions">
+                          <button
+                            type="button"
+                            className="primary"
+                            disabled={scopeBusy || scopeTargets.length === 0}
+                            onClick={submitScopeDecision}
+                          >
+                            {scopeBusy ? '提交中…' : '记录决定'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </section>
+            ) : null}
+
             {tab === 'draft' ? (
               <section className="version-panel">
                 <div className="version-panel-head">
@@ -2271,5 +2566,55 @@ function ChipAdd({
           )
         : null}
     </>
+  );
+}
+
+/** 范围决定表：有效 / 失效共用同一列定义，是否失效只读投影字段。 */
+function ScopeDecisionTable({ views }: { views: ScopeDecisionView[] }) {
+  if (views.length === 0) return <p className="muted small">（无）</p>;
+  return (
+    <div className="table-wrap">
+      <table className="data-table">
+        <thead>
+          <tr>
+            <th>目标类型</th>
+            <th>目标</th>
+            <th>结论</th>
+            <th>理由</th>
+            <th>操作者</th>
+            <th>时间</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody>
+          {views.map((view) => {
+            const display = scopeDecisionDisplay(view);
+            return (
+              <tr key={view.eventId}>
+                <td>{display.targetKindLabel}</td>
+                <td>
+                  <code>{display.targetId}</code>
+                  <span className="muted small"> {display.targetSnapshot}</span>
+                </td>
+                <td>
+                  {display.resolutionLabel}
+                  {view.resolution === null ? '' : `（${view.resolution}）`}
+                </td>
+                <td>{display.reason}</td>
+                <td>{display.actorId}</td>
+                <td>{formatDateTime(display.recordedAt)}</td>
+                <td>
+                  {display.invalid ? (
+                    <Tag tone="warn">失效 · {display.invalidReasonLabel ?? '原因未知'}</Tag>
+                  ) : (
+                    <Tag tone="ok">有效</Tag>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
   );
 }
