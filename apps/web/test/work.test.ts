@@ -1,16 +1,35 @@
 import { describe, expect, it } from 'vitest';
 import {
   BRIEF_SCHEMA_VERSION,
+  WORK_DEVIATION_ACK_REASON_MAX_LENGTH,
+  WORK_RECONCILE_SCHEMA_VERSION,
+  WORK_RECONCILE_SEVERITY,
   WORK_SCHEMA_VERSION,
   type BriefChanges,
   type CriterionCheck,
   type ThreadRoundOutputs,
   type WorkBrief,
   type WorkEpisode,
+  type WorkReconcile,
+  type WorkReconcileDeviation,
   type WorkReview,
 } from '@project-engine/core';
 import { briefSections } from '../src/pages/Brief';
 import { checkOutputSummary, rerunCheckCommand } from '../src/pages/shared';
+import {
+  EMPTY_WORK_DEVIATION_ACK_FORM,
+  workAcceptBlockedReason,
+  workDeviationAckCommand,
+  workDeviationAckError,
+  workDeviationAckForm,
+  workDeviationCodeOptions,
+  workDeviationEntityOptions,
+  workDeviationKey,
+  workDeviationOptions,
+  workReconcileLines,
+  workVerdictFormError,
+  type WorkDeviationAckForm,
+} from '../src/pages/work';
 import { renderWorkMarkdown, threadOutputGroups, workSections } from '../src/pages/Work';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
@@ -37,6 +56,47 @@ const CHECKED_CRITERION = {
   status: 'unmet' as const,
   evidence: [],
 };
+
+function deviation(
+  overrides: Partial<WorkReconcileDeviation> = {},
+): WorkReconcileDeviation {
+  const code = overrides.code ?? 'criterion_unmet';
+  return {
+    code,
+    severity: WORK_RECONCILE_SEVERITY[code],
+    entityId: 'crit_1',
+    message: '契约验收条件未满足（unmet）：必须能登录（crit_1）',
+    closeHint: '补齐验收条件事实（先补证据再标记满足）',
+    acknowledged: false,
+    ackReason: null,
+    ackEventId: null,
+    ackActorId: null,
+    ackRevision: null,
+    ackRecordedAt: null,
+    ...overrides,
+  };
+}
+
+function reconcile(overrides: Partial<WorkReconcile> = {}): WorkReconcile {
+  const deviations = overrides.deviations ?? [];
+  const counts = { blocking: 0, warning: 0, info: 0, total: deviations.length };
+  for (const entry of deviations) counts[entry.severity] += 1;
+  return {
+    schemaVersion: WORK_RECONCILE_SCHEMA_VERSION,
+    projectId: 'proj_1',
+    itemId: 'item_1',
+    revision: 7,
+    contractStatus: 'recorded',
+    contractId: 'contract_1',
+    deviations,
+    counts,
+    ready: deviations.every(
+      (entry) => entry.severity !== 'blocking' || entry.acknowledged,
+    ),
+    ...overrides,
+    ...(overrides.counts === undefined ? { counts } : {}),
+  };
+}
 
 function workBrief(overrides: Partial<WorkBrief> = {}): WorkBrief {
   return {
@@ -122,6 +182,7 @@ function episode(overrides: Partial<WorkEpisode> = {}): WorkEpisode {
     },
     verdict: { id: 'continue', reason: '仍在推进：继续完成剩余工作' },
     openQuestions: [],
+    reconcile: reconcile(),
     ...overrides,
   };
 }
@@ -171,6 +232,7 @@ describe('工作回合 Markdown 渲染', () => {
       '证据与记录',
       '验收审查',
       '结果与裁决',
+      '回合对账',
       '待回答问题',
     ]);
     expect(markdown.startsWith('# 工作回合：登录\n')).toBe(true);
@@ -378,5 +440,212 @@ describe('开工包验收条件检查摘要', () => {
 
   it('没有检查时保持原有渲染', () => {
     expect(acceptance([])).not.toContain('检查：');
+  });
+});
+
+describe('回合对账展示', () => {
+  it('显示 code、严重度、来源实体、关闭提示与未确认状态', () => {
+    const text = workReconcileLines(reconcile({ deviations: [deviation()] })).join('\n');
+    expect(text).toContain('[blocking · 阻断] criterion_unmet');
+    expect(text).toContain('entity=crit_1');
+    expect(text).toContain('关闭：补齐验收条件事实');
+    expect(text).toContain('未确认');
+    expect(text).not.toContain('已确认：');
+  });
+
+  it('已确认时显示理由与确认信息', () => {
+    const text = workReconcileLines(
+      reconcile({
+        deviations: [
+          deviation({
+            acknowledged: true,
+            ackReason: '已补证据并复核',
+            ackActorId: 'user_1',
+            ackRevision: 7,
+            ackRecordedAt: GENERATED_AT,
+          }),
+        ],
+      }),
+    ).join('\n');
+    expect(text).toContain('已确认：已补证据并复核');
+    expect(text).toContain(`操作者 user_1 · ${GENERATED_AT} · revision 7`);
+    expect(text).not.toContain('- 未确认');
+  });
+
+  it('空状态与无契约各有明确文案', () => {
+    expect(workReconcileLines(reconcile()).join('\n')).toContain(
+      '（无偏差：契约承诺与当前事实一致。）',
+    );
+    const noContract = workReconcileLines(
+      reconcile({
+        contractStatus: 'none',
+        contractId: null,
+        deviations: [
+          deviation({
+            code: 'contract_missing',
+            entityId: 'item_1',
+            message: '尚未记录回合契约',
+          }),
+        ],
+      }),
+    ).join('\n');
+    expect(noContract).toContain('（无契约：该事项尚未记录回合契约');
+    expect(noContract).toContain('contract_missing');
+  });
+});
+
+describe('偏差确认（ack）表单', () => {
+  const current = reconcile({
+    deviations: [
+      deviation(),
+      deviation({ code: 'no_evidence', entityId: 'crit_2' }),
+      deviation({ code: 'criterion_unmet', entityId: 'crit_3' }),
+    ],
+  });
+  const validForm: WorkDeviationAckForm = {
+    code: 'criterion_unmet',
+    entityId: 'crit_1',
+    reason: '已人工核对',
+  };
+
+  it('选项只来自当前偏差，code / entity 按对账投影过滤', () => {
+    const options = workDeviationOptions(current);
+    expect(options.map((option) => option.key)).toEqual([
+      'criterion_unmet@crit_1',
+      'no_evidence@crit_2',
+      'criterion_unmet@crit_3',
+    ]);
+    expect(workDeviationKey('criterion_unmet', 'crit_1')).toBe('criterion_unmet@crit_1');
+    expect(options[0]?.label).toBe('criterion_unmet · blocking · crit_1（未确认）');
+    expect(workDeviationCodeOptions(current)).toEqual(['criterion_unmet', 'no_evidence']);
+    expect(workDeviationEntityOptions(current, 'criterion_unmet').map((o) => o.entityId)).toEqual([
+      'crit_1',
+      'crit_3',
+    ]);
+    expect(workDeviationEntityOptions(current, 'no_evidence').map((o) => o.entityId)).toEqual([
+      'crit_2',
+    ]);
+    expect(workDeviationEntityOptions(current, '')).toEqual([]);
+  });
+
+  it('回填表单保留当前偏差的 code / entity 与已有理由', () => {
+    const form = workDeviationAckForm(
+      deviation({ entityId: 'crit_3', acknowledged: true, ackReason: '旧理由' }),
+    );
+    expect(form).toEqual({ code: 'criterion_unmet', entityId: 'crit_3', reason: '旧理由' });
+    expect(workDeviationAckForm(deviation())).toEqual({
+      code: 'criterion_unmet',
+      entityId: 'crit_1',
+      reason: '',
+    });
+  });
+
+  it('原因必填且长度与 core 常量一致', () => {
+    expect(workDeviationAckError({ ...validForm, reason: '   ' }, current)).toBe(
+      '偏差确认原因必填',
+    );
+    expect(
+      workDeviationAckError(
+        { ...validForm, reason: 'x'.repeat(WORK_DEVIATION_ACK_REASON_MAX_LENGTH) },
+        current,
+      ),
+    ).toBeNull();
+    expect(
+      workDeviationAckError(
+        { ...validForm, reason: 'x'.repeat(WORK_DEVIATION_ACK_REASON_MAX_LENGTH + 1) },
+        current,
+      ),
+    ).toContain(`1–${WORK_DEVIATION_ACK_REASON_MAX_LENGTH} 字`);
+  });
+
+  it('拒绝非当前偏差与无契约', () => {
+    expect(workDeviationAckError(EMPTY_WORK_DEVIATION_ACK_FORM, current)).toBe(
+      '请选择当前偏差的 code',
+    );
+    expect(
+      workDeviationAckError(
+        { ...validForm, code: 'unknown' as WorkDeviationAckForm['code'] },
+        current,
+      ),
+    ).toContain('未知契约偏差 code');
+    expect(workDeviationAckError({ ...validForm, entityId: 'crit_missing' }, current)).toBe(
+      '当前契约下不存在该偏差：criterion_unmet@crit_missing',
+    );
+    expect(
+      workDeviationAckError(validForm, reconcile({ contractStatus: 'none', contractId: null })),
+    ).toContain('还没有回合契约');
+  });
+
+  it('提交只构造 acknowledge_work_deviation 并去空白', () => {
+    const command = workDeviationAckCommand('item_1', {
+      ...validForm,
+      entityId: ' crit_1 ',
+      reason: '  已人工核对  ',
+    }, current);
+    expect(command).toEqual({
+      type: 'acknowledge_work_deviation',
+      itemId: 'item_1',
+      code: 'criterion_unmet',
+      entityId: 'crit_1',
+      reason: '已人工核对',
+    });
+    expect(() =>
+      workDeviationAckCommand('item_1', { ...validForm, reason: '' }, current),
+    ).toThrow('偏差确认原因必填');
+  });
+});
+
+describe('accept 门禁与裁决表单', () => {
+  const blocking = reconcile({
+    deviations: [
+      deviation(),
+      deviation({ code: 'change_after_contract', entityId: 'chg_1' }),
+    ],
+  });
+
+  it('未确认 blocking 偏差阻断 accept 并说明原因', () => {
+    const reason = workAcceptBlockedReason(blocking);
+    expect(reason).toContain('1 条未确认的 blocking 偏差');
+    expect(reason).toContain('criterion_unmet@crit_1');
+    expect(reason).not.toContain('change_after_contract');
+  });
+
+  it('已确认 blocking、warning / info 或空偏差不阻断 accept', () => {
+    expect(
+      workAcceptBlockedReason(
+        reconcile({
+          deviations: [deviation({ acknowledged: true, ackReason: '确认接受' })],
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      workAcceptBlockedReason(
+        reconcile({
+          deviations: [deviation({ code: 'change_after_contract', entityId: 'chg_1' })],
+        }),
+      ),
+    ).toBeNull();
+    expect(workAcceptBlockedReason(reconcile())).toBeNull();
+  });
+
+  it('accept 禁用时 rework / redirect 仍通过校验', () => {
+    expect(
+      workVerdictFormError({ verdict: 'accept', reason: '完成', goal: '' }, blocking),
+    ).toContain('WORK_CONTRACT_DEVIATION');
+    expect(
+      workVerdictFormError({ verdict: 'rework', reason: '继续修复', goal: '' }, blocking),
+    ).toBeNull();
+    expect(
+      workVerdictFormError({ verdict: 'redirect', reason: '调整方向', goal: '新目标' }, blocking),
+    ).toBeNull();
+    expect(
+      workVerdictFormError({ verdict: 'redirect', reason: '调整方向', goal: '' }, blocking),
+    ).toContain('改向必须给出新目标');
+    expect(
+      workVerdictFormError({ verdict: 'rework', reason: '   ', goal: '' }, blocking),
+    ).toContain('裁决原因必填');
+    expect(
+      workVerdictFormError({ verdict: 'accept', reason: '完成', goal: '' }, reconcile()),
+    ).toBeNull();
   });
 });

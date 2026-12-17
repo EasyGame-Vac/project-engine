@@ -2,10 +2,12 @@ import { useMemo, useRef, useState } from 'react';
 import {
   REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
+  WORK_DEVIATION_ACK_REASON_MAX_LENGTH,
   buildReviewPacket,
   buildWorkEpisode,
   buildWorkThread,
   changesForItem,
+  draftWorkVerdictPlan,
   type BriefChangePlan,
   type BriefChanges,
   type BriefContextRecord,
@@ -23,8 +25,10 @@ import {
   type ThreadRoundOutputs,
   type WorkEpisode,
   type WorkOpenQuestion,
+  type WorkReconcileCode,
   type WorkReview,
   type WorkThread,
+  type WorkVerdictAction,
   type WorkVerdictId,
   type WorkBrief,
 } from '@project-engine/core';
@@ -68,6 +72,21 @@ import {
   type ReviewFindingDraft,
   type ReviewForm,
 } from './review';
+import {
+  EMPTY_WORK_DEVIATION_ACK_FORM,
+  WORK_RECONCILE_CODE_LABEL,
+  WORK_RECONCILE_SEVERITY_LABEL,
+  workAcceptBlockedReason,
+  workDeviationAckCommand,
+  workDeviationAckError,
+  workDeviationAckForm,
+  workDeviationCodeOptions,
+  workDeviationEntityOptions,
+  workDeviationOptions,
+  workReconcileLines,
+  workVerdictFormError,
+  type WorkDeviationAckForm,
+} from './work';
 
 /**
  * 工作回合审阅页。
@@ -342,6 +361,7 @@ export function workSections(episode: WorkEpisode): WorkSection[] {
     },
     { id: 'review', title: '验收审查', lines: reviewLines(episode.outcome.review, episode.target.name) },
     { id: 'outcome', title: '结果与裁决', lines: outcomeLines(episode) },
+    { id: 'reconcile', title: '回合对账', lines: workReconcileLines(episode.reconcile) },
     { id: 'questions', title: '待回答问题', lines: questionLines(episode.openQuestions) },
   ];
 }
@@ -1173,6 +1193,358 @@ function WorkFindingsPanel({ state, itemId }: { state: ProjectState; itemId: str
   );
 }
 
+/**
+ * 回合对账分节：只读展示 core 的 reconcile/v1 投影，并提供偏差确认表单。
+ *
+ * 偏差列表、选项与 accept 门禁全部来自 episode.reconcile；
+ * 提交只构造 acknowledge_work_deviation，经 onRunCommands 交给服务端命令层。
+ */
+function ReconcilePanel({
+  episode,
+  writable,
+  onRunCommands,
+}: {
+  episode: WorkEpisode;
+  writable: boolean;
+  onRunCommands: PageProps['onRunCommands'];
+}) {
+  const reconcile = episode.reconcile;
+  const options = useMemo(() => workDeviationOptions(reconcile), [reconcile]);
+  const codes = useMemo(() => workDeviationCodeOptions(reconcile), [reconcile]);
+  const [form, setForm] = useState<WorkDeviationAckForm>(EMPTY_WORK_DEVIATION_ACK_FORM);
+  const entities = useMemo(
+    () => workDeviationEntityOptions(reconcile, form.code),
+    [reconcile, form.code],
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const canAck = reconcile.contractStatus !== 'none' && options.length > 0;
+
+  const updateForm = (patch: Partial<WorkDeviationAckForm>) => {
+    setForm((current) => ({ ...current, ...patch }));
+    setError(null);
+    setNotice(null);
+  };
+
+  const chooseDeviation = (code: WorkReconcileCode, entityId: string) => {
+    const deviation = reconcile.deviations.find(
+      (entry) => entry.code === code && entry.entityId === entityId,
+    );
+    if (deviation === undefined) return;
+    setForm(workDeviationAckForm(deviation));
+    setError(null);
+    setNotice(null);
+  };
+
+  const submit = () => {
+    if (busy || !writable || !canAck) return;
+    const invalid = workDeviationAckError(form, reconcile);
+    if (invalid !== null) {
+      setError(invalid);
+      setNotice(null);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    void (async () => {
+      try {
+        await onRunCommands([workDeviationAckCommand(episode.target.id, form, reconcile)]);
+        setForm((current) => ({ ...current, reason: '' }));
+        setNotice(`已确认偏差：${form.code}@${form.entityId.trim()}；对账已重新计算。`);
+      } catch (caught) {
+        setError(reviewErrorText(caught));
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  return (
+    <section className="work-section reconcile-panel" aria-busy={busy}>
+      <header className="work-flags">
+        <h2>回合对账</h2>
+        <span className="muted small">
+          {reconcile.schemaVersion} · blocking {reconcile.counts.blocking} · warning{' '}
+          {reconcile.counts.warning} · info {reconcile.counts.info} · ready{' '}
+          {reconcile.ready ? '是' : '否'}
+        </span>
+        <span
+          className={`work-badge ${
+            reconcile.ready ? 'work-badge-accept' : 'work-badge-rework'
+          }`}
+        >
+          {reconcile.ready ? '无未确认阻断' : '存在未确认阻断'}
+        </span>
+      </header>
+      <SectionBody
+        section={{ id: 'reconcile', title: '回合对账', lines: workReconcileLines(reconcile) }}
+      />
+      {reconcile.contractStatus === 'none' ? (
+        <p className="notice notice-warn">
+          当前事项还没有回合契约：不能确认偏差；accept 仍按验收审查判断。
+        </p>
+      ) : null}
+      {!writable ? (
+        <p className="notice notice-warn">只读成员可以查看对账，但不能确认偏差。</p>
+      ) : null}
+      {!canAck ? (
+        <p className="muted small">
+          {reconcile.contractStatus === 'none'
+            ? '（无契约：没有可确认的偏差）'
+            : '（无偏差：当前没有需要确认的偏差）'}
+        </p>
+      ) : (
+        <form
+          className="review-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            submit();
+          }}
+        >
+          <h3>确认偏差（ack）</h3>
+          <p className="muted small">
+            code 与来源实体只能从当前偏差中选择；确认只追加 work.deviation_acknowledged，
+            不改变事项 / 条件 / 证据。
+          </p>
+          <div className="form-grid">
+            <label className="field">
+              <span>偏差 code</span>
+              <select
+                value={form.code}
+                disabled={busy || !writable}
+                onChange={(event) => {
+                  const code = event.target.value as WorkReconcileCode | '';
+                  const first = options.find((option) => option.code === code);
+                  updateForm({ code, entityId: first?.entityId ?? '' });
+                }}
+              >
+                <option value="">选择当前偏差 code</option>
+                {codes.map((code) => (
+                  <option key={code} value={code}>
+                    {code}（{WORK_RECONCILE_CODE_LABEL[code]}）
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>来源实体</span>
+              <select
+                value={form.entityId}
+                disabled={busy || !writable || form.code === '' || entities.length === 0}
+                onChange={(event) => updateForm({ entityId: event.target.value })}
+              >
+                <option value="">选择来源实体</option>
+                {entities.map((option) => (
+                  <option key={option.key} value={option.entityId}>
+                    {option.entityId} · {option.severity}（
+                    {WORK_RECONCILE_SEVERITY_LABEL[option.severity]}） ·{' '}
+                    {option.acknowledged ? '已确认' : '未确认'} · {option.message}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field field-wide">
+              <span>
+                原因<em className="required">必填</em>
+              </span>
+              <textarea
+                rows={3}
+                value={form.reason}
+                disabled={busy || !writable}
+                placeholder={`为什么确认该偏差…（去空白后 1–${WORK_DEVIATION_ACK_REASON_MAX_LENGTH} 字）`}
+                onChange={(event) => updateForm({ reason: event.target.value })}
+              />
+            </label>
+          </div>
+          {error === null ? null : <p className="notice notice-warn">{error}</p>}
+          {notice === null ? null : <p className="notice notice-ok">{notice}</p>}
+          <div className="modal-actions">
+            <button type="submit" className="primary" disabled={busy || !writable}>
+              {busy ? '提交中…' : '确认偏差'}
+            </button>
+          </div>
+        </form>
+      )}
+      {options.length === 0 ? null : (
+        <div className="work-flags">
+          {options.map((option) => (
+            <button
+              key={option.key}
+              type="button"
+              className="ghost"
+              disabled={busy || !writable}
+              onClick={() => chooseDeviation(option.code, option.entityId)}
+            >
+              {option.acknowledged ? '编辑确认' : '确认'} {option.code}@{option.entityId}
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * 回合裁决表单：accept 在存在未确认 blocking 偏差时禁用并说明原因；
+ * rework / redirect 仍可用。命令由 core 的 draftWorkVerdictPlan 生成，经 onRunCommands 写入。
+ */
+function VerdictPanel({
+  state,
+  episode,
+  writable,
+  onRunCommands,
+}: {
+  state: ProjectState;
+  episode: WorkEpisode;
+  writable: boolean;
+  onRunCommands: PageProps['onRunCommands'];
+}) {
+  const reconcile = episode.reconcile;
+  const acceptBlocked = workAcceptBlockedReason(reconcile);
+  const [verdict, setVerdict] = useState<WorkVerdictAction>(
+    acceptBlocked === null ? 'accept' : 'rework',
+  );
+  const [reason, setReason] = useState('');
+  const [goal, setGoal] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const submit = () => {
+    if (busy || !writable) return;
+    const form = { verdict, reason, goal };
+    const invalid = workVerdictFormError(form, reconcile);
+    if (invalid !== null) {
+      setError(invalid);
+      setNotice(null);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    void (async () => {
+      try {
+        const commands: Command[] = draftWorkVerdictPlan(state, episode.target.id, {
+          verdict,
+          reason,
+          ...(verdict === 'redirect' ? { goal } : {}),
+        });
+        await onRunCommands(commands);
+        setReason('');
+        setGoal('');
+        setNotice(`已提交${VERDICT_LABEL[verdict]}裁决；状态与对账已重新计算。`);
+      } catch (caught) {
+        setError(reviewErrorText(caught));
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  return (
+    <section className="work-section verdict-panel" aria-busy={busy}>
+      <header className="work-flags">
+        <h2>回合裁决</h2>
+        <span className="muted small">
+          命令由 core 的 draftWorkVerdictPlan 生成，经 onRunCommands 写入
+        </span>
+      </header>
+      {acceptBlocked === null ? (
+        <p className="notice notice-ok">没有未确认的 blocking 偏差，可以接受。</p>
+      ) : (
+        <p className="notice notice-warn">{acceptBlocked} rework / redirect 仍可用。</p>
+      )}
+      {!writable ? (
+        <p className="notice notice-warn">只读成员可以查看裁决状态，但不能提交。</p>
+      ) : null}
+      <form
+        className="review-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
+        }}
+      >
+        <div className="field">
+          <span>裁决</span>
+          <div className="inbox-verdict-options">
+            {(['accept', 'rework', 'redirect'] as const).map((value) => {
+              const disabled =
+                busy || !writable || (value === 'accept' && acceptBlocked !== null);
+              return (
+                <label key={value} className="inbox-verdict-option">
+                  <input
+                    type="radio"
+                    name="work-verdict"
+                    value={value}
+                    checked={verdict === value}
+                    disabled={disabled}
+                    onChange={() => {
+                      setVerdict(value);
+                      setError(null);
+                      setNotice(null);
+                    }}
+                  />
+                  <span>{VERDICT_LABEL[value]}</span>
+                  {value === 'accept' && acceptBlocked !== null ? (
+                    <span className="muted small">（存在未确认 blocking 偏差）</span>
+                  ) : null}
+                </label>
+              );
+            })}
+          </div>
+        </div>
+        <label className="field">
+          <span>
+            原因<em className="required">必填</em>
+          </span>
+          <textarea
+            rows={3}
+            value={reason}
+            disabled={busy || !writable}
+            placeholder="为什么接受 / 打回 / 改向…"
+            onChange={(event) => {
+              setReason(event.target.value);
+              setError(null);
+              setNotice(null);
+            }}
+          />
+        </label>
+        {verdict === 'redirect' ? (
+          <label className="field">
+            <span>
+              新目标<em className="required">必填</em>
+            </span>
+            <input
+              type="text"
+              value={goal}
+              disabled={busy || !writable}
+              placeholder="改向后的目标"
+              onChange={(event) => {
+                setGoal(event.target.value);
+                setError(null);
+                setNotice(null);
+              }}
+            />
+          </label>
+        ) : null}
+        {error === null ? null : <p className="notice notice-warn">{error}</p>}
+        {notice === null ? null : <p className="notice notice-ok">{notice}</p>}
+        <div className="modal-actions">
+          <button
+            type="submit"
+            className="primary"
+            disabled={busy || !writable || (verdict === 'accept' && acceptBlocked !== null)}
+          >
+            {busy ? '提交中…' : `提交${VERDICT_LABEL[verdict]}`}
+          </button>
+        </div>
+      </form>
+    </section>
+  );
+}
+
 export function WorkPage({
   workspace,
   me,
@@ -1326,18 +1698,34 @@ export function WorkPage({
               />
             ) : null}
             {packet ? <WorkFindingsPanel state={state} itemId={packet.item.id} /> : null}
-            {workSections(episode).map((section) => (
-              <section key={section.id} className="work-section">
-                <h2>{section.title}</h2>
-                <SectionBody section={section} />
-                {section.id === 'review' ? (
-                  <CheckDetails
-                    review={episode.outcome.review}
-                    targetName={episode.target.name}
-                  />
-                ) : null}
-              </section>
-            ))}
+            {workSections(episode).map((section) =>
+              section.id === 'reconcile' ? (
+                <ReconcilePanel
+                  key={`reconcile-${episode.target.id}`}
+                  episode={episode}
+                  writable={canWrite(me.role)}
+                  onRunCommands={onRunCommands}
+                />
+              ) : (
+                <section key={section.id} className="work-section">
+                  <h2>{section.title}</h2>
+                  <SectionBody section={section} />
+                  {section.id === 'review' ? (
+                    <CheckDetails
+                      review={episode.outcome.review}
+                      targetName={episode.target.name}
+                    />
+                  ) : null}
+                </section>
+              ),
+            )}
+            <VerdictPanel
+              key={`verdict-${episode.target.id}`}
+              state={state}
+              episode={episode}
+              writable={canWrite(me.role)}
+              onRunCommands={onRunCommands}
+            />
             <ChangeFactsPanel episode={episode} />
           </>
         ) : (
