@@ -749,6 +749,62 @@ record_scope_change / record_review / record_experience / record_risk_dispositio
 `converge_context`（只读）与 `propose_convergence`（只写提案，不批准、不应用）。协议口径见
 [实现决策](docs/实现决策.md) §49。
 
+### 需求论证：把问题、证据、边界、备选与假设写成事实
+
+```bash
+# 1. 读上下文（只读）：版本承诺 / 预期、对账子句、现有活动论证、来源事实索引、
+#    计数与截断、启发式提示与草案合同；--limit 只截断各节，--json 输出完整协议
+node packages/cli/bin/rdhub.mjs requirement <版本>
+node packages/cli/bin/rdhub.mjs requirement <版本> --json
+
+# 2. 写 requirement-draft/v1：kind 为 problem / evidence / boundary / alternative / assumption，
+#    assumption 必须写 falsify；refs 只能引用上下文 facts[].ref；baseRevision 取上下文 revision
+cat > requirement-draft.json <<'JSON'
+{
+  "schemaVersion": "requirement-draft/v1",
+  "version": "<版本 id 或唯一名称>",
+  "baseRevision": 3,
+  "reason": "补齐本版需求论证",
+  "intent": "把要解决的问题与边界写清楚",
+  "requirements": [
+    {
+      "kind": "problem",
+      "text": "登录失败后没有恢复路径",
+      "refs": ["clause:login"],
+      "reason": "来自版本承诺复核"
+    },
+    { "kind": "boundary", "text": "本版不做第三方登录" },
+    { "kind": "assumption", "text": "会话可以复用", "falsify": "并发登录时旧会话失效" }
+  ]
+}
+JSON
+
+# 3. 预演：解析草案、校验 refs 与基线并跑命令层预演；不落库
+node packages/cli/bin/rdhub.mjs requirement propose --from requirement-draft.json --dry-run
+
+# 4. 成案：只写一条 record_proposal，内嵌的 record_requirement 不执行
+node packages/cli/bin/rdhub.mjs requirement propose --from requirement-draft.json
+
+# 5. 人批准并应用：应用后才追加 requirement.recorded
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意记录本版论证"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+
+# 6. 读回：活动论证、被取代条目与按种类计数
+node packages/cli/bin/rdhub.mjs requirement <版本>
+```
+
+论证只来自 `requirement.recorded` 事件，不复制到实体表，也不改版本交付、预期、状态或进度。
+`supersedes` 只能引用同一版本当前有效的论证 id；被取代的条目显示为 `superseded`，历史全部保留。
+`baseRevision` 过期或 `refs` 未命中来源事实索引会阻断提案；事实在基线之后变化只给 `stale_fact`
+warning。版本必须存在、未删除且未取消。
+
+**论证是材料，不是需求验证，不替代验收、审查或交付裁决**：它不改变 `complete`、`work close`
+或版本 `ship`，也不改变事项状态、验收条件、证据或进度；`assumption` 的可证伪条件只是待验证
+声明，**写了论证不等于需求已验证**。上下文提示固定 `heuristic: true`，只是注意力，不是结论；
+交付审查在版本 `review` 时对缺少 problem 或仍有 assumption 只给 warning，不改变 blocking / ready。
+MCP 对应工具为 `requirement_context`（只读）与 `propose_requirement`（只写提案，不批准、不应用）；
+Web 版本页有同源「需求论证」分节。协议口径见 [实现决策](docs/实现决策.md) §50。
+
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
 MCP 是新的对外接口，但只是**传输与工具发现**：它不新增门禁，也不提供绕过门禁的捷径；
