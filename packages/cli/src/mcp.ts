@@ -1,7 +1,14 @@
 import type { Readable, Writable } from 'node:stream';
 import {
   ASK_FACT_SECTION_IDS,
+  CONVERGE_DRAFT_COMMAND_TYPES,
+  CONVERGE_DRAFT_FORBIDDEN_COMMAND_TYPES,
+  CONVERGE_DRAFT_SCHEMA_VERSION,
+  CONVERGE_STAGES,
+  CONVERGE_STAGE_LIMIT,
+  CONVERGE_STAGE_LIMIT_MAX,
   DomainError,
+  PROPOSAL_COMMAND_LIMIT,
   PROMISE_PROOF_LIMIT_MAX,
   SCOPE_REASON_MAX_LENGTH,
   SCOPE_RESOLUTIONS,
@@ -12,6 +19,7 @@ import {
   buildAuditProposalCommand,
   buildCaptureContext,
   buildCaptureProposalCommand,
+  buildConverge,
   buildScope,
   buildJudgment,
   buildDeliveryJudgment,
@@ -23,6 +31,7 @@ import {
   buildReviewProposalCommand,
   callAgentTool,
   checkVersionDraft,
+  compileConvergeDraft,
   compileVersionDraftStructure,
   compileVersionDraftWiring,
   createSystemContext,
@@ -38,6 +47,12 @@ import {
   type AuditContext,
   type CaptureContext,
   type Command,
+  type CompileConvergeDraftFailure,
+  type ConvergeDraftCommandType,
+  type ConvergeDraftStageCount,
+  type ConvergePlan,
+  type ConvergeSkippedEntry,
+  type ConvergeStage,
   type DeliveryJudgment,
   type ErrorCode,
   type Judgment,
@@ -715,6 +730,61 @@ const ASK_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const CONVERGE_CONTEXT_NAME = 'converge_context';
+const PROPOSE_CONVERGENCE_NAME = 'propose_convergence';
+
+/**
+ * 收敛工具：读只调用 core 的 buildConverge，写只把 converge-draft/v1
+ * 交给 core 的 compileConvergeDraft 并落成一条 record_proposal；
+ * MCP 不复制规则，也不提供批准 / 应用 / 完成 / 删除 / 状态流转入口。
+ */
+const CONVERGE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: CONVERGE_CONTEXT_NAME,
+    description:
+      '读取收敛上下文：与 CLI `rdhub converge` 同源的只读计划 converge/v1（固定阶段 delivery → promise → finding → inquiry，含动作、未知与截断标记）与草案合同 converge-draft/v1（条目字段、允许 / 禁止命令、上限与 check / propose / approve / apply 步骤）。只读；不写库、不产生事件、不改 revision。limit 只截断每个阶段保留的动作数，不改事实与计数；MCP 不注入版本 Q&A。计划不是验收、不是裁决、不是自动执行：条目只是来源诊断的搬运，批准与应用仍由人完成。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '版本 id 或唯一名称。',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: CONVERGE_STAGE_LIMIT_MAX,
+          description: `可选：每个阶段保留的动作数上限（1..${CONVERGE_STAGE_LIMIT_MAX}）；省略时用 ${CONVERGE_STAGE_LIMIT}。`,
+        },
+      },
+      required: ['version'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: PROPOSE_CONVERGENCE_NAME,
+    description:
+      '把收敛草案 converge-draft/v1 落成提案：复用 core 的 checkConvergeDraft / compileConvergeDraft，校验结构、基线、版本与固定命令白名单并逐条预演，然后只构造一条 record_proposal 交给命令层写入。只写提案，不批准、不应用；不暴露完成 / 删除 / 状态流转入口（白名单排除 complete_node / cancel_node / delete_node / change_status / record_delivery 与提案裁决）。草案不是验收、不是裁决、不是自动执行；dryRun 时只校验并返回摘要，不写入。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        draft: {
+          type: 'object',
+          description:
+            '收敛草案对象（converge-draft/v1：{ schemaVersion, generatedAt?, projectId?, baseRevision, version, entries, proposalId?, planId? }）。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '可选：只校验并返回提案摘要，不写入。',
+        },
+      },
+      required: ['draft'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -728,6 +798,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...CAPTURE_TOOL_DEFINITIONS,
     ...EXPERIENCE_TOOL_DEFINITIONS,
     ...ASK_TOOL_DEFINITIONS,
+    ...CONVERGE_TOOL_DEFINITIONS,
   ];
 }
 
@@ -1688,6 +1759,180 @@ async function proposeAnswer(
   };
 }
 
+/** 收敛草案合同：给 Agent 的固定协议说明与命令顺序；数值全部来自 core 常量。 */
+interface ConvergeDraftContract {
+  schemaVersion: typeof CONVERGE_DRAFT_SCHEMA_VERSION;
+  stages: readonly ConvergeStage[];
+  commandTypes: readonly ConvergeDraftCommandType[];
+  forbiddenCommandTypes: readonly string[];
+  limits: {
+    stageLimit: number;
+    stageLimitMax: number;
+    proposalCommands: number;
+  };
+  version: string;
+  entry: string;
+  check: string;
+  propose: string;
+  approve: string;
+  apply: string;
+  readBack: string;
+}
+
+interface ConvergeContextOutput {
+  /** 与 CLI `rdhub converge <版本>` 同源的 converge/v1。 */
+  plan: ConvergePlan;
+  /** converge-draft/v1 的字段、白名单、上限与固定步骤。 */
+  draft: ConvergeDraftContract;
+}
+
+function convergeDraftContract(): ConvergeDraftContract {
+  return {
+    schemaVersion: CONVERGE_DRAFT_SCHEMA_VERSION,
+    stages: [...CONVERGE_STAGES],
+    commandTypes: [...CONVERGE_DRAFT_COMMAND_TYPES],
+    forbiddenCommandTypes: [...CONVERGE_DRAFT_FORBIDDEN_COMMAND_TYPES],
+    limits: {
+      stageLimit: CONVERGE_STAGE_LIMIT,
+      stageLimitMax: CONVERGE_STAGE_LIMIT_MAX,
+      proposalCommands: PROPOSAL_COMMAND_LIMIT,
+    },
+    version: 'version：版本 id 或唯一名称；baseRevision 必须等于草案生成时的项目 revision。',
+    entry:
+      'entries[]：{ stage, code, refId, severity, command, todo, refs }；command 是结构化命令且必须在 commandTypes 白名单内，todo 是没有命令时的原因，二者至少一个非空；占位符模板永远不是可执行命令。',
+    check: 'rdhub converge propose --from <文件> --dry-run（MCP：propose_convergence + dryRun:true）：只校验并预演，不落库。',
+    propose:
+      'rdhub converge propose --from <文件>（MCP：propose_convergence）：只记录一条 record_proposal（plan.proposed），不执行内嵌命令。',
+    approve: 'rdhub plan approve <提案 id>：只写 plan.approved，不执行草案命令。',
+    apply: 'rdhub plan apply <提案 id>：整批原子应用草案命令。',
+    readBack: 'rdhub converge <版本>：应用后重新读取收敛计划。',
+  };
+}
+
+/**
+ * 收敛上下文：只读 getState 后调用 core 的 buildConverge，与 CLI `rdhub converge` 同源。
+ * limit 只映射到 stageLimit；不写库、不产生事件、不改 revision。
+ */
+async function convergeContext(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ConvergeContextOutput> {
+  const tool = CONVERGE_CONTEXT_NAME;
+  const args = input as Record<string, unknown>;
+  const versionRef = requireScopeString(args['version'], 'version', tool);
+  const limit = optionalScopeLimit(args['limit'], tool);
+
+  const state = await backend.getState();
+  const plan = buildConverge(state, versionRef, {
+    generatedAt: state.project.updatedAt,
+    ...(limit === undefined ? {} : { stageLimit: limit }),
+  });
+  return { plan, draft: convergeDraftContract() };
+}
+
+/**
+ * 业务拒绝仍走工具错误文本；按草案发现映射到既有错误码，
+ * 不复制 core 的校验规则（规则与消息全部来自 compileConvergeDraft）。
+ */
+function convergeFailureCode(built: CompileConvergeDraftFailure): ErrorCode {
+  const codes = new Set(built.findings.map((finding) => finding.code));
+  if (codes.has('stale_draft')) return 'VERSION_CONFLICT';
+  if (codes.has('project_mismatch')) return 'PROJECT_MISMATCH';
+  if (codes.has('unknown_version')) return 'NODE_NOT_FOUND';
+  if (built.code === 'plan_blocked') return 'PLAN_CHECK_BLOCKED' as unknown as ErrorCode;
+  return 'INVALID_ARGUMENT';
+}
+
+interface ProposeConvergenceOutput {
+  ok: true;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  version: { id: string; name: string };
+  included: number;
+  skipped: ConvergeSkippedEntry[];
+  skippedCount: number;
+  stageCounts: ConvergeDraftStageCount[];
+  reason: string;
+  blocking: number;
+  warning: number;
+  diff: ProposalDiffSummary;
+  /** 写入后的 revision；dryRun 时为 null。 */
+  revision: number | null;
+  eventIds: string[];
+}
+
+/**
+ * 收敛提案：只构造并（可选）写入 record_proposal，不执行内嵌命令。
+ * 草案解析、白名单、预演与提案检查全部复用 core 的 compileConvergeDraft；
+ * MCP 不新增规则或门禁，也不批准、不应用。
+ */
+async function proposeConvergence(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeConvergenceOutput> {
+  const tool = PROPOSE_CONVERGENCE_NAME;
+  const args = input as Record<string, unknown>;
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', { tool, field: 'dryRun' });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+  const built = compileConvergeDraft(state, args['draft'], context, {
+    proposalId: context.ids.next('proposal'),
+  });
+  if (!built.ok) {
+    throw new DomainError(convergeFailureCode(built), `提案未记录：${built.message}`, {
+      convergeCode: built.code,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      version: built.version,
+      findings: built.findings,
+      planFindings: built.planFindings,
+      skipped: built.skipped,
+      stageCounts: built.stageCounts,
+      blocking: built.blocking,
+      warning: built.warning,
+    });
+  }
+
+  const summary = {
+    ok: true as const,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    version: built.version,
+    included: built.included,
+    skipped: built.skipped,
+    skippedCount: built.skipped.length,
+    stageCounts: built.stageCounts,
+    reason: built.reason,
+    blocking: built.blocking,
+    warning: built.warning,
+    diff: built.diff,
+  };
+
+  if (dryRun) {
+    return { ...summary, dryRun: true, revision: null, eventIds: [] };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ...summary,
+    dryRun: false,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -1744,6 +1989,10 @@ async function callTool(
       output = await askContext(backend, args);
     } else if (name === PROPOSE_ANSWER_NAME) {
       output = await proposeAnswer(backend, args);
+    } else if (name === CONVERGE_CONTEXT_NAME) {
+      output = await convergeContext(backend, args);
+    } else if (name === PROPOSE_CONVERGENCE_NAME) {
+      output = await proposeConvergence(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }

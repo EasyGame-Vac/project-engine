@@ -4,17 +4,25 @@ import {
   ANSWER_DRAFT_SCHEMA_VERSION,
   ASK_FACT_SECTION_IDS,
   CAPTURE_DRAFT_SCHEMA_VERSION,
+  CONVERGE_DRAFT_COMMAND_TYPES,
+  CONVERGE_DRAFT_FORBIDDEN_COMMAND_TYPES,
+  CONVERGE_DRAFT_SCHEMA_VERSION,
+  CONVERGE_STAGES,
+  CONVERGE_STAGE_LIMIT,
+  CONVERGE_STAGE_LIMIT_MAX,
   DomainError,
   EXPERIENCE_DRAFT_SCHEMA_VERSION,
   MEMORY_DRAFT_SCHEMA_VERSION,
   PROMISE_DRAFT_SCHEMA_VERSION,
   PROMISE_PROOF_LIMIT,
   PROMISE_PROOF_LIMIT_MAX,
+  PROPOSAL_COMMAND_LIMIT,
   ProjectService,
   askFactIds,
   buildAskContext,
   buildAuditContext,
   buildCaptureContext,
+  buildConverge,
   buildDeliveryJudgment,
   buildExperienceContext,
   buildJudgment,
@@ -308,7 +316,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定二十九个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定三十一个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -349,6 +357,8 @@ describe('MCP stdio 协议帧', () => {
       'propose_experience',
       'ask_context',
       'propose_answer',
+      'converge_context',
+      'propose_convergence',
     ]);
     // 只有读取 / 提案入口：不暴露完成、批准或应用工具。
     expect(
@@ -369,6 +379,10 @@ describe('MCP stdio 协议帧', () => {
     const promiseProof = tools.find((tool) => tool['name'] === 'promise_proof')!;
     expect(promiseProof['description']).toContain('事实与投影');
     expect(promiseProof['description']).toContain('不是审查结论或验收通过');
+    for (const name of ['converge_context', 'propose_convergence']) {
+      const converge = tools.find((tool) => tool['name'] === name)!;
+      expect(converge['description']).toContain('不是验收、不是裁决、不是自动执行');
+    }
   });
 
   it('judge_item 与 core buildJudgment 同源：非 review 明确 null，review 给出请求且只读', async () => {
@@ -2590,6 +2604,346 @@ describe('MCP 问答工具', () => {
     expect(invalidDraft.isError).toBe(true);
     expect(invalidDraft.parsed['code']).toBe('INVALID_ARGUMENT');
     expect(dispatch).not.toHaveBeenCalled();
+  });
+});
+
+describe('MCP 收敛工具', () => {
+  /** 在范围项目上追加未覆盖子句：保证 promise 阶段有多个动作，能验证 limit 截断。 */
+  function makeConvergeProject() {
+    const project = makeScopeProject();
+    const { svc, versionId, goalId } = project;
+    svc.dispatch({
+      type: 'record_alignment',
+      versionId,
+      promise: '这一版交付范围',
+      clauses: [
+        { key: 'c1', text: '已覆盖子句', goalIds: [goalId] },
+        { key: 'c2', text: '未覆盖子句', goalIds: [] },
+        { key: 'c3', text: '未覆盖子句 3', goalIds: [] },
+        { key: 'c4', text: '未覆盖子句 4', goalIds: [] },
+      ],
+      supportGoals: [],
+      reason: '扩大未覆盖子句',
+    });
+    return project;
+  }
+
+  function scopeCommand(versionId: string): Command {
+    return {
+      type: 'record_scope_change',
+      versionId,
+      targetKind: 'clause',
+      targetId: 'c2',
+      targetSnapshot: '未覆盖子句',
+      resolution: 'keep',
+      reason: '确认保留未覆盖子句',
+    };
+  }
+
+  function convergenceDraft(
+    baseRevision: number,
+    versionId: string,
+    command: Command | null,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      schemaVersion: CONVERGE_DRAFT_SCHEMA_VERSION,
+      baseRevision,
+      version: versionId,
+      proposalId: 'proposal:mcp-convergence',
+      entries: [
+        {
+          stage: 'promise',
+          code: 'clause_goal_missing',
+          refId: 'c2',
+          severity: 'blocking',
+          command,
+          todo: command === null ? '需要人补全命令' : null,
+          refs: ['c2'],
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  it('converge_context 与 buildConverge 同源：版本 + limit，只读并返回草案合同', async () => {
+    const { svc, backend, dispatch, versionId } = makeConvergeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildConverge(svc.state, versionId, { generatedAt: svc.state.project.updatedAt }),
+      ),
+    ) as Record<string, unknown>;
+    const byId = toolPayload(
+      await callToolFrame(session, 'converge_context', { version: versionId }, 1),
+    );
+    expect(byId.isError).toBe(false);
+    expect(byId.parsed['plan']).toEqual(expected);
+    expect((byId.parsed['plan'] as { schemaVersion: string }).schemaVersion).toBe('converge/v1');
+
+    const versionName = svc.state.versions[versionId]!.name;
+    const byName = toolPayload(
+      await callToolFrame(session, 'converge_context', { version: versionName }, 2),
+    );
+    expect(byName.isError).toBe(false);
+    expect(byName.parsed).toEqual(byId.parsed);
+
+    const limited = toolPayload(
+      await callToolFrame(session, 'converge_context', { version: versionId, limit: 1 }, 3),
+    );
+    expect(limited.isError).toBe(false);
+    const limitedPlan = limited.parsed['plan'] as {
+      stages: Array<{ limit: number; actions: unknown[]; total: number; truncated: boolean }>;
+      truncated: boolean;
+    };
+    expect(limitedPlan).toEqual(
+      JSON.parse(
+        JSON.stringify(
+          buildConverge(svc.state, versionId, {
+            generatedAt: svc.state.project.updatedAt,
+            stageLimit: 1,
+          }),
+        ),
+      ) as Record<string, unknown>,
+    );
+    expect(limitedPlan.stages.some((stage) => stage.total > 1)).toBe(true);
+    for (const stage of limitedPlan.stages) {
+      expect(stage.limit).toBe(1);
+      expect(stage.actions.length).toBeLessThanOrEqual(1);
+    }
+    expect(limitedPlan.stages.some((stage) => stage.truncated)).toBe(true);
+    expect(limitedPlan.truncated).toBe(true);
+
+    // 草案合同：数值与白名单全部来自 core 常量，不是 MCP 自造规则。
+    const contract = byId.parsed['draft'] as Record<string, unknown>;
+    expect(contract['schemaVersion']).toBe(CONVERGE_DRAFT_SCHEMA_VERSION);
+    expect(contract['stages']).toEqual([...CONVERGE_STAGES]);
+    expect(contract['commandTypes']).toEqual([...CONVERGE_DRAFT_COMMAND_TYPES]);
+    expect(contract['forbiddenCommandTypes']).toEqual([
+      ...CONVERGE_DRAFT_FORBIDDEN_COMMAND_TYPES,
+    ]);
+    expect(contract['limits']).toEqual({
+      stageLimit: CONVERGE_STAGE_LIMIT,
+      stageLimitMax: CONVERGE_STAGE_LIMIT_MAX,
+      proposalCommands: PROPOSAL_COMMAND_LIMIT,
+    });
+    expect(contract['commandTypes']).not.toContain('complete_node');
+    expect(contract['commandTypes']).not.toContain('delete_node');
+    expect(contract['commandTypes']).not.toContain('change_status');
+    expect(contract['forbiddenCommandTypes']).toEqual(
+      expect.arrayContaining(['complete_node', 'cancel_node', 'delete_node', 'change_status']),
+    );
+    for (const step of ['check', 'propose', 'approve', 'apply', 'readBack']) {
+      expect(typeof contract[step], step).toBe('string');
+    }
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('converge_context 参数校验：缺 / 空版本、非法 limit 与未知参数是协议错误；未知版本是工具错误', async () => {
+    const { backend, versionId } = makeConvergeProject();
+    const session = createMcpSession(backend);
+    const cases: Array<Record<string, unknown>> = [
+      {},
+      { version: '' },
+      { version: 1 },
+      { version: versionId, limit: 0 },
+      { version: versionId, limit: -1 },
+      { version: versionId, limit: 1.5 },
+      { version: versionId, limit: '2' },
+      { version: versionId, limit: CONVERGE_STAGE_LIMIT_MAX + 1 },
+      { version: versionId, extra: true },
+    ];
+    for (const [index, args] of cases.entries()) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id: index + 1,
+        method: 'tools/call',
+        params: { name: 'converge_context', arguments: args },
+      });
+      expect(response, JSON.stringify(args)).toMatchObject({
+        id: index + 1,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+
+    const unknown = toolPayload(
+      await callToolFrame(session, 'converge_context', { version: '不存在' }, 99),
+    );
+    expect(unknown.isError).toBe(true);
+    expect(unknown.parsed['code']).toBe('NODE_NOT_FOUND');
+    expect(typeof unknown.parsed['message']).toBe('string');
+    expect(unknown.parsed['details']).toBeTruthy();
+  });
+
+  it('propose_convergence dryRun 只校验不落库，返回提案摘要', async () => {
+    const { svc, backend, dispatch, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_convergence',
+        { draft: convergenceDraft(revision, versionId, scopeCommand(versionId)), dryRun: true },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: true,
+      proposalId: 'proposal:mcp-convergence',
+      planId: 'proposal:mcp-convergence',
+      baselineRevision: revision,
+      version: { id: versionId },
+      included: 1,
+      blocking: 0,
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  it('propose_convergence 只写一条 record_proposal：不批准、不应用、不执行内嵌命令', async () => {
+    const { svc, backend, dispatch, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const beforeVersion = JSON.stringify(svc.state.versions[versionId]);
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_convergence',
+        { draft: convergenceDraft(revision, versionId, scopeCommand(versionId)) },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: false,
+      proposalId: 'proposal:mcp-convergence',
+      planId: 'proposal:mcp-convergence',
+      baselineRevision: revision,
+      version: { id: versionId, name: svc.state.versions[versionId]!.name },
+      included: 1,
+      blocking: 0,
+      revision: revision + 1,
+    });
+    expect(payload.parsed['eventIds']).toHaveLength(1);
+    expect(payload.parsed['reason']).toContain('草案不是裁决');
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.map((command) => command.type)).toEqual(['record_scope_change']);
+    expect(dispatch.mock.calls[0]![1]).toBe(revision);
+
+    // 只记录提案：内嵌命令未执行，也没有批准 / 应用事件。
+    expect(svc.state.events.filter((event) => event.type === 'plan.proposed')).toHaveLength(1);
+    expect(svc.state.events.filter((event) => event.type === 'scope.changed')).toHaveLength(0);
+    expect(
+      svc.state.events.filter(
+        (event) => event.type === 'plan.approved' || event.type === 'plan.rejected',
+      ),
+    ).toHaveLength(0);
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: 'proposal:mcp-convergence', status: 'proposed' },
+    ]);
+    expect(JSON.stringify(svc.state.versions[versionId])).toBe(beforeVersion);
+    expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('propose_convergence 业务拒绝以 isError:true 的 { code, message, details } 返回且不写库', async () => {
+    const { svc, itemId, backend, dispatch, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const cases: Array<{ label: string; draft: Record<string, unknown>; code: string }> = [
+      {
+        label: '非法结构',
+        draft: convergenceDraft(revision, versionId, scopeCommand(versionId), {
+          schemaVersion: 'converge-draft/v2',
+        }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '基线过期',
+        draft: convergenceDraft(revision - 1, versionId, scopeCommand(versionId)),
+        code: 'VERSION_CONFLICT',
+      },
+      {
+        label: '未知版本',
+        draft: convergenceDraft(revision, 'missing_version', scopeCommand('missing_version')),
+        code: 'NODE_NOT_FOUND',
+      },
+      {
+        label: '完成入口',
+        draft: convergenceDraft(revision, versionId, { type: 'complete_node', nodeId: itemId }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '删除入口',
+        draft: convergenceDraft(revision, versionId, { type: 'delete_node', nodeId: itemId }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '状态流转入口',
+        draft: convergenceDraft(revision, versionId, {
+          type: 'change_status',
+          nodeId: itemId,
+          to: 'completed',
+        }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '提案裁决入口',
+        draft: convergenceDraft(revision, versionId, {
+          type: 'resolve_proposal',
+          proposalId: 'proposal:x',
+          decision: 'approve',
+        }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '没有可执行命令',
+        draft: convergenceDraft(revision, versionId, null),
+        code: 'INVALID_ARGUMENT',
+      },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'propose_convergence', { draft: entry.draft }, index + 1),
+      );
+      expect(payload.isError, entry.label).toBe(true);
+      expect(payload.parsed['code'], entry.label).toBe(entry.code);
+      expect(typeof payload.parsed['message'], entry.label).toBe('string');
+      expect(payload.parsed['details'], entry.label).toBeTruthy();
+      expect(svc.revision, entry.label).toBe(revision);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const missingDraft = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'propose_convergence', arguments: {} },
+    });
+    expect(missingDraft).toMatchObject({
+      id: 10,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
   });
 });
 
