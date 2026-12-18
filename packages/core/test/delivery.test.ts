@@ -56,6 +56,24 @@ function goalIdOf(svc: ReturnType<typeof makeService>, name: string): string {
   return goal.id;
 }
 
+function recordExperience(
+  svc: ReturnType<typeof makeService>,
+  versionId: string,
+  scenarioKey: string,
+  outcome: 'pass' | 'fail' | 'unknown',
+): void {
+  svc.dispatch({
+    type: 'record_experience',
+    versionId,
+    scenarioKey,
+    title: `场景 ${scenarioKey}`,
+    expectation: '预期结果',
+    description: '实际走查说明',
+    outcome,
+    reason: '交付审查测试观察',
+  });
+}
+
 describe('交付审查 delivery/v1', () => {
   it('协议版本固定，输出 ready / blocking / warning / completion.reasons', () => {
     expect(DELIVERY_SCHEMA_VERSION).toBe('delivery/v1');
@@ -69,6 +87,9 @@ describe('交付审查 delivery/v1', () => {
       'completed_item_no_independent_approval',
       'completed_item_change_after_review',
       'completed_item_open_finding',
+      'experience_missing',
+      'experience_failed',
+      'experience_unknown',
     ]);
 
     const svc = makeService();
@@ -609,6 +630,111 @@ describe('交付审查 delivery/v1', () => {
     expect(after.blocking.map((candidate) => candidate.code)).toEqual(
       before.blocking.map((candidate) => candidate.code),
     );
+  });
+
+  it('体验提醒：版本处于 review 且无观察时给 experience_missing，其它状态不提示', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+
+    expect(
+      delivery(svc.state, version).warning.some((entry) => entry.code === 'experience_missing'),
+    ).toBe(false);
+
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    const review = delivery(svc.state, version);
+    const entry = review.warning.find((candidate) => candidate.code === 'experience_missing');
+    expect(entry).toMatchObject({
+      code: 'experience_missing',
+      severity: 'warning',
+      source: 'delivery',
+      entityId: version,
+    });
+    expect(entry?.closeHint).toContain('experience');
+    expect(review.blocking.some((candidate) => candidate.code === 'experience_missing')).toBe(
+      false,
+    );
+  });
+
+  it('体验提醒：最新观察 fail / unknown 分别提示，全部 pass 不提示，blocking 与 ready 不变', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    const baseline = delivery(svc.state, version);
+    const experienceCodes = (review: DeliveryReview): string[] =>
+      review.warning
+        .map((entry) => entry.code)
+        .filter((code) => code.startsWith('experience_'));
+
+    recordExperience(svc, version, 'login', 'pass');
+    const passed = delivery(svc.state, version);
+    expect(experienceCodes(passed)).toEqual([]);
+
+    recordExperience(svc, version, 'login', 'fail');
+    const failed = delivery(svc.state, version);
+    expect(experienceCodes(failed)).toEqual(['experience_failed']);
+    expect(failed.blocking.map((entry) => entry.code)).toEqual(
+      baseline.blocking.map((entry) => entry.code),
+    );
+    expect(failed.ready).toBe(baseline.ready);
+
+    recordExperience(svc, version, 'signup', 'unknown');
+    const mixed = delivery(svc.state, version);
+    expect(experienceCodes(mixed)).toEqual(['experience_failed', 'experience_unknown']);
+
+    recordExperience(svc, version, 'login', 'pass');
+    recordExperience(svc, version, 'signup', 'pass');
+    expect(experienceCodes(delivery(svc.state, version))).toEqual([]);
+  });
+
+  it('体验提醒固定排在既有交付级规则之后', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const item = addNode(svc, version, '已完成事项', { status: 'in_progress' });
+    completeLeaf(svc, item);
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+
+    const codes = delivery(svc.state, version).warning.map((entry) => entry.code);
+    expect(codes).toContain('completed_item_no_independent_approval');
+    expect(codes).toContain('experience_missing');
+    expect(codes.indexOf('experience_missing')).toBeGreaterThan(
+      codes.indexOf('completed_item_no_independent_approval'),
+    );
+  });
+
+  it('record_delivery 快照包含体验提醒', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    const review = delivery(svc.state, version);
+    expect(review.warning.map((entry) => entry.code)).toContain('experience_missing');
+
+    const [event] = svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '已知体验提醒仍然交付',
+    });
+    const payload = event!.payload;
+    expect(payload['warning']).toBe(review.counts.warning);
+    expect(payload['findingKeys']).toEqual(
+      [...review.blocking, ...review.warning].map(deliveryFindingKey),
+    );
+    expect(payload['findingKeys'] as string[]).toContain(`experience_missing:${version}`);
   });
 });
 

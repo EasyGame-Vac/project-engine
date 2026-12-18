@@ -9,10 +9,12 @@ import {
 } from '@project-engine/core';
 import {
   DELIVERY_ENTRY_LIMIT,
+  DELIVERY_RULE_LABEL,
   deliveryDecisionCommand,
   deliveryDecisionFormError,
   deliveryDecisionStatus,
   deliveryDecisionWarning,
+  deliveryEntryLabel,
   deliveryEntryView,
   deliveryHistoryView,
   deliveryJudgmentView,
@@ -165,6 +167,25 @@ describe('交付审查摘要', () => {
     expect(firstView.closeHintFull).toBe(entries[0]!.closeHint);
     expect(warning.entries[0]?.messageFull).toBe(entries[0]!.message);
     expect(warning.entries[0]?.closeHintFull).toBe(entries[0]!.closeHint);
+  });
+
+  it('体验条目使用可读标签，并固定归入提醒分组', () => {
+    expect(DELIVERY_RULE_LABEL.experience_missing).toBe('缺少体验观察');
+    expect(deliveryEntryLabel('experience_missing')).toBe('缺少体验观察');
+    expect(deliveryEntryLabel('experience_failed')).toBe('体验失败');
+    expect(deliveryEntryLabel('experience_unknown')).toBe('体验结果未知');
+    // 任务台发现没有专门标签时原样显示 code，不丢信息。
+    expect(deliveryEntryLabel('expectation_missing')).toBe('expectation_missing');
+
+    const missing = entry({
+      code: 'experience_missing',
+      severity: 'warning',
+      message: '版本处于审查中，但没有体验观察',
+    });
+    const groups = groupDeliveryEntries([missing]);
+    expect(groups.map((group) => group.severity)).toEqual(['blocking', 'warning']);
+    expect(groups[0]?.total).toBe(0);
+    expect(groups[1]?.entries[0]?.codeLabel).toBe('缺少体验观察');
   });
 });
 

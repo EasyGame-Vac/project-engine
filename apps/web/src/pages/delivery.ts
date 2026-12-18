@@ -4,8 +4,10 @@ import {
   type DeliveryDecision,
   type DeliveryDecisionRecord,
   type DeliveryEntry,
+  type DeliveryEntryCode,
   type DeliveryJudgment,
   type DeliveryReview,
+  type DeliveryRuleCode,
   type DeliverySeverity,
 } from '@project-engine/core';
 
@@ -23,6 +25,27 @@ const DELIVERY_GROUP_LABEL: Record<DeliverySeverity, string> = {
   warning: '提醒',
 };
 
+/** 交付级规则的固定人读标签；任务台发现没有条目时原样显示 code。 */
+export const DELIVERY_RULE_LABEL: Record<DeliveryRuleCode, string> = {
+  unfinished_items: '未完成事项',
+  unfinished_goals: '未完成版本目标',
+  proposal_pending: '待批提案',
+  proposal_approved: '已批准未应用提案',
+  risk_disposed: '风险处置仍有效',
+  version_status: '版本状态',
+  completed_item_no_independent_approval: '缺少独立审查',
+  completed_item_change_after_review: '审查后仍有改动',
+  completed_item_open_finding: '未处置发现',
+  experience_missing: '缺少体验观察',
+  experience_failed: '体验失败',
+  experience_unknown: '体验结果未知',
+};
+
+/** 条目标签：交付级规则给中文标签，其它 code 原样返回，不丢信息。 */
+export function deliveryEntryLabel(code: DeliveryEntryCode): string {
+  return (DELIVERY_RULE_LABEL as Partial<Record<DeliveryEntryCode, string>>)[code] ?? code;
+}
+
 /** 每组默认显示的条目上限。 */
 export const DELIVERY_ENTRY_LIMIT = 3;
 
@@ -31,6 +54,8 @@ export const DELIVERY_TEXT_LIMIT = 80;
 
 export interface DeliveryEntryView {
   entry: DeliveryEntry;
+  /** 可读标签：交付级规则为中文，其它 code 原样。 */
+  codeLabel: string;
   /** 显示用（可能截断）。 */
   message: string;
   /** 完整说明，永不截断。 */
@@ -74,6 +99,7 @@ export function truncateDeliveryText(text: string, limit = DELIVERY_TEXT_LIMIT):
 export function deliveryEntryView(entry: DeliveryEntry): DeliveryEntryView {
   return {
     entry,
+    codeLabel: deliveryEntryLabel(entry.code),
     message: truncateDeliveryText(entry.message),
     messageFull: entry.message,
     closeHint: truncateDeliveryText(entry.closeHint),

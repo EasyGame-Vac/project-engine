@@ -1,6 +1,7 @@
 import type { BriefVersionTarget, BuildWorkBriefOptions } from './brief.js';
 import { changesForItem } from './changes.js';
 import { latestDeliveryDecision } from './delivery.js';
+import { buildExperienceContext } from './experience.js';
 import { projectFindings, type FindingRecord } from './findings.js';
 import { descendantItemIds } from './graph.js';
 import { buildMissionBoard, type MissionFindingCode } from './mission.js';
@@ -48,7 +49,10 @@ export type DeliveryRuleCode =
   | 'version_status'
   | 'completed_item_no_independent_approval'
   | 'completed_item_change_after_review'
-  | 'completed_item_open_finding';
+  | 'completed_item_open_finding'
+  | 'experience_missing'
+  | 'experience_failed'
+  | 'experience_unknown';
 
 export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'unfinished_items',
@@ -60,6 +64,9 @@ export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'completed_item_no_independent_approval',
   'completed_item_change_after_review',
   'completed_item_open_finding',
+  'experience_missing',
+  'experience_failed',
+  'experience_unknown',
 ];
 
 /** 条目编码：任务台发现沿用原 code，交付级规则使用独立命名。 */
@@ -323,6 +330,8 @@ export interface BuildDeliveryReviewOptions extends BuildWorkBriefOptions {
  * - 交付级固定规则单独命名：未完成事项汇总、未完成版本目标、版本范围内待批 /
  *   已批准未应用提案、版本状态；未确认 Q&A / 开放高风险 / 失败或过期检查
  *   由任务台发现带入，不在这里重复判定；
+ * - 体验观察只作为固定 warning 提醒（missing / failed / unknown），排在既有交付级
+ *   规则之后；审查是启发式的，只有 delivery.recorded 裁决事实是门禁依据；
  * - 未知进度保持 null，不按 0 兜底；
  * - generatedAt 由调用方注入，所有列表固定排序；同一 revision 输出完全一致。
  */
@@ -564,6 +573,65 @@ export function buildDeliveryReview(
           closeHint: `rdhub finding resolve <findingId> --resolution <fixed|accepted|deferred|invalid> --reason <原因>；或 rdhub review ${item.name} 重新审查`,
         },
         deliveryRank('completed_item_open_finding'),
+      );
+    }
+  }
+
+  // 交付级提醒：体验观察事实。
+  // 只做提醒：severity 固定 warning，不进入 ship 门禁，也不改变 blocking / ready。
+  // 审查是启发式的；只有 delivery.recorded 裁决事实才是门禁依据（assertDeliveryShipCurrent 不变）。
+  const experience = buildExperienceContext(state, version.id, {
+    generatedAt: board.generatedAt,
+  });
+  if (experience.observations.length === 0) {
+    if (version.status === 'review') {
+      push(
+        {
+          code: 'experience_missing',
+          severity: 'warning',
+          source: 'delivery',
+          message: `版本「${version.name}」处于审查中，但还没有体验观察：交付前没有体验证据`,
+          entityId: version.id,
+          closeHint: `rdhub experience ${version.name} 查看体验上下文；rdhub experience propose --from <文件> 记录观察（没有验证就写 unknown）。审查是启发式的：只有交付裁决事实是 ship 门禁依据。`,
+        },
+        deliveryRank('experience_missing'),
+      );
+    }
+  } else {
+    const failed = experience.observations.filter((observation) => observation.outcome === 'fail');
+    if (failed.length > 0) {
+      push(
+        {
+          code: 'experience_failed',
+          severity: 'warning',
+          source: 'delivery',
+          message:
+            failed.length === 1
+              ? `版本「${version.name}」场景 ${failed[0]!.scenarioKey} 的最新体验结果是 fail：交付前请先复现并修复`
+              : `版本「${version.name}」有 ${failed.length} 个场景的最新体验结果是 fail（例如 ${failed[0]!.scenarioKey}）：交付前请先复现并修复`,
+          entityId: version.id,
+          closeHint: `rdhub experience ${version.name} 查看失败场景；修复后用同一 scenarioKey 重新记录观察。审查是启发式的：只有交付裁决事实是 ship 门禁依据。`,
+        },
+        deliveryRank('experience_failed'),
+      );
+    }
+    const unknown = experience.observations.filter(
+      (observation) => observation.outcome === 'unknown',
+    );
+    if (unknown.length > 0) {
+      push(
+        {
+          code: 'experience_unknown',
+          severity: 'warning',
+          source: 'delivery',
+          message:
+            unknown.length === 1
+              ? `版本「${version.name}」场景 ${unknown[0]!.scenarioKey} 的最新体验结果是 unknown：不能当作通过`
+              : `版本「${version.name}」有 ${unknown.length} 个场景的最新体验结果是 unknown（例如 ${unknown[0]!.scenarioKey}）：不能当作通过`,
+          entityId: version.id,
+          closeHint: `rdhub experience ${version.name} 补做验证或缩小场景；不要用 pass 代替 unknown。审查是启发式的：只有交付裁决事实是 ship 门禁依据。`,
+        },
+        deliveryRank('experience_unknown'),
       );
     }
   }
