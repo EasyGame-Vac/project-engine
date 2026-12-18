@@ -56,6 +56,7 @@ import {
   buildMemoryReview,
   buildMissionBoard,
   buildProjectMemory,
+  buildPromiseProof,
   buildPromiseProposalCommand,
   buildPromiseReview,
   buildReviewPacket,
@@ -150,6 +151,7 @@ import {
   type AskSection,
   type MemoryEntry,
   type MemoryReview,
+  type PromiseProof,
   type PromiseReview,
   type MissionBoard,
   type MissionFinding,
@@ -253,6 +255,8 @@ const HELP = `研发中台 CLI（rdhub）
   promise propose --from <文件> [--dry-run] [--json]
                                        把 promise-draft/v1 草案编译成 N 条 record_inquiry 并落成一条 record_proposal；
                                        --dry-run 只校验与预演，不落库；批准与应用仍由人完成
+  proof <版本> [--limit N] [--json]    承诺证明投影 promise-proof/v1：子句 → 目标 → 事项 → 条件 / 检查 / 审查，
+                                        按固定 gap code 聚合计数并给出启发式提示（只读，不写事件）
   audit context <事项> [--json]
                                        核对上下文包：事项与版本承诺、必要条件的证据 / 检查（含输出尾部）/
                                        改动 / 发现 / 可证伪提示、本地 diff 工件（可用或不可用原因；只读）
@@ -3392,6 +3396,71 @@ async function sendCommand(
   return ctx.client.command(projectId, command, state.project.revision);
 }
 
+/** 承诺证明的人读输出；--json 时才输出完整协议。 */
+function renderPromiseProof(proof: PromiseProof): string {
+  const lines: string[] = [];
+  lines.push(`承诺证明：${proof.version.name}  (id=${proof.version.id})`);
+  lines.push(
+    `  revision：${proof.revision}  对账：${proof.version.alignment}  交付：${
+      proof.version.delivery.length > 0 ? proof.version.delivery : '（空）'
+    }`,
+  );
+  if (proof.version.expectation !== null) lines.push(`  预期：${proof.version.expectation}`);
+  if (proof.version.staleReasons.length > 0) {
+    lines.push(`  对账过期：${proof.version.staleReasons.join(' / ')}`);
+  }
+  const counts = proof.counts;
+  lines.push(
+    `  子句 ${counts.clauses} 条 · supported ${counts.supportedClauses} / unproven ${counts.unprovenClauses}` +
+      ` · gaps ${counts.gaps}（blocking ${counts.blocking} / warning ${counts.warning}）`,
+  );
+  lines.push(
+    `  目标 ${counts.goals}（已取消 ${counts.cancelledGoals} / 缺失 ${counts.missingGoals}）` +
+      ` · 事项 ${counts.items}（完成 ${counts.completedItems} / 未完成 ${counts.unfinishedItems}` +
+      ` / 已取消 ${counts.cancelledItems} / 不活跃 ${counts.inactiveItems}）`,
+  );
+  if (proof.truncated) {
+    lines.push(`  （只显示前 ${proof.clauses.length} 条子句；计数与提示覆盖完整投影）`);
+  }
+  for (const clause of proof.clauses) {
+    const progress =
+      clause.items.progress === null
+        ? '未知'
+        : `${Math.round(clause.items.progress * 100)}%`;
+    lines.push('');
+    lines.push(
+      `[${clause.status}] ${clause.key} · ${clause.text}  (source=${clause.source}, supported=${
+        clause.supported ? '是' : '否'
+      })`,
+    );
+    lines.push(
+      `  目标 ${clause.goals.length} · 事项 ${clause.items.total}（完成 ${clause.items.completed}` +
+        ` / 未完成 ${clause.items.unfinished} / 已取消 ${clause.items.cancelled}` +
+        ` / 不活跃 ${clause.items.inactive}）· 进度 ${progress}`,
+    );
+    for (const gap of clause.gaps) {
+      lines.push(`  - ${gap.code} ×${gap.count} [${gap.severity}] ${gap.message}`);
+      if (gap.refs.length > 0) lines.push(`      refs: ${gap.refs.join(', ')}`);
+    }
+  }
+  if (proof.hints.length > 0) {
+    lines.push('');
+    lines.push('提示（启发式，不是结论）：');
+    for (const hint of proof.hints) {
+      lines.push(`  - ${hint.code} ×${hint.count} [${hint.severity}] ${hint.closeHint}`);
+    }
+  }
+  if (proof.unknowns.length > 0) {
+    lines.push('');
+    lines.push('未知：');
+    for (const unknown of proof.unknowns) {
+      lines.push(`  - ${unknown.code} ×${unknown.count} ${unknown.message}`);
+      if (unknown.refs.length > 0) lines.push(`      refs: ${unknown.refs.join(', ')}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 type Handler = (ctx: Ctx, args: ParsedArgs) => Promise<void>;
 
 const handlers: Record<string, Handler> = {
@@ -5735,6 +5804,42 @@ const handlers: Record<string, Handler> = {
       '  读回：rdhub inquiries --status open',
     ];
     process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 承诺证明：只读投影 promise-proof/v1。
+   * 子句复用对账 / 有效范围，事项复用版本子树与目标归属，条件 / 检查 / 审查复用既有投影；
+   * generatedAt 注入 project.updatedAt，不产生事件、revision 不变。
+   */
+  async proof(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub proof <版本> [--limit N] [--json]');
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    let limit: number | undefined;
+    if (limitRaw !== undefined) {
+      limit = Number(limitRaw);
+      if (!Number.isInteger(limit) || limit < 1) {
+        fail(`--limit 必须是正整数：${limitRaw}`);
+      }
+    }
+    const { state } = await loadModel(ctx, args);
+    let proof: PromiseProof;
+    try {
+      proof = buildPromiseProof(state, ref, {
+        generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(proof);
+      return;
+    }
+    process.stdout.write(`${renderPromiseProof(proof)}\n`);
   },
 
   /**
