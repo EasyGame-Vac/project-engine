@@ -5,6 +5,8 @@ import {
   SCOPE_REASON_MAX_LENGTH,
   buildDeliveryJudgment,
   buildDraftContext,
+  buildExperienceContext,
+  buildExperienceProposalCommand,
   buildPromiseProposalCommand,
   buildPromiseReview,
   buildScope,
@@ -14,8 +16,12 @@ import {
   findExpectation,
   listGoals,
   listProgressRecords,
+  parseExperienceDraft,
   parsePromiseDraft,
+  type BuildExperienceProposalResult,
   type BuildPromiseProposalResult,
+  type ExperienceContext,
+  type ExperienceDraft,
   type PromiseDraft,
   type PromiseReview,
   type ScopeDecisionView,
@@ -90,8 +96,23 @@ import {
   promiseQaStatusLabel,
   promiseVersionActive,
 } from './promise';
+import {
+  experienceCountsSummary,
+  experienceDeliveryText,
+  experienceDraftContractLines,
+  experienceDraftPreviewText,
+  experienceDraftSummaryLines,
+  experienceErrorSummary,
+  experienceExpectationText,
+  experienceInquiryEmptyText,
+  experienceObservationEmptyText,
+  experienceObservationViews,
+  experienceProposalSummaryLines,
+  groupExperienceHints,
+  parseExperienceDraftText,
+} from './experience';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'experience' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -189,6 +210,13 @@ export function VersionsPage({
     result: BuildPromiseProposalResult;
   } | null>(null);
   const [promiseNotice, setPromiseNotice] = useState<string | null>(null);
+  const [experienceDraftText, setExperienceDraftText] = useState('');
+  const [experienceDraftError, setExperienceDraftError] = useState<string | null>(null);
+  const [experiencePreview, setExperiencePreview] = useState<{
+    revision: number;
+    result: BuildExperienceProposalResult;
+  } | null>(null);
+  const [experienceNotice, setExperienceNotice] = useState<string | null>(null);
   const writable = canWrite(me.role);
 
   const selected = versions.find((v) => v.id === versionId) ?? versions[0] ?? null;
@@ -532,6 +560,14 @@ export function VersionsPage({
     setPromiseNotice(null);
   }, [selected?.id]);
 
+  useEffect(() => {
+    // 切换版本后旧草案与预演结果不再属于当前版本；只清展示，不改服务端事实。
+    setExperienceDraftText('');
+    setExperienceDraftError(null);
+    setExperiencePreview(null);
+    setExperienceNotice(null);
+  }, [selected?.id]);
+
   // 承诺答辩只读上下文直接消费 core promise-review/v1；Q&A 来自本页已加载的版本数据。
   // 非活跃版本显式空态：不构建上下文，也不提供记录提案入口。
   const promiseReviewState = useMemo((): {
@@ -590,6 +626,99 @@ export function VersionsPage({
     () => (promiseReview === null ? [] : groupPromiseHints(promiseReview.hints)),
     [promiseReview],
   );
+
+  // 体验验收只读上下文直接消费 core experience-context/v1；页面不重算 outcome、上限或版本归属。
+  const experienceContextState = useMemo((): {
+    context: ExperienceContext | null;
+    error: string | null;
+  } => {
+    if (!selected || tab !== 'experience') return { context: null, error: null };
+    try {
+      return {
+        context: buildExperienceContext(state, selected.id, {
+          generatedAt: state.project.updatedAt,
+        }),
+        error: null,
+      };
+    } catch (caught) {
+      return { context: null, error: experienceErrorSummary(caught) };
+    }
+  }, [tab, state, selected?.id]);
+  const experienceContext = experienceContextState.context;
+  const experienceObservationRows = useMemo(
+    () => (experienceContext === null ? [] : experienceObservationViews(experienceContext.observations)),
+    [experienceContext],
+  );
+  const experienceHintGroups = useMemo(
+    () => (experienceContext === null ? [] : groupExperienceHints(experienceContext.hints)),
+    [experienceContext],
+  );
+
+  // 草案框：JSON 语法由本页纯函数解析，结构与引用规则仍交给 core 的
+  // parseExperienceDraft / buildExperienceProposalCommand；这里只用于即时展示摘要。
+  const experienceDraftParsed = useMemo(
+    () => parseExperienceDraftText(experienceDraftText),
+    [experienceDraftText],
+  );
+  const experienceDraftCore = useMemo((): {
+    draft: ExperienceDraft | null;
+    error: string | null;
+  } => {
+    if (experienceDraftText.trim().length === 0) return { draft: null, error: null };
+    if (!experienceDraftParsed.ok) return { draft: null, error: experienceDraftParsed.message };
+    try {
+      return { draft: parseExperienceDraft(experienceDraftParsed.draft), error: null };
+    } catch (caught) {
+      return { draft: null, error: experienceErrorSummary(caught) };
+    }
+  }, [experienceDraftText, experienceDraftParsed]);
+
+  /**
+   * 预演草案：与 CLI `experience propose --dry-run` 同源，直接调用
+   * core 的 buildExperienceProposalCommand；只读，不修改 state / 不写事件。
+   */
+  const previewExperienceProposal = () => {
+    if (!selected) return;
+    const parsed = parseExperienceDraftText(experienceDraftText);
+    if (!parsed.ok) {
+      setExperiencePreview(null);
+      setExperienceDraftError(parsed.message);
+      setExperienceNotice(null);
+      return;
+    }
+    try {
+      const result = buildExperienceProposalCommand(
+        state,
+        { draft: parsed.draft, proposalId: newExperienceProposalId() },
+        createSystemContext({ actor: { id: me.id, type: 'user' } }),
+      );
+      setExperiencePreview({ revision: state.project.revision, result });
+      setExperienceDraftError(null);
+      setExperienceNotice(null);
+    } catch (caught) {
+      setExperiencePreview(null);
+      setExperienceDraftError(experienceErrorSummary(caught));
+      setExperienceNotice(null);
+    }
+  };
+
+  /** 记录提案：只提交预演得到的既有 record_proposal 命令，走页面统一的 onCommand。 */
+  const recordExperienceProposal = () => {
+    if (!selected) return;
+    if (experiencePreview === null || !experiencePreview.result.ok || !writable) return;
+    if (experiencePreview.revision !== state.project.revision) {
+      setExperienceDraftError(
+        `revision 已从 ${experiencePreview.revision} 前进到 ${state.project.revision}，请重新预演`,
+      );
+      return;
+    }
+    onCommand(experiencePreview.result.command);
+    setExperienceNotice(
+      `已提交提案 ${experiencePreview.result.proposalId}；批准与应用在「预审提案」中进行。`,
+    );
+    setExperiencePreview(null);
+    setExperienceDraftError(null);
+  };
 
   /**
    * 预演草案：与 CLI `promise propose --dry-run` 同源，直接调用
@@ -1203,6 +1332,7 @@ export function VersionsPage({
       tab === 'overview' ||
       tab === 'scope' ||
       tab === 'promise' ||
+      tab === 'experience' ||
       tab === 'draft'
     ) {
       return null;
@@ -1221,7 +1351,11 @@ export function VersionsPage({
         query={query}
         onQuery={onQuery}
         searchable={
-          tab !== 'overview' && tab !== 'scope' && tab !== 'promise' && tab !== 'draft'
+          tab !== 'overview' &&
+          tab !== 'scope' &&
+          tab !== 'promise' &&
+          tab !== 'experience' &&
+          tab !== 'draft'
         }
         searchPlaceholder={
           tab === 'goals'
@@ -1327,6 +1461,12 @@ export function VersionsPage({
                 承诺答辩{' '}
                 <span className={`tab-count${(promiseReview?.hints.length ?? 0) > 0 ? ' is-warn' : ''}`}>
                   {promiseReview ? promiseReview.hints.length : '—'}
+                </span>
+              </button>
+              <button type="button" className={tab === 'experience' ? 'tab active' : 'tab'} onClick={() => setTab('experience')}>
+                体验验收{' '}
+                <span className={`tab-count${(experienceContext?.counts.fail ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {experienceContext ? experienceContext.observations.length : '—'}
                 </span>
               </button>
               <button type="button" className={tab === 'draft' ? 'tab active' : 'tab'} onClick={() => setTab('draft')}>
@@ -2823,6 +2963,291 @@ export function VersionsPage({
               </section>
             ) : null}
 
+            {tab === 'experience' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>体验验收</h2>
+                    <p className="muted small">
+                      只读消费 core 的 experience-context/v1；草案预演与提案命令直接调用
+                      buildExperienceProposalCommand。页面只分组、格式化与截断，不重算
+                      outcome、上限或版本归属。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {experienceContext
+                        ? `${experienceContext.schemaVersion} · revision ${experienceContext.baseRevision}`
+                        : '—'}
+                    </span>
+                    {!writable ? <Tag tone="neutral">只读</Tag> : null}
+                  </div>
+                </div>
+
+                {experienceContextState.error !== null ? (
+                  <div className="notice notice-warn">
+                    <b>无法构建体验上下文</b>
+                    <p>{experienceContextState.error}</p>
+                  </div>
+                ) : experienceContext === null ? (
+                  <p className="muted small">还没有选中版本。</p>
+                ) : (
+                  <>
+                    <h3 className="scenario-section-title">版本体验</h3>
+                    <div className="version-accept-list">
+                      <div>
+                        <span>版本交付承诺</span>
+                        <b title={experienceContext.version.delivery || undefined}>
+                          {experienceDeliveryText(experienceContext)}
+                        </b>
+                      </div>
+                      <div>
+                        <span>版本预期</span>
+                        <b title={experienceContext.version.expectation ?? undefined}>
+                          {experienceExpectationText(experienceContext)}
+                        </b>
+                      </div>
+                      <div>
+                        <span>覆盖计数</span>
+                        <b>{experienceCountsSummary(experienceContext)}</b>
+                      </div>
+                      <div>
+                        <span>版本状态</span>
+                        <b>
+                          <StatusPill status={experienceContext.version.status} />
+                        </b>
+                      </div>
+                    </div>
+                    <p className="muted small">
+                      生成于 {formatDateTime(experienceContext.generatedAt)} · 观察只来自
+                      experience.recorded 事件，每个场景只显示最新一条。
+                    </p>
+
+                    <h3 className="scenario-section-title">
+                      最新观察（{experienceContext.observations.length}）
+                    </h3>
+                    {experienceObservationEmptyText(experienceContext) ? (
+                      <p className="muted small">
+                        {experienceObservationEmptyText(experienceContext)}
+                      </p>
+                    ) : (
+                      <ul className="mission-list">
+                        {experienceObservationRows.map((row) => (
+                          <li key={row.scenarioKey}>
+                            <Tag tone={row.outcomeTone}>{row.outcomeLabel}</Tag>
+                            <code>{row.scenarioKey}</code>
+                            <span title={row.titleFull}>{row.title}</span>
+                            <span className="muted small" title={row.expectationFull}>
+                              预期：{row.expectation}
+                            </span>
+                            <span className="muted small" title={row.descriptionFull}>
+                              实际：{row.description}
+                            </span>
+                            {row.reason ? (
+                              <span className="muted small">依据：{row.reason}</span>
+                            ) : null}
+                            <span className="muted small">
+                              revision {row.projectRevision} · {formatDateTime(row.recordedAt)} ·{' '}
+                              {row.actorType}:{row.actorId}
+                              {row.experienceId ? ` · ${row.experienceId}` : ''}
+                              {row.truncated ? ' · 长文本已截断' : ''}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h4>未答问询（{experienceContext.inquiries.length}）</h4>
+                    {experienceInquiryEmptyText(experienceContext) ? (
+                      <p className="muted small">{experienceInquiryEmptyText(experienceContext)}</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {experienceContext.inquiries.map((entry) => (
+                          <li key={entry.id}>
+                            <Tag tone={entry.blocking ? 'danger' : 'neutral'}>
+                              {entry.blocking ? '阻塞' : '非阻塞'}
+                            </Tag>
+                            <code>{entry.id}</code>
+                            <span>{entry.question}</span>
+                            {entry.options.length > 0 ? (
+                              <span className="muted small">
+                                选项：
+                                {entry.options
+                                  .map((option) =>
+                                    option.tradeoff
+                                      ? `${option.label}（${option.tradeoff}）`
+                                      : option.label,
+                                  )
+                                  .join(' / ')}
+                              </span>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h4>启发式提示（{experienceContext.hints.length}）</h4>
+                    {experienceHintGroups.length === 0 ? (
+                      <p className="muted small">没有启发式提示。</p>
+                    ) : (
+                      experienceHintGroups.map((group) => (
+                        <div key={group.code}>
+                          <div className="finding-head">
+                            <Tag tone={group.severity === 'warning' ? 'warn' : 'neutral'}>
+                              {group.severityLabel}
+                            </Tag>
+                            <b>{group.label}</b>
+                            <code>{group.code}</code>
+                            <span className="muted small">
+                              启发式 · {group.hints.length} 条
+                            </span>
+                          </div>
+                          <ul className="version-ready-notes">
+                            {group.messages.map((message, index) => (
+                              <li key={`${group.code}-${index}`}>{message}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))
+                    )}
+
+                    <h3 className="scenario-section-title">草案框</h3>
+                    <p className="muted small">
+                      结构与引用由 core 校验（{experienceContext.draft.schemaVersion}）：先预演，
+                      再记录提案；草案只编译 record_experience。
+                    </p>
+                    <label className="field field-wide">
+                      <span>体验草案 JSON（{experienceContext.draft.schemaVersion}）</span>
+                      <textarea
+                        rows={10}
+                        value={experienceDraftText}
+                        placeholder={`{\n  "schemaVersion": "${experienceContext.draft.schemaVersion}",\n  "version": "${experienceContext.version.id}",\n  "reason": "本轮体验验收",\n  "observations": [\n    {\n      "scenarioKey": "login",\n      "title": "登录",\n      "expectation": "能登录",\n      "description": "登录成功",\n      "outcome": "pass"\n    }\n  ]\n}`}
+                        onChange={(event) => {
+                          setExperienceDraftText(event.target.value);
+                          setExperienceDraftError(null);
+                          setExperienceNotice(null);
+                          setExperiencePreview(null);
+                        }}
+                      />
+                    </label>
+                    <p className="muted small">
+                      预览：{experienceDraftPreviewText(experienceDraftText)}
+                    </p>
+                    <details className="version-expect-history">
+                      <summary>草案合同与上限</summary>
+                      {experienceDraftContractLines(experienceContext.draft).map((line, index) => (
+                        <p key={index} className="muted small">
+                          {line}
+                        </p>
+                      ))}
+                    </details>
+                    {experienceDraftError !== null || experienceDraftCore.error !== null ? (
+                      <p className="notice notice-warn">
+                        {experienceDraftError ?? experienceDraftCore.error}
+                      </p>
+                    ) : null}
+                    {experienceDraftCore.draft !== null ? (
+                      <div className="version-accept-gaps">
+                        {experienceDraftSummaryLines(experienceDraftCore.draft).map(
+                          (line, index) => (
+                            <span key={index} className="muted small">
+                              {line}
+                            </span>
+                          ),
+                        )}
+                      </div>
+                    ) : null}
+                    <div className="proposal-actions">
+                      <button
+                        type="button"
+                        disabled={experienceDraftText.trim().length === 0}
+                        onClick={previewExperienceProposal}
+                      >
+                        预演
+                      </button>
+                    </div>
+
+                    {experiencePreview === null ? null : (
+                      <section className="plan-result">
+                        <div className="panel-head">
+                          <h3>预演结果：{experiencePreview.result.proposalId}</h3>
+                          <span
+                            className={`plan-badge${
+                              experiencePreview.result.ok ? ' is-applied' : ''
+                            }`}
+                          >
+                            {experiencePreview.result.ok ? '可记录' : '未通过'}
+                          </span>
+                        </div>
+                        {experienceProposalSummaryLines(experiencePreview.result).map(
+                          (line, index) => (
+                            <p key={index} className="muted small">
+                              {line}
+                            </p>
+                          ),
+                        )}
+                        {experiencePreview.revision === state.project.revision ? null : (
+                          <p className="notice notice-warn">
+                            revision 已从 {experiencePreview.revision} 变化为{' '}
+                            {state.project.revision}：请重新预演后再记录。
+                          </p>
+                        )}
+                        {experiencePreview.result.findings.length === 0 ? (
+                          <p className="muted small">没有检查发现。</p>
+                        ) : (
+                          <ul className="proposal-findings">
+                            {experiencePreview.result.findings.map((finding, index) => (
+                              <li
+                                key={`${finding.code}-${finding.commandIndex ?? 'plan'}-${index}`}
+                                className={`proposal-finding is-${
+                                  finding.severity === 'blocking' ? 'blocking' : 'warning'
+                                }`}
+                              >
+                                <Tag
+                                  tone={finding.severity === 'blocking' ? 'danger' : 'warn'}
+                                >
+                                  {finding.severity}
+                                </Tag>
+                                <span>{finding.code}</span>
+                                {finding.commandIndex === null ? null : (
+                                  <span className="muted small">
+                                    第 {finding.commandIndex + 1} 条
+                                  </span>
+                                )}
+                                <span>{finding.message}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </section>
+                    )}
+
+                    <div className="proposal-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={
+                          !writable ||
+                          experiencePreview === null ||
+                          !experiencePreview.result.ok ||
+                          experiencePreview.revision !== state.project.revision
+                        }
+                        onClick={recordExperienceProposal}
+                      >
+                        记录提案
+                      </button>
+                      {writable ? null : (
+                        <span className="muted small">只读成员可以预演，但不能记录提案。</span>
+                      )}
+                    </div>
+                    {experienceNotice === null ? null : (
+                      <p className="notice notice-ok">{experienceNotice}</p>
+                    )}
+                  </>
+                )}
+              </section>
+            ) : null}
+
             {tab === 'draft' ? (
               <section className="version-panel">
                 <div className="version-panel-head">
@@ -3243,6 +3668,10 @@ function describePromiseError(caught: unknown): string {
 
 function newPromiseProposalId(): string {
   return `proposal:web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function newExperienceProposalId(): string {
+  return `proposal:web-exp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /** 场景目标/系统 chips：长按删除，右侧「＋」直接添加。 */
