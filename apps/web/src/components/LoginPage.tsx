@@ -9,8 +9,12 @@ export function LoginPage({
   error: string | null;
   apiBase: string;
 }) {
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
+  const [username, setUsername] = useState(
+    import.meta.env.DEV ? ((import.meta.env['VITE_LOGIN_USERNAME'] as string | undefined) ?? '') : '',
+  );
+  const [password, setPassword] = useState(
+    import.meta.env.DEV ? ((import.meta.env['VITE_LOGIN_PASSWORD'] as string | undefined) ?? '') : '',
+  );
   const [submitting, setSubmitting] = useState(false);
 
   const submit = async () => {
