@@ -618,6 +618,64 @@ blocking / ready。只有 `delivery.recorded` 的裁决事实才是版本 `ship`
 也不替代验收门禁。MCP 对应工具为 `experience_context`（只读）与 `propose_experience`（只写提案，
 不批准、不应用）；Web 版本页有同源「体验验收」分节。协议口径见 [实现决策](docs/实现决策.md) §46。
 
+### 有据问答：回答不是决定，引用不是真实性证明
+
+```bash
+# 1. 读事实包（只读）：问题 → 固定分节 + 回答合同 + 路由；--json 输出完整协议
+node packages/cli/bin/rdhub.mjs ask "为什么登录卡住"
+node packages/cli/bin/rdhub.mjs ask "为什么登录卡住" --version <版本> --json
+
+# 2. 写 answer-draft/v1：baseRevision 取事实包的 revision，
+#    citations 只能引用事实包里的稳定事实 id（如 node:… / dependency:…->…）
+cat > answer-draft.json <<'JSON'
+{
+  "schemaVersion": "answer-draft/v1",
+  "question": "为什么登录卡住",
+  "baseRevision": 3,
+  "claims": [
+    {
+      "text": "登录依赖的接口事项仍未完成",
+      "citations": ["dependency:<前置 id>-><事项 id>", "node:<前置 id>"]
+    }
+  ],
+  "action": {
+    "reason": "把回答里的下一步记录成提案",
+    "commands": [
+      {
+        "type": "add_progress_record",
+        "nodeId": "<事项 id>",
+        "kind": "exploration",
+        "content": "定位登录阻塞的前置"
+      }
+    ]
+  }
+}
+JSON
+
+# 3. 预演 / 成案：只写一条 record_proposal，内嵌命令不执行
+node packages/cli/bin/rdhub.mjs ask propose --from answer-draft.json --dry-run
+node packages/cli/bin/rdhub.mjs ask propose --from answer-draft.json
+
+# 4. 人批准并应用：应用后才执行 action 里的命令
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意按回答记录下一步"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+```
+
+`ask` 只做空白规范化与固定关键词分类，不声称理解语义。事实 id 形如 `node:<id>`、
+`check:<事项>:<条件>`、`dependency:<前置>-><事项>`，只来自既有实体、条件、事件或它们的确定组合；
+每个事实分节有独立预算并受总量上限约束，截断显式标注 `truncated / originalLength / keptLength`。
+
+`ask propose` 按当前 revision 重算事实包，只校验结构与引用：`baseRevision` 过期报
+`stale_answer`（阻断），引用不存在报 `unknown_fact`（阻断），引用仍在但基线已变化报 `stale_fact`
+（警告），事实包截断报 `fact_pack_truncated`（警告）；空 claim、缺引用、缺 action 也会阻断。
+校验通过后只记录一条提案，不批准、不应用，也没有其它写入路径。
+
+**回答不是决定；引用不是真实性证明；事实包不是需求验证。** ask 不改变任何门禁：不替代验收、
+审查或交付裁决，也不改变事项状态、验收条件、证据或进度。引用只表示该 id 出现在当时的事实包里，
+不证明 claim 为真；分类只是字面关键词，不是语义理解。MCP 对应工具为 `ask_context`（只读）与
+`propose_answer`（只写提案，不批准、不应用）；Web 有同源「问项目」页。协议口径见
+[实现决策](docs/实现决策.md) §47。
+
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
 MCP 是新的对外接口，但只是**传输与工具发现**：它不新增门禁，也不提供绕过门禁的捷径；
