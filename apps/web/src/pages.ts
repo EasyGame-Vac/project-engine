@@ -8,6 +8,7 @@ export type PageKey =
   | 'mission'
   | 'inbox'
   | 'memory'
+  | 'ask'
   | 'goalDetail'
   | 'evolution'
   | 'development'
@@ -92,6 +93,15 @@ export const PAGES: readonly PageMeta[] = [
     icon: 'card',
     title: '项目记忆',
     subtitle: '只读结论账本：来源、状态与取代链，与 CLI memory 同源',
+    tint: '#0e7490',
+    group: 'work',
+  },
+  {
+    key: 'ask',
+    label: '问项目',
+    icon: 'search',
+    title: '问项目',
+    subtitle: '问题 → ask-context/v1 事实包；粘贴回答草案校验引用并记录提案',
     tint: '#0e7490',
     group: 'work',
   },

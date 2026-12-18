@@ -19,6 +19,7 @@ import { EvolutionPage } from './pages/Evolution';
 import { GoalDetailPage } from './pages/GoalDetail';
 import { InboxPage } from './pages/Inbox';
 import { ItemsPage } from './pages/Items';
+import { AskPage } from './pages/Ask';
 import { BriefPage } from './pages/Brief';
 import { MissionPage } from './pages/Mission';
 import { MemoryPage } from './pages/ProjectMemory';
@@ -751,6 +752,8 @@ export default function App() {
         return <InboxPage {...pageProps} />;
       case 'memory':
         return <MemoryPage {...pageProps} />;
+      case 'ask':
+        return <AskPage {...pageProps} />;
       case 'goalDetail':
         return <GoalDetailPage {...pageProps} />;
       case 'systemDetail':
