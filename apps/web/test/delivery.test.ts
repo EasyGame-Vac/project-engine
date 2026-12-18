@@ -174,6 +174,8 @@ describe('交付审查摘要', () => {
     expect(deliveryEntryLabel('experience_missing')).toBe('缺少体验观察');
     expect(deliveryEntryLabel('experience_failed')).toBe('体验失败');
     expect(deliveryEntryLabel('experience_unknown')).toBe('体验结果未知');
+    expect(DELIVERY_RULE_LABEL.promise_clause_unproven).toBe('承诺子句未证明');
+    expect(deliveryEntryLabel('promise_clause_unproven')).toBe('承诺子句未证明');
     // 任务台发现没有专门标签时原样显示 code，不丢信息。
     expect(deliveryEntryLabel('expectation_missing')).toBe('expectation_missing');
 

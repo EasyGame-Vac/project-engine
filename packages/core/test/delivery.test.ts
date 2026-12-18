@@ -4,6 +4,7 @@ import {
   DELIVERY_SCHEMA_VERSION,
   DomainError,
   assertDeliveryShipCurrent,
+  buildDeliveryJudgment,
   buildDeliveryReview,
   deliveryFindingKey,
   latestDeliveryDecision,
@@ -56,6 +57,44 @@ function goalIdOf(svc: ReturnType<typeof makeService>, name: string): string {
   return goal.id;
 }
 
+function addGoal(
+  svc: ReturnType<typeof makeService>,
+  versionId: string,
+  name: string,
+  itemIds: string[] = [],
+): string {
+  return svc.dispatch({
+    type: 'create_goal',
+    name,
+    content: `${name} 的内容`,
+    scope: 'version',
+    versionId,
+    itemIds,
+  })[0]!.nodeId!;
+}
+
+function setDeliveryText(
+  svc: ReturnType<typeof makeService>,
+  versionId: string,
+  delivery: string,
+): void {
+  svc.dispatch({ type: 'update_node', nodeId: versionId, patch: { goal: delivery } });
+}
+
+function recordAlignment(
+  svc: ReturnType<typeof makeService>,
+  versionId: string,
+  clauses: Array<{ key: string; text: string; goalIds: string[] }>,
+): void {
+  svc.dispatch({
+    type: 'record_alignment',
+    versionId,
+    promise: svc.state.versions[versionId]!.description,
+    clauses,
+    reason: '记录映射',
+  });
+}
+
 function recordExperience(
   svc: ReturnType<typeof makeService>,
   versionId: string,
@@ -83,13 +122,14 @@ describe('交付审查 delivery/v1', () => {
       'proposal_pending',
       'proposal_approved',
       'risk_disposed',
-      'version_status',
       'completed_item_no_independent_approval',
       'completed_item_change_after_review',
       'completed_item_open_finding',
       'experience_missing',
       'experience_failed',
       'experience_unknown',
+      'promise_clause_unproven',
+      'version_status',
     ]);
 
     const svc = makeService();
@@ -714,6 +754,139 @@ describe('交付审查 delivery/v1', () => {
     expect(codes.indexOf('experience_missing')).toBeGreaterThan(
       codes.indexOf('completed_item_no_independent_approval'),
     );
+  });
+
+  it('承诺未证明：无对账时回退 delivery 子句；没有目标时不产生条目', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    const item = addNode(svc, version, '未完成事项', { status: 'in_progress' });
+    addGoal(svc, version, '版本目标', [item]);
+
+    const review = delivery(svc.state, version);
+    const entries = review.warning.filter((entry) => entry.code === 'promise_clause_unproven');
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      severity: 'warning',
+      source: 'delivery',
+      entityId: version,
+    });
+    expect(entries[0]?.message).toContain('1 条');
+    expect(entries[0]?.message).toContain('delivery');
+    expect(entries[0]?.closeHint).toContain('rdhub proof V0.1');
+
+    // 没有目标时回退子句未被覆盖：交给既有覆盖规则，不在这里重复。
+    const emptyVersion = addVersion(svc, 'V0.2');
+    expect(
+      delivery(svc.state, emptyVersion).warning.some(
+        (entry) => entry.code === 'promise_clause_unproven',
+      ),
+    ).toBe(false);
+  });
+
+  it('承诺未证明：已覆盖但有 gap 的子句合并为一条 warning，未覆盖子句不重复', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    setDeliveryText(svc, version, '交付两条能力');
+    const itemA = addNode(svc, version, '事项 A', { status: 'in_progress' });
+    const itemB = addNode(svc, version, '事项 B', { status: 'in_progress' });
+    const goalA = addGoal(svc, version, '目标 A', [itemA]);
+    const goalB = addGoal(svc, version, '目标 B', [itemB]);
+    recordAlignment(svc, version, [
+      { key: 'c-a', text: '能力 A', goalIds: [goalA] },
+      { key: 'c-b', text: '能力 B', goalIds: [goalB] },
+    ]);
+
+    const review = delivery(svc.state, version);
+    const entries = review.warning.filter((entry) => entry.code === 'promise_clause_unproven');
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.message).toContain('2 条');
+    expect(entries[0]?.message).toContain('c-a');
+    expect(entries[0]?.message).toContain('c-b');
+    expect(entries[0]?.closeHint).toContain('rdhub proof V0.1');
+    expect(
+      review.warning.filter((entry) => entry.code === 'promise_clause_uncovered'),
+    ).toHaveLength(0);
+  });
+
+  it('承诺未证明：全部子句 supported 时条目消失', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    setDeliveryText(svc, version, '交付已完成能力');
+    const item = addNode(svc, version, '已完成事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '审查通过',
+    });
+    completeLeaf(svc, item);
+    const goal = addGoal(svc, version, '已完成目标', [item]);
+    recordAlignment(svc, version, [
+      { key: 'c-done', text: '已完成能力', goalIds: [goal] },
+    ]);
+
+    const review = delivery(svc.state, version);
+    expect(
+      review.warning.some((entry) => entry.code === 'promise_clause_unproven'),
+    ).toBe(false);
+  });
+
+  it('承诺未证明只是 warning：ready / blocking / ship 门禁与 judge delivery 不变', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+    setDeliveryText(svc, version, '交付未完成能力');
+    const item = addNode(svc, version, '未完成事项', { status: 'in_progress' });
+    const goal = addGoal(svc, version, '未完成目标', [item]);
+    recordAlignment(svc, version, [
+      { key: 'c-gap', text: '未完成能力', goalIds: [goal] },
+    ]);
+
+    const review = delivery(svc.state, version);
+    expect(
+      review.warning.some((entry) => entry.code === 'promise_clause_unproven'),
+    ).toBe(true);
+    expect(
+      review.blocking.some((entry) => entry.code === 'promise_clause_unproven'),
+    ).toBe(false);
+    expect(review.ready).toBe(review.blocking.length === 0);
+
+    // judge delivery 直接复用 delivery/v1，自动继承同一条 warning。
+    const judgment = buildDeliveryJudgment(svc.state, version, {
+      generatedAt: GENERATED_AT,
+    });
+    expect(
+      judgment.delivery.warning.some((entry) => entry.code === 'promise_clause_unproven'),
+    ).toBe(true);
+
+    const revision = svc.revision;
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '已知承诺未证明，仍然交付',
+    });
+    expect(svc.revision).toBe(revision + 1);
+    expect(delivery(svc.state, version).decision?.decision).toBe('ship');
   });
 
   it('record_delivery 快照包含体验提醒', () => {

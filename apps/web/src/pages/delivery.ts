@@ -39,6 +39,7 @@ export const DELIVERY_RULE_LABEL: Record<DeliveryRuleCode, string> = {
   experience_missing: '缺少体验观察',
   experience_failed: '体验失败',
   experience_unknown: '体验结果未知',
+  promise_clause_unproven: '承诺子句未证明',
 };
 
 /** 条目标签：交付级规则给中文标签，其它 code 原样返回，不丢信息。 */

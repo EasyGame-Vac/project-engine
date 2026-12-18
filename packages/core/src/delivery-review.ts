@@ -6,6 +6,7 @@ import { projectFindings, type FindingRecord } from './findings.js';
 import { descendantItemIds } from './graph.js';
 import { buildMissionBoard, type MissionFindingCode } from './mission.js';
 import { projectProposals } from './proposal.js';
+import { buildPromiseProof } from './promise-proof.js';
 import { projectReviews, type ReviewRecord } from './review.js';
 import {
   currentRiskDisposition,
@@ -52,7 +53,8 @@ export type DeliveryRuleCode =
   | 'completed_item_open_finding'
   | 'experience_missing'
   | 'experience_failed'
-  | 'experience_unknown';
+  | 'experience_unknown'
+  | 'promise_clause_unproven';
 
 export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'unfinished_items',
@@ -60,13 +62,14 @@ export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'proposal_pending',
   'proposal_approved',
   'risk_disposed',
-  'version_status',
   'completed_item_no_independent_approval',
   'completed_item_change_after_review',
   'completed_item_open_finding',
   'experience_missing',
   'experience_failed',
   'experience_unknown',
+  'promise_clause_unproven',
+  'version_status',
 ];
 
 /** 条目编码：任务台发现沿用原 code，交付级规则使用独立命名。 */
@@ -188,6 +191,9 @@ function compareRanked(a: RankedEntry, b: RankedEntry): number {
 
 /** 未完成事项汇总里最多列出的名称数；完整清单交给 mission。 */
 const UNFINISHED_ITEM_NAMES_LIMIT = 5;
+
+/** 承诺未证明汇总里最多列出的子句 key 数；明细交给 rdhub proof。 */
+const PROMISE_UNPROVEN_KEY_LIMIT = 5;
 
 function percentText(value: number): string {
   return `${Math.round(value * 100)}%`;
@@ -322,6 +328,42 @@ export interface BuildDeliveryReviewOptions extends BuildWorkBriefOptions {
 }
 
 /**
+ * 已被目标覆盖但未 supported 的子句。
+ *
+ * 只汇总这类子句：未覆盖子句仍由任务台的 promise_clause_uncovered 负责，不重复。
+ * 只产出一条合并 warning，子句明细留给 rdhub proof；不改变 ready / blocking / ship 门禁。
+ */
+function promiseUnprovenEntry(
+  state: ProjectState,
+  version: BriefVersionTarget,
+  options: BuildDeliveryReviewOptions,
+  generatedAt: string,
+): DeliveryEntry | null {
+  const proof = buildPromiseProof(state, version.id, {
+    generatedAt,
+    ...(options.derived === undefined ? {} : { derived: options.derived }),
+  });
+  const unproven = proof.clauses.filter(
+    (clause) =>
+      !clause.supported &&
+      clause.goals.some((goal) => goal.exists && !goal.cancelled),
+  );
+  if (unproven.length === 0) return null;
+  const keys = unproven.slice(0, PROMISE_UNPROVEN_KEY_LIMIT).map((clause) => clause.key);
+  return {
+    code: 'promise_clause_unproven',
+    severity: 'warning',
+    source: 'delivery',
+    message:
+      `版本「${version.name}」有 ${unproven.length} 条已被目标覆盖但未证明的子句：` +
+      `${keys.join('、')}${unproven.length > keys.length ? ' 等' : ''}；` +
+      `明细：rdhub proof ${version.name}`,
+    entityId: version.id,
+    closeHint: `rdhub proof ${version.name} 查看未证明子句明细；补齐目标下的活跃事项、验收证据、检查与审查后重新审查`,
+  };
+}
+
+/**
  * 生成交付审查。
  *
  * 纯函数、只读：
@@ -331,7 +373,9 @@ export interface BuildDeliveryReviewOptions extends BuildWorkBriefOptions {
  *   已批准未应用提案、版本状态；未确认 Q&A / 开放高风险 / 失败或过期检查
  *   由任务台发现带入，不在这里重复判定；
  * - 体验观察只作为固定 warning 提醒（missing / failed / unknown），排在既有交付级
- *   规则之后；审查是启发式的，只有 delivery.recorded 裁决事实是门禁依据；
+ *   规则之后；承诺证明只汇总「已被目标覆盖但未 supported」的子句为一条 warning，
+ *   未覆盖子句仍由任务台的 promise_clause_uncovered 负责；审查是启发式的，
+ *   只有 delivery.recorded 裁决事实是门禁依据；
  * - 未知进度保持 null，不按 0 兜底；
  * - generatedAt 由调用方注入，所有列表固定排序；同一 revision 输出完全一致。
  */
@@ -634,6 +678,14 @@ export function buildDeliveryReview(
         deliveryRank('experience_unknown'),
       );
     }
+  }
+
+  // 交付级提醒：承诺证明。只汇总已被目标覆盖但未 supported 的子句；
+  // 未覆盖子句仍由任务台 promise_clause_uncovered 负责，不重复。
+  // 排在体验规则之后、版本状态之前；只提醒，不改变 blocking / ready。
+  const promiseUnproven = promiseUnprovenEntry(state, version, options, board.generatedAt);
+  if (promiseUnproven !== null) {
+    push(promiseUnproven, deliveryRank('promise_clause_unproven'));
   }
 
   // 交付级规则：版本状态。放在最后，才能判断「已完成但仍阻塞」的不一致。
