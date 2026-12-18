@@ -562,6 +562,62 @@ node packages/cli/bin/rdhub.mjs scope record <版本> --from scope-change.json
 （`target_missing` / `snapshot_changed`），失效决定会显式展示并要求重新决定，不会被静默套用。
 协议口径见 [实现决策](docs/实现决策.md) §40。
 
+### 体验验收：观察是事实，不是验收通过
+
+```bash
+# 1. 读体验上下文（只读）：版本交付 / 预期、每个场景的最新观察与计数、
+#    未答问询、启发式提示与草案合同；--json 输出完整协议
+node packages/cli/bin/rdhub.mjs experience <版本>
+node packages/cli/bin/rdhub.mjs experience <版本> --json
+
+# 2. 写 experience-draft/v1：observations 为 1–49 条，scenarioKey 草案内唯一
+cat > experience-draft.json <<'JSON'
+{
+  "schemaVersion": "experience-draft/v1",
+  "version": "<版本 id 或唯一名称>",
+  "reason": "本轮体验验收",
+  "intent": "确认登录与结算的主路径",
+  "observations": [
+    {
+      "scenarioKey": "login",
+      "title": "登录",
+      "expectation": "正确账号能进入首页",
+      "description": "实际进入首页，无报错",
+      "outcome": "pass"
+    },
+    {
+      "scenarioKey": "checkout",
+      "title": "结算",
+      "expectation": "能完成支付",
+      "description": "支付结果未确认",
+      "outcome": "unknown"
+    }
+  ]
+}
+JSON
+
+# 3. 预演 / 成案：只写一条 record_proposal，内嵌 record_experience 不执行
+node packages/cli/bin/rdhub.mjs experience propose --from experience-draft.json --dry-run
+node packages/cli/bin/rdhub.mjs experience propose --from experience-draft.json
+
+# 4. 人批准并应用：应用后才追加 experience.recorded
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意记录观察"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+
+# 5. 读回：每个场景只显示最新一条观察
+node packages/cli/bin/rdhub.mjs experience <版本>
+```
+
+`outcome` 固定为 `pass | fail | unknown`；同一 `scenarioKey` 的新观察覆盖旧观察的展示，但历史事件全部保留，
+事件流仍是唯一事实来源。`unknown` 表示还没验证清楚，**不能当作通过**。草案只编译白名单命令
+`record_experience`：版本必须存在、未删除、未取消，观察不改版本字段、状态或进度。
+
+**体验观察是事实，不是验收通过。** 提示固定 `heuristic: true`，只是注意力，不是结论；交付审查的
+`experience_missing / experience_failed / experience_unknown` 只是提醒，不进入 ship 门禁，也不改变
+blocking / ready。只有 `delivery.recorded` 的裁决事实才是版本 `ship` 的依据；体验记录不会自动完成版本，
+也不替代验收门禁。MCP 对应工具为 `experience_context`（只读）与 `propose_experience`（只写提案，
+不批准、不应用）；Web 版本页有同源「体验验收」分节。协议口径见 [实现决策](docs/实现决策.md) §46。
+
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
 MCP 是新的对外接口，但只是**传输与工具发现**：它不新增门禁，也不提供绕过门禁的捷径；
