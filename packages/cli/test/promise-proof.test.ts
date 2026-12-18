@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { PROMISE_PROOF_LIMIT_MAX } from '@project-engine/core';
 import { flagBool, flagString, parseArgv } from '../src/args.js';
 
 /**
@@ -20,5 +21,16 @@ describe('proof 参数', () => {
     const missing = parseArgv(['proof', 'V1.0', '--limit']);
     expect(flagString(missing.flags, 'limit')).toBeUndefined();
     expect(missing.flags['limit']).toBe(true);
+  });
+
+  it('--limit 原样保留，范围上限是协议常量，由处理器统一校验', () => {
+    const atMax = parseArgv(['proof', 'V1.0', '--limit', String(PROMISE_PROOF_LIMIT_MAX)]);
+    expect(flagString(atMax.flags, 'limit')).toBe(String(PROMISE_PROOF_LIMIT_MAX));
+
+    const overMax = parseArgv(['proof', 'V1.0', `--limit=${PROMISE_PROOF_LIMIT_MAX + 1}`]);
+    expect(flagString(overMax.flags, 'limit')).toBe(String(PROMISE_PROOF_LIMIT_MAX + 1));
+
+    const zero = parseArgv(['proof', 'V1.0', '--limit=0']);
+    expect(flagString(zero.flags, 'limit')).toBe('0');
   });
 });

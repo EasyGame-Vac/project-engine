@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  PROMISE_PROOF_ITEM_LIMIT,
+  PROMISE_PROOF_LIMIT_MAX,
+  PROMISE_PROOF_REF_LIMIT,
   PROMISE_PROOF_SCHEMA_VERSION,
   buildPromiseProof,
+  type DomainEvent,
   type ProjectService,
+  type ProjectState,
   type PromiseProof,
   type PromiseProofClause,
   type PromiseProofGapCode,
@@ -465,5 +470,188 @@ describe('promise-proof/v1 确定性与截断', () => {
     expect(proofOf(svc, versionId, 2).truncated).toBe(false);
 
     expect(catchDomainError(() => proofOf(svc, versionId, 0)).code).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() => proofOf(svc, versionId, PROMISE_PROOF_LIMIT_MAX + 1)).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(catchDomainError(() => proofOf(svc, versionId, 1.5)).code).toBe('INVALID_ARGUMENT');
+    expect(proofOf(svc, versionId, PROMISE_PROOF_LIMIT_MAX).truncated).toBe(false);
+  });
+});
+
+function proofOfState(state: ProjectState, versionId: string): PromiseProof {
+  return buildPromiseProof(state, versionId, { generatedAt: state.project.updatedAt });
+}
+
+function cloneState(state: ProjectState): ProjectState {
+  return JSON.parse(JSON.stringify(state)) as ProjectState;
+}
+
+function badEventOf(
+  template: DomainEvent,
+  offset: number,
+  type: DomainEvent['type'],
+  nodeId: string,
+  payload: Record<string, unknown>,
+  revision: number,
+): DomainEvent {
+  return {
+    ...template,
+    eventId: `bad-${String(offset).padStart(3, '0')}`,
+    nodeId,
+    type,
+    projectRevision: revision,
+    payload,
+    correlationId: null,
+    reason: null,
+  };
+}
+
+describe('promise-proof/v1 守卫：未知与旧事件', () => {
+  it('空文本 / 缺名 / 缺检查命令 / 缺审查结论都记为 unknown，且 unknowns 非空时不 supported', () => {
+    const svc = makeService('证明项目');
+    const versionId = addVersion(svc, 'V1.0', '交付未知守卫');
+    const itemId = completeReadyItem(svc, versionId, '已完成事项');
+    const goalId = addGoal(svc, versionId, '目标', [itemId]);
+    recordAlignment(svc, versionId, [{ key: 'c1', text: '子句', goalIds: [goalId] }]);
+    const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+
+    const base = cloneState(svc.state);
+    const events = base.events.map((event) => {
+      if (event.type !== 'alignment.recorded') return event;
+      const clauses = Array.isArray(event.payload['clauses'])
+        ? (event.payload['clauses'] as Array<Record<string, unknown>>)
+        : [];
+      return {
+        ...event,
+        payload: { ...event.payload, clauses: clauses.map((clause) => ({ ...clause, text: '' })) },
+      };
+    });
+    const template = base.events[0]!;
+    const revision = base.project.revision;
+    events.push(
+      badEventOf(template, 1, 'criterion.checked', itemId, { criterionId, exitCode: 0 }, revision + 1),
+      badEventOf(template, 2, 'criterion.checked', itemId, {}, revision + 2),
+      badEventOf(template, 3, 'review.recorded', itemId, { reviewId: 'bad-review', itemId }, revision + 3),
+    );
+    const state: ProjectState = {
+      ...base,
+      events,
+      goals: { ...base.goals, [goalId]: { ...base.goals[goalId]!, name: '' } },
+      items: { ...base.items, [itemId]: { ...base.items[itemId]!, name: '' } },
+    };
+
+    const proof = proofOfState(state, versionId);
+    expect(proof.unknowns.map((unknown) => unknown.code)).toEqual([
+      'clause_text_missing',
+      'goal_name_missing',
+      'item_name_missing',
+      'check_command_missing',
+      'review_verdict_missing',
+      'event_payload_missing',
+    ]);
+    expect(proof.clauses[0]!.text).toBe('');
+    expect(proof.clauses[0]!.goals[0]!.name).toBeNull();
+    expect(proof.clauses[0]!.items.entries[0]!.name).toBeNull();
+    expect(proof.clauses.every((clause) => !clause.supported)).toBe(true);
+    expect(proof.counts.supportedClauses).toBe(0);
+  });
+
+  it('悬空 goal / item / criterion id 与缺 payload 不抛错，记为 unknown 后继续', () => {
+    const svc = makeService('证明项目');
+    const versionId = addVersion(svc, 'V1.0', '交付旧事件');
+    const itemId = addNode(svc, versionId, '事项', { status: 'in_progress' });
+    const goalId = addGoal(svc, versionId, '目标', [itemId]);
+    const droppedGoalId = addGoal(svc, versionId, '将被删除的目标');
+    recordAlignment(svc, versionId, [
+      { key: 'c1', text: '子句', goalIds: [goalId, droppedGoalId] },
+    ]);
+
+    const base = cloneState(svc.state);
+    const goals = { ...base.goals, [goalId]: { ...base.goals[goalId]!, itemIds: [...base.goals[goalId]!.itemIds, 'ghost-item'] } };
+    delete goals[droppedGoalId];
+    const template = base.events[0]!;
+    const revision = base.project.revision;
+    const state: ProjectState = {
+      ...base,
+      goals,
+      events: [
+        ...base.events,
+        badEventOf(template, 1, 'criterion.checked', itemId, { criterionId: 'ghost-criterion', exitCode: 0 }, revision + 1),
+        badEventOf(template, 2, 'criterion.checked', itemId, { exitCode: 0 }, revision + 2),
+      ],
+    };
+
+    let proof: PromiseProof | undefined;
+    expect(() => {
+      proof = proofOfState(state, versionId);
+    }).not.toThrow();
+    const codes = proof!.unknowns.map((unknown) => unknown.code);
+    expect(codes).toEqual(
+      expect.arrayContaining(['goal_missing', 'item_missing', 'criterion_missing', 'event_payload_missing']),
+    );
+  });
+});
+
+describe('promise-proof/v1 守卫：截断与只读', () => {
+  it('事项列表与每类 gap 引用按固定上限截断，原始计数保持全量', () => {
+    const svc = makeService('证明项目');
+    const versionId = addVersion(svc, 'V1.0', '交付截断守卫');
+    const itemIds = Array.from({ length: PROMISE_PROOF_ITEM_LIMIT + 1 }, (_, index) =>
+      addNode(svc, versionId, `事项 ${index}`, { status: 'in_progress' }),
+    );
+    const goalId = addGoal(svc, versionId, '目标', itemIds);
+    recordAlignment(svc, versionId, [{ key: 'c1', text: '子句', goalIds: [goalId] }]);
+
+    const proof = proofOf(svc, versionId);
+    const clause = proof.clauses[0]!;
+    const compareText = (left: string, right: string): number =>
+      left < right ? -1 : left > right ? 1 : 0;
+    const sortedIds = [...itemIds].sort(compareText);
+
+    expect(clause.items.total).toBe(itemIds.length);
+    expect(clause.items.entries.map((entry) => entry.id)).toEqual(
+      sortedIds.slice(0, PROMISE_PROOF_ITEM_LIMIT),
+    );
+    expect(clause.items).toMatchObject({
+      truncated: true,
+      originalCount: itemIds.length,
+      keptCount: PROMISE_PROOF_ITEM_LIMIT,
+      limit: PROMISE_PROOF_ITEM_LIMIT,
+    });
+
+    const gap = gapOf(clause, 'item_unfinished')!;
+    expect(gap.count).toBe(itemIds.length);
+    expect(gap.refs).toEqual(sortedIds.slice(0, PROMISE_PROOF_REF_LIMIT));
+    expect(gap).toMatchObject({
+      truncated: true,
+      originalCount: itemIds.length,
+      keptCount: PROMISE_PROOF_REF_LIMIT,
+      refLimit: PROMISE_PROOF_REF_LIMIT,
+    });
+    expect(proof.counts.unfinishedItems).toBe(itemIds.length);
+    expect(proof.counts.byCode.item_unfinished).toBe(itemIds.length);
+    expect(proof.counts.gaps).toBe(itemIds.length);
+    const hint = proof.hints.find((entry) => entry.code === 'item_unfinished')!;
+    expect(hint.count).toBe(itemIds.length);
+    expect(hint.truncated).toBe(true);
+    expect(hint.originalCount).toBe(itemIds.length);
+    expect(hint.keptCount).toBe(PROMISE_PROOF_REF_LIMIT);
+  });
+
+  it('无 gap 的子句可以 supported，但投影不写回 state，revision 前后相同', () => {
+    const svc = makeService('证明项目');
+    const versionId = addVersion(svc, 'V1.0', '交付只读');
+    const itemId = completeReadyItem(svc, versionId, '已完成事项');
+    const goalId = addGoal(svc, versionId, '目标', [itemId]);
+    recordAlignment(svc, versionId, [{ key: 'c1', text: '子句', goalIds: [goalId] }]);
+
+    const before = cloneState(svc.state);
+    const revision = svc.state.project.revision;
+    const proof = proofOf(svc, versionId);
+    expect(proof.clauses[0]!.gaps).toEqual([]);
+    expect(proof.clauses[0]!.supported).toBe(true);
+    expect(proof.counts.supportedClauses).toBe(1);
+    expect(svc.state).toEqual(before);
+    expect(svc.state.project.revision).toBe(revision);
   });
 });

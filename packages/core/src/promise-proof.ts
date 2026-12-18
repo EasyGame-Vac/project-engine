@@ -10,6 +10,13 @@
  *
  * 输出按固定 gap code 顺序聚合，同类 gap 合并计数；supported 只表示链条没有 gap，
  * 不表示承诺已被证明。generatedAt 由调用方注入，不读系统时钟。
+ *
+ * 不保证（承诺证明是只读投影，不是裁决）：
+ * - supported 不写回任何字段，不改变事项状态、验收条件、证据、进度或版本裁决；
+ * - 未知一律按固定 unknown code 显式报告，不用 0 / 100 / 空串 / 版本名伪造缺失事实；
+ * - 任何 unknown 存在时都不给出 supported（保守口径，宁可少证明）；
+ * - 子句事项列表与每类 gap 引用按固定上限截断，counts 始终按全量统计；
+ * - 旧 / 坏事件只被忽略或记成 unknown，不重放、不修复、不猜测 payload。
  */
 import {
   effectiveScope,
@@ -32,6 +39,15 @@ export const PROMISE_PROOF_SCHEMA_VERSION = 'promise-proof/v1' as const;
 
 /** 默认最多返回多少条子句；--limit 可覆盖。 */
 export const PROMISE_PROOF_LIMIT = 20;
+
+/** --limit 的上限；超过即拒绝，避免一次投影无界膨胀。 */
+export const PROMISE_PROOF_LIMIT_MAX = 200;
+
+/** 每条子句最多列出多少个事项。 */
+export const PROMISE_PROOF_ITEM_LIMIT = 20;
+
+/** 每类 gap / hint 最多保留多少个去重引用。 */
+export const PROMISE_PROOF_REF_LIMIT = 10;
 
 /**
  * gap code 的固定顺序；gaps / hints / counts.byCode 都按这个顺序输出。
@@ -128,6 +144,14 @@ export interface PromiseProofGoal {
   activeItemIds: string[];
 }
 
+/** 一条列出的事项：缺名 / 缺状态时保持 null，由渲染层显示未知。 */
+export interface PromiseProofItem {
+  id: string;
+  name: string | null;
+  status: LifecycleStatus | null;
+  progress: number | null;
+}
+
 /** 一条子句的事项摘要：total 是链条内事项，cancelled / inactive 只计数不展开。 */
 export interface PromiseProofItemSummary {
   total: number;
@@ -137,6 +161,14 @@ export interface PromiseProofItemSummary {
   inactive: number;
   /** 链条内事项进度平均值；没有可用进度时为 null。 */
   progress: number | null;
+  /** 最多列出的前 PROMISE_PROOF_ITEM_LIMIT 个事项，按 id 排序。 */
+  entries: PromiseProofItem[];
+  limit: number;
+  truncated: boolean;
+  /** 截断前的事项总数（等于 total）。 */
+  originalCount: number;
+  /** 实际列出的事项数。 */
+  keptCount: number;
 }
 
 /** 同类 gap 合并后的条目：count 是出现次数，refs 是稳定 id。 */
@@ -146,6 +178,12 @@ export interface PromiseProofGap {
   count: number;
   message: string;
   refs: string[];
+  refLimit: number;
+  truncated: boolean;
+  /** 截断前的去重引用数。 */
+  originalCount: number;
+  /** 实际保留的引用数。 */
+  keptCount: number;
 }
 
 export type PromiseProofClauseSource = 'alignment' | 'delivery';
@@ -174,6 +212,10 @@ export interface PromiseProofHint {
   message: string;
   closeHint: string;
   refs: string[];
+  refLimit: number;
+  truncated: boolean;
+  originalCount: number;
+  keptCount: number;
 }
 
 /** 无法由当前事实判定的点；unknowns 只陈述不知道，不当作通过。 */
@@ -181,6 +223,14 @@ export const PROMISE_PROOF_UNKNOWN_CODES = [
   'alignment_missing',
   'goal_missing',
   'item_progress_unknown',
+  'clause_text_missing',
+  'goal_name_missing',
+  'item_missing',
+  'item_name_missing',
+  'criterion_missing',
+  'check_command_missing',
+  'review_verdict_missing',
+  'event_payload_missing',
 ] as const;
 
 export type PromiseProofUnknownCode = (typeof PROMISE_PROOF_UNKNOWN_CODES)[number];
@@ -189,6 +239,14 @@ const UNKNOWN_LABELS: Readonly<Record<PromiseProofUnknownCode, string>> = {
   alignment_missing: '没有对账记录：子句回退为版本交付，承诺到目标的映射未知',
   goal_missing: '子句引用的目标已不存在',
   item_progress_unknown: '事项进度未知（仍是未知，不按 0 或 100 计）',
+  clause_text_missing: '子句文本为空：显示未知，不用版本名或其它字段顶替',
+  goal_name_missing: '目标名缺失：显示未知，不用 id 顶替',
+  item_missing: '目标引用的事项已不存在：跳过该事项，不伪造状态',
+  item_name_missing: '事项名缺失：显示未知，不用 id 顶替',
+  criterion_missing: '事项引用的验收条件已不存在：跳过该条件，不猜测结论',
+  check_command_missing: '检查记录缺失命令：结论保留，命令显示未知',
+  review_verdict_missing: '审查记录缺失结论：显示未知，不当作通过',
+  event_payload_missing: '旧 / 坏事件缺少必要 payload：忽略该事件并继续',
 };
 
 export interface PromiseProofUnknown {
@@ -248,10 +306,14 @@ function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function positiveLimit(value: number | undefined, fallback: number): number {
+function positiveLimit(value: number | undefined, fallback: number, max: number): number {
   const limit = value ?? fallback;
-  if (!Number.isInteger(limit) || limit < 1) {
-    throw invalid(`limit 必须是正整数：${String(limit)}`, { field: 'limit', limit });
+  if (!Number.isInteger(limit) || limit < 1 || limit > max) {
+    throw invalid(`limit 必须是 1..${max} 的整数：${String(limit)}`, {
+      field: 'limit',
+      limit,
+      max,
+    });
   }
   return limit;
 }
@@ -313,6 +375,8 @@ interface GoalChain {
   fact: PromiseProofGoal;
   cancelledItemIds: string[];
   inactiveItemIds: string[];
+  /** goal 引用了、但 state.items 里不存在的事项 id。 */
+  missingItemIds: string[];
 }
 
 function goalChainOf(
@@ -326,15 +390,20 @@ function goalChainOf(
   const exists = record !== undefined;
   const status = record?.status ?? null;
   const cancelled = status === 'cancelled';
+  const name = typeof record?.name === 'string' && record.name.trim().length > 0 ? record.name : null;
   const activeItemIds: string[] = [];
   const cancelledItemIds: string[] = [];
   const inactiveItemIds: string[] = [];
+  const missingItemIds: string[] = [];
   if (record !== undefined && !cancelled) {
-    const owned = [...new Set(record.itemIds)]
-      .filter((id) => subtree.has(id) && state.items[id]?.deletedAt === null)
-      .sort(compareText);
-    for (const id of owned) {
-      const item = state.items[id]!;
+    const declared = Array.isArray(record.itemIds) ? record.itemIds : [];
+    for (const id of [...new Set(declared)].sort(compareText)) {
+      const item = state.items[id];
+      if (item === undefined) {
+        missingItemIds.push(id);
+        continue;
+      }
+      if (!subtree.has(id) || item.deletedAt !== null) continue;
       if (item.status === 'cancelled') {
         cancelledItemIds.push(id);
       } else if (!isItemActive(state, id)) {
@@ -347,7 +416,7 @@ function goalChainOf(
   return {
     fact: {
       id: goalId,
-      name: record?.name ?? null,
+      name,
       status,
       exists,
       cancelled,
@@ -357,6 +426,7 @@ function goalChainOf(
     },
     cancelledItemIds,
     inactiveItemIds,
+    missingItemIds,
   };
 }
 
@@ -369,6 +439,24 @@ interface GapOccurrence {
 function gapMessage(code: PromiseProofGapCode, count: number): string {
   const label = GAP_LABELS[code];
   return count > 1 ? `${label}（${count} 处）` : label;
+}
+
+function capRefs(refs: Iterable<string>): {
+  refs: string[];
+  refLimit: number;
+  truncated: boolean;
+  originalCount: number;
+  keptCount: number;
+} {
+  const sorted = [...new Set(refs)].sort(compareText);
+  const kept = sorted.slice(0, PROMISE_PROOF_REF_LIMIT);
+  return {
+    refs: kept,
+    refLimit: PROMISE_PROOF_REF_LIMIT,
+    truncated: sorted.length > kept.length,
+    originalCount: sorted.length,
+    keptCount: kept.length,
+  };
 }
 
 function mergeGaps(occurrences: readonly GapOccurrence[]): PromiseProofGap[] {
@@ -386,7 +474,7 @@ function mergeGaps(occurrences: readonly GapOccurrence[]): PromiseProofGap[] {
       severity: PROMISE_PROOF_GAP_SEVERITY[code],
       count: entry.count,
       message: gapMessage(code, entry.count),
-      refs: [...entry.refs].sort(compareText),
+      ...capRefs(entry.refs),
     };
   });
 }
@@ -416,7 +504,7 @@ export function buildPromiseProof(
   target: string,
   options: BuildPromiseProofOptions,
 ): PromiseProof {
-  const limit = positiveLimit(options.limit, PROMISE_PROOF_LIMIT);
+  const limit = positiveLimit(options.limit, PROMISE_PROOF_LIMIT, PROMISE_PROOF_LIMIT_MAX);
   const scope = effectiveScope(state, target, { generatedAt: options.generatedAt });
   const versionId = scope.version.id;
   const version = getVersion(state, versionId);
@@ -424,6 +512,14 @@ export function buildPromiseProof(
   const calculator = new ProjectCalculator(state, options.derived);
   const reviews = projectReviews(state);
   const scopeGoalById = new Map(scope.goals.map((goal) => [goal.id, goal]));
+  const events = Array.isArray(state.events) ? state.events : [];
+
+  const unknownRefs = new Map<PromiseProofUnknownCode, Set<string>>();
+  const addUnknown = (code: PromiseProofUnknownCode, ref: string): void => {
+    const refs = unknownRefs.get(code) ?? new Set<string>();
+    refs.add(ref);
+    unknownRefs.set(code, refs);
+  };
 
   const allClauses: PromiseProofClause[] = [];
   const goalIds = new Set<string>();
@@ -435,6 +531,7 @@ export function buildPromiseProof(
   const cancelledItemIds = new Set<string>();
   const inactiveItemIds = new Set<string>();
   const progressUnknownItemIds = new Set<string>();
+  const hintMerged = new Map<PromiseProofGapCode, { count: number; refs: Set<string> }>();
   let explainedClauses = 0;
 
   for (const seed of clauseSeeds(scope)) {
@@ -456,10 +553,13 @@ export function buildPromiseProof(
       goals.push(chain.fact);
       for (const id of chain.cancelledItemIds) clauseCancelledItemIds.add(id);
       for (const id of chain.inactiveItemIds) clauseInactiveItemIds.add(id);
+      for (const id of chain.missingItemIds) addUnknown('item_missing', id);
       if (!chain.fact.exists) {
         missingGoalIds.add(goalId);
+        addUnknown('goal_missing', goalId);
         continue;
       }
+      if (chain.fact.name === null) addUnknown('goal_name_missing', goalId);
       if (chain.fact.cancelled) {
         cancelledGoalIds.add(goalId);
         continue;
@@ -473,6 +573,7 @@ export function buildPromiseProof(
 
     const orderedItemIds = [...chainItemIds].sort(compareText);
     const progressValues: number[] = [];
+    const itemEntries: PromiseProofItem[] = [];
     let completed = 0;
     for (const id of orderedItemIds) {
       const item = state.items[id]!;
@@ -480,6 +581,56 @@ export function buildPromiseProof(
       const progress = calculator.progress(id).value;
       if (progress !== null) progressValues.push(progress);
       else progressUnknownItemIds.add(id);
+      const itemName =
+        typeof item.name === 'string' && item.name.trim().length > 0 ? item.name : null;
+      if (itemName === null) addUnknown('item_name_missing', id);
+      itemEntries.push({ id, name: itemName, status: item.status ?? null, progress });
+
+      const rawCriteria = Array.isArray(item.criteria) ? item.criteria : null;
+      if (rawCriteria === null) addUnknown('criterion_missing', id);
+      const criteria = (rawCriteria ?? []).filter(
+        (criterion) =>
+          criterion !== null &&
+          typeof criterion === 'object' &&
+          typeof criterion.id === 'string' &&
+          criterion.id.length > 0,
+      );
+      if (rawCriteria !== null && criteria.length !== rawCriteria.length) {
+        addUnknown('criterion_missing', id);
+      }
+      const criteriaIds = new Set(criteria.map((criterion) => criterion.id));
+      for (const event of events) {
+        if (event.projectId !== state.project.id || event.nodeId !== id) continue;
+        if (event.type !== 'criterion.checked') continue;
+        const payload = event.payload;
+        if (payload === null || typeof payload !== 'object') {
+          addUnknown('event_payload_missing', event.eventId);
+          continue;
+        }
+        const criterionId = payload['criterionId'];
+        if (typeof criterionId !== 'string' || criterionId.length === 0) {
+          addUnknown('event_payload_missing', event.eventId);
+          continue;
+        }
+        if (!criteriaIds.has(criterionId)) {
+          addUnknown('criterion_missing', `${id}:${criterionId}`);
+          continue;
+        }
+        const exitCode = payload['exitCode'];
+        if (typeof exitCode !== 'number' || !Number.isInteger(exitCode)) {
+          addUnknown('event_payload_missing', event.eventId);
+        } else if (
+          typeof payload['command'] !== 'string' ||
+          payload['command'].trim().length === 0
+        ) {
+          addUnknown('check_command_missing', `${id}:${criterionId}`);
+        }
+      }
+
+      const latestReview = reviews.find((record) => record.itemId === id) ?? null;
+      if (latestReview !== null && latestReview.verdict === null) {
+        addUnknown('review_verdict_missing', latestReview.reviewId ?? latestReview.eventId);
+      }
 
       if (item.status !== 'completed') {
         unfinishedItemIds.add(id);
@@ -490,8 +641,10 @@ export function buildPromiseProof(
       completedItemIds.add(id);
       completed += 1;
 
-      const latestReview = reviews.find((record) => record.itemId === id) ?? null;
-      if (latestReview === null || latestReview.verdict === null) {
+      if (latestReview === null) {
+        occurrences.push({ code: 'review_missing', refs: [id] });
+        addUnknown('review_verdict_missing', id);
+      } else if (latestReview.verdict === null) {
         occurrences.push({ code: 'review_missing', refs: [id] });
       } else if (latestReview.verdict === 'reject') {
         occurrences.push({
@@ -500,22 +653,33 @@ export function buildPromiseProof(
         });
       }
 
+      // 坏条件只影响本事项：用过滤后的副本重算检查，不修改真实 state。
+      const checkState =
+        rawCriteria !== null && criteria.length === rawCriteria.length
+          ? state
+          : { ...state, items: { ...state.items, [id]: { ...item, criteria } } };
       const checkById = new Map(
-        projectChecks(state, id).map((check) => [check.criterionId, check]),
+        projectChecks(checkState, id).map((check) => [check.criterionId, check]),
       );
-      for (const criterion of item.criteria) {
+      const evidence = Array.isArray(item.evidence) ? item.evidence : [];
+      for (const criterion of criteria) {
         // 与验收门禁同口径：只展开必要条件；可选条件不制造 blocking。
         if (!criterion.required) continue;
         if (criterion.status !== 'met') {
           occurrences.push({ code: 'criterion_unmet', refs: [id, criterion.id] });
         }
-        const hasEvidence = criterion.evidenceIds.some((evidenceId) =>
-          item.evidence.some((evidence) => evidence.id === evidenceId),
+        const evidenceIds = Array.isArray(criterion.evidenceIds) ? criterion.evidenceIds : [];
+        const hasEvidence = evidenceIds.some((evidenceId) =>
+          evidence.some((entry) => entry.id === evidenceId),
         );
         if (!hasEvidence) {
           occurrences.push({ code: 'evidence_missing', refs: [id, criterion.id] });
         }
-        const outcome = checkById.get(criterion.id)?.outcome ?? 'none';
+        const check = checkById.get(criterion.id);
+        const outcome = check?.outcome ?? 'none';
+        if (check !== undefined && outcome !== 'none' && check.command === null) {
+          addUnknown('check_command_missing', `${id}:${criterion.id}`);
+        }
         if (outcome === 'fail') {
           occurrences.push({ code: 'check_failed', refs: [id, criterion.id] });
         } else if (outcome === 'stale') {
@@ -529,7 +693,16 @@ export function buildPromiseProof(
     for (const id of clauseCancelledItemIds) cancelledItemIds.add(id);
     for (const id of clauseInactiveItemIds) inactiveItemIds.add(id);
 
+    // 提示从原始出现聚合，先于 refs 截断，因此 originalCount 仍是全量。
+    for (const occurrence of occurrences) {
+      const entry = hintMerged.get(occurrence.code) ?? { count: 0, refs: new Set<string>() };
+      entry.count += 1;
+      for (const ref of occurrence.refs) entry.refs.add(ref);
+      hintMerged.set(occurrence.code, entry);
+    }
+
     const gaps = mergeGaps(occurrences);
+    if (seed.text.trim().length === 0) addUnknown('clause_text_missing', seed.key);
     allClauses.push({
       key: seed.key,
       text: seed.text,
@@ -542,6 +715,11 @@ export function buildPromiseProof(
         cancelled: clauseCancelledItemIds.size,
         inactive: clauseInactiveItemIds.size,
         progress: average(progressValues),
+        entries: itemEntries.slice(0, PROMISE_PROOF_ITEM_LIMIT),
+        limit: PROMISE_PROOF_ITEM_LIMIT,
+        truncated: itemEntries.length > PROMISE_PROOF_ITEM_LIMIT,
+        originalCount: itemEntries.length,
+        keptCount: Math.min(itemEntries.length, PROMISE_PROOF_ITEM_LIMIT),
       },
       gaps,
       supported: gaps.length === 0,
@@ -555,17 +733,12 @@ export function buildPromiseProof(
   let gaps = 0;
   let blocking = 0;
   let warning = 0;
-  const hintMerged = new Map<PromiseProofGapCode, { count: number; refs: Set<string> }>();
   for (const clause of allClauses) {
     for (const gap of clause.gaps) {
       byCode[gap.code] += gap.count;
       gaps += gap.count;
       if (gap.severity === 'blocking') blocking += gap.count;
       else warning += gap.count;
-      const entry = hintMerged.get(gap.code) ?? { count: 0, refs: new Set<string>() };
-      entry.count += gap.count;
-      for (const ref of gap.refs) entry.refs.add(ref);
-      hintMerged.set(gap.code, entry);
     }
   }
 
@@ -580,18 +753,11 @@ export function buildPromiseProof(
       count: entry.count,
       message: gapMessage(code, entry.count),
       closeHint: PROMISE_PROOF_GAP_CLOSE_HINTS[code],
-      refs: [...entry.refs].sort(compareText),
+      ...capRefs(entry.refs),
     };
   });
 
-  const unknownRefs = new Map<PromiseProofUnknownCode, Set<string>>();
-  const addUnknown = (code: PromiseProofUnknownCode, ref: string): void => {
-    const refs = unknownRefs.get(code) ?? new Set<string>();
-    refs.add(ref);
-    unknownRefs.set(code, refs);
-  };
   if (scope.latest === null) addUnknown('alignment_missing', versionId);
-  for (const goalId of missingGoalIds) addUnknown('goal_missing', goalId);
   for (const itemId of progressUnknownItemIds) addUnknown('item_progress_unknown', itemId);
   const unknowns: PromiseProofUnknown[] = PROMISE_PROOF_UNKNOWN_CODES.filter((code) =>
     unknownRefs.has(code),
@@ -599,6 +765,15 @@ export function buildPromiseProof(
     const refs = [...unknownRefs.get(code)!].sort(compareText);
     return { code, count: refs.length, message: UNKNOWN_LABELS[code], refs };
   });
+
+  // 保守口径：有任何未知就不声称 supported；只改本地投影，不写回 state。
+  if (unknowns.length > 0) {
+    for (const clause of allClauses) {
+      if (!clause.supported) continue;
+      clause.supported = false;
+      if (clause.status === 'supported') clause.status = 'warning';
+    }
+  }
 
   const supportedClauses = allClauses.filter((clause) => clause.supported).length;
   const counts: PromiseProofCounts = {

@@ -21,6 +21,7 @@ import {
   INQUIRY_SCOPES,
   INTAKE_ENTITY_KINDS,
   PROPOSAL_COMMAND_LIMIT,
+  PROMISE_PROOF_LIMIT_MAX,
   REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
   SCOPE_CHANGE_SCHEMA_VERSION,
@@ -3427,9 +3428,10 @@ function renderPromiseProof(proof: PromiseProof): string {
       clause.items.progress === null
         ? '未知'
         : `${Math.round(clause.items.progress * 100)}%`;
+    const text = clause.text.trim().length > 0 ? clause.text : '未知';
     lines.push('');
     lines.push(
-      `[${clause.status}] ${clause.key} · ${clause.text}  (source=${clause.source}, supported=${
+      `[${clause.status}] ${clause.key} · ${text}  (source=${clause.source}, supported=${
         clause.supported ? '是' : '否'
       })`,
     );
@@ -3438,9 +3440,27 @@ function renderPromiseProof(proof: PromiseProof): string {
         ` / 未完成 ${clause.items.unfinished} / 已取消 ${clause.items.cancelled}` +
         ` / 不活跃 ${clause.items.inactive}）· 进度 ${progress}`,
     );
+    const unnamedGoals = clause.goals.filter((goal) => goal.name === null);
+    if (unnamedGoals.length > 0) {
+      lines.push(`  目标名未知：${unnamedGoals.map((goal) => goal.id).join(', ')}`);
+    }
+    if (clause.items.truncated) {
+      lines.push(
+        `  事项列表已截断：${clause.items.keptCount}/${clause.items.originalCount}（limit ${clause.items.limit}）`,
+      );
+    }
+    const unnamedItems = clause.items.entries.filter((item) => item.name === null);
+    if (unnamedItems.length > 0) {
+      lines.push(`  事项名未知：${unnamedItems.map((item) => item.id).join(', ')}`);
+    }
     for (const gap of clause.gaps) {
       lines.push(`  - ${gap.code} ×${gap.count} [${gap.severity}] ${gap.message}`);
       if (gap.refs.length > 0) lines.push(`      refs: ${gap.refs.join(', ')}`);
+      if (gap.truncated) {
+        lines.push(
+          `      refs 已截断：${gap.keptCount}/${gap.originalCount}（limit ${gap.refLimit}）`,
+        );
+      }
     }
   }
   if (proof.hints.length > 0) {
@@ -3448,11 +3468,18 @@ function renderPromiseProof(proof: PromiseProof): string {
     lines.push('提示（启发式，不是结论）：');
     for (const hint of proof.hints) {
       lines.push(`  - ${hint.code} ×${hint.count} [${hint.severity}] ${hint.closeHint}`);
+      if (hint.truncated) {
+        lines.push(
+          `      refs 已截断：${hint.keptCount}/${hint.originalCount}（limit ${hint.refLimit}）`,
+        );
+      }
     }
   }
-  if (proof.unknowns.length > 0) {
-    lines.push('');
-    lines.push('未知：');
+  lines.push('');
+  lines.push('未知：');
+  if (proof.unknowns.length === 0) {
+    lines.push('  - 无');
+  } else {
     for (const unknown of proof.unknowns) {
       lines.push(`  - ${unknown.code} ×${unknown.count} ${unknown.message}`);
       if (unknown.refs.length > 0) lines.push(`      refs: ${unknown.refs.join(', ')}`);
@@ -5821,8 +5848,8 @@ const handlers: Record<string, Handler> = {
     let limit: number | undefined;
     if (limitRaw !== undefined) {
       limit = Number(limitRaw);
-      if (!Number.isInteger(limit) || limit < 1) {
-        fail(`--limit 必须是正整数：${limitRaw}`);
+      if (!Number.isInteger(limit) || limit < 1 || limit > PROMISE_PROOF_LIMIT_MAX) {
+        fail(`--limit 必须是 1..${PROMISE_PROOF_LIMIT_MAX} 的整数：${limitRaw}`);
       }
     }
     const { state } = await loadModel(ctx, args);
