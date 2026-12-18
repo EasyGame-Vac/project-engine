@@ -444,6 +444,59 @@ node packages/cli/bin/rdhub.mjs work close <事项> --verdict redirect --goal "�
 （`WORK_CONTRACT_DEVIATION`）；`rework` / `redirect` 不受阻，且确认后仍须通过原有审查与验收门禁。
 契约意图、停止条件与假设是否真的被遵守仍由人与审查判断。协议口径见 [实现决策](docs/实现决策.md) §39。
 
+### 收工归档：整理本回合事实，不是验收、完成或审查结论
+
+```bash
+# 1. 读收工上下文（只读）：事项 / 进度 / 验收 / 所属版本 / 窗口内的改动与回合 /
+#    推进记录 / 有效记忆 / 未答问询 / 启发式提示 / 草案约定；--since 为窗口起点
+node packages/cli/bin/rdhub.mjs capture <事项>
+node packages/cli/bin/rdhub.mjs capture <事项> --since <revision> --json
+
+# 2. 写 capture-draft/v1：五节都映射到既有命令，至少写一节
+cat > capture-draft.json <<'JSON'
+{
+  "schemaVersion": "capture-draft/v1",
+  "item": "<事项>",
+  "reason": "收工整理本回合事实",
+  "progress": { "value": 0.6 },
+  "record": { "kind": "implementation", "content": "完成登录校验" },
+  "changes": [
+    { "commit": "abcdef1", "summary": "实现登录校验", "files": ["src/login.ts"] }
+  ],
+  "conclusions": [
+    { "kind": "decision", "text": "登录沿用会话", "scope": "item" }
+  ],
+  "inquiries": [
+    {
+      "scope": "item",
+      "question": "会话多久过期？",
+      "options": ["30 分钟", "7 天"],
+      "blocking": false
+    }
+  ]
+}
+JSON
+
+# 3. 预演 / 成案：只写一条 record_proposal，内嵌命令不执行
+node packages/cli/bin/rdhub.mjs capture propose --from capture-draft.json --dry-run
+node packages/cli/bin/rdhub.mjs capture propose --from capture-draft.json
+
+# 4. 人批准并应用：应用后才追加进度 / 记录 / 改动 / 结论 / 问询事件
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意归档"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+```
+
+五节固定映射：`progress → set_progress`、`record → add_progress_record`、`changes → record_change`、
+`conclusions → record_conclusion`、`inquiries → record_inquiry`；每节上限 progress 1 / record 1 /
+changes 10 / conclusions 10 / inquiries 10，整份不超过提案的 49 条命令上限。
+
+**归档是事实整理，不是验收、不是完成、不是审查结论；提案不是执行。** 草案不能做状态流转、完成、
+审查、交付裁决、删除或取消；`capture propose` 只记录提案，批准只授权这份命令集，应用后才写事件。
+上下文里的 `hints` 固定 `heuristic: true`，只是注意力，不是结论，也不阻断提案。`progress.value`
+结构层接受 0–100 或 null，但 `set_progress` 的领域范围仍是 0~1，超过 1 的值会在命令层预演被拒绝。
+MCP 对应工具为 `capture_context`（只读）与 `propose_capture`（只写提案，不批准、不应用）；
+Web 事项详情有同源「收工归档」分节。协议口径见 [实现决策](docs/实现决策.md) §45。
+
 ### 对账：AI 判断的可复核记录，不是验收门禁
 
 ```bash
