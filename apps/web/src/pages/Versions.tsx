@@ -3,6 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import {
   DomainError,
   SCOPE_REASON_MAX_LENGTH,
+  buildConverge,
+  buildConvergeDraft,
   buildDeliveryJudgment,
   buildDraftContext,
   buildExperienceContext,
@@ -21,6 +23,8 @@ import {
   parsePromiseDraft,
   type BuildExperienceProposalResult,
   type BuildPromiseProposalResult,
+  type ConvergeDraft,
+  type ConvergePlan,
   type ExperienceContext,
   type ExperienceDraft,
   type PromiseDraft,
@@ -62,6 +66,11 @@ import {
   scopeTargetOptions,
   type ScopeDecisionForm,
 } from './scope';
+import {
+  convergeCommandHints,
+  convergeDraftView,
+  convergePlanView,
+} from './converge';
 import {
   DRAFT_PHASE_LABEL,
   compileDraftPhase,
@@ -117,7 +126,7 @@ import {
   parseExperienceDraftText,
 } from './experience';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -648,6 +657,41 @@ export function VersionsPage({
     }
   }, [tab, state, selected?.id]);
   const proof = proofState.proof;
+
+  // 收敛路径与 CLI `rdhub converge` 同源：直接消费 core converge/v1 与 converge-draft/v1，
+  // 页面只分组展示，不重算阶段、严重度、上限或截断；只在当前页签构建。
+  const convergeState = useMemo((): {
+    plan: ConvergePlan | null;
+    draft: ConvergeDraft | null;
+    error: string | null;
+  } => {
+    if (!selected || tab !== 'converge') return { plan: null, draft: null, error: null };
+    try {
+      const options = {
+        generatedAt: state.project.updatedAt,
+        ...(qaEntries.length === 0 ? {} : { versionQa: qaEntries }),
+      };
+      return {
+        plan: buildConverge(state, selected.id, options),
+        draft: buildConvergeDraft(state, selected.id, options),
+        error: null,
+      };
+    } catch (caught) {
+      return { plan: null, draft: null, error: describePromiseError(caught) };
+    }
+  }, [tab, state, selected?.id, qaEntries]);
+  const converge = useMemo(
+    () => (convergeState.plan === null ? null : convergePlanView(convergeState.plan)),
+    [convergeState.plan],
+  );
+  const convergeDraftSummary = useMemo(
+    () => (convergeState.draft === null ? null : convergeDraftView(convergeState.draft)),
+    [convergeState.draft],
+  );
+  const convergeCommands = useMemo(
+    () => (selected ? convergeCommandHints(selected.id) : []),
+    [selected?.id],
+  );
 
   // 体验验收只读上下文直接消费 core experience-context/v1；页面不重算 outcome、上限或版本归属。
   const experienceContextState = useMemo((): {
@@ -1356,6 +1400,7 @@ export function VersionsPage({
       tab === 'promise' ||
       tab === 'proof' ||
       tab === 'experience' ||
+      tab === 'converge' ||
       tab === 'draft'
     ) {
       return null;
@@ -1379,6 +1424,7 @@ export function VersionsPage({
           tab !== 'promise' &&
           tab !== 'proof' &&
           tab !== 'experience' &&
+          tab !== 'converge' &&
           tab !== 'draft'
         }
         searchPlaceholder={
@@ -1497,6 +1543,12 @@ export function VersionsPage({
                 体验验收{' '}
                 <span className={`tab-count${(experienceContext?.counts.fail ?? 0) > 0 ? ' is-warn' : ''}`}>
                   {experienceContext ? experienceContext.observations.length : '—'}
+                </span>
+              </button>
+              <button type="button" className={tab === 'converge' ? 'tab active' : 'tab'} onClick={() => setTab('converge')}>
+                收敛路径{' '}
+                <span className={`tab-count${(converge?.counts.blocking ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {converge ? converge.counts.total : '—'}
                 </span>
               </button>
               <button type="button" className={tab === 'draft' ? 'tab active' : 'tab'} onClick={() => setTab('draft')}>
@@ -3524,6 +3576,221 @@ export function VersionsPage({
                     {experienceNotice === null ? null : (
                       <p className="notice notice-ok">{experienceNotice}</p>
                     )}
+                  </>
+                )}
+              </section>
+            ) : null}
+
+            {tab === 'converge' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>收敛路径</h2>
+                    <p className="muted small">
+                      只读消费 core 的 converge/v1 与 converge-draft/v1：直接调用 buildConverge /
+                      buildConvergeDraft，页面只按阶段分组与格式化，不重算动作、严重度、上限或截断。
+                      这里只提供可复制的 CLI 命令，不自动应用、不写库。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {converge ? `${converge.schemaVersion} · revision ${converge.revision}` : '—'}
+                    </span>
+                    <Tag tone="neutral">只读</Tag>
+                  </div>
+                </div>
+
+                {convergeState.error !== null ? (
+                  <div className="notice notice-warn">
+                    <b>无法构建收敛计划</b>
+                    <p>{convergeState.error}</p>
+                  </div>
+                ) : converge === null ? (
+                  <p className="muted small">还没有选中版本。</p>
+                ) : (
+                  <>
+                    <div className="version-accept-list">
+                      <div>
+                        <span>版本</span>
+                        <b>
+                          <StatusPill status={converge.version.status} /> {converge.version.name}
+                        </b>
+                      </div>
+                      <div>
+                        <span>预期</span>
+                        <b
+                          className={
+                            converge.version.expectationText.startsWith('（')
+                              ? 'is-warn-text'
+                              : undefined
+                          }
+                        >
+                          {converge.version.expectationText}
+                        </b>
+                      </div>
+                      <div>
+                        <span>交付进度</span>
+                        <b
+                          className={
+                            converge.version.progressText.includes('未知')
+                              ? 'is-unknown'
+                              : undefined
+                          }
+                        >
+                          {converge.version.progressText}
+                        </b>
+                      </div>
+                      <div>
+                        <span>动作</span>
+                        <b>{converge.counts.summaryText}</b>
+                      </div>
+                      <div>
+                        <span>生成时间</span>
+                        <b className="muted small">{formatDateTime(converge.generatedAt)}</b>
+                      </div>
+                    </div>
+
+                    {converge.emptyState ? (
+                      <div className="notice">
+                        <b>{converge.emptyState.title}</b>
+                        <p className="muted small">{converge.emptyState.detail}</p>
+                      </div>
+                    ) : null}
+
+                    {converge.truncationText ? (
+                      <p className="notice notice-warn">{converge.truncationText}</p>
+                    ) : null}
+
+                    <h3 className="scenario-section-title">
+                      未知（{converge.unknowns.length}）
+                    </h3>
+                    <p className="muted small">{converge.unknownState.detail}</p>
+                    {converge.unknowns.length === 0 ? (
+                      <p className="muted small">没有未知项。</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {converge.unknowns.map((unknown) => (
+                          <li key={unknown.key}>
+                            <div className="finding-head">
+                              <Tag tone="warn">{unknown.stageLabel}</Tag>
+                              <code>{unknown.code}</code>
+                              <span className="muted small">{unknown.count} 处</span>
+                            </div>
+                            <p>{unknown.message}</p>
+                            <p className="muted small">引用：{unknown.refsText}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    {converge.stages.map((group) => (
+                      <div key={group.stage}>
+                        <h3 className="scenario-section-title">
+                          {group.label}（{group.kept}/{group.total}）
+                        </h3>
+                        <p className="muted small">{group.sourceText}</p>
+                        {group.truncationText ? (
+                          <p className="notice notice-warn">{group.truncationText}</p>
+                        ) : null}
+                        {group.actions.length === 0 ? (
+                          <p className="muted small">本阶段没有动作。</p>
+                        ) : (
+                          <ul className="mission-list">
+                            {group.actions.map((action) => (
+                              <li key={action.key}>
+                                <div className="finding-head">
+                                  <Tag tone={action.tone}>{action.severityLabel}</Tag>
+                                  <Tag tone="neutral">{action.stageLabel}</Tag>
+                                  <code>{action.code}</code>
+                                  <span className="muted small">{action.refId}</span>
+                                </div>
+                                <p>{action.why}</p>
+                                {action.command !== null ? (
+                                  <p className="muted small">
+                                    命令：<code>{action.command}</code>{' '}
+                                    <button
+                                      type="button"
+                                      className="link-button"
+                                      onClick={() => {
+                                        if (action.command !== null) copyText(action.command);
+                                      }}
+                                    >
+                                      复制
+                                    </button>
+                                  </p>
+                                ) : (
+                                  <p className="muted small">
+                                    TODO：{action.todo ?? '来源没有给出关闭方式'}
+                                  </p>
+                                )}
+                                {action.next !== action.command ? (
+                                  <p className="muted small">关闭提示：{action.next}</p>
+                                ) : null}
+                                <p className="muted small">
+                                  引用：{action.refsText}
+                                  {action.refsTruncated ? ' · 已截断' : ''}
+                                </p>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ))}
+
+                    <h3 className="scenario-section-title">草案与提案命令</h3>
+                    <p className="muted small">
+                      草案由 core 的 buildConvergeDraft 生成；命令只供复制到 CLI 执行，
+                      网页不会运行、不会自动应用，也不会写库。
+                    </p>
+                    {convergeDraftSummary ? (
+                      <div className="version-accept-list">
+                        <div>
+                          <span>草案</span>
+                          <b>
+                            <code>{convergeDraftSummary.schemaVersion}</code> · 版本{' '}
+                            {convergeDraftSummary.version}
+                          </b>
+                        </div>
+                        <div>
+                          <span>基线 revision</span>
+                          <b>{convergeDraftSummary.baseRevision}</b>
+                        </div>
+                        <div>
+                          <span>条目</span>
+                          <b>
+                            {convergeDraftSummary.entryCount} 条 · 带命令{' '}
+                            {convergeDraftSummary.commandCount} · TODO{' '}
+                            {convergeDraftSummary.todoCount}
+                          </b>
+                        </div>
+                        {convergeDraftSummary.stages.map((stage) => (
+                          <div key={stage.stage}>
+                            <span>{stage.label}</span>
+                            <b>
+                              {stage.total} 条 · 带命令 {stage.withCommand} · TODO {stage.todo}
+                            </b>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                    <ul className="mission-list">
+                      {convergeCommands.map((hint) => (
+                        <li key={hint.key}>
+                          <div className="finding-head">
+                            <Tag tone="neutral">{hint.label}</Tag>
+                            <code>{hint.command}</code>
+                            <button
+                              type="button"
+                              className="link-button"
+                              onClick={() => copyText(hint.command)}
+                            >
+                              复制
+                            </button>
+                          </div>
+                          <p className="muted small">{hint.detail}</p>
+                        </li>
+                      ))}
+                    </ul>
                   </>
                 )}
               </section>
