@@ -84,6 +84,7 @@ node packages/cli/bin/rdhub.mjs memory retract <结论 id> --reason "结论已�
 node packages/cli/bin/rdhub.mjs handoff --version <版本> --limit 5
 node packages/cli/bin/rdhub.mjs delivery <版本>
 node packages/cli/bin/rdhub.mjs delivery record <版本> ship --reason "验收通过"
+node packages/cli/bin/rdhub.mjs proof <版本>
 node packages/cli/bin/rdhub.mjs findings --status open
 node packages/cli/bin/rdhub.mjs finding resolve <findingId> --resolution fixed --reason "已补充反例验证"
 node packages/cli/bin/rdhub.mjs inquiries --status open
@@ -675,6 +676,34 @@ node packages/cli/bin/rdhub.mjs plan apply <提案 id>
 不证明 claim 为真；分类只是字面关键词，不是语义理解。MCP 对应工具为 `ask_context`（只读）与
 `propose_answer`（只写提案，不批准、不应用）；Web 有同源「问项目」页。协议口径见
 [实现决策](docs/实现决策.md) §47。
+
+### 承诺证明：证明链是支持，不是证明
+
+```bash
+# 1. 读承诺证明（只读）：子句 → 目标 → 事项 → 条件 / 检查 / 审查；
+#    默认文本摘要，--json 输出完整 promise-proof/v1
+node packages/cli/bin/rdhub.mjs proof <版本>
+node packages/cli/bin/rdhub.mjs proof <版本> --json
+
+# 2. 子句太多时只截断子句列表：计数 / 提示 / 未知仍按全量
+node packages/cli/bin/rdhub.mjs proof <版本> --limit 5
+```
+
+子句来源：有最新对账时按对账记录的子句顺序；没有对账时回退为单一 `delivery` 子句（文本取版本交付，
+空时取版本名称，目标取该版本全部未取消目标）。范围决定的 `drop / defer / replan` 可以把未覆盖子句
+标为 `explained`；`keep / add` 不解释，仍报 `clause_unmapped`。
+
+每个 gap 有固定 code 与严重度（如 `item_unfinished / criterion_unmet / evidence_missing /
+check_failed / review_rejected` 为 blocking，`clause_unmapped / check_missing / review_missing`
+等为 warning），同类合并计数并给出关闭提示。`--limit` 默认 20、最大 200，只截断子句列表；
+每条子句的事项列表和每类引用另有固定上限，所有截断都显式给出保留数 / 全量数。
+
+**证明链是支持，不是证明；`supported` 不是承诺已满足。** 它不替代验收、审查或交付裁决，不改变
+任何门禁：不改变事项状态、验收条件、证据或进度，也不改变 `complete`、`work close` 或版本 `ship`。
+有任何未知时不会给出 `supported`，未知显式列出而不是当作通过。MCP 对应工具为 `promise_proof`
+（只读，默认只显示 5 条子句），Web 版本页有同源「承诺证明」分节；交付审查只把已被目标覆盖但
+未 supported 的子句汇总成一条 `promise_clause_unproven` warning，不改变 blocking / ready。
+协议口径见 [实现决策](docs/实现决策.md) §48。
 
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
