@@ -7,6 +7,7 @@ import {
   buildDraftContext,
   buildExperienceContext,
   buildExperienceProposalCommand,
+  buildPromiseProof,
   buildPromiseProposalCommand,
   buildPromiseReview,
   buildScope,
@@ -77,6 +78,10 @@ import {
   type DraftFailureView,
 } from './draft';
 import {
+  promiseProofView,
+  type PromiseProofView,
+} from './proof';
+import {
   groupPromiseFindings,
   groupPromiseHints,
   groupPromiseIssues,
@@ -112,7 +117,7 @@ import {
   parseExperienceDraftText,
 } from './experience';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'experience' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -626,6 +631,23 @@ export function VersionsPage({
     () => (promiseReview === null ? [] : groupPromiseHints(promiseReview.hints)),
     [promiseReview],
   );
+
+  // 承诺证明与 CLI `rdhub proof` 同源：直接消费 core promise-proof/v1，
+  // 页面不重算 gap、严重度、上限或版本归属；只在当前页签构建，避免无谓开销。
+  const proofState = useMemo((): { proof: PromiseProofView | null; error: string | null } => {
+    if (!selected || tab !== 'proof') return { proof: null, error: null };
+    try {
+      return {
+        proof: promiseProofView(
+          buildPromiseProof(state, selected.id, { generatedAt: state.project.updatedAt }),
+        ),
+        error: null,
+      };
+    } catch (caught) {
+      return { proof: null, error: describePromiseError(caught) };
+    }
+  }, [tab, state, selected?.id]);
+  const proof = proofState.proof;
 
   // 体验验收只读上下文直接消费 core experience-context/v1；页面不重算 outcome、上限或版本归属。
   const experienceContextState = useMemo((): {
@@ -1332,6 +1354,7 @@ export function VersionsPage({
       tab === 'overview' ||
       tab === 'scope' ||
       tab === 'promise' ||
+      tab === 'proof' ||
       tab === 'experience' ||
       tab === 'draft'
     ) {
@@ -1354,6 +1377,7 @@ export function VersionsPage({
           tab !== 'overview' &&
           tab !== 'scope' &&
           tab !== 'promise' &&
+          tab !== 'proof' &&
           tab !== 'experience' &&
           tab !== 'draft'
         }
@@ -1461,6 +1485,12 @@ export function VersionsPage({
                 承诺答辩{' '}
                 <span className={`tab-count${(promiseReview?.hints.length ?? 0) > 0 ? ' is-warn' : ''}`}>
                   {promiseReview ? promiseReview.hints.length : '—'}
+                </span>
+              </button>
+              <button type="button" className={tab === 'proof' ? 'tab active' : 'tab'} onClick={() => setTab('proof')}>
+                承诺证明{' '}
+                <span className={`tab-count${(proof?.counts.unprovenClauses ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {proof ? proof.counts.unprovenClauses : '—'}
                 </span>
               </button>
               <button type="button" className={tab === 'experience' ? 'tab active' : 'tab'} onClick={() => setTab('experience')}>
@@ -2957,6 +2987,257 @@ export function VersionsPage({
                     </div>
                     {promiseNotice === null ? null : (
                       <p className="notice notice-ok">{promiseNotice}</p>
+                    )}
+                  </>
+                )}
+              </section>
+            ) : null}
+
+            {tab === 'proof' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>承诺证明</h2>
+                    <p className="muted small">
+                      只读消费 core 的 promise-proof/v1：直接调用 buildPromiseProof，页面只做布局与状态切换，
+                      不重算 gap、严重度、上限或版本归属。关闭方式都是命令，可复制后到 CLI 执行。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {proof ? `${proof.schemaVersion} · revision ${proof.revision}` : '—'}
+                    </span>
+                    <Tag tone="neutral">只读</Tag>
+                  </div>
+                </div>
+
+                {proofState.error !== null ? (
+                  <div className="notice notice-warn">
+                    <b>无法构建承诺证明</b>
+                    <p>{proofState.error}</p>
+                  </div>
+                ) : proof === null ? (
+                  <p className="muted small">还没有选中版本。</p>
+                ) : (
+                  <>
+                    <div className="version-accept-list">
+                      <div>
+                        <span>版本</span>
+                        <b>
+                          <StatusPill status={proof.version.status} /> {proof.version.name}
+                        </b>
+                      </div>
+                      <div>
+                        <span>版本交付</span>
+                        <b title={proof.version.delivery}>{proof.version.deliveryText}</b>
+                      </div>
+                      <div>
+                        <span>预期</span>
+                        <b title={proof.version.expectation ?? undefined}>
+                          {proof.version.expectationText}
+                        </b>
+                      </div>
+                      <div>
+                        <span>对账</span>
+                        <b>
+                          <Tag tone={proof.version.alignmentTone}>
+                            {proof.version.alignmentLabel}
+                          </Tag>
+                          {proof.version.staleReasonsText ? (
+                            <span className="muted small"> {proof.version.staleReasonsText}</span>
+                          ) : null}
+                        </b>
+                      </div>
+                      <div>
+                        <span>生成时间</span>
+                        <b className="muted small">{formatDateTime(proof.generatedAt)}</b>
+                      </div>
+                    </div>
+                    <p className="muted small">{proof.boundaryText}</p>
+
+                    {proof.emptyStates.map((empty) => (
+                      <div
+                        key={empty.kind}
+                        className={`notice${
+                          empty.tone === 'ok'
+                            ? ' notice-ok'
+                            : empty.tone === 'warn' || empty.tone === 'danger'
+                              ? ' notice-warn'
+                              : ''
+                        }`}
+                      >
+                        <b>{empty.title}</b>
+                        <p>{empty.detail}</p>
+                      </div>
+                    ))}
+
+                    <h3 className="scenario-section-title">计数</h3>
+                    <div className="version-accept-list">
+                      {proof.countRows.map((row) => (
+                        <div key={row.key}>
+                          <span>{row.label}</span>
+                          <b
+                            className={
+                              row.tone === 'danger'
+                                ? 'text-danger'
+                                : row.tone === 'warn'
+                                  ? 'is-warn-text'
+                                  : undefined
+                            }
+                          >
+                            {row.value}
+                            {row.detail ? (
+                              <span className="muted small"> · {row.detail}</span>
+                            ) : null}
+                          </b>
+                        </div>
+                      ))}
+                    </div>
+                    {proof.gapCodeRows.length === 0 ? null : (
+                      <details className="version-expect-history">
+                        <summary>按 gap code 计数（{proof.gapCodeRows.length} 类）</summary>
+                        {proof.gapCodeRows.map((row) => (
+                          <p key={row.key} className="muted small">
+                            <code>{row.key}</code> {row.label} · {row.value}
+                          </p>
+                        ))}
+                      </details>
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      子句（{proof.clauseKept}/{proof.clauseTotal}）
+                    </h3>
+                    {proof.clauseTruncationText ? (
+                      <p className="notice notice-warn">{proof.clauseTruncationText}</p>
+                    ) : null}
+                    {proof.clauses.length === 0 ? (
+                      <p className="muted small">没有可展示的子句。</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {proof.clauses.map((clause) => (
+                          <li key={clause.key}>
+                            <div className="finding-head">
+                              <Tag tone={clause.statusTone}>{clause.statusLabel}</Tag>
+                              <code>{clause.key}</code>
+                              <span className="muted small">{clause.sourceLabel}</span>
+                              <Tag tone={clause.supported ? 'ok' : 'warn'}>
+                                {clause.supported ? 'supported' : '未证明'}
+                              </Tag>
+                            </div>
+                            <p title={clause.textFull}>{clause.text}</p>
+                            {clause.textTruncated ? (
+                              <p className="muted small">
+                                文本已截断，全文 {clause.textOriginalLength} 字。
+                              </p>
+                            ) : null}
+                            <p className="muted small">{clause.goalsText}</p>
+                            <p className="muted small">{clause.items.summaryText}</p>
+                            {clause.items.truncationText ? (
+                              <p className="muted small">{clause.items.truncationText}</p>
+                            ) : null}
+                            {clause.items.entries.length === 0 ? null : (
+                              <ul className="version-ready-notes">
+                                {clause.items.entries.map((item) => (
+                                  <li key={item.id}>
+                                    <code>{item.id}</code> {item.name} · {item.status} ·{' '}
+                                    {item.progressText}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                            {clause.gaps.length === 0 ? (
+                              <p className="muted small">（本子句没有 gap）</p>
+                            ) : (
+                              <ul className="version-ready-notes">
+                                {clause.gaps.map((gap) => (
+                                  <li key={gap.code}>
+                                    <Tag
+                                      tone={gap.severity === 'blocking' ? 'danger' : 'warn'}
+                                    >
+                                      {gap.severityLabel}
+                                    </Tag>
+                                    <code>{gap.code}</code> {gap.message} · {gap.count} 处
+                                    {gap.truncationText ? (
+                                      <span className="muted small">
+                                        {' '}
+                                        · {gap.truncationText}
+                                      </span>
+                                    ) : null}
+                                    <div className="muted small">
+                                      关闭命令：<code>{gap.closeHint}</code>{' '}
+                                      <button
+                                        type="button"
+                                        className="link-button"
+                                        onClick={() => copyText(gap.closeHint)}
+                                      >
+                                        复制
+                                      </button>
+                                    </div>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">关闭提示（{proof.hints.length}）</h3>
+                    {proof.hints.length === 0 ? (
+                      <p className="muted small">没有 gap，因此没有关闭提示。</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {proof.hints.map((hint) => (
+                          <li key={hint.code}>
+                            <div className="finding-head">
+                              <Tag
+                                tone={hint.severity === 'blocking' ? 'danger' : 'warn'}
+                              >
+                                {hint.severityLabel}
+                              </Tag>
+                              <code>{hint.code}</code>
+                              <b>{hint.label}</b>
+                              <span className="muted small">
+                                {hint.count} 处 · {hint.heuristicText}
+                              </span>
+                            </div>
+                            <p>{hint.message}</p>
+                            <p className="muted small">引用：{hint.refsText}</p>
+                            {hint.truncationText ? (
+                              <p className="muted small">{hint.truncationText}</p>
+                            ) : null}
+                            <p className="muted small">
+                              关闭命令：<code>{hint.closeHint}</code>{' '}
+                              <button
+                                type="button"
+                                className="link-button"
+                                onClick={() => copyText(hint.closeHint)}
+                              >
+                                复制
+                              </button>
+                            </p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">未知（{proof.unknowns.length}）</h3>
+                    {proof.unknowns.length === 0 ? (
+                      <p className="muted small">没有未知项。</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {proof.unknowns.map((unknown) => (
+                          <li key={unknown.code}>
+                            <Tag tone="warn">{unknown.label}</Tag>
+                            <code>{unknown.code}</code>
+                            <span className="muted small">{unknown.count} 处</span>
+                            <p>{unknown.message}</p>
+                            {unknown.refs.length === 0 ? null : (
+                              <p className="muted small">引用：{unknown.refsText}</p>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
                     )}
                   </>
                 )}
