@@ -1,5 +1,6 @@
 import {
   DomainError,
+  EXPERIENCE_HINT_CODES,
   EXPERIENCE_OUTCOMES,
   type BuildExperienceProposalResult,
   type ExperienceContext,
@@ -223,6 +224,12 @@ export function experienceInquiryEmptyText(
 // ---------------------------------------------------------------------------
 
 export const EXPERIENCE_HINT_LABEL: Record<string, string> = {
+  never_experienced: '从未体验',
+  failed_experience: '最新体验失败',
+  unknown_experience: '体验结果未知',
+  stale_experience: '观察可能过期',
+  open_inquiry: '未答问询',
+  // 兼容旧上下文：这些 code 已不再由 core 输出，但历史数据仍可读。
   expected_observable: '预期要可观察',
   stable_scenario_key: '场景键要稳定',
   unknown_is_not_pass: '未知不等于通过',
@@ -236,6 +243,8 @@ export interface ExperienceHintGroup {
   severityLabel: string;
   hints: ExperienceContextHint[];
   messages: string[];
+  refs: string[];
+  closeHints: string[];
 }
 
 const HINT_SEVERITY_RANK: Record<ExperienceContextHint['severity'], number> = {
@@ -244,8 +253,10 @@ const HINT_SEVERITY_RANK: Record<ExperienceContextHint['severity'], number> = {
 };
 
 /**
- * 按提示 code 分组，保持 core 给出的首次出现顺序。
- * severity 取组内最强的一条，message 原样聚合；不判断提示是否成立。
+ * 按 core 的提示 code 固定顺序分组；未知 code 保持首次出现顺序追加在末尾。
+ *
+ * severity 取组内最强的一条，message / refs / closeHint 原样聚合；
+ * 不重新判断提示是否成立。
  */
 export function groupExperienceHints(
   hints: readonly ExperienceContextHint[],
@@ -256,18 +267,35 @@ export function groupExperienceHints(
     list.push(hint);
     byCode.set(hint.code, list);
   }
-  return [...byCode.entries()].map(([code, entries]) => {
+  const known = new Set<string>(EXPERIENCE_HINT_CODES);
+  const ordered = [
+    ...EXPERIENCE_HINT_CODES,
+    ...[...byCode.keys()].filter((code) => !known.has(code)),
+  ];
+  return ordered.flatMap((code) => {
+    const entries = byCode.get(code);
+    if (entries === undefined || entries.length === 0) return [];
     const strongest = entries.reduce((best, entry) =>
       HINT_SEVERITY_RANK[entry.severity] < HINT_SEVERITY_RANK[best.severity] ? entry : best,
     ).severity;
-    return {
-      code,
-      label: EXPERIENCE_HINT_LABEL[code] ?? code,
-      severity: strongest,
-      severityLabel: EXPERIENCE_HINT_SEVERITY_LABEL[strongest],
-      hints: entries,
-      messages: entries.map((entry) => entry.message),
-    };
+    return [
+      {
+        code,
+        label: EXPERIENCE_HINT_LABEL[code] ?? code,
+        severity: strongest,
+        severityLabel: EXPERIENCE_HINT_SEVERITY_LABEL[strongest],
+        hints: entries,
+        messages: entries.map((entry) => entry.message),
+        refs: [...new Set(entries.flatMap((entry) => entry.refs ?? []))],
+        closeHints: [
+          ...new Set(
+            entries
+              .map((entry) => entry.closeHint)
+              .filter((entry): entry is string => typeof entry === 'string'),
+          ),
+        ],
+      },
+    ];
   });
 }
 

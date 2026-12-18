@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
-  EXPERIENCE_CONTEXT_HINTS,
   EXPERIENCE_CONTEXT_SCHEMA_VERSION,
   EXPERIENCE_DRAFT_SCHEMA_VERSION,
+  EXPERIENCE_HINT_CLOSE_HINTS,
+  EXPERIENCE_HINT_CODES,
   EXPERIENCE_OBSERVATION_LIMIT,
   ProjectService,
   buildExperienceContext,
@@ -127,7 +128,8 @@ describe('体验上下文 experience-context/v1', () => {
       projectRevision: revision,
     });
     expect(first.counts).toEqual({ pass: 1, fail: 0, unknown: 0 });
-    expect(first.hints).toEqual(EXPERIENCE_CONTEXT_HINTS);
+    // 全部最新观察都是 pass、无问询、版本意图未再变化：没有启发式提示。
+    expect(first.hints).toEqual([]);
   });
 
   it('每个场景只保留最新观察，并按 scenarioKey 固定排序', () => {
@@ -200,6 +202,80 @@ describe('体验上下文 experience-context/v1', () => {
       '登录失败时提示什么？',
     ]);
   });
+
+  it('hints 固定 code 顺序，每条 heuristic: true 且带 closeHint，覆盖五类事实提示', () => {
+    const svc = makeService('提示项目');
+    const version = addVersion(svc);
+
+    const empty = buildExperienceContext(svc.state, version, { generatedAt: GENERATED_AT });
+    expect(empty.hints.map((hint) => hint.code)).toEqual(['never_experienced']);
+
+    svc.dispatch({
+      type: 'record_inquiry',
+      scope: 'version',
+      scopeId: version,
+      question: '登录失败时提示什么？',
+      options: [{ label: '错误码' }, { label: '自然语言' }],
+      blocking: true,
+    });
+    svc.dispatch({
+      type: 'record_experience',
+      versionId: version,
+      scenarioKey: 'login',
+      title: '登录',
+      expectation: '能登录',
+      description: '登录失败',
+      outcome: 'fail',
+      reason: '本轮观察',
+    });
+    svc.dispatch({
+      type: 'record_experience',
+      versionId: version,
+      scenarioKey: 'checkout',
+      title: '结算',
+      expectation: '能支付',
+      description: '结果不明',
+      outcome: 'unknown',
+      reason: '本轮观察',
+    });
+    // 观察之后版本交付变更：早于该 revision 的观察可能已过期。
+    svc.dispatch({ type: 'update_node', nodeId: version, patch: { goal: '新的交付' } });
+
+    const hinted = buildExperienceContext(svc.state, version, { generatedAt: GENERATED_AT });
+    expect(hinted.hints.map((hint) => hint.code)).toEqual([
+      'failed_experience',
+      'unknown_experience',
+      'stale_experience',
+      'open_inquiry',
+    ]);
+
+    const rank = new Map<string, number>(EXPERIENCE_HINT_CODES.map((code, index) => [code, index]));
+    const ranks = hinted.hints.map((hint) => rank.get(hint.code)!);
+    expect(ranks).toEqual([...ranks].sort((left, right) => left - right));
+    for (const hint of hinted.hints) {
+      expect(hint.heuristic).toBe(true);
+      expect(hint.closeHint).toBe(EXPERIENCE_HINT_CLOSE_HINTS[hint.code]);
+      expect(hint.closeHint.length).toBeGreaterThan(0);
+    }
+    expect(
+      hinted.hints.find((hint) => hint.code === 'failed_experience')!.refs,
+    ).toEqual(['login']);
+    expect(
+      hinted.hints.find((hint) => hint.code === 'unknown_experience')!.refs,
+    ).toEqual(['checkout']);
+    expect(
+      hinted.hints.find((hint) => hint.code === 'stale_experience')!.refs,
+    ).toEqual(['checkout', 'login']);
+    expect(hinted.hints.find((hint) => hint.code === 'open_inquiry')!.refs).toHaveLength(1);
+
+    // 提示不阻断提案：同一状态下的合法草案仍能构造提案。
+    const built = buildExperienceProposalCommand(
+      svc.state,
+      { draft: validDraft(version), proposalId: 'proposal:hints' },
+      context(),
+    );
+    expect(built.ok).toBe(true);
+  });
 });
 
 describe('体验草案 experience-draft/v1', () => {
@@ -265,12 +341,15 @@ describe('体验草案 experience-draft/v1', () => {
         observations: [observation({ scenarioKey: 'bad key' })],
       }).message,
     ).toContain('scenarioKey');
-    expect(
-      parse({
-        ...validDraft('V1.0'),
-        observations: [observation({ title: 'x'.repeat(201) })],
-      }).message,
-    ).toContain('不能超过');
+    for (const [field, value] of [
+      ['title', 'x'.repeat(201)],
+      ['expectation', 'x'.repeat(2001)],
+      ['description', 'x'.repeat(2001)],
+    ] as const) {
+      expect(
+        parse({ ...validDraft('V1.0'), observations: [observation({ [field]: value })] }).message,
+      ).toContain('不能超过');
+    }
     expect(
       parse({
         ...validDraft('V1.0'),
@@ -282,6 +361,31 @@ describe('体验草案 experience-draft/v1', () => {
     expect(parse({ ...validDraft('V1.0'), schemaVersion: 'experience-draft/v2' }).code).toBe(
       'INVALID_ARGUMENT',
     );
+  });
+
+  it('观察上限恰好是 49：49 条可解析，50 条拒绝', () => {
+    expect(EXPERIENCE_OBSERVATION_LIMIT).toBe(49);
+    const full = parseExperienceDraft(
+      validDraft(
+        'V1.0',
+        Array.from({ length: EXPERIENCE_OBSERVATION_LIMIT }, (_, index) =>
+          observation({ scenarioKey: `s${index}` }),
+        ),
+      ),
+    );
+    expect(full.observations).toHaveLength(EXPERIENCE_OBSERVATION_LIMIT);
+    expect(
+      catchDomainError(() =>
+        parseExperienceDraft(
+          validDraft(
+            'V1.0',
+            Array.from({ length: EXPERIENCE_OBSERVATION_LIMIT + 1 }, (_, index) =>
+              observation({ scenarioKey: `s${index}` }),
+            ),
+          ),
+        ),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
   });
 });
 
@@ -387,6 +491,32 @@ describe('体验提案 experience propose', () => {
     expect(cancelled.blocking).toBeGreaterThan(0);
     expect(svc.revision).toBe(cancelledRevision);
     expect(svc.state.events.some((event) => event.type === 'experience.recorded')).toBe(false);
+  });
+
+  it('版本归属稳定拒绝：重名要求 id，已删除版本不解析', () => {
+    const svc = makeService('体验项目');
+    const first = addVersion(svc, 'V1.0');
+    addVersion(svc, 'V1.0');
+
+    const duplicated = catchDomainError(() =>
+      buildExperienceProposalCommand(
+        svc.state,
+        { draft: validDraft('V1.0'), proposalId: 'proposal:dup' },
+        context(),
+      ),
+    );
+    expect(duplicated.code).toBe('DUPLICATE');
+
+    svc.dispatch({ type: 'delete_node', nodeId: first, reason: '删掉重来' });
+    const deleted = catchDomainError(() =>
+      buildExperienceProposalCommand(
+        svc.state,
+        { draft: validDraft(first), proposalId: 'proposal:deleted' },
+        context(),
+      ),
+    );
+    expect(deleted.code).toBe('NODE_NOT_FOUND');
+    expect(deleted.details['deleted']).toBe(true);
   });
 
   it('基线过期抛 VERSION_CONFLICT 且不落库', () => {

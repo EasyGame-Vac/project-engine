@@ -4,7 +4,7 @@
  * 原则：
  * - 观察只来自 experience.recorded 事件，不复制到实体表，也不改版本字段或状态；
  * - experience-context/v1 是只读投影：版本交付 / 预期复用 alignment-packet/v1，
- *   已有观察按 scenarioKey 取最新一条，未答问询复用同一投影，提示是固定文案；
+ *   已有观察按 scenarioKey 取最新一条，未答问询复用同一投影，提示按固定 code 顺序派生；
  * - experience-draft/v1 只做结构校验，并只编译白名单命令 record_experience；
  * - 草案全部包进既有提案门禁（buildRecordProposalCommand），批准并应用后才落事实；
  * - generatedAt 由调用方注入，不读系统时钟，同一 revision 输出稳定。
@@ -137,45 +137,66 @@ export interface ExperienceOutcomeCounts {
 }
 
 /**
- * 一条固定启发式提示。
+ * 提示 code 的固定顺序；hints 数组按这个顺序输出。
  *
- * heuristic 恒为 true：这是给 Agent 的固定提醒，不是体验结论；
- * 不随项目变化，不改变任何状态，也不进入任何门禁或提案校验。
+ * 五个 code 全部来自当前版本的事实（最新观察 / 未答问询 / 版本变更）。
+ * 新增 code 只能追加到末尾，保证同一 revision 的既有顺序不变。
+ */
+export const EXPERIENCE_HINT_CODES = [
+  'never_experienced',
+  'failed_experience',
+  'unknown_experience',
+  'stale_experience',
+  'open_inquiry',
+] as const;
+
+export type ExperienceHintCode = (typeof EXPERIENCE_HINT_CODES)[number];
+
+/** 提示严重度只是注意力排序，不参与任何门禁。 */
+export type ExperienceHintSeverity = 'warning' | 'info';
+
+/** 每个 code 固定的关闭方式；不在提示里生成自由文本，保证可复现。 */
+export const EXPERIENCE_HINT_CLOSE_HINTS: Readonly<Record<ExperienceHintCode, string>> = {
+  never_experienced:
+    '至少记录一次真实体验：rdhub experience propose --from <文件>；没有验证就写 unknown，不要假设通过。',
+  failed_experience: '复现失败场景并修复；修复后用同一 scenarioKey 重新记录观察。',
+  unknown_experience: '补做验证或缩小场景，直到能给出 pass / fail；不要用 pass 代替 unknown。',
+  stale_experience: '版本交付或预期已变化：按当前版本重新体验并记录；旧观察只代表过去。',
+  open_inquiry: '先回答未决问题：rdhub inquiry answer <id>；新问题写进草案或问询记录。',
+};
+
+/**
+ * 一条启发式提示：heuristic 恒为 true。
+ *
+ * 这是确定性的注意力信号，不是体验结论；不改变任何状态，也不进入任何门禁或提案校验。
  */
 export interface ExperienceContextHint {
+  code: ExperienceHintCode;
+  severity: ExperienceHintSeverity;
   heuristic: true;
-  code: string;
-  severity: 'info' | 'warning';
+  /** 人读说明：命中了什么。 */
   message: string;
+  /** 关闭方式：建议动作，不是自动执行。 */
+  closeHint: string;
+  /** 相关稳定 id，去重后固定排序。 */
+  refs: string[];
 }
 
-/** 固定提示：同一份文案，不按项目派生，保证上下文确定。 */
-export const EXPERIENCE_CONTEXT_HINTS: readonly ExperienceContextHint[] = [
-  {
+function hintOf(
+  code: ExperienceHintCode,
+  severity: ExperienceHintSeverity,
+  message: string,
+  refs: readonly string[] = [],
+): ExperienceContextHint {
+  return {
+    code,
+    severity,
     heuristic: true,
-    code: 'expected_observable',
-    severity: 'info',
-    message: '把预期写成可观察的结果，而不是实现动作；说明里写清实际现象与证据位置。',
-  },
-  {
-    heuristic: true,
-    code: 'stable_scenario_key',
-    severity: 'info',
-    message: '同一场景复用同一个 scenarioKey，观察才有可比性；一份草案里 key 必须唯一。',
-  },
-  {
-    heuristic: true,
-    code: 'unknown_is_not_pass',
-    severity: 'warning',
-    message: '没能判断就填 unknown，不要用 pass 代替；outcome 只有 pass / fail / unknown。',
-  },
-  {
-    heuristic: true,
-    code: 'proposal_gate',
-    severity: 'info',
-    message: '草案只编译 record_experience；必须经提案批准并应用后才会出现 experience.recorded。',
-  },
-];
+    message,
+    closeHint: EXPERIENCE_HINT_CLOSE_HINTS[code],
+    refs: [...new Set(refs)].sort(compareText),
+  };
+}
 
 /** 草案输出合同：给 Agent 的固定协议说明与命令顺序。 */
 export interface ExperienceDraftContract {
@@ -224,6 +245,7 @@ export interface ExperienceContext {
   observations: ExperienceObservation[];
   counts: ExperienceOutcomeCounts;
   inquiries: AlignmentPacketInquiry[];
+  /** 启发式提示：固定 code 顺序，每条 heuristic: true；不是体验结论，不阻断提案。 */
   hints: ExperienceContextHint[];
   draft: ExperienceDraftContract;
   boundary: ExperienceContextBoundary;
@@ -266,7 +288,8 @@ function boundaryOf(): ExperienceContextBoundary {
     clock: 'generatedAt 由调用方注入；不读系统时钟、不发网络请求。',
     facts:
       '版本交付 / 预期与未答问询来自 alignment-packet/v1，观察只来自 experience.recorded 事件；本包不重算规则。',
-    hints: '固定启发式提示；不是体验结论，不随项目变化，也不改变任何状态。',
+    hints:
+      '启发式提示：从最新观察 / 未答问询 / 版本变更派生；不是体验结论，不进入门禁，也不改变任何状态。',
     draft:
       '草案只校验结构与长度，并只编译 record_experience；版本存在性 / 状态由命令层预演校验。',
     apply:
@@ -355,6 +378,109 @@ function countsOf(observations: readonly ExperienceObservation[]): ExperienceOut
 }
 
 /**
+ * 版本交付 / 预期的最近变更 revision；没有变更时返回 null。
+ *
+ * 只读事件流：交付文本（version.updated）与预期（version.expectation_changed）
+ * 都是版本意图的事实来源；早于该 revision 的观察可能已不再对应当前意图。
+ */
+function versionAnchorRevision(state: ProjectState, versionId: string): number | null {
+  let anchor: number | null = null;
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id || event.nodeId !== versionId) continue;
+    if (event.type !== 'version.updated' && event.type !== 'version.expectation_changed') continue;
+    if (anchor === null || event.projectRevision > anchor) anchor = event.projectRevision;
+  }
+  return anchor;
+}
+
+interface BuildExperienceHintsInput {
+  state: ProjectState;
+  versionId: string;
+  observations: readonly ExperienceObservation[];
+  inquiries: readonly AlignmentPacketInquiry[];
+}
+
+/**
+ * 汇总当前版本的事实为固定 code 顺序的启发式提示，不新增判定。
+ *
+ * 每条都 heuristic: true 并带 closeHint；不改变任何状态，也不进入门禁或提案校验。
+ */
+function buildExperienceHints(input: BuildExperienceHintsInput): ExperienceContextHint[] {
+  const hints = new Map<ExperienceHintCode, ExperienceContextHint>();
+  const push = (hint: ExperienceContextHint): void => {
+    hints.set(hint.code, hint);
+  };
+
+  if (input.observations.length === 0) {
+    push(
+      hintOf('never_experienced', 'info', '版本还没有任何体验观察。', [input.versionId]),
+    );
+  }
+
+  const failed = input.observations.filter((observation) => observation.outcome === 'fail');
+  if (failed.length > 0) {
+    push(
+      hintOf(
+        'failed_experience',
+        'warning',
+        failed.length === 1
+          ? `场景 ${failed[0]!.scenarioKey} 的最新观察是 fail。`
+          : `${failed.length} 个场景的最新观察是 fail，例如 ${failed[0]!.scenarioKey}。`,
+        failed.map((observation) => observation.scenarioKey),
+      ),
+    );
+  }
+
+  const unknown = input.observations.filter((observation) => observation.outcome === 'unknown');
+  if (unknown.length > 0) {
+    push(
+      hintOf(
+        'unknown_experience',
+        'info',
+        unknown.length === 1
+          ? `场景 ${unknown[0]!.scenarioKey} 的最新观察是 unknown，不能当作通过。`
+          : `${unknown.length} 个场景的最新观察是 unknown，不能当作通过。`,
+        unknown.map((observation) => observation.scenarioKey),
+      ),
+    );
+  }
+
+  const anchor = versionAnchorRevision(input.state, input.versionId);
+  if (anchor !== null) {
+    const stale = input.observations.filter(
+      (observation) => observation.projectRevision < anchor,
+    );
+    if (stale.length > 0) {
+      push(
+        hintOf(
+          'stale_experience',
+          'warning',
+          `${stale.length} 条最新观察早于版本最近一次交付 / 预期变更（r${anchor}），可能已过期。`,
+          stale.map((observation) => observation.scenarioKey),
+        ),
+      );
+    }
+  }
+
+  if (input.inquiries.length > 0) {
+    const blocking = input.inquiries.some((inquiry) => inquiry.blocking);
+    push(
+      hintOf(
+        'open_inquiry',
+        blocking ? 'warning' : 'info',
+        `还有 ${input.inquiries.length} 条未回答问询${blocking ? '（含阻塞问询）' : ''}。`,
+        input.inquiries.map((inquiry) => inquiry.id),
+      ),
+    );
+  }
+
+  return EXPERIENCE_HINT_CODES.flatMap((code) => {
+    const hint = hints.get(code);
+    return hint === undefined ? [] : [hint];
+  });
+}
+
+/**
  * 构建 experience-context/v1。
  *
  * 纯函数、只读：同一 state / generatedAt 输出完全一致。
@@ -391,7 +517,12 @@ export function buildExperienceContext(
       ...inquiry,
       options: inquiry.options.map((option) => ({ ...option })),
     })),
-    hints: EXPERIENCE_CONTEXT_HINTS.map((hint) => ({ ...hint })),
+    hints: buildExperienceHints({
+      state,
+      versionId: version.id,
+      observations,
+      inquiries: packet.inquiries,
+    }),
     draft: draftContractOf(),
     boundary: boundaryOf(),
   };

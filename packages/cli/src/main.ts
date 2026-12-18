@@ -11,6 +11,7 @@ import {
   FINDING_RESOLUTIONS,
   FINDING_SCHEMA_VERSION,
   DomainError,
+  EXPERIENCE_HINT_CODES,
   INBOX_SEVERITIES,
   INQUIRY_ANSWER_TEXT_MAX_LENGTH,
   INQUIRY_OPTION_LABEL_MAX_LENGTH,
@@ -1828,9 +1829,21 @@ function renderExperienceContext(context: ExperienceContext): string {
   for (const inquiry of context.inquiries) {
     lines.push(`    ? ${inquiry.question}${inquiry.blocking ? '（阻塞）' : ''}  id=${inquiry.id}`);
   }
-  lines.push(`  启发式提示（${context.hints.length}，启发式、不是结论、不阻断提案）：`);
-  for (const hint of context.hints) {
+  // 固定 code 顺序渲染：未知 code 保持 core 给出的相对顺序追加在末尾。
+  const hintOrder = new Map<string, number>(
+    EXPERIENCE_HINT_CODES.map((code, index) => [code, index]),
+  );
+  const hints = [...context.hints].sort(
+    (left, right) =>
+      (hintOrder.get(left.code) ?? EXPERIENCE_HINT_CODES.length) -
+      (hintOrder.get(right.code) ?? EXPERIENCE_HINT_CODES.length),
+  );
+  lines.push(`  启发式提示（${hints.length}，启发式、不是结论、不阻断提案）：`);
+  if (hints.length === 0) lines.push('    （无）');
+  for (const hint of hints) {
     lines.push(`    - [${hint.severity}] ${hint.code}：${hint.message}`);
+    if (hint.refs.length > 0) lines.push(`        refs：${hint.refs.join(', ')}`);
+    lines.push(`        关闭：${hint.closeHint}`);
   }
   lines.push(`  草案合同：${context.draft.schemaVersion} · 命令 ${context.draft.command}`);
   lines.push(`    校验：${context.draft.check}`);
