@@ -12,18 +12,27 @@
  * 绝不用空串或 0 冒充缺失事实。
  */
 import type { BriefVersionQa } from './brief.js';
+import type { Command } from './commands.js';
 import { buildDeliveryReview } from './delivery-review.js';
 import type { DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import { isOpenFindingActionable, projectFindings } from './findings.js';
 import { descendantItemIds } from './graph.js';
 import { buildInquiries, type InquiryEntry } from './inquiry.js';
+import { simulatePlan, type PlanCheckFinding } from './plan.js';
 import {
   PROMISE_PROOF_GAP_CLOSE_HINTS,
   PROMISE_PROOF_LIMIT_MAX,
   buildPromiseProof,
 } from './promise-proof.js';
-import type { LifecycleStatus, ProjectState } from './types.js';
+import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand } from './proposal.js';
+import type { CommandContext } from './runtime.js';
+import type {
+  LifecycleStatus,
+  ProjectState,
+  ProposalDiffSummary,
+  VersionRecord,
+} from './types.js';
 
 /** 收敛计划协议版本；字段一旦发布就向后兼容，只能新增。 */
 export const CONVERGE_SCHEMA_VERSION = 'converge/v1' as const;
@@ -464,5 +473,803 @@ export function buildConverge(
     truncated:
       stages.some((stage) => stage.truncated || stage.sourceTruncated) ||
       actions.some((action) => action.refsTruncated),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// converge-draft/v1：可填写草案 → 固定白名单校验 → 一条 record_proposal
+// ---------------------------------------------------------------------------
+
+/** 收敛草案协议版本；字段一旦发布就向后兼容，只能新增。 */
+export const CONVERGE_DRAFT_SCHEMA_VERSION = 'converge-draft/v1' as const;
+
+/**
+ * 草案允许携带的命令类型：固定白名单。
+ *
+ * 只收录 converge 各阶段关闭提示里出现过的非破坏性写入：
+ * 处置发现、回答问询、记录对账 / 范围决定、记录审查 / 体验 / 风险处置。
+ * 永不包含 complete_node / cancel_node / delete_node / change_status（状态流转）、
+ * record_delivery（交付裁决）或任何提案裁决 / 应用命令。
+ */
+export const CONVERGE_DRAFT_COMMAND_TYPES = [
+  'resolve_finding',
+  'answer_inquiry',
+  'record_alignment',
+  'record_scope_change',
+  'record_review',
+  'record_experience',
+  'record_risk_disposition',
+] as const;
+
+export type ConvergeDraftCommandType = (typeof CONVERGE_DRAFT_COMMAND_TYPES)[number];
+
+const CONVERGE_DRAFT_COMMAND_TYPE_SET: ReadonlySet<string> = new Set(
+  CONVERGE_DRAFT_COMMAND_TYPES,
+);
+
+/** 草案明确禁止的命令类型；即使以后扩展白名单也不能加入。 */
+export const CONVERGE_DRAFT_FORBIDDEN_COMMAND_TYPES = [
+  'complete_node',
+  'cancel_node',
+  'delete_node',
+  'change_status',
+  'record_delivery',
+  'record_proposal',
+  'resolve_proposal',
+] as const;
+
+/**
+ * 草案里的一条动作。
+ *
+ * 字段固定为七个：
+ * - stage / code / refId / severity / refs 原样来自 converge/v1 的来源条目；
+ * - command 是结构化命令，必须属于固定白名单；占位符模板永不进入这里；
+ * - todo 是没有 command 时的原因 / 待办（有 command 时应为 null）。
+ */
+export interface ConvergeDraftEntry {
+  stage: ConvergeStage;
+  code: string;
+  refId: string;
+  severity: ConvergeSeverity;
+  command: Command | null;
+  todo: string | null;
+  refs: string[];
+}
+
+/** 每个阶段的来源计数；由 entries 计算，不信任手写值。 */
+export interface ConvergeDraftStageCount {
+  stage: ConvergeStage;
+  total: number;
+  withCommand: number;
+  todo: number;
+}
+
+/**
+ * 可填写草案 converge-draft/v1。
+ *
+ * baseRevision 是生成时的项目 revision：propose 时必须与当前 revision 一致，
+ * 否则报 stale_draft 阻断。version 是版本引用（id 或唯一名称）。
+ */
+export interface ConvergeDraft {
+  schemaVersion: typeof CONVERGE_DRAFT_SCHEMA_VERSION;
+  generatedAt: string | null;
+  projectId: string | null;
+  baseRevision: number;
+  version: string;
+  entries: ConvergeDraftEntry[];
+  proposalId?: string;
+  planId?: string;
+}
+
+const CONVERGE_DRAFT_FIELDS = [
+  'schemaVersion',
+  'generatedAt',
+  'projectId',
+  'baseRevision',
+  'version',
+  'entries',
+  'proposalId',
+  'planId',
+] as const;
+
+const CONVERGE_DRAFT_ENTRY_FIELDS = [
+  'stage',
+  'code',
+  'refId',
+  'severity',
+  'command',
+  'todo',
+  'refs',
+] as const;
+
+/** 固定文本上限：来源 code / 引用 id 都很短，超长即视为手写错误。 */
+const CONVERGE_DRAFT_REF_LIMIT = 500;
+
+function draftRecord(value: unknown, field: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalid(`${field} 必须是对象`, { field });
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertDraftFields(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  field: string,
+): void {
+  const known = new Set(allowed);
+  for (const key of Object.keys(record)) {
+    if (!known.has(key)) {
+      throw invalid(`${field} 含未知字段：${key}（可用：${allowed.join(' / ')}）`, {
+        field,
+        key,
+      });
+    }
+  }
+}
+
+function requiredDraftText(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  limit?: number,
+): string {
+  const value = record[key];
+  if (typeof value !== 'string') {
+    throw invalid(`${field} 必须是字符串`, { field });
+  }
+  const text = value.trim();
+  if (text.length === 0) {
+    throw invalid(`${field} 不能为空`, { field });
+  }
+  if (limit !== undefined && text.length > limit) {
+    throw invalid(`${field} 不能超过 ${limit} 字：${text.length}`, {
+      field,
+      length: text.length,
+      limit,
+    });
+  }
+  return text;
+}
+
+function optionalDraftText(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  limit?: number,
+): string | undefined {
+  if (record[key] === undefined || record[key] === null) return undefined;
+  return requiredDraftText(record, key, field, limit);
+}
+
+function parseDraftStage(value: unknown, field: string): ConvergeStage {
+  if (typeof value !== 'string' || !CONVERGE_STAGES.includes(value as ConvergeStage)) {
+    throw invalid(`${field} 必须是 ${CONVERGE_STAGES.join(' / ')}：${String(value)}`, {
+      field,
+      stage: value,
+    });
+  }
+  return value as ConvergeStage;
+}
+
+function parseDraftSeverity(value: unknown, field: string): ConvergeSeverity {
+  if (value !== 'blocking' && value !== 'warning') {
+    throw invalid(`${field} 必须是 blocking / warning：${String(value)}`, {
+      field,
+      severity: value,
+    });
+  }
+  return value;
+}
+
+/** 命令必须是带 type 的对象；类型是否在白名单由 check 报告，结构错误在这里 Fail Fast。 */
+function parseDraftCommand(value: unknown, field: string): Command | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string') {
+    throw invalid(
+      value.includes('<') && value.includes('>')
+        ? `${field} 不能是占位符模板：${value}`
+        : `${field} 必须是结构化命令对象，不能是字符串：${value}`,
+      { field },
+    );
+  }
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw invalid(`${field} 必须是命令对象或 null`, { field });
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record['type'] !== 'string' || record['type'].trim().length === 0) {
+    throw invalid(`${field}.type 必须是字符串`, { field });
+  }
+  return value as Command;
+}
+
+function parseDraftRefs(value: unknown, field: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw invalid(`${field} 必须是数组`, { field });
+  }
+  const refs: string[] = [];
+  for (const [index, raw] of value.entries()) {
+    if (typeof raw !== 'string') {
+      throw invalid(`${field}[${index}] 必须是字符串`, { field, index });
+    }
+    const text = raw.trim();
+    if (text.length === 0) {
+      throw invalid(`${field}[${index}] 不能为空`, { field, index });
+    }
+    if (text.length > CONVERGE_DRAFT_REF_LIMIT) {
+      throw invalid(`${field}[${index}] 不能超过 ${CONVERGE_DRAFT_REF_LIMIT} 字`, {
+        field,
+        index,
+        length: text.length,
+      });
+    }
+    if (!refs.includes(text)) refs.push(text);
+  }
+  return refs;
+}
+
+function parseConvergeDraftEntry(value: unknown, index: number): ConvergeDraftEntry {
+  const field = `entries[${index}]`;
+  const record = draftRecord(value, field);
+  assertDraftFields(record, CONVERGE_DRAFT_ENTRY_FIELDS, field);
+  const stage = parseDraftStage(record['stage'], `${field}.stage`);
+  const code = requiredDraftText(record, 'code', `${field}.code`, CONVERGE_DRAFT_REF_LIMIT);
+  const refId = requiredDraftText(record, 'refId', `${field}.refId`, CONVERGE_DRAFT_REF_LIMIT);
+  const severity = parseDraftSeverity(record['severity'], `${field}.severity`);
+  const command = parseDraftCommand(record['command'], `${field}.command`);
+  const todo = optionalDraftText(record, 'todo', `${field}.todo`, 2000) ?? null;
+  if (command === null && todo === null) {
+    throw invalid(`${field} 必须给出 command 或 todo（至少一个）`, { field });
+  }
+  const refs = parseDraftRefs(record['refs'], `${field}.refs`);
+  return { stage, code, refId, severity, command, todo, refs };
+}
+
+/**
+ * 解析 converge-draft/v1 的结构。
+ *
+ * 只做形状 / 类型 / 长度校验；baseRevision、版本身份、命令白名单与预演
+ * 由 checkConvergeDraft / compileConvergeDraft 负责。
+ */
+export function parseConvergeDraft(value: unknown): ConvergeDraft {
+  const record = draftRecord(value, '草案');
+  assertDraftFields(record, CONVERGE_DRAFT_FIELDS, '草案');
+  const schemaVersion = record['schemaVersion'];
+  if (schemaVersion !== CONVERGE_DRAFT_SCHEMA_VERSION) {
+    throw invalid(
+      `schemaVersion 必须是 ${CONVERGE_DRAFT_SCHEMA_VERSION}：${String(schemaVersion)}`,
+      { field: 'schemaVersion' },
+    );
+  }
+  const baseRevision = record['baseRevision'];
+  if (
+    typeof baseRevision !== 'number' ||
+    !Number.isInteger(baseRevision) ||
+    baseRevision < 0
+  ) {
+    throw invalid('baseRevision 必须是非负整数', { field: 'baseRevision', value: baseRevision });
+  }
+  const version = requiredDraftText(record, 'version', 'version', 200);
+  const entriesRaw = record['entries'];
+  if (!Array.isArray(entriesRaw)) {
+    throw invalid('entries 必须是数组', { field: 'entries' });
+  }
+  const entries = entriesRaw.map(parseConvergeDraftEntry);
+
+  const generatedAt = optionalDraftText(record, 'generatedAt', 'generatedAt', 100);
+  const projectId = optionalDraftText(record, 'projectId', 'projectId', 200);
+  const proposalId = optionalDraftText(record, 'proposalId', 'proposalId', 128);
+  const planId = optionalDraftText(record, 'planId', 'planId', 128);
+
+  return {
+    schemaVersion: CONVERGE_DRAFT_SCHEMA_VERSION,
+    generatedAt: generatedAt ?? null,
+    projectId: projectId ?? null,
+    baseRevision,
+    version,
+    entries,
+    ...(proposalId === undefined ? {} : { proposalId }),
+    ...(planId === undefined ? {} : { planId }),
+  };
+}
+
+/** 按阶段统计来源条目；顺序固定为 CONVERGE_STAGES。 */
+export function convergeDraftStageCounts(
+  entries: readonly ConvergeDraftEntry[],
+): ConvergeDraftStageCount[] {
+  return CONVERGE_STAGES.map((stage) => {
+    const own = entries.filter((entry) => entry.stage === stage);
+    const withCommand = own.filter((entry) => entry.command !== null).length;
+    return {
+      stage,
+      total: own.length,
+      withCommand,
+      todo: own.length - withCommand,
+    };
+  });
+}
+
+/**
+ * 构建 converge-draft/v1：把 converge/v1 的每条动作原样搬进草案。
+ *
+ * converge/v1 的 command 是给人读的 CLI 模板字符串，不是结构化命令；
+ * 因此模板一律不进入 command，而是保留在 todo 里等人补全。
+ * 纯函数：同一 revision / generatedAt 输出完全一致，不写 state、不产生事件。
+ */
+export function buildConvergeDraft(
+  state: ProjectState,
+  target: string,
+  options: BuildConvergeOptions,
+): ConvergeDraft {
+  const plan = buildConverge(state, target, options);
+  const entries: ConvergeDraftEntry[] = [];
+  for (const stage of plan.stages) {
+    for (const action of stage.actions) {
+      entries.push({
+        stage: action.stage,
+        code: action.code,
+        refId: action.refId,
+        severity: action.severity,
+        command: null,
+        todo:
+          action.command === null
+            ? action.todo ?? '来源没有给出关闭方式'
+            : `待补全参数后填写 command（模板不直接执行）：${action.command}`,
+        refs: [...action.refs],
+      });
+    }
+  }
+  return {
+    schemaVersion: CONVERGE_DRAFT_SCHEMA_VERSION,
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    baseRevision: plan.revision,
+    version: plan.version.id,
+    entries,
+  };
+}
+
+/** 草案校验发现；stale_draft 永远是 blocking。 */
+export type ConvergeDraftFindingCode =
+  | 'invalid_draft'
+  | 'stale_draft'
+  | 'project_mismatch'
+  | 'unknown_version'
+  | 'command_not_allowed'
+  | 'placeholder_command'
+  | 'todo_ignored'
+  | 'too_many_commands'
+  | 'no_commands';
+
+export interface ConvergeDraftFinding {
+  code: ConvergeDraftFindingCode;
+  severity: 'blocking' | 'warning';
+  message: string;
+  entryIndex: number | null;
+}
+
+export interface ConvergeDraftCheck {
+  /** 没有 blocking 时为 true；warning 不阻止。 */
+  ok: boolean;
+  blocking: number;
+  warning: number;
+  findings: ConvergeDraftFinding[];
+  /** 结构合法时的解析结果；结构非法时为 null。 */
+  draft: ConvergeDraft | null;
+  /** 按阶段重算的来源计数。 */
+  stageCounts: ConvergeDraftStageCount[];
+  /** 草案里带命令的条目数（未预演）。 */
+  commandCount: number;
+}
+
+/** 版本引用：id 优先；否则按未删除版本里的唯一名称。 */
+function resolveConvergeDraftVersion(state: ProjectState, ref: string): VersionRecord {
+  const target = ref.trim();
+  if (target.length === 0) {
+    throw invalid('版本引用不能为空', {});
+  }
+  const byId = state.versions[target];
+  if (byId !== undefined) {
+    if (byId.deletedAt === null) return byId;
+    throw new DomainError('NODE_NOT_FOUND', `版本已删除：${target}`, {
+      versionId: target,
+      deleted: true,
+    });
+  }
+  const matches = Object.values(state.versions)
+    .filter((version) => version.deletedAt === null && version.name === target)
+    .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  if (matches.length > 1) {
+    throw new DomainError('DUPLICATE', `有 ${matches.length} 个版本叫「${target}」，请用 id 指定`, {
+      target,
+      candidates: matches.map((version) => ({ id: version.id, name: version.name })),
+    });
+  }
+  if (matches.length === 0) {
+    throw new DomainError('NODE_NOT_FOUND', `版本不存在：${target}`, { target });
+  }
+  return matches[0]!;
+}
+
+/** 深度优先找第一处占位符（`<...>`）；只报告，不改命令。 */
+function placeholderPath(value: unknown, path: string): string | null {
+  if (typeof value === 'string') {
+    return /<[^<>]+>/.test(value) ? path || '(字符串)' : null;
+  }
+  if (Array.isArray(value)) {
+    for (const [index, entry] of value.entries()) {
+      const found = placeholderPath(entry, `${path}[${index}]`);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+  if (value !== null && typeof value === 'object') {
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      const found = placeholderPath(entry, path.length === 0 ? key : `${path}.${key}`);
+      if (found !== null) return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * 校验 converge-draft/v1：结构、baseRevision、版本引用与命令白名单。
+ *
+ * - 结构错误收口为一条 blocking invalid_draft（不抛出半截结果）；
+ * - baseRevision 与当前 revision 不一致：blocking stale_draft；
+ * - 命令类型必须在固定白名单内；占位符模板永远不是可执行命令；
+ * - 只读：不修改 state、不产生事件、不改 revision。
+ */
+export function checkConvergeDraft(state: ProjectState, value: unknown): ConvergeDraftCheck {
+  let draft: ConvergeDraft;
+  try {
+    draft = parseConvergeDraft(value);
+  } catch (error) {
+    if (!(error instanceof DomainError)) throw error;
+    return {
+      ok: false,
+      blocking: 1,
+      warning: 0,
+      findings: [
+        {
+          code: 'invalid_draft',
+          severity: 'blocking',
+          message: error.message,
+          entryIndex: null,
+        },
+      ],
+      draft: null,
+      stageCounts: convergeDraftStageCounts([]),
+      commandCount: 0,
+    };
+  }
+
+  const findings: ConvergeDraftFinding[] = [];
+  const push = (
+    code: ConvergeDraftFindingCode,
+    severity: 'blocking' | 'warning',
+    message: string,
+    entryIndex: number | null = null,
+  ): void => {
+    findings.push({ code, severity, message, entryIndex });
+  };
+
+  if (draft.baseRevision !== state.project.revision) {
+    push(
+      'stale_draft',
+      'blocking',
+      `草案基于 revision ${draft.baseRevision}，当前 revision ${state.project.revision}：` +
+        '草案已过期，请重新运行 rdhub converge draft <版本>',
+    );
+  }
+  if (draft.projectId !== null && draft.projectId !== state.project.id) {
+    push(
+      'project_mismatch',
+      'blocking',
+      `草案属于项目 ${draft.projectId}，当前项目是 ${state.project.id}：不能跨项目提案`,
+    );
+  }
+  try {
+    resolveConvergeDraftVersion(state, draft.version);
+  } catch (error) {
+    if (!(error instanceof DomainError)) throw error;
+    push('unknown_version', 'blocking', `目标版本无法解析：${draft.version}（${error.message}）`);
+  }
+
+  let commandCount = 0;
+  for (const [index, entry] of draft.entries.entries()) {
+    if (entry.command === null) continue;
+    commandCount += 1;
+    const type = entry.command.type;
+    if (!CONVERGE_DRAFT_COMMAND_TYPE_SET.has(type)) {
+      push(
+        'command_not_allowed',
+        'blocking',
+        `第 ${index + 1} 条命令类型不在收敛草案白名单：${type}（可用：${CONVERGE_DRAFT_COMMAND_TYPES.join(' / ')}）`,
+        index,
+      );
+    } else {
+      const placeholder = placeholderPath(entry.command, 'command');
+      if (placeholder !== null) {
+        push(
+          'placeholder_command',
+          'blocking',
+          `第 ${index + 1} 条命令仍含占位符：${placeholder}（先补全再提案）`,
+          index,
+        );
+      }
+    }
+    if (entry.todo !== null) {
+      push(
+        'todo_ignored',
+        'warning',
+        `第 ${index + 1} 条同时有 command 与 todo：以 command 为准，todo 不进入提案`,
+        index,
+      );
+    }
+  }
+  if (commandCount > PROPOSAL_COMMAND_LIMIT) {
+    push(
+      'too_many_commands',
+      'blocking',
+      `草案带 ${commandCount} 条命令，超过提案上限 ${PROPOSAL_COMMAND_LIMIT} 条：请拆分或删减`,
+    );
+  }
+  if (commandCount === 0) {
+    push('no_commands', 'warning', '草案没有可执行命令：全部条目都是 TODO，不会写提案');
+  }
+
+  const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
+  const warning = findings.length - blocking;
+  return {
+    ok: blocking === 0,
+    blocking,
+    warning,
+    findings,
+    draft,
+    stageCounts: convergeDraftStageCounts(draft.entries),
+    commandCount,
+  };
+}
+
+/** 一条没有进入提案的草案条目；原因永远显式保留。 */
+export interface ConvergeSkippedEntry {
+  entryIndex: number;
+  stage: ConvergeStage;
+  code: string;
+  refId: string;
+  reasonCode: 'todo' | 'simulate_failed' | 'command_limit';
+  reason: string;
+}
+
+export interface CompileConvergeDraftOptions {
+  /** 草案没有 proposalId 时使用；都没有时用确定性 id。 */
+  proposalId?: string;
+}
+
+export interface CompileConvergeDraftSuccess {
+  ok: true;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  version: { id: string; name: string };
+  /** 纳入提案的命令条数（≤ PROPOSAL_COMMAND_LIMIT）。 */
+  included: number;
+  /** 没有进入提案的条目，按草案顺序。 */
+  skipped: ConvergeSkippedEntry[];
+  /** 草案来源按阶段的计数。 */
+  stageCounts: ConvergeDraftStageCount[];
+  /** 固定格式的提案 reason。 */
+  reason: string;
+  /** 唯一要落库的命令：record_proposal。 */
+  command: Extract<Command, { type: 'record_proposal' }>;
+  /** command 内嵌的命令，顺序与草案一致。 */
+  commands: Command[];
+  blocking: number;
+  warning: number;
+  findings: PlanCheckFinding[];
+  diff: ProposalDiffSummary;
+}
+
+export interface CompileConvergeDraftFailure {
+  ok: false;
+  code: 'blocked' | 'no_executable_commands' | 'plan_blocked';
+  message: string;
+  proposalId: string | null;
+  planId: string | null;
+  baselineRevision: number | null;
+  version: { id: string; name: string } | null;
+  included: 0;
+  skipped: ConvergeSkippedEntry[];
+  stageCounts: ConvergeDraftStageCount[];
+  findings: ConvergeDraftFinding[];
+  planFindings: PlanCheckFinding[];
+  blocking: number;
+  warning: number;
+}
+
+export type CompileConvergeDraftResult =
+  | CompileConvergeDraftSuccess
+  | CompileConvergeDraftFailure;
+
+/** 提案 reason：版本、纳入 / 跳过条数、各阶段来源计数，并固定写明草案不是裁决。 */
+function convergeProposalReason(
+  version: VersionRecord,
+  included: number,
+  skipped: number,
+  stageCounts: readonly ConvergeDraftStageCount[],
+): string {
+  const name = version.name.length > 120 ? `${version.name.slice(0, 120)}…` : version.name;
+  const stages = stageCounts.map((count) => `${count.stage} ${count.total}`).join(' / ');
+  return (
+    `草案不是裁决：版本 ${name}（${version.id}）；纳入 ${included} / 跳过 ${skipped}；` +
+    `来源 ${stages}。批准与应用仍由人完成。`
+  );
+}
+
+/**
+ * 把 converge-draft/v1 编译成一条 record_proposal。
+ *
+ * 顺序：
+ * 1. checkConvergeDraft：结构与 baseRevision（过期即 stale_draft 阻断）；
+ * 2. 逐条命令 simulatePlan：失败条目降级为 TODO 并记录原因，不静默丢弃；
+ * 3. 至少一条可执行命令才继续；超过 PROPOSAL_COMMAND_LIMIT 的条目显式跳过；
+ * 4. buildRecordProposalCommand：只构造 record_proposal，不批准、不应用。
+ *
+ * 纯函数：预演都在副本上完成，不修改 state、不写事件、不改 revision。
+ */
+export function compileConvergeDraft(
+  state: ProjectState,
+  value: unknown,
+  context: CommandContext,
+  options: CompileConvergeDraftOptions = {},
+): CompileConvergeDraftResult {
+  const check = checkConvergeDraft(state, value);
+  const draft = check.draft;
+  if (draft === null || !check.ok) {
+    return {
+      ok: false,
+      code: 'blocked',
+      message:
+        draft === null
+          ? '草案结构非法：未生成提案'
+          : `草案校验未通过：${check.blocking} 个 blocking / ${check.warning} 个 warning`,
+      proposalId: null,
+      planId: null,
+      baselineRevision: draft?.baseRevision ?? null,
+      version: null,
+      included: 0,
+      skipped: [],
+      stageCounts: check.stageCounts,
+      findings: check.findings,
+      planFindings: [],
+      blocking: check.blocking,
+      warning: check.warning,
+    };
+  }
+
+  const version = resolveConvergeDraftVersion(state, draft.version);
+  const proposalId = (
+    draft.proposalId ??
+    options.proposalId ??
+    `converge:${version.id}:${draft.baseRevision}`
+  ).trim();
+  const planId = draft.planId ?? proposalId;
+  const stageCounts = check.stageCounts;
+
+  const kept: Command[] = [];
+  const skipped: ConvergeSkippedEntry[] = [];
+  let simulatedState = state;
+  for (const [index, entry] of draft.entries.entries()) {
+    if (entry.command === null) {
+      skipped.push({
+        entryIndex: index,
+        stage: entry.stage,
+        code: entry.code,
+        refId: entry.refId,
+        reasonCode: 'todo',
+        reason: entry.todo ?? '草案没有给出命令',
+      });
+      continue;
+    }
+    if (kept.length >= PROPOSAL_COMMAND_LIMIT) {
+      skipped.push({
+        entryIndex: index,
+        stage: entry.stage,
+        code: entry.code,
+        refId: entry.refId,
+        reasonCode: 'command_limit',
+        reason: `超出提案命令上限 ${PROPOSAL_COMMAND_LIMIT} 条：未纳入`,
+      });
+      continue;
+    }
+    // 逐条预演：不携带 plan，避免第一条模拟事件被当成「计划已应用」。
+    const simulation = simulatePlan(simulatedState, [entry.command], {
+      ...context,
+      plan: null,
+    });
+    if (!simulation.ok) {
+      const failure = simulation.failure!;
+      skipped.push({
+        entryIndex: index,
+        stage: entry.stage,
+        code: entry.code,
+        refId: entry.refId,
+        reasonCode: 'simulate_failed',
+        reason: `${failure.code}：${failure.message}`,
+      });
+      continue;
+    }
+    simulatedState = simulation.state;
+    kept.push(entry.command);
+  }
+
+  if (kept.length === 0) {
+    return {
+      ok: false,
+      code: 'no_executable_commands',
+      message: `没有可执行命令：${skipped.length} 条全部为 TODO 或预演失败，不写提案`,
+      proposalId,
+      planId,
+      baselineRevision: draft.baseRevision,
+      version: { id: version.id, name: version.name },
+      included: 0,
+      skipped,
+      stageCounts,
+      findings: check.findings,
+      planFindings: [],
+      blocking: 0,
+      warning: check.warning,
+    };
+  }
+
+  const reason = convergeProposalReason(version, kept.length, skipped.length, stageCounts);
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason,
+      commands: kept,
+      expectedRevision: draft.baseRevision,
+    },
+    context,
+  );
+  if (!built.ok) {
+    return {
+      ok: false,
+      code: 'plan_blocked',
+      message: `提案预检未通过：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      version: { id: version.id, name: version.name },
+      included: 0,
+      skipped,
+      stageCounts,
+      findings: check.findings,
+      planFindings: built.findings,
+      blocking: built.blocking,
+      warning: built.warning,
+    };
+  }
+
+  return {
+    ok: true,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    version: { id: version.id, name: version.name },
+    included: kept.length,
+    skipped,
+    stageCounts,
+    reason,
+    command: built.command,
+    commands: kept,
+    blocking: built.blocking,
+    warning: built.warning,
+    findings: built.findings,
+    diff: built.diff,
   };
 }

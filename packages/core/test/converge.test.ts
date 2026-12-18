@@ -1,15 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CONVERGE_DRAFT_COMMAND_TYPES,
+  CONVERGE_DRAFT_SCHEMA_VERSION,
   CONVERGE_SCHEMA_VERSION,
   CONVERGE_STAGES,
   PROMISE_PROOF_REF_LIMIT,
+  PROPOSAL_COMMAND_LIMIT,
   buildConverge,
+  buildConvergeDraft,
+  checkConvergeDraft,
+  compileConvergeDraft,
+  createSequentialIds,
+  createSteppingClock,
+  createSystemContext,
+  projectProposals,
+  type Command,
+  type ConvergeDraft,
   type ConvergePlan,
   type ConvergeStage,
   type DomainEvent,
   type ProjectService,
 } from '../src/index.js';
-import { addNode, makeService, submitForReview } from './helpers.js';
+import { FIXED_START, addNode, makeService, submitForReview } from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
@@ -301,3 +313,271 @@ function planSignature(plan: ConvergePlan): string {
     )
     .join('||');
 }
+
+// ---------------------------------------------------------------------------
+// converge-draft/v1
+// ---------------------------------------------------------------------------
+
+/** 确定性命令上下文：同一输入重复编译得到同一提案。 */
+function draftContext() {
+  return createSystemContext({
+    ids: createSequentialIds(9000),
+    clock: createSteppingClock(FIXED_START),
+    actor: { id: 'converge-propose', type: 'agent' },
+  });
+}
+
+function draftFor(svc: ProjectService, versionId: string): ConvergeDraft {
+  return buildConvergeDraft(svc.state, versionId, { generatedAt: GENERATED_AT });
+}
+
+/** 深拷贝草案；只用 JSON 数据，避免依赖运行环境的 structuredClone。 */
+function cloneDraft(draft: ConvergeDraft): ConvergeDraft {
+  return JSON.parse(JSON.stringify(draft)) as ConvergeDraft;
+}
+
+/** 深拷贝草案并给指定阶段的第一条空命令条目填入命令。 */
+function fillCommand(
+  draft: ConvergeDraft,
+  stage: ConvergeStage,
+  command: Command,
+): ConvergeDraft {
+  const copy = cloneDraft(draft);
+  const entry = copy.entries.find(
+    (candidate) => candidate.stage === stage && candidate.command === null,
+  );
+  if (entry === undefined) throw new Error(`缺少阶段条目：${stage}`);
+  entry.command = command;
+  entry.todo = null;
+  return copy;
+}
+
+describe('converge-draft/v1 草案', () => {
+  it('每条 entry 固定七个字段，带 baseRevision 与版本引用；同一 revision 输出稳定', () => {
+    const { svc, versionId } = populatedService();
+    const before = JSON.stringify(svc.state);
+    const revision = svc.state.project.revision;
+    const plan = converge(svc, versionId);
+    const draft = draftFor(svc, versionId);
+
+    expect(draft.schemaVersion).toBe(CONVERGE_DRAFT_SCHEMA_VERSION);
+    expect(draft.baseRevision).toBe(revision);
+    expect(draft.version).toBe(versionId);
+    expect(draft.projectId).toBe(svc.state.project.id);
+    expect(draft.entries).toHaveLength(allActions(plan).length);
+
+    for (const entry of draft.entries) {
+      expect(Object.keys(entry).sort()).toEqual(
+        ['stage', 'code', 'refId', 'severity', 'command', 'todo', 'refs'].sort(),
+      );
+      expect(CONVERGE_STAGES).toContain(entry.stage);
+      expect(['blocking', 'warning']).toContain(entry.severity);
+      expect(entry.code.length).toBeGreaterThan(0);
+      expect(entry.refId.length).toBeGreaterThan(0);
+      expect(Array.isArray(entry.refs)).toBe(true);
+      // 当前 converge/v1 只给 CLI 模板字符串：一律不进入 command，只保留 todo。
+      expect(entry.command).toBeNull();
+      expect(entry.todo).not.toBeNull();
+      expect(CONVERGE_DRAFT_COMMAND_TYPES).not.toContain('complete_node');
+    }
+
+    expect(draftFor(svc, versionId)).toEqual(draft);
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(svc.state.project.revision).toBe(revision);
+  });
+
+  it('baseRevision 过期报 stale_draft 阻断；结构错误收口为 invalid_draft', () => {
+    const { svc, versionId } = populatedService();
+    const draft = draftFor(svc, versionId);
+    addNode(svc, versionId, '推进 revision 的新事项');
+    expect(svc.state.project.revision).toBeGreaterThan(draft.baseRevision);
+
+    const stale = checkConvergeDraft(svc.state, draft);
+    expect(stale.ok).toBe(false);
+    expect(stale.findings).toContainEqual(
+      expect.objectContaining({ code: 'stale_draft', severity: 'blocking' }),
+    );
+    const blocked = compileConvergeDraft(svc.state, draft, draftContext(), {
+      proposalId: 'proposal:stale',
+    });
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) expect(blocked.code).toBe('blocked');
+
+    const invalid = checkConvergeDraft(svc.state, {
+      ...draft,
+      schemaVersion: 'converge-draft/v2',
+    });
+    expect(invalid.ok).toBe(false);
+    expect(invalid.findings).toContainEqual(
+      expect.objectContaining({ code: 'invalid_draft', severity: 'blocking' }),
+    );
+  });
+
+  it('命令白名单：complete_node / 状态流转 / 交付裁决 / 提案裁决都被阻断，占位符也不放行', () => {
+    const { svc, versionId, itemId } = populatedService();
+    const base = draftFor(svc, versionId);
+
+    const forbidden: Command[] = [
+      { type: 'complete_node', nodeId: itemId },
+      { type: 'change_status', nodeId: itemId, to: 'completed' },
+      { type: 'record_delivery', versionId, decision: 'ship', reason: '放行' },
+      { type: 'resolve_proposal', proposalId: 'proposal:x', decision: 'approve' },
+      { type: 'delete_node', nodeId: itemId },
+    ];
+    for (const command of forbidden) {
+      const draft = fillCommand(base, 'finding', command);
+      const check = checkConvergeDraft(svc.state, draft);
+      expect(check.ok).toBe(false);
+      expect(check.findings).toContainEqual(
+        expect.objectContaining({ code: 'command_not_allowed', severity: 'blocking' }),
+      );
+      expect(compileConvergeDraft(svc.state, draft, draftContext()).ok).toBe(false);
+    }
+
+    const placeholder = fillCommand(base, 'finding', {
+      type: 'resolve_finding',
+      findingId: '<findingId>',
+      resolution: 'fixed',
+      reason: '已修复',
+    });
+    const check = checkConvergeDraft(svc.state, placeholder);
+    expect(check.ok).toBe(false);
+    expect(check.findings).toContainEqual(
+      expect.objectContaining({ code: 'placeholder_command', severity: 'blocking' }),
+    );
+  });
+
+  it('编译成功：只构造一条 record_proposal，reason 固定，绝不批准或应用', () => {
+    const { svc, versionId, itemId, criterionId, reviewId, inquiryId } = populatedService();
+    const findingId = `${reviewId}:${criterionId}`;
+    const base = draftFor(svc, versionId);
+    const draft = fillCommand(
+      fillCommand(base, 'finding', {
+        type: 'resolve_finding',
+        findingId,
+        resolution: 'fixed',
+        reason: '已修复并复核',
+      }),
+      'inquiry',
+      { type: 'answer_inquiry', inquiryId, optionIndex: 0, reason: '选择密码登录' },
+    );
+
+    const before = JSON.stringify(svc.state);
+    const revision = svc.state.project.revision;
+    const built = compileConvergeDraft(svc.state, draft, draftContext(), {
+      proposalId: 'proposal:converge-test',
+    });
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+
+    expect(built.command.type).toBe('record_proposal');
+    expect(built.command.commands).toHaveLength(2);
+    expect(built.command.commands.map((command) => command.type)).toEqual([
+      'resolve_finding',
+      'answer_inquiry',
+    ]);
+    expect(built.included).toBe(2);
+    expect(built.skipped.length).toBe(draft.entries.length - 2);
+    expect(built.commands).not.toContainEqual(expect.objectContaining({ type: 'resolve_proposal' }));
+    expect(built.reason.length).toBeLessThanOrEqual(500);
+    expect(built.reason).toContain('草案不是裁决');
+    expect(built.reason).toContain('V1.0');
+    expect(built.reason).toContain('纳入 2');
+    expect(built.reason).toContain('跳过');
+    for (const stage of CONVERGE_STAGES) {
+      expect(built.reason).toContain(`${stage} `);
+    }
+    expect(built.stageCounts.reduce((sum, stage) => sum + stage.total, 0)).toBe(
+      draft.entries.length,
+    );
+
+    // 纯函数：编译只预演，不改 state、不改 revision。
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(svc.state.project.revision).toBe(revision);
+
+    // 落库只写一条提案事件：未批准、未应用，也不执行内嵌命令。
+    const itemBefore = JSON.parse(JSON.stringify(svc.state.items[itemId]));
+    const eventCount = svc.state.events.length;
+    svc.dispatch(built.command);
+    expect(svc.state.project.revision).toBe(revision + 1);
+    expect(svc.state.events).toHaveLength(eventCount + 1);
+    expect(svc.state.events.at(-1)!.type).toBe('plan.proposed');
+    const proposal = projectProposals(svc.state).find(
+      (entry) => entry.proposalId === built.proposalId,
+    );
+    expect(proposal).toMatchObject({ status: 'proposed', resolution: null, appliedRevision: null });
+    expect(svc.state.events.slice(eventCount).map((event) => event.type)).toEqual([
+      'plan.proposed',
+    ]);
+    expect(svc.state.items[itemId]).toEqual(itemBefore);
+  });
+
+  it('预演失败条目降级为 TODO 并保留原因；没有可执行命令时不写提案', () => {
+    const { svc, versionId, inquiryId } = populatedService();
+    const base = draftFor(svc, versionId);
+    const withValid = fillCommand(base, 'inquiry', {
+      type: 'answer_inquiry',
+      inquiryId,
+      optionIndex: 0,
+      reason: '选择密码登录',
+    });
+    const mixed = fillCommand(withValid, 'finding', {
+      type: 'resolve_finding',
+      findingId: 'missing:finding',
+      resolution: 'fixed',
+      reason: '不存在',
+    });
+    const built = compileConvergeDraft(svc.state, mixed, draftContext(), {
+      proposalId: 'proposal:mixed',
+    });
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.included).toBe(1);
+    expect(built.skipped).toContainEqual(
+      expect.objectContaining({
+        reasonCode: 'simulate_failed',
+        stage: 'finding',
+        reason: expect.stringContaining('NODE_NOT_FOUND'),
+      }),
+    );
+
+    const onlyFailed = fillCommand(base, 'finding', {
+      type: 'resolve_finding',
+      findingId: 'missing:finding',
+      resolution: 'fixed',
+      reason: '不存在',
+    });
+    const none = compileConvergeDraft(svc.state, onlyFailed, draftContext(), {
+      proposalId: 'proposal:none',
+    });
+    expect(none.ok).toBe(false);
+    if (none.ok) return;
+    expect(none.code).toBe('no_executable_commands');
+    expect(none.skipped.some((entry) => entry.reasonCode === 'simulate_failed')).toBe(true);
+    expect(none.skipped.length).toBe(onlyFailed.entries.length);
+  });
+
+  it('命令数超过提案上限 49 条时阻断，而不是静默截断', () => {
+    const { svc, versionId, inquiryId } = populatedService();
+    const draft = draftFor(svc, versionId);
+    draft.entries = Array.from({ length: PROPOSAL_COMMAND_LIMIT + 1 }, (_, index) => ({
+      stage: 'inquiry' as const,
+      code: 'inquiry',
+      refId: `inquiry-${index}`,
+      severity: 'warning' as const,
+      command: {
+        type: 'answer_inquiry' as const,
+        inquiryId,
+        optionIndex: 0,
+        reason: '回答',
+      },
+      todo: null,
+      refs: [],
+    }));
+    const check = checkConvergeDraft(svc.state, draft);
+    expect(check.ok).toBe(false);
+    expect(check.findings).toContainEqual(
+      expect.objectContaining({ code: 'too_many_commands', severity: 'blocking' }),
+    );
+  });
+});

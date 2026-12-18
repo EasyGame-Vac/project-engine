@@ -43,6 +43,7 @@ import {
   buildCaptureContext,
   buildCaptureProposalCommand,
   buildConverge,
+  buildConvergeDraft,
   buildDeliveryReview,
   buildDeliveryJudgment,
   buildDeliveryProposalCommand,
@@ -71,6 +72,7 @@ import {
   changesForItem,
   checkPlan,
   checkVersionDraft,
+  compileConvergeDraft,
   compileVersionDraftIncremental,
   compileVersionDraftStructure,
   compileVersionDraftWiring,
@@ -262,6 +264,11 @@ const HELP = `研发中台 CLI（rdhub）
                                         按固定 gap code 聚合计数并给出启发式提示（只读，不写事件）
   converge <版本> [--json]            收敛计划 converge/v1：把交付审查、承诺证明、未决发现与未答问询
                                         合成固定阶段行动清单（来源 code / 引用 / 严重度 / 命令或 TODO；只读）
+  converge draft <版本> [--out <文件>]
+                                       把收敛计划导出成可填写草案 converge-draft/v1（默认 stdout；只读）
+  converge propose --from <文件> [--dry-run] [--json]
+                                       校验草案并逐条预演命令：至少一条可执行才落一条 record_proposal；
+                                       失败条目降级为 TODO 并列出原因，草案不是裁决；--dry-run 不落库
   audit context <事项> [--json]
                                        核对上下文包：事项与版本承诺、必要条件的证据 / 检查（含输出尾部）/
                                        改动 / 发现 / 可证伪提示、本地 diff 工件（可用或不可用原因；只读）
@@ -5934,6 +5941,154 @@ const handlers: Record<string, Handler> = {
    * generatedAt 注入 project.updatedAt，同一 revision 输出稳定，不产生事件。
    */
   async converge(ctx, args) {
+    if (args.positionals[0] === 'draft') {
+      const ref = args.positionals[1];
+      if (!ref) fail('用法：rdhub converge draft <版本> [--out <文件>]');
+      const { project, state } = await loadModel(ctx, args);
+      const versionQa = await ctx.client.listVersionQa(project.id);
+      let draft: ReturnType<typeof buildConvergeDraft>;
+      try {
+        draft = buildConvergeDraft(state, ref, {
+          generatedAt: state.project.updatedAt,
+          ...(versionQa.length === 0 ? {} : { versionQa }),
+        });
+      } catch (error) {
+        return failDomain(error);
+      }
+      const out = flagString(args.flags, 'out');
+      if (args.flags['out'] !== undefined && out === undefined) {
+        fail('--out 需要文件路径');
+      }
+      if (out !== undefined) {
+        writeFileSync(out, `${JSON.stringify(draft, null, 2)}\n`, 'utf8');
+        print({
+          ok: true,
+          out,
+          schemaVersion: draft.schemaVersion,
+          baseRevision: draft.baseRevision,
+          version: draft.version,
+          entries: draft.entries.length,
+        });
+        return;
+      }
+      print(draft);
+      return;
+    }
+
+    if (args.positionals[0] === 'propose') {
+      const file = flagString(args.flags, 'from');
+      if (file === undefined) {
+        fail('用法：rdhub converge propose --from <文件> [--dry-run] [--json]');
+      }
+      let draft: unknown;
+      try {
+        draft = JSON.parse(readFileSync(file, 'utf8'));
+      } catch (error) {
+        fail(`无法读取收敛草案：${error instanceof Error ? error.message : String(error)}`);
+      }
+      const { project, state } = await loadModel(ctx, args);
+      const dryRun = flagBool(args.flags, 'dry-run');
+      let built: ReturnType<typeof compileConvergeDraft>;
+      try {
+        built = compileConvergeDraft(
+          state,
+          draft,
+          createSystemContext({ actor: { id: 'converge-propose', type: 'agent' } }),
+          { proposalId: `proposal:${randomUUID()}` },
+        );
+      } catch (error) {
+        return failDomain(error);
+      }
+      const wantsJson = flagBool(args.flags, 'json');
+
+      if (!built.ok) {
+        if (wantsJson) {
+          print({ ...built, dryRun });
+        } else {
+          const lines = [`提案未记录：${built.message}`];
+          for (const finding of built.findings) {
+            const where = finding.entryIndex === null ? '' : `  第 ${finding.entryIndex + 1} 条`;
+            lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+          }
+          for (const finding of built.planFindings) {
+            const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+            lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+          }
+          for (const skipped of built.skipped) {
+            lines.push(
+              `  跳过第 ${skipped.entryIndex + 1} 条 ${skipped.stage}/${skipped.code} ref=${skipped.refId}：` +
+                `${skipped.reasonCode} · ${skipped.reason}`,
+            );
+          }
+          lines.push('修正草案后重新运行 converge propose；不会记录半成品提案。');
+          process.stdout.write(`${lines.join('\n')}\n`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const summary = {
+        ok: true,
+        dryRun,
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        version: built.version,
+        included: built.included,
+        skipped: built.skipped,
+        skippedCount: built.skipped.length,
+        stageCounts: built.stageCounts,
+        reason: built.reason,
+        check: { blocking: built.blocking, warning: built.warning },
+        diff: built.diff,
+      };
+      if (dryRun) {
+        if (wantsJson) {
+          print({ ...summary, revision: null });
+          return;
+        }
+        const lines = [
+          '收敛草案可落成提案（未写入）：',
+          `  版本：${built.version.name}（${built.version.id}）`,
+          `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+          `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+          `  命令：纳入 ${built.included} / 跳过 ${built.skipped.length} 条`,
+          `  来源：${built.stageCounts.map((entry) => `${entry.stage} ${entry.total}`).join(' / ')}`,
+          `  reason：${built.reason}`,
+          ...built.skipped.map(
+            (entry) =>
+              `  跳过第 ${entry.entryIndex + 1} 条 ${entry.stage}/${entry.code}：${entry.reasonCode} · ${entry.reason}`,
+          ),
+          '  去掉 --dry-run 即写入提案；草案不是裁决，批准与应用仍由人完成。',
+        ];
+        process.stdout.write(`${lines.join('\n')}\n`);
+        return;
+      }
+
+      const result = await ctx.client.commandBatch(project.id, {
+        commands: [built.command],
+        expectedRevision: state.project.revision,
+      });
+      if (wantsJson) {
+        print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+        return;
+      }
+      const lines = [
+        `提案已记录：${built.proposalId}`,
+        `  版本：${built.version.name}（${built.version.id}）`,
+        `  变更集：${built.planId}`,
+        `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+        `  命令：纳入 ${built.included} / 跳过 ${built.skipped.length} 条`,
+        `  来源：${built.stageCounts.map((entry) => `${entry.stage} ${entry.total}`).join(' / ')}`,
+        `  reason：${built.reason}`,
+        `  批准：rdhub plan approve ${built.proposalId}`,
+        `  应用：rdhub plan apply ${built.proposalId}`,
+        '  草案不是裁决：批准与应用仍由人完成。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
     const ref = args.positionals[0];
     if (!ref) fail('用法：rdhub converge <版本> [--json]');
     const { project, state } = await loadModel(ctx, args);
