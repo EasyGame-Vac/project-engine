@@ -281,7 +281,8 @@ export type DomainEventType =
   | 'scope.changed'
   | 'work.contract_recorded'
   | 'work.deviation_acknowledged'
-  | 'experience.recorded';
+  | 'experience.recorded'
+  | 'requirement.recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -587,6 +588,42 @@ export interface ExperienceRecordedPayload {
   reason: string;
   /** 记录时被观察的 revision；事件自身提交后项目 revision 为 +1。 */
   reviewedRevision: number;
+}
+
+// ---------------------------------------------------------------------------
+// 需求论证：requirement.recorded 事件的 payload 与固定种类
+// ---------------------------------------------------------------------------
+
+/**
+ * 需求论证的固定种类；一旦发布就向后兼容，只能追加。
+ *
+ * - problem：要解决的问题 / 缺口；
+ * - evidence：支持或反对当前方向的事实；
+ * - boundary：边界 / 不做的事；
+ * - alternative：被考虑的备选与取舍；
+ * - assumption：假设，必须带可证伪条件（falsify）。
+ */
+export type RequirementKind = 'problem' | 'evidence' | 'boundary' | 'alternative' | 'assumption';
+
+/**
+ * requirement.recorded 事件 payload。
+ *
+ * 只追加论证事实，不改版本字段、状态或进度。
+ * supersedes 引用同一版本里当时仍有效的论证 id，由读取端派生 active / superseded。
+ */
+export interface RequirementRecordedPayload {
+  requirementId: string;
+  versionId: string;
+  kind: RequirementKind;
+  text: string;
+  /** 来源事实引用（`kind:id`），可为空数组。 */
+  refs: string[];
+  /** assumption 必填的可证伪条件；其它种类可为 null。 */
+  falsify: string | null;
+  /** 被本条论证取代的旧论证 id。 */
+  supersedes: string[];
+  /** 记录原因；未提供时为 null。 */
+  reason: string | null;
 }
 
 // ---------------------------------------------------------------------------

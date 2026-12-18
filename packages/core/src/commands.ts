@@ -27,6 +27,16 @@ import {
   isExperienceOutcome,
   isExperienceScenarioKey,
 } from './experience.js';
+import {
+  REQUIREMENT_FALSIFY_MAX_LENGTH,
+  REQUIREMENT_REASON_MAX_LENGTH,
+  REQUIREMENT_REF_MAX_LENGTH,
+  REQUIREMENT_REFS_LIMIT,
+  REQUIREMENT_SUPERSEDES_LIMIT,
+  REQUIREMENT_TEXT_MAX_LENGTH,
+  isRequirementKind,
+  requirementEntriesOfVersion,
+} from './requirement.js';
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
 import { CHECK_OUTPUT_LIMIT } from './checks.js';
 import {
@@ -153,6 +163,8 @@ import type {
   ProposalCheckSummary,
   ProposalDiffSummary,
   ProposalResolutionDecision,
+  RequirementKind,
+  RequirementRecordedPayload,
   RiskDispositionDecision,
   ScopeResolution,
   ScopeTargetKind,
@@ -493,6 +505,23 @@ export type Command =
       outcome: ExperienceOutcome;
       /** 去空白后 1–2000 字。 */
       reason: string;
+    }
+  | {
+      type: 'record_requirement';
+      /** 必须存在、未删除且未取消的版本。 */
+      versionId: string;
+      /** problem | evidence | boundary | alternative | assumption。 */
+      kind: RequirementKind;
+      /** 去空白后 1–2000 字。 */
+      text: string;
+      /** 来源事实引用，最多 20 条，去空白后 1–200 字且唯一。 */
+      refs?: string[];
+      /** assumption 必填：可证伪条件，去空白后 1–2000 字。 */
+      falsify?: string;
+      /** 被取代的旧论证 id：必须仍有效，最多 20 条且唯一。 */
+      supersedes?: string[];
+      /** 去空白后 1–2000 字。 */
+      reason?: string;
     };
 
 function assertPatchKeys(patch: NodePatch): void {
@@ -605,6 +634,43 @@ function contractTexts(
       );
     }
     result.push(text);
+  }
+  return result;
+}
+
+/** 论证引用数组：去空白、限长、去重；缺省为空数组。 */
+function requirementRefs(
+  raw: readonly string[] | undefined,
+  field: 'refs' | 'supersedes',
+): string[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new DomainError('INVALID_ARGUMENT', `${field} 必须是数组`, { field });
+  }
+  const limit = field === 'refs' ? REQUIREMENT_REFS_LIMIT : REQUIREMENT_SUPERSEDES_LIMIT;
+  if (raw.length > limit) {
+    throw new DomainError('INVALID_ARGUMENT', `${field} 不能超过 ${limit} 条：${raw.length}`, {
+      field,
+      count: raw.length,
+      limit,
+    });
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, entry] of raw.entries()) {
+    const ref = typeof entry === 'string' ? entry.trim() : '';
+    if (ref.length === 0 || ref.length > REQUIREMENT_REF_MAX_LENGTH) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `${field}[${index}] 去空白后必须是 1–${REQUIREMENT_REF_MAX_LENGTH} 字：${ref.length}`,
+        { field, index, length: ref.length, limit: REQUIREMENT_REF_MAX_LENGTH },
+      );
+    }
+    if (seen.has(ref)) {
+      throw new DomainError('DUPLICATE', `${field} 重复引用：${ref}`, { field, index, ref });
+    }
+    seen.add(ref);
+    result.push(ref);
   }
   return result;
 }
@@ -3507,6 +3573,89 @@ export function execute(
       return commit(
         state,
         [draftEvent('experience.recorded', version.id, { ...payload }, reason)],
+        ctx,
+      );
+    }
+
+    case 'record_requirement': {
+      // 论证是事实：只追加一条 requirement.recorded，不改版本字段、状态或进度。
+      const version = state.versions[command.versionId];
+      if (version === undefined || version.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `版本不存在或已删除：${command.versionId}`, {
+          versionId: command.versionId,
+        });
+      }
+      if (version.status === 'cancelled') {
+        throw new DomainError('INVALID_ARGUMENT', `已取消版本不能记录需求论证：${version.name}`, {
+          versionId: version.id,
+          status: version.status,
+        });
+      }
+      if (!isRequirementKind(command.kind)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `论证 kind 非法：${String(command.kind)}（可选 problem / evidence / boundary / alternative / assumption）`,
+          { kind: command.kind },
+        );
+      }
+      const text = typeof command.text === 'string' ? command.text.trim() : '';
+      if (text.length === 0 || text.length > REQUIREMENT_TEXT_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `论证文本去空白后必须是 1–${REQUIREMENT_TEXT_MAX_LENGTH} 字：${text.length}`,
+          { length: text.length, limit: REQUIREMENT_TEXT_MAX_LENGTH },
+        );
+      }
+      const refs = requirementRefs(command.refs, 'refs');
+      const supersedes = requirementRefs(command.supersedes, 'supersedes');
+      const active = new Set(
+        requirementEntriesOfVersion(state, version.id)
+          .filter((entry) => entry.status === 'active')
+          .map((entry) => entry.requirementId),
+      );
+      for (const target of supersedes) {
+        if (!active.has(target)) {
+          throw new DomainError(
+            'NODE_NOT_FOUND',
+            `supersedes 只能引用当前有效论证：${target}（版本 ${version.name}）`,
+            { versionId: version.id, requirementId: target },
+          );
+        }
+      }
+      const falsify = typeof command.falsify === 'string' ? command.falsify.trim() : '';
+      if (falsify.length > REQUIREMENT_FALSIFY_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `可证伪条件去空白后不能超过 ${REQUIREMENT_FALSIFY_MAX_LENGTH} 字：${falsify.length}`,
+          { length: falsify.length, limit: REQUIREMENT_FALSIFY_MAX_LENGTH },
+        );
+      }
+      if (command.kind === 'assumption' && falsify.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', 'assumption 必须给出可证伪条件（falsify）', {
+          kind: command.kind,
+        });
+      }
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length > REQUIREMENT_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `论证原因去空白后不能超过 ${REQUIREMENT_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: REQUIREMENT_REASON_MAX_LENGTH },
+        );
+      }
+      const payload: RequirementRecordedPayload = {
+        requirementId: ctx.ids.next('requirement'),
+        versionId: version.id,
+        kind: command.kind,
+        text,
+        refs,
+        falsify: falsify.length === 0 ? null : falsify,
+        supersedes,
+        reason: reason.length === 0 ? null : reason,
+      };
+      return commit(
+        state,
+        [draftEvent('requirement.recorded', version.id, { ...payload }, payload.reason)],
         ctx,
       );
     }

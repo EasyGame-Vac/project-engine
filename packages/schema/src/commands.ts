@@ -514,6 +514,22 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     // 与 core 同口径：去空白后 1–2000 字。
     reason: z.string().trim().min(1).max(2000),
   }),
+  z.object({
+    type: z.literal('record_requirement'),
+    versionId: z.string().min(1),
+    // 与 core 同口径：固定五种。
+    kind: z.enum(['problem', 'evidence', 'boundary', 'alternative', 'assumption']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    text: z.string().trim().min(1).max(2000),
+    // 来源事实引用：最多 20 条，每条去空白后 1–200 字；唯一性由命令层校验。
+    refs: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
+    // assumption 必填，由 superRefine 与命令层校验；去空白后 1–2000 字。
+    falsify: z.string().trim().min(1).max(2000).optional(),
+    // 被取代的旧论证：最多 20 条；有效性由命令层校验。
+    supersedes: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000).optional(),
+  }),
 ]);
 
 const proposalCheckFindingSchema = z.object({
@@ -604,6 +620,17 @@ export const commandSchema = z
           message: `${value.scope} 范围必须指定 scopeId`,
         });
       }
+    }
+    if (
+      value.type === 'record_requirement' &&
+      value.kind === 'assumption' &&
+      value.falsify === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['falsify'],
+        message: 'assumption 必须给出可证伪条件（falsify）',
+      });
     }
     if (
       value.type === 'answer_inquiry' &&
