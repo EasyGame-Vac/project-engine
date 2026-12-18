@@ -52,6 +52,7 @@ import {
   buildExperienceProposalCommand,
   buildHandoff,
   buildInbox,
+  buildAgenda,
   buildInquiries,
   buildIntakeContext,
   buildJudgment,
@@ -144,6 +145,8 @@ import {
   type ConvergePlan,
   type DeliveryReview,
   type Handoff,
+  type Agenda,
+  type AgendaOverflowReason,
   type Inbox,
   type InboxResolvedKind,
   type InquiryBoard,
@@ -299,6 +302,9 @@ const HELP = `研发中台 CLI（rdhub）
                                        未清债务（固定 code 顺序，每条带关闭提示；只读）
   inbox [--version <版本>] [--limit N] [--json]
                                        判断队列：跨版本聚合待判断事实（只读；默认只看未取消版本）
+  agenda [--version <版本>] [--limit N] [--json]
+                                       判断议程：把判断队列按目标合并成决定 bundle，固定优先级、
+                                       原生选项、推荐与理由、上限与截断（只读）
   intake <文本> [--version <版本>] [--json]
                                        意图上下文：命中事项/系统/版本/目标/风险与版本上下文（只读）
   ask <文本> [--version <版本>] [--json]
@@ -2419,6 +2425,84 @@ function renderInbox(inbox: Inbox): string {
     }
   }
   lines.push(...renderResolved(inbox.resolved));
+  return lines.join('\n');
+}
+
+const AGENDA_OVERFLOW_LABEL: Record<AgendaOverflowReason, string> = {
+  bundle_limit: 'bundle 上限',
+  entry_limit: '每 bundle 条目上限',
+};
+
+/** 判断议程的人读分节：bundle 顺序、主类型与选项都由核心固定，这里只排版。 */
+function renderAgenda(agenda: Agenda): string {
+  const lines: string[] = [];
+  lines.push(
+    `判断议程：${agenda.schemaVersion} · revision ${agenda.revision} · 生成于 ${agenda.generatedAt}`,
+  );
+  lines.push(`版本：${agenda.versionId === null ? '全部未取消版本' : agenda.versionId}`);
+  lines.push(
+    `决定：${agenda.bundles.length}/${agenda.bundleTotal} 个 bundle（条目 ${agenda.counts.bundled} / overflow ${agenda.counts.overflow} / 合计 ${agenda.counts.total}）`,
+  );
+  if (agenda.bundleTruncated) {
+    lines.push(`bundle 已截断：${agenda.bundles.length}/${agenda.bundleTotal}（--limit 调整）`);
+  }
+  if (agenda.status === 'empty') {
+    lines.push('');
+    lines.push(`（空：${agenda.note ?? '没有需要判断的事实'}）`);
+    return lines.join('\n');
+  }
+  for (const bundle of agenda.bundles) {
+    lines.push('');
+    lines.push(`【${bundle.severity}】${bundle.title}`);
+    lines.push(
+      `  bundle=${bundle.bundleId}  target=${bundle.target.kind}:${bundle.target.id}  版本=${bundle.versionName}`,
+    );
+    lines.push(
+      `  主类型=${bundle.type}  条目=${bundle.entries.length}/${bundle.entryTotal}${
+        bundle.entryTruncated ? '（已截断）' : ''
+      }`,
+    );
+    if (bundle.otherVersions.length > 0) {
+      lines.push(
+        `  其它版本：${bundle.otherVersions
+          .map((entry) => `${entry.versionName}（${entry.entryCount}）`)
+          .join('、')}`,
+      );
+    }
+    for (const entry of bundle.entries) {
+      lines.push(`  - [${entry.type}·${entry.severity}] ${entry.message}`);
+      lines.push(`      关闭：${entry.closeHint}`);
+    }
+    if (bundle.options.length > 0) {
+      lines.push(
+        `  选项：${bundle.options.length}/${bundle.optionTotal}${
+          bundle.optionTruncated ? '（已截断）' : ''
+        }`,
+      );
+      bundle.options.forEach((option, index) => {
+        const text = option.command ?? option.note ?? '（无说明）';
+        lines.push(
+          `    ${index}. ${option.label}：${text}${option.irreversible ? '（不可逆）' : ''}`,
+        );
+      });
+    }
+    lines.push(
+      `  推荐：${
+        bundle.recommended === null
+          ? `无（${bundle.recommendationReason}）`
+          : `${bundle.recommended.label} → ${bundle.recommended.command}`
+      }`,
+    );
+  }
+  if (agenda.overflow.length > 0) {
+    lines.push('');
+    lines.push(`显式 overflow：${agenda.overflow.length} 条（没有丢弃）`);
+    for (const entry of agenda.overflow) {
+      lines.push(
+        `  - [${AGENDA_OVERFLOW_LABEL[entry.reason]}] ${entry.target.kind}:${entry.target.id} · ${entry.type} · ${entry.versionName}`,
+      );
+    }
+  }
   return lines.join('\n');
 }
 
@@ -5105,6 +5189,41 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderInbox(inbox)}\n`);
+  },
+
+  /**
+   * 判断议程：把判断队列按 target 合并成少量决定 bundle。
+   * --limit 是 bundle 上限；--version 与 inbox / mission 同口径解析。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async agenda(ctx, args) {
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      fail(`--limit 必须是正整数：${limitRaw}`);
+    }
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+
+    const { project, state } = await loadModel(ctx, args);
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    const agenda = buildAgenda(state, {
+      generatedAt: state.project.updatedAt,
+      versionQa,
+      ...(version === undefined ? {} : { version }),
+      ...(limit === undefined ? {} : { limit }),
+    });
+
+    if (flagBool(args.flags, 'json')) {
+      print(agenda);
+      return;
+    }
+    process.stdout.write(`${renderAgenda(agenda)}\n`);
   },
 
   /**

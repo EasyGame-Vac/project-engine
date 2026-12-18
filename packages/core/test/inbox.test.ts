@@ -274,6 +274,7 @@ describe('判断队列 inbox/v1', () => {
     expect(entry).toMatchObject({
       type: 'delivery',
       severity: 'blocking',
+      target: { kind: 'version', id: version },
       versionId: version,
       versionName: 'V0.1',
     });
@@ -355,6 +356,7 @@ describe('判断队列 inbox/v1', () => {
     expect(roundEntries).toHaveLength(1);
     expect(roundEntries[0]).toMatchObject({
       entityId: planId,
+      target: { kind: 'round', id: planId },
       sourceId: planId,
       severity: 'warning',
       versionId: version,
@@ -503,6 +505,7 @@ describe('判断队列 inbox/v1', () => {
 
     const readyEntry = byEntity.get(ready);
     expect(readyEntry?.type).toBe('review');
+    expect(readyEntry?.target).toEqual({ kind: 'item', id: ready });
     expect(readyEntry?.severity).toBe('warning');
     expect(readyEntry?.message).toContain('可完成');
     expect(readyEntry?.closeHint).toContain('work close');
@@ -738,6 +741,7 @@ describe('判断队列 inbox/v1', () => {
     const qa = result.entries.find((entry) => entry.entityId === 'qa-old');
     expect(qa).toMatchObject({
       type: 'finding',
+      target: { kind: 'qa', id: 'qa-old' },
       sourceId: 'unconfirmed_qa',
       severity: 'warning',
       versionId: version,
@@ -872,6 +876,7 @@ describe('判断队列：问询', () => {
     const blocking = byId.get(blockingId)!;
     expect(blocking).toMatchObject({
       type: 'inquiry',
+      target: { kind: 'inquiry', id: blockingId },
       severity: 'blocking',
       versionId: v1,
       versionName: 'V0.1',
@@ -1279,6 +1284,7 @@ describe('判断队列：风险处置', () => {
     const disposedEntry = result.entries.find(
       (entry) => entry.entityId === disposed && entry.type === 'risk',
     );
+    expect(disposedEntry?.target).toEqual({ kind: 'risk', id: disposed });
     expect(disposedEntry?.severity).toBe('info');
     expect(disposedEntry?.message).toContain('接受');
     expect(disposedEntry?.message).toContain('影响可控');
@@ -1380,6 +1386,7 @@ describe('判断队列：待批提案', () => {
     const entry = result.entries.find((candidate) => candidate.entityId === 'proposal-v1');
     expect(entry).toMatchObject({
       type: 'proposal',
+      target: { kind: 'proposal', id: 'proposal-v1' },
       severity: 'warning',
       versionId: version,
       versionName: 'V0.1',

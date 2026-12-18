@@ -35,6 +35,7 @@ export * from './thread.js';
 export * from './mission.js';
 export * from './delivery-review.js';
 export * from './inbox.js';
+export * from './agenda.js';
 export * from './intake.js';
 export * from './intent-route.js';
 export * from './ask.js';

@@ -112,6 +112,42 @@ export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
   'scope_drift',
 ];
 
+/**
+ * 条目归属的目标类型。
+ *
+ * target 只回答「这条事实要决定谁」：不参与严重度、来源或关闭方式的判定。
+ * 枚举只追加不修改；agenda 等消费者按它合并条目。
+ */
+export type InboxTargetKind =
+  | 'proposal'
+  | 'inquiry'
+  | 'item'
+  | 'version'
+  | 'risk'
+  | 'round'
+  | 'qa'
+  | 'goal'
+  | 'unknown';
+
+/** 固定目标类型顺序：只用于稳定输出，不表示优先级。 */
+export const INBOX_TARGET_KINDS: readonly InboxTargetKind[] = [
+  'proposal',
+  'inquiry',
+  'item',
+  'version',
+  'risk',
+  'round',
+  'qa',
+  'goal',
+  'unknown',
+];
+
+/** 条目归属的目标：同一 target 在 agenda 里只出现一个 bundle。 */
+export interface InboxTarget {
+  kind: InboxTargetKind;
+  id: string;
+}
+
 /** 默认条目上限：跨版本聚合可能很重，默认截断；--limit 可调整。 */
 export const INBOX_ENTRY_LIMIT = 20;
 
@@ -186,6 +222,12 @@ export interface InboxResolved {
 export interface InboxEntry {
   /** 去重实体 id（版本、目标、事项、风险、Q&A、验收条件、回合变更集、提案…）。 */
   entityId: string;
+  /**
+   * 归属目标：这条事实要决定的对象（提案 / 问询 / 事项 / 版本 / 风险 / 回合 / Q&A 等）。
+   *
+   * 只做归属，不参与严重度或来源判定；同一 target 的条目在 agenda 里合并成一个 bundle。
+   */
+  target: InboxTarget;
   type: InboxEntryType;
   severity: InboxSeverity;
   /**
@@ -360,6 +402,21 @@ function entityNameOf(state: ProjectState, entityId: string | null): string | nu
     state.systems[entityId]?.name ??
     null
   );
+}
+
+/**
+ * 实体归属目标：事项 / 风险 / 目标 / 版本；找不到时明确标 unknown。
+ *
+ * 只按现有实体类型归属，不根据文案猜来源；风险复用事项实体，所以先看 type。
+ */
+function entityTarget(state: ProjectState, entityId: string): InboxTarget {
+  const item = state.items[entityId];
+  if (item !== undefined) {
+    return { kind: item.type === RISK_ITEM_TYPE ? 'risk' : 'item', id: entityId };
+  }
+  if (state.goals?.[entityId] !== undefined) return { kind: 'goal', id: entityId };
+  if (state.versions[entityId] !== undefined) return { kind: 'version', id: entityId };
+  return { kind: 'unknown', id: entityId };
 }
 
 const RESOLVED_VERDICT_LABEL: Record<WorkVerdictId, string> = {
@@ -658,6 +715,7 @@ function proposalEntry(
     `diff +${proposal.diff.added} ~${proposal.diff.updated} -${proposal.diff.removed}`;
   return {
     entityId: proposal.proposalId,
+    target: { kind: 'proposal', id: proposal.proposalId },
     type: 'proposal',
     severity: expired ? 'blocking' : 'warning',
     versionId,
@@ -682,6 +740,7 @@ function findingEntry(
   const since = entityUpdatedAt(state, finding.entityId);
   return {
     entityId: finding.entityId,
+    target: entityTarget(state, finding.entityId),
     type: 'finding',
     severity: finding.severity,
     versionId: board.contract.target.id,
@@ -713,6 +772,7 @@ function qaEntry(
     qa.relatedRef === undefined || qa.relatedRef.length === 0 ? '' : `（关联：${qa.relatedRef}）`;
   return {
     entityId: qa.id,
+    target: { kind: 'qa', id: qa.id },
     type: 'finding',
     severity: 'warning',
     versionId: board.contract.target.id,
@@ -789,6 +849,7 @@ function inquiryEntry(
   const age = ageDaysOf(inquiry.askedAt, generatedAt);
   return {
     entityId: inquiry.id,
+    target: { kind: 'inquiry', id: inquiry.id },
     type: 'inquiry',
     severity: inquiry.blocking ? 'blocking' : 'warning',
     versionId,
@@ -817,6 +878,7 @@ function roundEntry(state: ProjectState, board: MissionBoard, round: MissionRoun
   const since = roundTime(state, round.workPlanId);
   return {
     entityId: round.workPlanId,
+    target: { kind: 'round', id: round.workPlanId },
     type: 'round',
     severity: 'warning',
     versionId: board.contract.target.id,
@@ -873,6 +935,7 @@ function riskEntry(
         }`;
   return {
     entityId: risk.id,
+    target: { kind: 'risk', id: risk.id },
     type: 'risk',
     severity: riskSeverity(risk, disposition.status),
     versionId: board.contract.target.id,
@@ -937,6 +1000,7 @@ function reviewEntry(
 
   return {
     entityId: itemId,
+    target: { kind: 'item', id: itemId },
     type: 'review',
     severity: ready ? 'warning' : 'blocking',
     versionId: board.contract.target.id,
@@ -999,6 +1063,7 @@ function reviewVerdictEntry(
       : `；审查记录于 revision ${record.projectRevision}，之后契约已变更（${expiredBy.type} · revision ${expiredBy.revision}），结论已过期，请重新审查`;
   return {
     entityId: itemId,
+    target: { kind: 'item', id: itemId },
     type: 'review',
     severity: expiredBy === null ? 'blocking' : 'warning',
     versionId: board.contract.target.id,
@@ -1051,6 +1116,7 @@ function contractDeviationEntry(
       : '';
   return {
     entityId: `contract_deviation:${item.id}:${deviation.code}:${deviation.entityId}`,
+    target: { kind: 'item', id: item.id },
     type: 'contract_deviation',
     severity: contractDeviationSeverity(deviation),
     versionId: board.contract.target.id,
@@ -1094,6 +1160,10 @@ function scopeDriftEntries(
     const clause = drift.kind === 'uncovered_clause';
     entries.push({
       entityId: `scope_drift:${version.id}:${drift.targetKind}:${drift.targetId}`,
+      target:
+        drift.targetKind === 'goal'
+          ? { kind: 'goal', id: drift.targetId }
+          : { kind: 'version', id: version.id },
       type: 'scope_drift',
       severity: INBOX_SCOPE_DRIFT_SEVERITY,
       versionId: version.id,
@@ -1113,6 +1183,10 @@ function scopeDriftEntries(
   for (const decision of effective.invalidDecisions) {
     entries.push({
       entityId: `scope_decision:${version.id}:${decision.targetKind}:${decision.targetId}`,
+      target:
+        decision.targetKind === 'goal'
+          ? { kind: 'goal', id: decision.targetId }
+          : { kind: 'version', id: version.id },
       type: 'scope_drift',
       severity: INBOX_SCOPE_DECISION_SEVERITY,
       versionId: version.id,
@@ -1151,6 +1225,10 @@ function reviewFindingEntry(
   const noteText = finding.note.length === 0 ? '' : ` · ${finding.note}`;
   return {
     entityId: finding.findingId,
+    target:
+      finding.itemId === null
+        ? { kind: 'unknown', id: finding.findingId }
+        : { kind: 'item', id: finding.itemId },
     type: 'review_finding',
     severity: finding.findingStatus === 'concern' ? 'warning' : 'blocking',
     versionId: board.contract.target.id,
@@ -1190,6 +1268,7 @@ function deliveryEntry(
         : `版本「${version.name}」处于 review，尚未记录交付裁决：完成前必须针对当前状态给出 ship`;
   return {
     entityId: `delivery:${version.id}`,
+    target: { kind: 'version', id: version.id },
     type: 'delivery',
     severity: 'blocking',
     versionId: version.id,
@@ -1217,6 +1296,7 @@ function blockedEntry(
   const since = item.updatedAt;
   return {
     entityId: itemId,
+    target: { kind: 'item', id: itemId },
     type: 'blocked',
     severity: 'warning',
     versionId: board.contract.target.id,
