@@ -177,6 +177,61 @@ node packages/cli/bin/rdhub.mjs draft apply draft.json
 草案只编译现有命令，不替代验收门禁；两阶段不是原子的，失败时按「已落地 / 未落地阶段」报告，
 修好后重跑即可。协议口径见 [实现决策](docs/实现决策.md) §31、§41。
 
+### 承诺答辩：从承诺反面提问，问题进入问询
+
+```bash
+# 1. 读上下文（只读）：版本承诺 / 预期修订 / 目标与事项 / 对账子句与范围决定 /
+#    已确认与未确认 Q&A / 有效记忆 / 未答问询 / 当前发现与启发式提示 / 草案合同
+node packages/cli/bin/rdhub.mjs promise review <版本>
+node packages/cli/bin/rdhub.mjs promise review <版本> --json
+
+# 2. 写 promise-draft/v1：每条 issue 会编译成一条版本问询；claim / question 必填，
+#    options 1–5 条（label 唯一），recommendationIndex 为 0 基下标，blocking 缺省 false
+cat > promise-draft.json <<'JSON'
+{
+  "schemaVersion": "promise-draft/v1",
+  "versionId": "<版本>",
+  "reason": "从反面复核版本承诺",
+  "intent": "把承诺疑问落成可回答的问题",
+  "issues": [
+    {
+      "kind": "promise",
+      "claim": "承诺里的「闭环」可能指两种范围",
+      "question": "这一版的闭环是否包含所有问询回答？",
+      "options": [
+        { "label": "包含", "tradeoff": "范围更大" },
+        { "label": "不包含", "tradeoff": "范围更小" }
+      ],
+      "recommendationIndex": 1,
+      "blocking": true
+    }
+  ]
+}
+JSON
+
+# 3. 预演：结构 + 引用时效 / 归属 + 命令层预演；不落库
+node packages/cli/bin/rdhub.mjs promise propose --from promise-draft.json --dry-run
+
+# 4. 成案：只写一条 record_proposal，内嵌的 record_inquiry 不执行
+node packages/cli/bin/rdhub.mjs promise propose --from promise-draft.json
+
+# 5. 人批准并应用：应用后才追加 inquiry.recorded
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意提出这些问题"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+
+# 6. 读回与回答：回答只追加 inquiry.answered，不改事项状态或验收条件
+node packages/cli/bin/rdhub.mjs inquiries --status open
+node packages/cli/bin/rdhub.mjs inquiry answer <问询 id> --option 1 --reason "确认范围"
+```
+
+`promise review` 只组合既有投影，不重算规则；`hints` 全部标注 `heuristic: true`，只是注意力，
+不是结论。草案只校验结构与引用（同一 `kind` 重复引用会拒绝，blocking issue 最多 5 条），领域语义
+交给命令层预演。**问题是输入，不是结论；草案不是裁决；提案不是执行；回答不替代验收门禁**：
+`promise propose` 只写提案，批准只授权这份命令集，应用后才追加 `inquiry.recorded`；回答只追加
+`inquiry.answered`，不改变事项状态、验收条件、证据或进度，也不证明需求已被验证。
+MCP 对应工具为 `promise_review`（只读）与 `propose_promise`（只写提案，不批准、不应用）。
+协议口径见 [实现决策](docs/实现决策.md) §44。
+
 ### 独立审查：先看包，再记结论
 
 ```bash
