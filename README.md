@@ -705,6 +705,50 @@ check_failed / review_rejected` 为 blocking，`clause_unmapped / check_missing 
 未 supported 的子句汇总成一条 `promise_clause_unproven` warning，不改变 blocking / ready。
 协议口径见 [实现决策](docs/实现决策.md) §48。
 
+### 收敛：把诊断合成行动清单，草案只成案
+
+```bash
+# 1. 读收敛计划（只读）：固定阶段 delivery → promise → finding → inquiry；
+#    每条动作带来源 code / 引用 / 严重度 / 说明 / 关闭提示（命令模板或 TODO）
+pnpm rdhub converge <版本>
+pnpm rdhub converge <版本> --json
+
+# 2. 导出可填写草案（只读；默认 stdout，--out 写文件）
+pnpm rdhub converge draft <版本> --out converge-draft.json
+
+# 3. 校验并逐条预演（converge propose --dry-run）：只检查，不落库
+pnpm rdhub converge propose --from converge-draft.json --dry-run
+
+# 4. 成案：只记录一条 record_proposal，不执行内嵌命令
+pnpm rdhub converge propose --from converge-draft.json
+
+# 5. 人批准并应用：仍走原命令层
+pnpm rdhub plan approve <提案 id> --reason "同意"
+pnpm rdhub plan apply <提案 id>
+
+# 6. 应用后读回
+pnpm rdhub converge <版本>
+```
+
+`converge` 只搬运已有诊断，不重算规则：`delivery` 来自交付审查，`promise` 来自承诺证明，
+`finding` 来自仍需处置的审查发现，`inquiry` 来自未回答问询。每条动作保留来源 code、引用 id、
+严重度与说明；关闭提示以 `rdhub ` 开头时才填 `command`，否则保留为 `todo`。未知显式列出
+（不按 0 计），阶段 / 引用截断显式标记，`counts` 与 `fullCounts` 对照保留全量计数。
+
+`converge draft` 导出 `converge-draft/v1`：`baseRevision`、`version` 与固定七个字段的 `entries[]`
+（`stage / code / refId / severity / command / todo / refs`）。生成的草案不会把命令模板塞进
+`command`：模板只留在 `todo`，等人补全参数。`converge propose` 校验结构、基线、版本与固定命令
+白名单，并逐条预演；命令类型只允许 `resolve_finding / answer_inquiry / record_alignment /
+record_scope_change / record_review / record_experience / record_risk_disposition`，永远不允许
+`complete_node / cancel_node / delete_node / change_status / record_delivery` 或任何提案裁决 /
+应用命令。预演失败的条目会降级为 TODO 并列出原因，命令上限 49 条；没有可执行命令时不写提案。
+
+**草案不是裁决：它不是验收、不是裁决、不自动执行；批准与应用仍走原命令层**
+（`plan approve` / `plan apply`）。收敛计划只把来源诊断摆到一张清单上，不改变事项状态、验收条件、
+证据、进度或任何门禁；草案只成案，不批准、不应用，也不执行内嵌命令。MCP 对应工具为
+`converge_context`（只读）与 `propose_convergence`（只写提案，不批准、不应用）。协议口径见
+[实现决策](docs/实现决策.md) §49。
+
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
 MCP 是新的对外接口，但只是**传输与工具发现**：它不新增门禁，也不提供绕过门禁的捷径；
