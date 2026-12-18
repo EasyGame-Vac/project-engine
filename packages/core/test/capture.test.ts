@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CAPTURE_CONTEXT_SCHEMA_VERSION,
   CAPTURE_DRAFT_SCHEMA_VERSION,
+  CAPTURE_HINT_CODES,
   CAPTURE_RULES,
   CAPTURE_SECTION_COMMANDS,
   ProjectService,
@@ -432,5 +433,337 @@ describe('capture propose 端到端', () => {
     expect(error.code).toBe('VERSION_CONFLICT');
     expect(svc.revision).toBe(revision);
     expect(projectProposals(svc.state)).toEqual([]);
+  });
+});
+
+describe('收工守卫：上限、重复、归属与提示', () => {
+  it('分节上限：changes / conclusions / inquiries 各最多 10 条', () => {
+    const changes = Array.from({ length: 11 }, (_, index) => ({
+      commit: `abcdef${index.toString(16)}`,
+      summary: `改动 ${index}`,
+      files: ['a.ts'],
+    }));
+    const conclusions = Array.from({ length: 11 }, (_, index) => ({
+      kind: 'note',
+      text: `结论 ${index}`,
+    }));
+    const inquiries = Array.from({ length: 11 }, (_, index) => ({
+      question: `问题 ${index}？`,
+      options: ['是'],
+      blocking: false,
+    }));
+    const cases: Array<[string, unknown]> = [
+      ['changes', minimalDraft({ changes })],
+      ['conclusions', minimalDraft({ conclusions })],
+      ['inquiries', minimalDraft({ inquiries })],
+    ];
+    for (const [label, draft] of cases) {
+      const error = catchDomainError(() => parseCaptureDraft(draft));
+      expect(error.code, label).toBe('INVALID_ARGUMENT');
+    }
+  });
+
+  it('重复操作稳定拒绝：同一 commit / 同一结论 / 同一问询', () => {
+    const svc = makeService('重复项目');
+    const item = addItem(svc, addVersion(svc));
+    const cases: Array<[string, unknown]> = [
+      [
+        '重复 commit',
+        minimalDraft({
+          item,
+          progress: undefined,
+          changes: [
+            { commit: 'abcdef1', summary: '第一次', files: ['a.ts'] },
+            { commit: 'ABCDEF1', summary: '第二次', files: ['b.ts'] },
+          ],
+        }),
+      ],
+      [
+        '重复结论',
+        minimalDraft({
+          item,
+          progress: undefined,
+          conclusions: [
+            { kind: 'note', text: '同一结论' },
+            { kind: 'note', text: '同一结论' },
+          ],
+        }),
+      ],
+      [
+        '重复问询',
+        minimalDraft({
+          item,
+          progress: undefined,
+          inquiries: [
+            { question: '做不做？', options: ['做'], blocking: false },
+            { question: '做不做？', options: ['不做'], blocking: false },
+          ],
+        }),
+      ],
+    ];
+    for (const [label, draft] of cases) {
+      const error = catchDomainError(() =>
+        buildCaptureProposalCommand(
+          svc.state,
+          { draft, proposalId: `proposal-${label}` },
+          context(),
+        ),
+      );
+      expect(error.code, label).toBe('DUPLICATE');
+    }
+  });
+
+  it('progress 只对叶子，结构层拦住 0–100 之外的值', () => {
+    const svc = makeService('进度守卫项目');
+    const version = addVersion(svc);
+    const parent = addItem(svc, version, '父事项');
+    const leaf = addNode(svc, parent, '子事项', { goal: '子目标' });
+
+    const container = catchDomainError(() =>
+      buildCaptureProposalCommand(
+        svc.state,
+        { draft: minimalDraft({ item: parent }), proposalId: 'proposal-container' },
+        context(),
+      ),
+    );
+    expect(container.code).toBe('INVARIANT_VIOLATION');
+
+    for (const value of [-1, 101]) {
+      const error = catchDomainError(() =>
+        parseCaptureDraft(minimalDraft({ progress: { value } })),
+      );
+      expect(error.code).toBe('INVALID_ARGUMENT');
+    }
+
+    // 2 在结构层是 0–100 合法值；set_progress 的 0~1 范围由命令层给出 blocking finding。
+    const outOfDomain = buildCaptureProposalCommand(
+      svc.state,
+      { draft: minimalDraft({ item: leaf, progress: { value: 2 } }), proposalId: 'proposal-range' },
+      context(),
+    );
+    expect(outOfDomain.ok).toBe(false);
+  });
+
+  it('结论 / 问询的 scopeId 必须属于该事项或其版本', () => {
+    const svc = makeService('归属守卫项目');
+    const version = addVersion(svc);
+    const item = addItem(svc, version);
+    const otherVersion = addVersion(svc, 'V0.2');
+    const otherItem = addItem(svc, otherVersion, '支付');
+
+    const unrelatedItem = catchDomainError(() =>
+      buildCaptureProposalCommand(
+        svc.state,
+        {
+          draft: minimalDraft({
+            item,
+            progress: undefined,
+            conclusions: [
+              { kind: 'note', text: '越界结论', scope: 'item', scopeId: otherItem },
+            ],
+          }),
+          proposalId: 'proposal-own-1',
+        },
+        context(),
+      ),
+    );
+    expect(unrelatedItem.code).toBe('INVALID_ARGUMENT');
+
+    const wrongVersion = catchDomainError(() =>
+      buildCaptureProposalCommand(
+        svc.state,
+        {
+          draft: minimalDraft({
+            item,
+            progress: undefined,
+            inquiries: [
+              {
+                scope: 'version',
+                scopeId: otherVersion,
+                question: '越界问询？',
+                options: ['是'],
+                blocking: false,
+              },
+            ],
+          }),
+          proposalId: 'proposal-own-2',
+        },
+        context(),
+      ),
+    );
+    expect(wrongVersion.code).toBe('INVALID_ARGUMENT');
+
+    const owned = buildCaptureProposalCommand(
+      svc.state,
+      {
+        draft: minimalDraft({
+          item,
+          progress: undefined,
+          conclusions: [
+            { kind: 'note', text: '版本内结论', scope: 'version', scopeId: version },
+          ],
+        }),
+        proposalId: 'proposal-own-3',
+      },
+      context(),
+    );
+    expect(owned.ok).toBe(true);
+  });
+
+  it('supersedes 只能引用有效结论', () => {
+    const svc = makeService('取代守卫项目');
+    const item = addItem(svc, addVersion(svc));
+    svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'note',
+      text: '旧结论',
+      scope: 'item',
+      scopeId: item,
+    });
+    const oldId = buildProjectMemory(svc.state, { generatedAt: GENERATED_AT }).entries.find(
+      (entry) => entry.text === '旧结论',
+    )!.id;
+
+    const missing = catchDomainError(() =>
+      buildCaptureProposalCommand(
+        svc.state,
+        {
+          draft: minimalDraft({
+            item,
+            progress: undefined,
+            conclusions: [
+              { kind: 'note', text: '新结论', supersedes: ['conclusion-missing'] },
+            ],
+          }),
+          proposalId: 'proposal-sup-1',
+        },
+        context(),
+      ),
+    );
+    expect(missing.code).toBe('NODE_NOT_FOUND');
+
+    svc.dispatch({
+      type: 'record_conclusion',
+      kind: 'note',
+      text: '替代结论',
+      scope: 'item',
+      scopeId: item,
+      supersedes: [oldId],
+    });
+    const stale = catchDomainError(() =>
+      buildCaptureProposalCommand(
+        svc.state,
+        {
+          draft: minimalDraft({
+            item,
+            progress: undefined,
+            conclusions: [{ kind: 'note', text: '再取代', supersedes: [oldId] }],
+          }),
+          proposalId: 'proposal-sup-2',
+        },
+        context(),
+      ),
+    );
+    expect(stale.code).toBe('INVALID_ARGUMENT');
+  });
+
+  it('hints 固定 code 顺序，每条 heuristic: true 且带 closeHint；只提示不阻断', () => {
+    const svc = makeService('提示守卫项目');
+    const version = addVersion(svc);
+    const item = addItem(svc, version);
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: item,
+      description: '登录可用',
+      required: true,
+    });
+    svc.dispatch({
+      type: 'record_inquiry',
+      scope: 'item',
+      scopeId: item,
+      question: '会话多久过期？',
+      options: [{ label: '30 分钟' }],
+      blocking: true,
+    });
+    const roundStart = svc.revision;
+    const planned = new ProjectService(svc.state, {
+      context: {
+        ids: createSequentialIds(9100),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'agent', type: 'agent' },
+        plan: { id: `work:${item}:${roundStart}`, reason: '没有归档的回合' },
+      },
+    });
+    planned.dispatch({
+      type: 'update_node',
+      nodeId: item,
+      patch: { goal: '回合内只改说明' },
+    });
+
+    const capture = buildCaptureContext(planned.state, item, {
+      generatedAt: GENERATED_AT,
+      sinceRevision: roundStart,
+    });
+    expect(capture.hints.map((hint) => hint.code)).toEqual([...CAPTURE_HINT_CODES]);
+    for (const hint of capture.hints) {
+      expect(hint.heuristic).toBe(true);
+      expect(hint.closeHint.length).toBeGreaterThan(0);
+    }
+    expect(
+      capture.hints.find((hint) => hint.code === 'progress_not_reported')!.refs,
+    ).toEqual([item]);
+    expect(capture.hints.find((hint) => hint.code === 'open_inquiry')!.refs.length).toBe(1);
+    expect(
+      capture.hints.find((hint) => hint.code === 'round_without_capture')!.refs,
+    ).toEqual([`work:${item}:${roundStart}`]);
+
+    // 提示不阻断：同一事项的合法草案仍然能构造提案。
+    const built = buildCaptureProposalCommand(
+      planned.state,
+      {
+        draft: minimalDraft({
+          item,
+          progress: { value: 0.5 },
+          changes: [{ commit: 'abcdef1', summary: '改动', files: ['a.ts'] }],
+        }),
+        proposalId: 'proposal-with-hints',
+      },
+      context(),
+    );
+    expect(built.ok).toBe(true);
+  });
+
+  it('有改动、进度与归档命令时 hints 为空', () => {
+    const svc = makeService('干净收工项目');
+    const item = addItem(svc, addVersion(svc));
+    const roundStart = svc.revision;
+    const planned = new ProjectService(svc.state, {
+      context: {
+        ids: createSequentialIds(9200),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'agent', type: 'agent' },
+        plan: { id: `work:${item}:${roundStart}`, reason: '有归档的回合' },
+      },
+    });
+    planned.dispatch({ type: 'set_progress', nodeId: item, value: 0.4 });
+    planned.dispatch({
+      type: 'add_progress_record',
+      nodeId: item,
+      kind: 'implementation',
+      content: '完成一半',
+    });
+    planned.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'abcdef1',
+      summary: '实现',
+      files: [{ path: 'a.ts' }],
+    });
+
+    const capture = buildCaptureContext(planned.state, item, {
+      generatedAt: GENERATED_AT,
+      sinceRevision: roundStart,
+    });
+    expect(capture.hints).toEqual([]);
   });
 });

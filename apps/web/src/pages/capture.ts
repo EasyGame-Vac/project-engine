@@ -1,9 +1,12 @@
 import {
+  CAPTURE_HINT_CODES,
   CAPTURE_SECTIONS,
   CAPTURE_SECTION_COMMANDS,
   type BriefContextRecord,
   type BuildCaptureProposalResult,
   type CaptureContext,
+  type CaptureContextHint,
+  type CaptureHintCode,
   type CaptureList,
   type CaptureSection,
   type CaptureTurn,
@@ -144,6 +147,78 @@ export function captureEmptyStates(context: CaptureContext): CaptureEmptyStates 
     memory: context.memory.total === 0 ? CAPTURE_MEMORY_EMPTY_TEXT : null,
     inquiries: context.inquiries.total === 0 ? CAPTURE_INQUIRY_EMPTY_TEXT : null,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 启发式提示：按 core 的固定 code 顺序分组
+// ---------------------------------------------------------------------------
+
+export const CAPTURE_HINT_LABEL: Record<CaptureHintCode, string> = {
+  no_changes_since_baseline: '基线后无改动',
+  progress_not_reported: '未上报进度',
+  open_inquiry: '未答问询',
+  evidence_missing: '缺少证据',
+  round_without_capture: '回合未归档',
+};
+
+export const CAPTURE_HINT_EMPTY_TEXT = '没有启发式提示。';
+
+export interface CaptureHintGroup {
+  code: CaptureHintCode;
+  label: string;
+  hints: CaptureContextHint[];
+  messages: string[];
+  refs: string[];
+  closeHints: string[];
+}
+
+/**
+ * 按 core 的提示 code 固定顺序分组。
+ *
+ * 输入可以是 hints 数组，也可以是上下文本身；只聚合 core 给出的 code /
+ * message / refs / closeHint，不重新判断提示是否成立。
+ */
+export function groupCaptureHints(
+  source: readonly CaptureContextHint[] | Pick<CaptureContext, 'hints'>,
+): CaptureHintGroup[] {
+  const hints = 'hints' in source ? source.hints : source;
+  const byCode = new Map<CaptureHintCode, CaptureContextHint[]>();
+  for (const hint of hints) {
+    const list = byCode.get(hint.code) ?? [];
+    list.push(hint);
+    byCode.set(hint.code, list);
+  }
+  return CAPTURE_HINT_CODES.flatMap((code) => {
+    const entries = byCode.get(code);
+    if (entries === undefined || entries.length === 0) return [];
+    return [
+      {
+        code,
+        label: CAPTURE_HINT_LABEL[code],
+        hints: entries,
+        messages: entries.map((entry) => entry.message),
+        refs: [...new Set(entries.flatMap((entry) => entry.refs))],
+        closeHints: [...new Set(entries.map((entry) => entry.closeHint))],
+      },
+    ];
+  });
+}
+
+export const groupCaptureHintsByCode = groupCaptureHints;
+
+/** 提示行文案：标签、说明、refs 与关闭提示全部来自 core。 */
+export function captureHintLines(hints: readonly CaptureContextHint[]): string[] {
+  return hints.map((hint) => {
+    const refs = hint.refs.length === 0 ? '' : `（${hint.refs.join(', ')}）`;
+    return `[启发式] ${CAPTURE_HINT_LABEL[hint.code]}：${hint.message}${refs} · 关闭：${hint.closeHint}`;
+  });
+}
+
+/** 空态：有提示返回 null，由页面显示分组本身。 */
+export function captureHintEmptyText(
+  hints: readonly CaptureContextHint[],
+): string | null {
+  return hints.length === 0 ? CAPTURE_HINT_EMPTY_TEXT : null;
 }
 
 // ---------------------------------------------------------------------------

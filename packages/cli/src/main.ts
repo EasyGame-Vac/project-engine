@@ -660,7 +660,17 @@ function renderCaptureContext(context: CaptureContext): string {
   }
   lines.push('');
 
-  lines.push('提示：');
+  lines.push(
+    `启发式提示（${context.hints.length}，启发式、不是结论、不阻断提案）：`,
+  );
+  if (context.hints.length === 0) lines.push('  （无）');
+  for (const hint of context.hints) {
+    lines.push(`  - [启发式/${hint.severity}] ${hint.code}：${hint.message}`);
+    if (hint.refs.length > 0) lines.push(`      refs：${hint.refs.join(', ')}`);
+    lines.push(`      关闭：${hint.closeHint}`);
+  }
+  lines.push('');
+  lines.push('草案约定：');
   for (const rule of context.rules) lines.push(`  - ${rule}`);
   lines.push('');
   lines.push(`revision：${context.baseRevision}（生成于 ${context.generatedAt}）`);

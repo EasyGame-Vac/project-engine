@@ -30,8 +30,10 @@ import {
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
 import { findExpectation } from './evolution.js';
+import { childItemIds, descendantItemIds } from './graph.js';
+import { projectMemoryEntries } from './memory.js';
 import { resolvePlanTarget, type PlanCheckFinding } from './plan.js';
-import { buildRecordProposalCommand } from './proposal.js';
+import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand } from './proposal.js';
 import type { CommandContext } from './runtime.js';
 import { buildThreadRounds } from './thread.js';
 import type {
@@ -52,6 +54,18 @@ export const CAPTURE_DRAFT_SCHEMA_VERSION = 'capture-draft/v1' as const;
 /** 上下文每类列表的默认上限：窗口再长也只保留最近的条目。 */
 export const CAPTURE_ENTRY_LIMIT = 10;
 
+/** 草案每节最多多少条操作：单值节天然为 1，数组节硬上限。 */
+export const CAPTURE_SECTION_LIMITS: Readonly<Record<CaptureSection, number>> = {
+  progress: 1,
+  record: 1,
+  changes: 10,
+  conclusions: 10,
+  inquiries: 10,
+};
+
+/** 一份草案最多多少条命令：与 record_proposal 内嵌命令上限一致。 */
+export const CAPTURE_COMMAND_TOTAL_LIMIT = PROPOSAL_COMMAND_LIMIT;
+
 /** 固定提示：给 Agent 的同一份约定，不随项目变化。 */
 export const CAPTURE_RULES: readonly string[] = [
   '只整理本回合已经发生的事实：不要发明进度、改动、结论或问询。',
@@ -60,6 +74,8 @@ export const CAPTURE_RULES: readonly string[] = [
   '草案不能做状态流转、完成、审查、交付裁决、删除或取消：这些命令不在白名单里。',
   'progress.value 是 0~1 或 null（清除）；changes 的 commit 是 7–64 位十六进制；文件路径必须是仓库相对路径。',
   '五节都可省略，但至少写一节；scope 省略时默认 item，scopeId 省略时默认当前事项。',
+  '每节上限：progress 1、record 1、changes 10、conclusions 10、inquiries 10；同一操作不能重复。',
+  'hints 是启发式提示，不是结论，也不阻断提案；按固定 code 顺序输出，每条都带 closeHint。',
 ];
 
 /** 草案五节；固定顺序就是编译成命令的顺序。 */
@@ -80,6 +96,50 @@ export const CAPTURE_SECTION_COMMANDS: Readonly<Record<CaptureSection, Command['
   conclusions: 'record_conclusion',
   inquiries: 'record_inquiry',
 };
+
+/**
+ * 提示 code 的固定顺序；hints 数组按这个顺序输出。
+ *
+ * 新增 code 只能追加到末尾，保证同一 revision 的既有顺序不变。
+ */
+export const CAPTURE_HINT_CODES = [
+  'no_changes_since_baseline',
+  'progress_not_reported',
+  'open_inquiry',
+  'evidence_missing',
+  'round_without_capture',
+] as const;
+
+export type CaptureHintCode = (typeof CAPTURE_HINT_CODES)[number];
+
+/** 提示严重度只是注意力排序，不参与任何门禁。 */
+export type CaptureHintSeverity = 'warning' | 'info';
+
+/** 每个 code 固定的关闭方式；不在提示里生成自由文本，保证可复现。 */
+export const CAPTURE_HINT_CLOSE_HINTS: Readonly<Record<CaptureHintCode, string>> = {
+  no_changes_since_baseline: '确认窗口内确实没有改动，或在草案 changes 节记录改动后再归档。',
+  progress_not_reported: '在草案 progress 节上报进度（0~1），或说明为何本回合不更新进度。',
+  open_inquiry: '先回答未决问题：rdhub inquiry answer <id>；新问题写进草案 inquiries 节。',
+  evidence_missing: '为必要验收条件补充证据（rdhub evidence add …）或先运行检查，再归档。',
+  round_without_capture: '为没有归档命令的回合补一份收工草案：progress / record / changes / conclusions / inquiries 至少一节。',
+};
+
+/**
+ * 一条启发式提示：heuristic 恒为 true。
+ *
+ * 这是确定性的注意力信号，不是结论；hints 不改变任何状态，也不进入任何门禁或提案校验。
+ */
+export interface CaptureContextHint {
+  code: CaptureHintCode;
+  severity: CaptureHintSeverity;
+  heuristic: true;
+  /** 人读说明：命中了什么。 */
+  message: string;
+  /** 关闭方式：建议动作，不是自动执行。 */
+  closeHint: string;
+  /** 相关稳定 id，去重后固定排序。 */
+  refs: string[];
+}
 
 export interface CaptureOutputContract {
   schemaVersion: typeof CAPTURE_DRAFT_SCHEMA_VERSION;
@@ -203,6 +263,8 @@ export interface CaptureContext {
   memory: BriefMemory;
   /** 当前范围内的未回答问询。 */
   inquiries: BriefInquiries;
+  /** 启发式提示：固定 code 顺序，每条 heuristic: true；不是结论，不阻断提案。 */
+  hints: CaptureContextHint[];
   rules: readonly string[];
   outputContract: CaptureOutputContract;
 }
@@ -225,6 +287,120 @@ function invalid(message: string, details: Record<string, unknown> = {}): Domain
 function listOf<T>(entries: readonly T[], limit: number): CaptureList<T> {
   const kept = entries.slice(0, limit);
   return { entries: kept, total: entries.length, truncated: entries.length > kept.length };
+}
+
+function compareText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function hintOf(
+  code: CaptureHintCode,
+  severity: CaptureHintSeverity,
+  message: string,
+  refs: readonly string[],
+): CaptureContextHint {
+  return {
+    code,
+    severity,
+    heuristic: true,
+    message,
+    closeHint: CAPTURE_HINT_CLOSE_HINTS[code],
+    refs: [...new Set(refs)].sort(compareText),
+  };
+}
+
+/** 五节对应的命令类型；用于识别「回合里有没有收工归档」。 */
+const CAPTURE_COMMAND_TYPES: ReadonlySet<string> = new Set(
+  CAPTURE_SECTIONS.map((section) => CAPTURE_SECTION_COMMANDS[section]),
+);
+
+interface BuildCaptureHintsInput {
+  itemId: string;
+  isLeaf: boolean;
+  progress: number | null;
+  criteria: readonly Pick<CaptureCriterion, 'id' | 'required' | 'status' | 'evidenceIds'>[];
+  window: CaptureWindow;
+  inquiries: Pick<BriefInquiries, 'entries' | 'total'>;
+}
+
+/**
+ * 汇总既有投影为固定 code 顺序的启发式提示，不新增判定。
+ *
+ * 每条都 heuristic: true 并带 closeHint；不改变任何状态，也不进入门禁或提案校验。
+ */
+function buildCaptureHints(input: BuildCaptureHintsInput): CaptureContextHint[] {
+  const hints = new Map<CaptureHintCode, CaptureContextHint>();
+  const push = (hint: CaptureContextHint): void => {
+    hints.set(hint.code, hint);
+  };
+
+  if (input.window.changes.total === 0) {
+    push(
+      hintOf(
+        'no_changes_since_baseline',
+        'info',
+        `自 revision ${input.window.sinceRevision} 之后窗口内没有改动。`,
+        [],
+      ),
+    );
+  }
+
+  if (input.isLeaf && input.progress === null) {
+    push(
+      hintOf(
+        'progress_not_reported',
+        'info',
+        '叶子事项还没有人工进度。',
+        [input.itemId],
+      ),
+    );
+  }
+
+  if (input.inquiries.total > 0) {
+    const blocking = input.inquiries.entries.some((entry) => entry.blocking);
+    push(
+      hintOf(
+        'open_inquiry',
+        blocking ? 'warning' : 'info',
+        `还有 ${input.inquiries.total} 条未回答问询${blocking ? '（含阻塞问询）' : ''}。`,
+        input.inquiries.entries.map((entry) => entry.id),
+      ),
+    );
+  }
+
+  const missingEvidence = input.criteria.filter(
+    (criterion) =>
+      criterion.required && criterion.status !== 'met' && criterion.evidenceIds.length === 0,
+  );
+  if (missingEvidence.length > 0) {
+    push(
+      hintOf(
+        'evidence_missing',
+        'warning',
+        `${missingEvidence.length} 条必要验收条件还没有证据。`,
+        missingEvidence.map((criterion) => criterion.id),
+      ),
+    );
+  }
+
+  const uncaptured = input.window.turns.entries.filter(
+    (turn) => !turn.commandTypes.some((type) => CAPTURE_COMMAND_TYPES.has(type)),
+  );
+  if (uncaptured.length > 0) {
+    push(
+      hintOf(
+        'round_without_capture',
+        'info',
+        `${uncaptured.length} 个回合没有任何收工归档命令。`,
+        uncaptured.map((turn) => turn.workPlanId),
+      ),
+    );
+  }
+
+  return CAPTURE_HINT_CODES.flatMap((code) => {
+    const hint = hints.get(code);
+    return hint === undefined ? [] : [hint];
+  });
 }
 
 /**
@@ -281,6 +457,13 @@ export function buildCaptureContext(
       commandTypes: [...round.commandTypes],
     }));
 
+  const window: CaptureWindow = {
+    sinceRevision,
+    currentRevision: state.project.revision,
+    changes: listOf(windowChanges, limit),
+    turns: listOf(windowTurns, limit),
+  };
+
   return {
     schemaVersion: CAPTURE_CONTEXT_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -317,12 +500,7 @@ export function buildCaptureContext(
       reasons: [...brief.acceptance.reasons],
     },
     version,
-    window: {
-      sinceRevision,
-      currentRevision: state.project.revision,
-      changes: listOf(windowChanges, limit),
-      turns: listOf(windowTurns, limit),
-    },
+    window,
     records: brief.context.recentRecords.map((record) => ({ ...record })),
     memory: {
       versionId: brief.memory.versionId,
@@ -335,6 +513,14 @@ export function buildCaptureContext(
       total: brief.inquiries.total,
       truncated: brief.inquiries.truncated,
     },
+    hints: buildCaptureHints({
+      itemId: brief.target.id,
+      isLeaf: brief.target.isLeaf,
+      progress: brief.target.progress.value,
+      criteria: brief.criteria,
+      window,
+      inquiries: brief.inquiries,
+    }),
     rules: [...CAPTURE_RULES],
     outputContract: outputContractOf(),
   };
@@ -575,10 +761,17 @@ function parseProgress(value: unknown): CaptureDraftProgress {
   assertDraftFields(record, PROGRESS_FIELDS, 'progress');
   const raw = record['value'];
   if (raw === undefined) {
-    throw invalid('progress.value 必须是 0~1 的数字或 null', { field: 'progress.value' });
+    throw invalid('progress.value 必须是 0~100 的数字或 null', { field: 'progress.value' });
   }
   if (raw !== null && (typeof raw !== 'number' || !Number.isFinite(raw))) {
-    throw invalid('progress.value 必须是 0~1 的数字或 null', {
+    throw invalid('progress.value 必须是 0~100 的数字或 null', {
+      field: 'progress.value',
+      value: raw,
+    });
+  }
+  // 结构层按 0–100（百分比口径）拦住越界值；set_progress 的 0~1 领域范围由命令层校验。
+  if (raw !== null && (raw < 0 || raw > 100)) {
+    throw invalid(`progress.value 必须在 0~100 之间：${raw}`, {
       field: 'progress.value',
       value: raw,
     });
@@ -821,11 +1014,33 @@ export function parseCaptureDraft(value: unknown): CaptureDraft {
     const raw = record[key];
     if (raw === undefined || raw === null) return [];
     if (!Array.isArray(raw)) throw invalid(`${key} 必须是数组`, { field: key });
+    const limit = CAPTURE_SECTION_LIMITS[key];
+    if (raw.length > limit) {
+      throw invalid(`${key} 不能超过 ${limit} 条：${raw.length}`, {
+        field: key,
+        count: raw.length,
+        limit,
+      });
+    }
     return raw;
   };
   const changes = arraySection('changes').map(parseChange);
   const conclusions = arraySection('conclusions').map(parseConclusion);
   const inquiries = arraySection('inquiries').map(parseInquiry);
+
+  const total =
+    (progress === undefined ? 0 : 1) +
+    (progressRecord === undefined ? 0 : 1) +
+    changes.length +
+    conclusions.length +
+    inquiries.length;
+  if (total > CAPTURE_COMMAND_TOTAL_LIMIT) {
+    throw invalid(`草案命令不能超过 ${CAPTURE_COMMAND_TOTAL_LIMIT} 条：${total}`, {
+      field: '草案',
+      count: total,
+      limit: CAPTURE_COMMAND_TOTAL_LIMIT,
+    });
+  }
 
   if (
     progress === undefined &&
@@ -876,6 +1091,50 @@ function scopeIdOf(
   if (scopeId !== undefined) return scopeId;
   if (scope === 'item') return itemId;
   throw invalid(`${field}：${scope} 范围必须指定 scopeId`, { field, scope });
+}
+
+/**
+ * 同一草案里重复的数组操作稳定拒绝。
+ *
+ * 用已解析、已补默认 scopeId 的命令做键：同一 commit、同一结论、同一问询只允许出现一次。
+ */
+function assertUniqueCaptureCommands(input: {
+  changes: CaptureDraftCommands['changes'];
+  conclusions: CaptureDraftCommands['conclusions'];
+  inquiries: CaptureDraftCommands['inquiries'];
+}): void {
+  const seen = new Map<string, { section: CaptureSection; index: number }>();
+  const check = (section: CaptureSection, index: number, key: string, label: string): void => {
+    const full = `${section}\u0000${key}`;
+    const first = seen.get(full);
+    if (first !== undefined) {
+      throw new DomainError(
+        'DUPLICATE',
+        `${section} 重复操作：${label}（第 ${first.index + 1} 条与第 ${index + 1} 条）`,
+        { section, index, firstIndex: first.index, key: label },
+      );
+    }
+    seen.set(full, { section, index });
+  };
+  input.changes.forEach((change, index) => {
+    check('changes', index, change.commit.trim().toLowerCase(), `commit ${change.commit}`);
+  });
+  input.conclusions.forEach((conclusion, index) => {
+    check(
+      'conclusions',
+      index,
+      `${conclusion.kind}\u0000${conclusion.scope}\u0000${conclusion.scopeId ?? ''}\u0000${conclusion.text}`,
+      `${conclusion.kind} / ${conclusion.scope}：${conclusion.text}`,
+    );
+  });
+  input.inquiries.forEach((inquiry, index) => {
+    check(
+      'inquiries',
+      index,
+      `${inquiry.scope}\u0000${inquiry.scopeId ?? ''}\u0000${inquiry.question}`,
+      `${inquiry.scope}：${inquiry.question}`,
+    );
+  });
 }
 
 /**
@@ -957,6 +1216,7 @@ export function captureDraftCommands(itemId: string, draft: CaptureDraft): Captu
     };
   });
 
+  assertUniqueCaptureCommands({ changes, conclusions, inquiries });
   return { progress, record, changes, conclusions, inquiries };
 }
 
@@ -969,6 +1229,135 @@ export function captureCommandList(commands: CaptureDraftCommands): Command[] {
     ...commands.conclusions,
     ...commands.inquiries,
   ];
+}
+
+// ---------------------------------------------------------------------------
+// 草案引用归属
+// ---------------------------------------------------------------------------
+
+interface CaptureScopeOwnership {
+  /** 事项自身与全部后代。 */
+  itemIds: Set<string>;
+  versionId: string | null;
+  /** 属于该版本或挂载到事项子树的目标。 */
+  goalIds: Set<string>;
+  /** 关联到事项子树的系统。 */
+  systemIds: Set<string>;
+}
+
+function captureScopeOwnership(state: ProjectState, itemId: string): CaptureScopeOwnership {
+  const itemIds = new Set([itemId, ...descendantItemIds(state, itemId)]);
+  const versionId = containingVersionId(state, itemId);
+  const goalIds = new Set<string>();
+  for (const goal of Object.values(state.goals ?? {})) {
+    if (versionId !== null && goal.versionId === versionId) {
+      goalIds.add(goal.id);
+    } else if (goal.itemIds.some((id) => itemIds.has(id))) {
+      goalIds.add(goal.id);
+    }
+  }
+  const systemIds = new Set<string>();
+  for (const link of state.systemLinks) {
+    if (itemIds.has(link.itemId)) systemIds.add(link.systemId);
+  }
+  return { itemIds, versionId, goalIds, systemIds };
+}
+
+function assertScopeOwned(
+  scope: ConclusionScope | InquiryScope,
+  scopeId: string,
+  itemId: string,
+  ownership: CaptureScopeOwnership,
+  field: string,
+): void {
+  const owned =
+    scope === 'item'
+      ? ownership.itemIds.has(scopeId)
+      : scope === 'version'
+        ? ownership.versionId === scopeId
+        : scope === 'goal'
+          ? ownership.goalIds.has(scopeId)
+          : scope === 'system'
+            ? ownership.systemIds.has(scopeId)
+            : true;
+  if (!owned) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `${field}：${scope} 范围不属于该事项或其版本：${scopeId}`,
+      { field, scope, scopeId, itemId },
+    );
+  }
+}
+
+/**
+ * 校验草案里需要 state 的引用：
+ * - progress 只允许叶子事项（容器进度由子事项聚合）；
+ * - 结论 / 问询的 scopeId 必须属于该事项（自身 / 后代）或其所属版本
+ *   （版本、目标、系统按同一归属面解析）；project 范围没有 scopeId；
+ * - supersedes 只能引用当前项目的有效结论。
+ *
+ * 只检查归属与时效，不判断条件语义；不修改 state。
+ */
+export function assertCaptureDraftReferences(
+  state: ProjectState,
+  itemId: string,
+  draft: CaptureDraft,
+): void {
+  const item = state.items[itemId];
+  if (item === undefined || item.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${itemId}`, { itemId });
+  }
+  if (draft.progress !== undefined && childItemIds(state, itemId).length > 0) {
+    throw new DomainError(
+      'INVARIANT_VIOLATION',
+      `容器事项的进度由子事项聚合，不允许在收工草案中上报：${itemId}`,
+      { itemId },
+    );
+  }
+
+  const ownership = captureScopeOwnership(state, itemId);
+  draft.conclusions.forEach((conclusion, index) => {
+    if (conclusion.scope === 'project') return;
+    const scopeId =
+      conclusion.scopeId ?? (conclusion.scope === 'item' ? itemId : undefined);
+    if (scopeId !== undefined) {
+      assertScopeOwned(
+        conclusion.scope,
+        scopeId,
+        itemId,
+        ownership,
+        `conclusions[${index}].scopeId`,
+      );
+    }
+  });
+  draft.inquiries.forEach((inquiry, index) => {
+    if (inquiry.scope === 'project') return;
+    const scopeId = inquiry.scopeId ?? (inquiry.scope === 'item' ? itemId : undefined);
+    if (scopeId !== undefined) {
+      assertScopeOwned(inquiry.scope, scopeId, itemId, ownership, `inquiries[${index}].scopeId`);
+    }
+  });
+
+  const memory = new Map(projectMemoryEntries(state).map((entry) => [entry.id, entry]));
+  draft.conclusions.forEach((conclusion, index) => {
+    for (const id of conclusion.supersedes ?? []) {
+      const entry = memory.get(id);
+      if (entry === undefined) {
+        throw new DomainError(
+          'NODE_NOT_FOUND',
+          `结论不存在：${id}（只能引用当前项目的有效结论）`,
+          { conclusionId: id, index },
+        );
+      }
+      if (entry.status !== 'active') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `只能取代有效结论：${id}（当前 ${entry.status}）`,
+          { conclusionId: id, status: entry.status, index },
+        );
+      }
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,9 +1402,9 @@ export type BuildCaptureProposalResult =
  * 分工：
  * - 结构由 parseCaptureDraft 校验；
  * - 事项按 id / 唯一名称解析，必须是存在、未删除的事项；
- * - 五节命令由 captureDraftCommands 生成，只含白名单类型；
- * - 引用 / 进度范围 / 取代关系等领域规则由 buildRecordProposalCommand 里的
- *   checkPlan + simulatePlan 复用命令层校验；
+ * - progress 叶子、scopeId 归属与 supersedes 时效由 assertCaptureDraftReferences 校验；
+ * - 五节命令由 captureDraftCommands 生成，只含白名单类型，并拒绝同一草案内的重复操作；
+ * - 其余领域规则由 buildRecordProposalCommand 里的 checkPlan + simulatePlan 复用命令层校验；
  * - baselineRevision 过期时抛 VERSION_CONFLICT（与其它提案一致）。
  *
  * 纯函数：不修改 state、不写事件；批准与应用仍由人完成。
@@ -1034,6 +1423,7 @@ export function buildCaptureProposalCommand(
     });
   }
 
+  assertCaptureDraftReferences(state, target.id, draft);
   const commandSet = captureDraftCommands(target.id, draft);
   const commands = captureCommandList(commandSet);
 
