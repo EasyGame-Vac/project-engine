@@ -23,12 +23,14 @@ import {
   parsePromiseDraft,
   type BuildExperienceProposalResult,
   type BuildPromiseProposalResult,
+  type BuildRequirementProposalResult,
   type ConvergeDraft,
   type ConvergePlan,
   type ExperienceContext,
   type ExperienceDraft,
   type PromiseDraft,
   type PromiseReview,
+  type RequirementContext,
   type ScopeDecisionView,
   type VersionDraftPhase,
 } from '@project-engine/core';
@@ -125,8 +127,26 @@ import {
   groupExperienceHints,
   parseExperienceDraftText,
 } from './experience';
+import {
+  groupRequirementEntries,
+  parseRequirementDraftText,
+  proposeRequirementDraft,
+  readRequirementContext,
+  requirementDraftContractLines,
+  requirementDraftSkeleton,
+  requirementDraftSummaryLines,
+  requirementEmptyText,
+  requirementErrorSummary,
+  requirementExpectationText,
+  requirementHintEmptyText,
+  requirementHintViews,
+  requirementProposalNotice,
+  requirementProposalSummaryLines,
+  requirementPromiseText,
+  requirementTruncationLines,
+} from './requirement';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -231,6 +251,13 @@ export function VersionsPage({
     result: BuildExperienceProposalResult;
   } | null>(null);
   const [experienceNotice, setExperienceNotice] = useState<string | null>(null);
+  const [requirementDraftText, setRequirementDraftText] = useState('');
+  const [requirementDraftError, setRequirementDraftError] = useState<string | null>(null);
+  const [requirementPreview, setRequirementPreview] = useState<{
+    revision: number;
+    result: BuildRequirementProposalResult;
+  } | null>(null);
+  const [requirementNotice, setRequirementNotice] = useState<string | null>(null);
   const writable = canWrite(me.role);
 
   const selected = versions.find((v) => v.id === versionId) ?? versions[0] ?? null;
@@ -582,6 +609,14 @@ export function VersionsPage({
     setExperienceNotice(null);
   }, [selected?.id]);
 
+  useEffect(() => {
+    // 切换版本后旧草案与预演结果不再属于当前版本；只清展示，不改服务端事实。
+    setRequirementDraftText('');
+    setRequirementDraftError(null);
+    setRequirementPreview(null);
+    setRequirementNotice(null);
+  }, [selected?.id]);
+
   // 承诺答辩只读上下文直接消费 core promise-review/v1；Q&A 来自本页已加载的版本数据。
   // 非活跃版本显式空态：不构建上下文，也不提供记录提案入口。
   const promiseReviewState = useMemo((): {
@@ -720,6 +755,45 @@ export function VersionsPage({
     [experienceContext],
   );
 
+  // 需求论证只读上下文直接消费 core requirement-context/v1；页面不重算提示、上限或版本归属。
+  const requirementState = useMemo((): {
+    context: RequirementContext | null;
+    error: string | null;
+  } => {
+    if (!selected || tab !== 'requirement') return { context: null, error: null };
+    try {
+      return {
+        context: readRequirementContext(state, selected.id, {
+          generatedAt: state.project.updatedAt,
+          ...(qaEntries.length === 0 ? {} : { versionQa: qaEntries }),
+        }),
+        error: null,
+      };
+    } catch (caught) {
+      return { context: null, error: requirementErrorSummary(caught) };
+    }
+  }, [tab, state, selected?.id, qaEntries]);
+  const requirementContext = requirementState.context;
+  const requirementGroups = useMemo(
+    () => (requirementContext === null ? [] : groupRequirementEntries(requirementContext.requirements)),
+    [requirementContext],
+  );
+  const requirementHints = useMemo(
+    () => (requirementContext === null ? [] : requirementHintViews(requirementContext.hints)),
+    [requirementContext],
+  );
+  const requirementTruncations = useMemo(
+    () => (requirementContext === null ? [] : requirementTruncationLines(requirementContext)),
+    [requirementContext],
+  );
+  const requirementEmpty = requirementContext === null ? null : requirementEmptyText(requirementContext);
+  const requirementHintEmpty =
+    requirementContext === null ? null : requirementHintEmptyText(requirementContext);
+  const requirementDraftParsed = useMemo(
+    () => parseRequirementDraftText(requirementDraftText),
+    [requirementDraftText],
+  );
+
   // 草案框：JSON 语法由本页纯函数解析，结构与引用规则仍交给 core 的
   // parseExperienceDraft / buildExperienceProposalCommand；这里只用于即时展示摘要。
   const experienceDraftParsed = useMemo(
@@ -784,6 +858,53 @@ export function VersionsPage({
     );
     setExperiencePreview(null);
     setExperienceDraftError(null);
+  };
+
+  /**
+   * 预演需求草案：与 CLI `requirement propose --dry-run` 同源，
+   * 直接调用 core 的 buildRequirementProposalCommand；只读，不修改 state / 不写事件。
+   */
+  const previewRequirementProposal = () => {
+    if (!selected) return;
+    const outcome = proposeRequirementDraft(state, {
+      text: requirementDraftText,
+      proposalId: newRequirementProposalId(),
+      context: createSystemContext({ actor: { id: me.id, type: 'user' } }),
+      ...(qaEntries.length === 0 ? {} : { versionQa: qaEntries }),
+    });
+    if (!outcome.ok) {
+      setRequirementPreview(null);
+      setRequirementDraftError(
+        outcome.code === null ? outcome.message : `${outcome.code}：${outcome.message}`,
+      );
+      setRequirementNotice(null);
+      return;
+    }
+    setRequirementPreview({ revision: state.project.revision, result: outcome.result });
+    setRequirementDraftError(null);
+    setRequirementNotice(null);
+  };
+
+  /**
+   * 记录提案：只提交预演得到的既有 record_proposal 命令。
+   * 成功后才显示提案 id 与待批状态；失败保留服务端原因，绝不显示为已成案。
+   */
+  const recordRequirementProposal = () => {
+    if (!selected) return;
+    if (requirementPreview === null || !requirementPreview.result.ok || !writable) return;
+    if (requirementPreview.revision !== state.project.revision) {
+      setRequirementDraftError(
+        `revision 已从 ${requirementPreview.revision} 前进到 ${state.project.revision}，请重新预演`,
+      );
+      return;
+    }
+    const { command, proposalId } = requirementPreview.result;
+    setRequirementPreview(null);
+    setRequirementDraftError(null);
+    setRequirementNotice(null);
+    void onRunCommands([command])
+      .then(() => setRequirementNotice(requirementProposalNotice(proposalId)))
+      .catch((caught: unknown) => setRequirementDraftError(requirementErrorSummary(caught)));
   };
 
   /**
@@ -1401,6 +1522,7 @@ export function VersionsPage({
       tab === 'proof' ||
       tab === 'experience' ||
       tab === 'converge' ||
+      tab === 'requirement' ||
       tab === 'draft'
     ) {
       return null;
@@ -1425,6 +1547,7 @@ export function VersionsPage({
           tab !== 'proof' &&
           tab !== 'experience' &&
           tab !== 'converge' &&
+          tab !== 'requirement' &&
           tab !== 'draft'
         }
         searchPlaceholder={
@@ -1549,6 +1672,12 @@ export function VersionsPage({
                 收敛路径{' '}
                 <span className={`tab-count${(converge?.counts.blocking ?? 0) > 0 ? ' is-warn' : ''}`}>
                   {converge ? converge.counts.total : '—'}
+                </span>
+              </button>
+              <button type="button" className={tab === 'requirement' ? 'tab active' : 'tab'} onClick={() => setTab('requirement')}>
+                需求论证{' '}
+                <span className={`tab-count${(requirementContext?.hints.length ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {requirementContext ? requirementContext.counts.requirements.active : '—'}
                 </span>
               </button>
               <button type="button" className={tab === 'draft' ? 'tab active' : 'tab'} onClick={() => setTab('draft')}>
@@ -3796,6 +3925,280 @@ export function VersionsPage({
               </section>
             ) : null}
 
+            {tab === 'requirement' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>需求论证</h2>
+                    <p className="muted small">
+                      只读消费 core 的 requirement-context/v1；草案结构与引用直接交给
+                      parseRequirementDraft / buildRequirementProposalCommand。
+                      页面只分组、格式化与预演，不重算规则，也不判定验收。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {requirementContext
+                        ? `${requirementContext.schemaVersion} · revision ${requirementContext.baseRevision}`
+                        : '—'}
+                    </span>
+                    {!writable ? <Tag tone="neutral">只读</Tag> : null}
+                  </div>
+                </div>
+
+                {requirementState.error !== null ? (
+                  <div className="notice notice-warn">
+                    <b>无法构建需求论证上下文</b>
+                    <p>{requirementState.error}</p>
+                  </div>
+                ) : requirementContext === null ? (
+                  <p className="muted small">还没有选中版本。</p>
+                ) : (
+                  <>
+                    <h3 className="scenario-section-title">承诺与预期</h3>
+                    <div className="version-accept-list">
+                      <div>
+                        <span>版本交付承诺</span>
+                        <b title={requirementContext.version.promise || undefined}>
+                          {requirementPromiseText(requirementContext)}
+                        </b>
+                      </div>
+                      <div>
+                        <span>版本预期</span>
+                        <b title={requirementContext.version.expectation ?? undefined}>
+                          {requirementExpectationText(requirementContext)}
+                        </b>
+                      </div>
+                      <div>
+                        <span>论证计数</span>
+                        <b>
+                          活动 {requirementContext.counts.requirements.active} · 全部{' '}
+                          {requirementContext.counts.requirements.total} · 已取代{' '}
+                          {requirementContext.counts.requirements.superseded}
+                        </b>
+                      </div>
+                      <div>
+                        <span>来源事实</span>
+                        <b>{requirementContext.counts.facts.total} 条</b>
+                      </div>
+                      <div>
+                        <span>生成时间</span>
+                        <b className="muted small">{formatDateTime(requirementContext.generatedAt)}</b>
+                      </div>
+                    </div>
+                    <p className="muted small">{requirementContext.boundary.apply}</p>
+
+                    {requirementTruncations.length === 0 ? null : (
+                      <div className="notice notice-warn">
+                        <b>上下文已截断</b>
+                        {requirementTruncations.map((line, index) => (
+                          <p key={index} className="muted small">{line}</p>
+                        ))}
+                      </div>
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      活动论证（{requirementContext.requirements.length}）
+                    </h3>
+                    {requirementEmpty !== null ? (
+                      <p className="muted small">{requirementEmpty}</p>
+                    ) : (
+                      requirementGroups.map((group) => (
+                        <div key={group.kind}>
+                          <h4>{group.label}（{group.entries.length}）</h4>
+                          <ul className="mission-list">
+                            {group.entries.map((entry) => (
+                              <li key={entry.requirementId}>
+                                <div className="finding-head">
+                                  <Tag tone="neutral">{group.label}</Tag>
+                                  <code>{entry.requirementId}</code>
+                                  <span className="muted small">
+                                    r{entry.projectRevision} · {formatDateTime(entry.recordedAt)} ·{' '}
+                                    {entry.actorType}:{entry.actorId}
+                                  </span>
+                                </div>
+                                <p>{entry.text}</p>
+                                {entry.refs.length === 0 ? null : (
+                                  <p className="muted small">引用：{entry.refs.join('、')}</p>
+                                )}
+                                {entry.falsify === null ? null : (
+                                  <p className="muted small">可证伪：{entry.falsify}</p>
+                                )}
+                                {entry.reason === null ? null : (
+                                  <p className="muted small">原因：{entry.reason}</p>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))
+                    )}
+
+                    <h3 className="scenario-section-title">提示（启发式，不是结论）</h3>
+                    {requirementHintEmpty !== null ? (
+                      <p className="muted small">{requirementHintEmpty}</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {requirementHints.map((hint) => (
+                          <li key={hint.code}>
+                            <div className="finding-head">
+                              <Tag tone={hint.severity === 'warning' ? 'warn' : 'neutral'}>
+                                {hint.severityLabel}
+                              </Tag>
+                              <b>{hint.label}</b>
+                              <code>{hint.code}</code>
+                              <span className="muted small">启发式</span>
+                            </div>
+                            <p>{hint.message}</p>
+                            <p className="muted small">关闭：{hint.closeHint}</p>
+                            <p className="muted small">相关：{hint.refsText}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">草案</h3>
+                    <p className="muted small">
+                      结构与引用由 core 校验（{requirementContext.draft.schemaVersion}）：先预演，
+                      再记录提案；记录后仍需在「预审提案」批准并应用，论证不会立即生效。
+                    </p>
+                    <div className="row-actions">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRequirementDraftText(requirementDraftSkeleton(requirementContext));
+                          setRequirementDraftError(null);
+                          setRequirementPreview(null);
+                          setRequirementNotice(null);
+                        }}
+                      >
+                        填入骨架
+                      </button>
+                      <span className="muted small">骨架只引用当前上下文里的事实，仍需人工改写。</span>
+                    </div>
+                    <label className="field field-wide">
+                      <span>需求草案 JSON（{requirementContext.draft.schemaVersion}）</span>
+                      <textarea
+                        rows={12}
+                        value={requirementDraftText}
+                        placeholder={`{\n  "schemaVersion": "${requirementContext.draft.schemaVersion}",\n  "version": "${requirementContext.version.id}",\n  "baseRevision": ${requirementContext.baseRevision},\n  "reason": "补齐需求论证",\n  "requirements": [\n    { "kind": "problem", "text": "……", "refs": ["version:${requirementContext.version.id}"] }\n  ]\n}`}
+                        onChange={(event) => {
+                          setRequirementDraftText(event.target.value);
+                          setRequirementDraftError(null);
+                          setRequirementNotice(null);
+                          setRequirementPreview(null);
+                        }}
+                      />
+                    </label>
+                    <details className="version-expect-history">
+                      <summary>草案合同与上限</summary>
+                      {requirementDraftContractLines(requirementContext.draft).map((line, index) => (
+                        <p key={index} className="muted small">{line}</p>
+                      ))}
+                    </details>
+                    {requirementDraftError === null ? null : (
+                      <p className="notice notice-warn">{requirementDraftError}</p>
+                    )}
+                    {requirementDraftText.trim().length === 0 || requirementDraftParsed.ok ? null : (
+                      <p className="notice notice-warn">
+                        {requirementDraftParsed.code === null ? null : (
+                          <code>[{requirementDraftParsed.code}]</code>
+                        )}{' '}
+                        {requirementDraftParsed.message}
+                      </p>
+                    )}
+                    {requirementDraftParsed.ok ? (
+                      <div className="version-accept-gaps">
+                        {requirementDraftSummaryLines(requirementDraftParsed.draft).map((line, index) => (
+                          <span key={index} className="muted small">{line}</span>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="proposal-actions">
+                      <button
+                        type="button"
+                        disabled={requirementDraftText.trim().length === 0}
+                        onClick={previewRequirementProposal}
+                      >
+                        预演
+                      </button>
+                    </div>
+
+                    {requirementPreview === null ? null : (
+                      <section className="plan-result">
+                        <div className="panel-head">
+                          <h3>预演结果：{requirementPreview.result.proposalId}</h3>
+                          <span
+                            className={`plan-badge${requirementPreview.result.ok ? ' is-applied' : ''}`}
+                          >
+                            {requirementPreview.result.ok ? '可记录' : '未通过'}
+                          </span>
+                        </div>
+                        {requirementProposalSummaryLines(requirementPreview.result).map((line, index) => (
+                          <p key={index} className="muted small">{line}</p>
+                        ))}
+                        {requirementPreview.revision === state.project.revision ? null : (
+                          <p className="notice notice-warn">
+                            revision 已从 {requirementPreview.revision} 变化为{' '}
+                            {state.project.revision}：请重新预演后再记录。
+                          </p>
+                        )}
+                        {requirementPreview.result.findings.length === 0 ? (
+                          <p className="muted small">没有检查发现。</p>
+                        ) : (
+                          <ul className="proposal-findings">
+                            {requirementPreview.result.findings.map((finding, index) => (
+                              <li
+                                key={`${finding.code}-${finding.commandIndex ?? 'plan'}-${index}`}
+                                className={`proposal-finding is-${
+                                  finding.severity === 'blocking' ? 'blocking' : 'warning'
+                                }`}
+                              >
+                                <Tag
+                                  tone={finding.severity === 'blocking' ? 'danger' : 'warn'}
+                                >
+                                  {finding.severity}
+                                </Tag>
+                                <span>{finding.code}</span>
+                                {finding.commandIndex === null ? null : (
+                                  <span className="muted small">
+                                    第 {finding.commandIndex + 1} 条
+                                  </span>
+                                )}
+                                <span>{finding.message}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </section>
+                    )}
+
+                    <div className="proposal-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={
+                          !writable ||
+                          requirementPreview === null ||
+                          !requirementPreview.result.ok ||
+                          requirementPreview.revision !== state.project.revision
+                        }
+                        onClick={recordRequirementProposal}
+                      >
+                        记录提案
+                      </button>
+                      {writable ? null : (
+                        <span className="muted small">只读成员可以预演，但不能记录提案。</span>
+                      )}
+                    </div>
+                    {requirementNotice === null ? null : (
+                      <p className="notice notice-ok">{requirementNotice}</p>
+                    )}
+                  </>
+                )}
+              </section>
+            ) : null}
+
             {tab === 'draft' ? (
               <section className="version-panel">
                 <div className="version-panel-head">
@@ -4220,6 +4623,10 @@ function newPromiseProposalId(): string {
 
 function newExperienceProposalId(): string {
   return `proposal:web-exp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function newRequirementProposalId(): string {
+  return `proposal:web-req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /** 场景目标/系统 chips：长按删除，右侧「＋」直接添加。 */
