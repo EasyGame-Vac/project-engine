@@ -1,20 +1,34 @@
 import { describe, expect, it } from 'vitest';
 import {
   CONVERGE_DRAFT_COMMAND_TYPES,
+  CONVERGE_DRAFT_FORBIDDEN_COMMAND_TYPES,
   CONVERGE_DRAFT_SCHEMA_VERSION,
+  CONVERGE_REF_LIMIT,
   CONVERGE_SCHEMA_VERSION,
   CONVERGE_STAGES,
+  CONVERGE_STAGE_LIMIT_MAX,
+  PROMISE_PROOF_LIMIT_MAX,
   PROMISE_PROOF_REF_LIMIT,
   PROPOSAL_COMMAND_LIMIT,
+  ProjectCalculator,
   buildConverge,
   buildConvergeDraft,
+  buildDeliveryReview,
+  buildInquiries,
+  buildPromiseProof,
   checkConvergeDraft,
   compileConvergeDraft,
+  convergeDraftStageCounts,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  descendantItemIds,
+  isOpenFindingActionable,
+  mergeConvergeActions,
+  projectFindings,
   projectProposals,
   type Command,
+  type ConvergeAction,
   type ConvergeDraft,
   type ConvergePlan,
   type ConvergeStage,
@@ -240,6 +254,9 @@ describe('converge/v1 协议与来源', () => {
     expect(delivery.truncated).toBe(true);
     expect(limited.truncated).toBe(true);
     expect(() => converge(svc, versionId, { stageLimit: 0 })).toThrowError();
+    expect(() => converge(svc, versionId, { stageLimit: CONVERGE_STAGE_LIMIT_MAX + 1 })).toThrowError();
+    expect(() => converge(svc, versionId, { stageLimit: 1.5 })).toThrowError();
+    expect(converge(svc, versionId, { stageLimit: CONVERGE_STAGE_LIMIT_MAX }).truncated).toBe(false);
 
     // 11 个未完成事项合并到同一 gap：来源只保留前 10 个引用，并标记截断。
     const many = makeService('多事项项目');
@@ -365,6 +382,14 @@ describe('converge-draft/v1 草案', () => {
     expect(draft.version).toBe(versionId);
     expect(draft.projectId).toBe(svc.state.project.id);
     expect(draft.entries).toHaveLength(allActions(plan).length);
+    // 来源一致：草案按阶段计数与计划各阶段实际保留的动作数一一对应。
+    const stageCounts = convergeDraftStageCounts(draft.entries);
+    for (const stage of CONVERGE_STAGES) {
+      const count = stageCounts.find((entry) => entry.stage === stage);
+      expect(count?.total).toBe(stageOf(plan, stage).kept);
+      expect(count?.withCommand).toBe(0);
+      expect(count?.todo).toBe(stageOf(plan, stage).kept);
+    }
 
     for (const entry of draft.entries) {
       expect(Object.keys(entry).sort()).toEqual(
@@ -579,5 +604,309 @@ describe('converge-draft/v1 草案', () => {
     expect(check.findings).toContainEqual(
       expect.objectContaining({ code: 'too_many_commands', severity: 'blocking' }),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T4 守卫：来源一致、去重、上限、陈旧与只读不变量
+// ---------------------------------------------------------------------------
+
+/** 手工构造一条动作，用于直接验证合并规则。 */
+function syntheticAction(overrides: Partial<ConvergeAction> = {}): ConvergeAction {
+  return {
+    stage: 'promise',
+    code: 'item_unfinished',
+    refId: 'c1',
+    severity: 'warning',
+    why: '来源说明',
+    next: 'rdhub work <事项>',
+    command: null,
+    todo: 'rdhub work <事项>',
+    refs: [],
+    refsTruncated: false,
+    refLimit: CONVERGE_REF_LIMIT,
+    refsTotal: 0,
+    occurrences: 1,
+    ...overrides,
+  };
+}
+
+/** 在事件流末尾追加一条坏 / 旧事件；不改项目 revision。 */
+function badEvent(
+  template: DomainEvent,
+  eventId: string,
+  type: DomainEvent['type'],
+  payload: Record<string, unknown>,
+  revision: number,
+): DomainEvent {
+  return {
+    ...template,
+    eventId,
+    type,
+    projectRevision: revision,
+    payload,
+    correlationId: null,
+    reason: null,
+  };
+}
+
+function cloneState(state: ProjectService['state']): ProjectService['state'] {
+  return JSON.parse(JSON.stringify(state)) as ProjectService['state'];
+}
+
+describe('converge/v1 守卫：来源一致与去重', () => {
+  it('每个阶段的来源计数与对应投影一致，合并前后计数守恒', () => {
+    const { svc, versionId, itemId } = populatedService();
+    const plan = converge(svc, versionId);
+    const review = buildDeliveryReview(svc.state, versionId, { generatedAt: GENERATED_AT });
+    const proof = buildPromiseProof(svc.state, versionId, {
+      generatedAt: GENERATED_AT,
+      limit: PROMISE_PROOF_LIMIT_MAX,
+    });
+    const inquiries = buildInquiries(svc.state, {
+      status: 'open',
+      generatedAt: GENERATED_AT,
+      limit: svc.state.events.length + 1,
+    });
+
+    expect(stageOf(plan, 'delivery').sourceConsidered).toBe(review.counts.total);
+    expect(stageOf(plan, 'delivery').sourceTotal).toBe(review.counts.total);
+    expect(stageOf(plan, 'promise').sourceConsidered).toBe(proof.counts.gaps);
+    expect(stageOf(plan, 'promise').sourceTotal).toBe(proof.counts.gaps);
+    expect(stageOf(plan, 'inquiry').sourceConsidered).toBe(inquiries.entries.length);
+    expect(stageOf(plan, 'finding').sourceConsidered).toBe(
+      projectFindings(svc.state).filter(isOpenFindingActionable).length,
+    );
+    const subtree = new Set(descendantItemIds(svc.state, versionId));
+    expect(stageOf(plan, 'finding').sourceTotal).toBe(
+      projectFindings(svc.state)
+        .filter(isOpenFindingActionable)
+        .filter((finding) => finding.itemId === null || subtree.has(finding.itemId)).length,
+    );
+    // 来源计数核对不一致时只会显式记 unknown；正常状态不应出现。
+    expect(plan.unknowns.some((unknown) => unknown.code === 'source_count_mismatch')).toBe(false);
+
+    for (const stage of plan.stages) {
+      expect(stage.total).toBeLessThanOrEqual(stage.sourceTotal);
+      expect(stage.sourceTotal).toBeLessThanOrEqual(stage.sourceConsidered);
+      expect(stage.kept).toBe(stage.actions.length);
+      expect(stage.truncated).toBe(stage.total > stage.kept);
+    }
+    expect(plan.fullCounts.total).toBe(
+      plan.stages.reduce((sum, stage) => sum + stage.total, 0),
+    );
+    expect(plan.counts.total).toBe(allActions(plan).length);
+    expect(plan.counts.blocking + plan.counts.warning).toBe(plan.counts.total);
+    expect(plan.fullCounts.blocking + plan.fullCounts.warning).toBe(plan.fullCounts.total);
+    expect(plan.fullCounts.total).toBeGreaterThanOrEqual(plan.counts.total);
+
+    // 只读：投影不改变事项 / 条件 / 证据 / 进度 / ready / 交付裁决。
+    expect(svc.state.items[itemId]!.status).toBe('in_progress');
+    expect(svc.state.project.revision).toBe(plan.revision);
+  });
+
+  it('同一 (stage, code, refId) 合并：保留最严重级别、合并 refs、累加 occurrences', () => {
+    const merged = mergeConvergeActions([
+      syntheticAction({ severity: 'warning', refs: ['a', 'b'], why: '第一次说明' }),
+      syntheticAction({
+        severity: 'blocking',
+        refs: ['b', 'c'],
+        why: '第二次说明',
+        refsTruncated: true,
+      }),
+    ]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({
+      severity: 'blocking',
+      why: '第一次说明',
+      refs: ['a', 'b', 'c'],
+      refsTotal: 3,
+      refsTruncated: true,
+      occurrences: 2,
+    });
+  });
+
+  it('引用按固定上限截断：保留前 N 个，refsTotal / refsTruncated 显式保留全量', () => {
+    const manyRefs = Array.from({ length: CONVERGE_REF_LIMIT + 2 }, (_, index) => `ref-${index}`);
+    const [capped] = mergeConvergeActions([syntheticAction({ refs: manyRefs })]);
+    expect(capped).toMatchObject({
+      refLimit: CONVERGE_REF_LIMIT,
+      refsTotal: manyRefs.length,
+      refsTruncated: true,
+    });
+    expect(capped!.refs).toEqual(manyRefs.slice(0, CONVERGE_REF_LIMIT));
+
+    const [exact] = mergeConvergeActions([syntheticAction({ refs: ['a', 'b'] })]);
+    expect(exact).toMatchObject({ refsTotal: 2, refsTruncated: false, occurrences: 1 });
+  });
+
+  it('旧事件的重复子句被合并而不是重放：不重复出动作，引用合并后仍受上限约束', () => {
+    const svc = makeService('去重项目');
+    const versionId = addVersion(svc, 'V1.0', '交付去重');
+    const itemsA = Array.from({ length: PROMISE_PROOF_REF_LIMIT }, (_, index) =>
+      addNode(svc, versionId, `A${index}`, { status: 'in_progress' }),
+    );
+    const itemsB = Array.from({ length: PROMISE_PROOF_REF_LIMIT }, (_, index) =>
+      addNode(svc, versionId, `B${index}`, { status: 'in_progress' }),
+    );
+    const goalA = addGoal(svc, versionId, '目标A', itemsA);
+    const goalB = addGoal(svc, versionId, '目标B', itemsB);
+    recordAlignment(svc, versionId, [{ key: 'c1', text: '原始子句', goalIds: [goalA] }]);
+
+    // 旧 / 坏事件可以带重复子句 key；命令层会拒绝，但历史事件仍可能被投影读到。
+    const template = [...svc.state.events]
+      .reverse()
+      .find((event) => event.type === 'alignment.recorded')!;
+    const clauses = template.payload['clauses'] as Array<Record<string, unknown>>;
+    const duplicate: DomainEvent = {
+      ...template,
+      eventId: 'legacy-duplicate-alignment',
+      projectRevision: svc.state.project.revision + 1,
+      payload: {
+        ...template.payload,
+        alignmentId: 'legacy-duplicate-alignment',
+        clauses: [
+          { ...clauses[0]!, text: '先出现的子句', goalIds: [goalA] },
+          { ...clauses[0]!, text: '后出现的子句', goalIds: [goalB] },
+        ],
+      },
+    };
+    const state = { ...cloneState(svc.state), events: [...svc.state.events, duplicate] };
+
+    const before = JSON.stringify(state);
+    const plan = buildConverge(state, versionId, { generatedAt: GENERATED_AT });
+    expect(JSON.stringify(state)).toBe(before);
+
+    const keys = allActions(plan).map((action) => `${action.stage}/${action.code}/${action.refId}`);
+    expect(new Set(keys).size).toBe(keys.length);
+    const unfinished = stageOf(plan, 'promise').actions.find(
+      (action) => action.code === 'item_unfinished' && action.refId === 'c1',
+    );
+    expect(unfinished).toBeDefined();
+    expect(unfinished!.occurrences).toBe(2);
+    expect(unfinished!.why).toContain('先出现的子句');
+    expect(unfinished!.refsTotal).toBe(PROMISE_PROOF_REF_LIMIT * 2);
+    expect(unfinished!.refs).toHaveLength(CONVERGE_REF_LIMIT);
+    expect(unfinished!.refsTruncated).toBe(true);
+    expect(plan.truncated).toBe(true);
+  });
+});
+
+describe('converge-draft/v1 守卫：陈旧、坏事件与只读', () => {
+  it('草案基线过期 blocking；来源过期只是 warning，不新增门禁', () => {
+    const { svc, versionId } = populatedService();
+    const draft = draftFor(svc, versionId);
+    const fresh = checkConvergeDraft(svc.state, draft);
+    expect(fresh.ok).toBe(true);
+    expect(fresh.findings.some((finding) => finding.code === 'stale_source')).toBe(false);
+
+    // 来源过期：基线仍是当前 revision，但条目引用的来源已不在当前计划。
+    const edited = cloneDraft(draft);
+    edited.entries[0]!.refId = 'missing-source';
+    const staleSource = checkConvergeDraft(svc.state, edited);
+    expect(staleSource.ok).toBe(true);
+    expect(staleSource.blocking).toBe(0);
+    expect(staleSource.findings).toContainEqual(
+      expect.objectContaining({ code: 'stale_source', severity: 'warning' }),
+    );
+
+    // 来源严重度变化：同样只 warning。
+    const flipped = cloneDraft(draft);
+    flipped.entries[0]!.severity =
+      flipped.entries[0]!.severity === 'blocking' ? 'warning' : 'blocking';
+    const staleSeverity = checkConvergeDraft(svc.state, flipped);
+    expect(staleSeverity.ok).toBe(true);
+    expect(staleSeverity.findings).toContainEqual(
+      expect.objectContaining({ code: 'stale_source', severity: 'warning' }),
+    );
+
+    // 基线过期：blocking，且不再重复来源比对。
+    const staleBase = cloneDraft(draft);
+    staleBase.baseRevision = draft.baseRevision - 1;
+    staleBase.entries[0]!.refId = 'missing-source';
+    const stale = checkConvergeDraft(svc.state, staleBase);
+    expect(stale.ok).toBe(false);
+    expect(stale.findings).toContainEqual(
+      expect.objectContaining({ code: 'stale_draft', severity: 'blocking' }),
+    );
+    expect(stale.findings.some((finding) => finding.code === 'stale_source')).toBe(false);
+  });
+
+  it('坏 / 旧事件只忽略或记 unknown：不重放、不猜测、不抛错', () => {
+    const { svc, versionId } = populatedService();
+    const template = svc.state.events[0]!;
+    const revision = svc.state.project.revision;
+    const state = {
+      ...cloneState(svc.state),
+      events: [
+        ...svc.state.events,
+        badEvent(template, 'bad-review', 'review.recorded', {}, revision + 1),
+        badEvent(
+          template,
+          'bad-inquiry',
+          'inquiry.recorded',
+          { inquiryId: 'bad-inquiry', scope: 'nonsense', question: '坏问询' },
+          revision + 2,
+        ),
+        badEvent(
+          template,
+          'bad-alignment',
+          'alignment.recorded',
+          { versionId, clauses: 'not-an-array' },
+          revision + 3,
+        ),
+        { ...template, eventId: 'foreign-event', projectId: 'other-project' },
+      ],
+    };
+
+    const before = JSON.stringify(state);
+    const plan = buildConverge(state, versionId, { generatedAt: GENERATED_AT });
+    expect(JSON.stringify(state)).toBe(before);
+    const badIds = ['bad-review', 'bad-inquiry', 'bad-alignment', 'foreign-event'];
+    for (const action of allActions(plan)) {
+      expect(badIds).not.toContain(action.refId);
+      for (const ref of action.refs) expect(badIds).not.toContain(ref);
+    }
+    expect(plan.revision).toBe(state.project.revision);
+  });
+
+  it('全流程只读：不改事项状态、条件、证据、进度、ready、交付裁决或命令合法性', () => {
+    const { svc, versionId, itemId, inquiryId } = populatedService();
+    const snapshot = () =>
+      JSON.parse(
+        JSON.stringify({
+          state: svc.state,
+          review: buildDeliveryReview(svc.state, versionId, { generatedAt: GENERATED_AT }),
+          progress: new ProjectCalculator(svc.state).progress(itemId).value,
+        }),
+      ) as unknown;
+    const before = snapshot();
+    const revision = svc.state.project.revision;
+    const eventCount = svc.state.events.length;
+
+    converge(svc, versionId);
+    const draft = draftFor(svc, versionId);
+    checkConvergeDraft(svc.state, draft);
+    const filled = fillCommand(draft, 'inquiry', {
+      type: 'answer_inquiry',
+      inquiryId,
+      optionIndex: 0,
+      reason: '只读预演',
+    });
+    const compiled = compileConvergeDraft(svc.state, filled, draftContext(), {
+      proposalId: 'proposal:readonly',
+    });
+    expect(compiled.ok).toBe(true);
+
+    expect(snapshot()).toEqual(before);
+    expect(svc.state.project.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+
+    // 命令合法性不变：白名单与禁止集合互斥，收敛流程不新增任何门禁。
+    expect(
+      CONVERGE_DRAFT_COMMAND_TYPES.filter((type) =>
+        (CONVERGE_DRAFT_FORBIDDEN_COMMAND_TYPES as readonly string[]).includes(type),
+      ),
+    ).toEqual([]);
   });
 });
