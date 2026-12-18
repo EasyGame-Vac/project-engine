@@ -525,8 +525,8 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     refs: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
     // assumption 必填，由 superRefine 与命令层校验；去空白后 1–2000 字。
     falsify: z.string().trim().min(1).max(2000).optional(),
-    // 被取代的旧论证：最多 20 条；有效性由命令层校验。
-    supersedes: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
+    // 被取代的旧论证：最多 10 条；唯一性、同版本活动性与成环由命令层校验。
+    supersedes: z.array(z.string().trim().min(1).max(200)).max(10).optional(),
     // 与 core 同口径：去空白后 1–2000 字。
     reason: z.string().trim().min(1).max(2000).optional(),
   }),

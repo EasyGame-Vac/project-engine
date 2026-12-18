@@ -30,6 +30,7 @@ import {
 import {
   REQUIREMENT_FALSIFY_MAX_LENGTH,
   REQUIREMENT_REASON_MAX_LENGTH,
+  REQUIREMENT_RECORDED_EVENT_TYPE,
   REQUIREMENT_REF_MAX_LENGTH,
   REQUIREMENT_REFS_LIMIT,
   REQUIREMENT_SUPERSEDES_LIMIT,
@@ -673,6 +674,66 @@ function requirementRefs(
     result.push(ref);
   }
   return result;
+}
+
+/**
+ * 取代链成环检查：把同一版本已有取代边与本次新增边放在一张图上。
+ * 只拒绝「从新条目出发又回到新条目」的环；旧事件里的无关环不阻断新写入。
+ * 自指边与畸形目标在构图时忽略，不猜测。
+ */
+function assertNoRequirementCycle(
+  state: ProjectState,
+  versionId: string,
+  newId: string,
+  targets: readonly string[],
+): void {
+  const adjacency = new Map<string, Set<string>>();
+  const addEdge = (from: string, to: string): void => {
+    const next = adjacency.get(from) ?? new Set<string>();
+    next.add(to);
+    adjacency.set(from, next);
+  };
+  const events = Array.isArray(state.events) ? state.events : [];
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue;
+    if (event.projectId !== state.project.id) continue;
+    if (event.type !== REQUIREMENT_RECORDED_EVENT_TYPE) continue;
+    const payload = event.payload;
+    if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) continue;
+    if (payload['versionId'] !== versionId) continue;
+    const id = typeof payload['requirementId'] === 'string' ? payload['requirementId'] : '';
+    if (id.length === 0) continue;
+    const raw = payload['supersedes'];
+    if (!Array.isArray(raw)) continue;
+    for (const target of raw) {
+      if (typeof target !== 'string') continue;
+      const text = target.trim();
+      if (text.length === 0 || text === id) continue;
+      addEdge(id, text);
+    }
+  }
+  for (const target of targets) addEdge(newId, target);
+
+  const visiting = new Set<string>();
+  const done = new Set<string>();
+  const path: string[] = [];
+  const visit = (node: string): void => {
+    if (done.has(node)) return;
+    if (visiting.has(node)) {
+      if (node !== newId) return;
+      const cycle = [...path.slice(path.indexOf(newId)), newId];
+      throw new DomainError('INVALID_ARGUMENT', `论证取代关系成环：${cycle.join(' → ')}`, {
+        cycle,
+      });
+    }
+    visiting.add(node);
+    path.push(node);
+    for (const next of adjacency.get(node) ?? []) visit(next);
+    path.pop();
+    visiting.delete(node);
+    done.add(node);
+  };
+  visit(newId);
 }
 
 function kindOf(state: ProjectState, id: string): 'item' | 'system' | 'version' {
@@ -3608,12 +3669,16 @@ export function execute(
       }
       const refs = requirementRefs(command.refs, 'refs');
       const supersedes = requirementRefs(command.supersedes, 'supersedes');
+      const requirementId = ctx.ids.next('requirement');
       const active = new Set(
         requirementEntriesOfVersion(state, version.id)
           .filter((entry) => entry.status === 'active')
           .map((entry) => entry.requirementId),
       );
       for (const target of supersedes) {
+        if (target === requirementId) {
+          throw new DomainError('INVALID_ARGUMENT', '论证不能取代自身', { requirementId });
+        }
         if (!active.has(target)) {
           throw new DomainError(
             'NODE_NOT_FOUND',
@@ -3622,6 +3687,7 @@ export function execute(
           );
         }
       }
+      assertNoRequirementCycle(state, version.id, requirementId, supersedes);
       const falsify = typeof command.falsify === 'string' ? command.falsify.trim() : '';
       if (falsify.length > REQUIREMENT_FALSIFY_MAX_LENGTH) {
         throw new DomainError(
@@ -3644,7 +3710,7 @@ export function execute(
         );
       }
       const payload: RequirementRecordedPayload = {
-        requirementId: ctx.ids.next('requirement'),
+        requirementId,
         versionId: version.id,
         kind: command.kind,
         text,

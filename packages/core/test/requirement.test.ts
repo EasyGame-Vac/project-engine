@@ -3,7 +3,9 @@ import {
   REQUIREMENT_CONTEXT_SCHEMA_VERSION,
   REQUIREMENT_DRAFT_SCHEMA_VERSION,
   REQUIREMENT_ENTRY_LIMIT,
+  REQUIREMENT_REFS_LIMIT,
   REQUIREMENT_SCHEMA_VERSION,
+  REQUIREMENT_SUPERSEDES_LIMIT,
   ProjectService,
   buildRequirement,
   buildRequirementContext,
@@ -206,6 +208,84 @@ describe('论证投影 requirement/v1', () => {
     }
     expect(svc.revision).toBe(revision);
     expect(svc.state.events.some((event) => event.type === 'requirement.recorded')).toBe(false);
+  });
+
+  it('旧 / 畸形事件被忽略：坏 payload、重复 id、自指与成环都不伪造状态', () => {
+    const svc = makeService('论证项目');
+    const version = addVersion(svc);
+    const first = svc.dispatch({
+      type: 'record_requirement',
+      versionId: version,
+      kind: 'problem',
+      text: '问题 A',
+    })[0]!.payload['requirementId'] as string;
+    const second = svc.dispatch({
+      type: 'record_requirement',
+      versionId: version,
+      kind: 'evidence',
+      text: '证据 B',
+      supersedes: [first],
+    })[0]!.payload['requirementId'] as string;
+
+    const state = JSON.parse(JSON.stringify(svc.state)) as typeof svc.state;
+    const revision = state.project.revision + 1;
+    const malformed = (payload: Record<string, unknown>) => ({
+      eventId: `bad-${String(payload['requirementId'])}-${String(payload['text'])}`,
+      projectId: state.project.id,
+      nodeId: version,
+      actorId: 'tester',
+      actorType: 'user' as const,
+      type: 'requirement.recorded' as const,
+      projectRevision: revision,
+      occurredAt: FIXED_START,
+      payload,
+      correlationId: null,
+      reason: null,
+    });
+    state.events.push(
+      null as unknown as (typeof state.events)[number],
+      malformed({ requirementId: 'bad', versionId: version, kind: 'unknown', text: '坏 kind' }),
+      malformed({ requirementId: first, versionId: version, kind: 'problem', text: '重复 id' }),
+      malformed({
+        requirementId: 'requirement-self',
+        versionId: version,
+        kind: 'problem',
+        text: '自指',
+        supersedes: ['requirement-self'],
+      }),
+      malformed({
+        requirementId: 'requirement-cycle-a',
+        versionId: version,
+        kind: 'problem',
+        text: '环 A',
+        supersedes: ['requirement-cycle-b'],
+      }),
+      malformed({
+        requirementId: 'requirement-cycle-b',
+        versionId: version,
+        kind: 'problem',
+        text: '环 B',
+        supersedes: ['requirement-cycle-a'],
+      }),
+    );
+
+    const projection = buildRequirement(state, version, { generatedAt: GENERATED_AT });
+    // 重复 id 只认最早一条；坏 payload 整条跳过。
+    expect(projection.entries.slice(0, 2).map((entry) => entry.requirementId)).toEqual([
+      first,
+      second,
+    ]);
+    expect(projection.entries[0]).toMatchObject({ status: 'superseded', supersededBy: second });
+    expect(projection.entries[1]!.status).toBe('active');
+    // 自指与成环边被忽略：环上的条目保持 active，不伪造取代状态。
+    const cycle = projection.entries.filter((entry) =>
+      entry.requirementId.startsWith('requirement-cycle-'),
+    );
+    expect(cycle).toHaveLength(2);
+    expect(cycle.every((entry) => entry.status === 'active')).toBe(true);
+    expect(
+      projection.entries.find((entry) => entry.requirementId === 'requirement-self'),
+    ).toMatchObject({ status: 'active', supersededBy: null });
   });
 });
 
@@ -472,6 +552,58 @@ describe('论证草案 requirement-draft/v1', () => {
     ).toContain('不能超过');
     expect(REQUIREMENT_ENTRY_LIMIT).toBe(49);
   });
+
+  it('kind + text 重复、refs / supersedes 超限都拒绝；同文本不同 kind 允许', () => {
+    const parse = (value: Record<string, unknown>) =>
+      catchDomainError(() => parseRequirementDraft(value));
+
+    const duplicate = parse(
+      draft('V1.0', 0, [
+        { kind: 'problem', text: '同一个问题' },
+        { kind: 'problem', text: '同一个问题' },
+      ]),
+    );
+    expect(duplicate.code).toBe('DUPLICATE');
+    expect(duplicate.message).toContain('requirements[1]');
+
+    expect(() =>
+      parseRequirementDraft(
+        draft('V1.0', 0, [
+          { kind: 'problem', text: '同一段文本' },
+          { kind: 'evidence', text: '同一段文本' },
+        ]),
+      ),
+    ).not.toThrow();
+
+    expect(
+      parse(
+        draft('V1.0', 0, [
+          {
+            kind: 'problem',
+            text: '引用太多',
+            refs: Array.from({ length: REQUIREMENT_REFS_LIMIT + 1 }, (_, index) => `ref-${index}`),
+          },
+        ]),
+      ).message,
+    ).toContain('不能超过');
+    expect(REQUIREMENT_REFS_LIMIT).toBe(20);
+
+    expect(
+      parse(
+        draft('V1.0', 0, [
+          {
+            kind: 'problem',
+            text: '取代太多',
+            supersedes: Array.from(
+              { length: REQUIREMENT_SUPERSEDES_LIMIT + 1 },
+              (_, index) => `requirement-${index}`,
+            ),
+          },
+        ]),
+      ).message,
+    ).toContain('不能超过');
+    expect(REQUIREMENT_SUPERSEDES_LIMIT).toBe(10);
+  });
 });
 
 describe('论证提案 requirement propose', () => {
@@ -564,40 +696,54 @@ describe('论证提案 requirement propose', () => {
     });
   });
 
-  it('空草案、未知 kind、assumption 缺 falsify、未知 ref、过期基线全部拒绝且不落库', () => {
+  it('结构错误仍抛错；未知 ref 与过期基线给 blocking finding，且都不落库', () => {
     const svc = makeService('论证项目');
     const version = addVersion(svc);
     const item = addNode(svc, version, '事项 A');
     const revision = svc.revision;
     const eventCount = svc.state.events.length;
-    const cases: Array<{ draft: Record<string, unknown>; code: string }> = [
-      { draft: draft(version, revision, []), code: 'INVALID_ARGUMENT' },
-      { draft: draft(version, revision, [{ kind: 'guess', text: 'x' }]), code: 'INVALID_ARGUMENT' },
-      {
-        draft: draft(version, revision, [{ kind: 'assumption', text: 'x' }]),
-        code: 'INVALID_ARGUMENT',
-      },
+
+    const throwing = [
+      draft(version, revision, []),
+      draft(version, revision, [{ kind: 'guess', text: 'x' }]),
+      draft(version, revision, [{ kind: 'assumption', text: 'x' }]),
+    ];
+    for (const entry of throwing) {
+      const error = catchDomainError(() =>
+        buildRequirementProposalCommand(
+          svc.state,
+          { draft: entry, proposalId: 'proposal:bad' },
+          context(),
+        ),
+      );
+      expect(error.code).toBe('INVALID_ARGUMENT');
+    }
+
+    const blocked: Array<{ draft: Record<string, unknown>; code: string }> = [
       {
         draft: draft(version, revision, [
           { kind: 'problem', text: 'x', refs: ['memory:does-not-exist'] },
         ]),
-        code: 'INVALID_ARGUMENT',
+        code: 'unknown_fact',
       },
       {
         draft: draft(version, revision - 1, [{ kind: 'problem', text: 'x' }]),
-        code: 'VERSION_CONFLICT',
+        code: 'stale_base',
       },
     ];
-
-    for (const [index, entry] of cases.entries()) {
-      const error = catchDomainError(() =>
-        buildRequirementProposalCommand(
-          svc.state,
-          { draft: entry.draft, proposalId: `proposal:bad-${index}` },
-          context(),
-        ),
+    for (const [index, entry] of blocked.entries()) {
+      const built = buildRequirementProposalCommand(
+        svc.state,
+        { draft: entry.draft, proposalId: `proposal:blocked-${index}` },
+        context(),
       );
-      expect(error.code, `case ${index}`).toBe(entry.code);
+      expect(built.ok, `case ${index}`).toBe(false);
+      expect(
+        built.findings.some(
+          (finding) => finding.code === entry.code && finding.severity === 'blocking',
+        ),
+        `case ${index}`,
+      ).toBe(true);
     }
 
     // 已知 ref 可以命中：item 事实来自版本子树。
@@ -638,5 +784,114 @@ describe('论证提案 requirement propose', () => {
     expect(built.blocking).toBeGreaterThan(0);
     expect(svc.revision).toBe(revision);
     expect(svc.state.events.some((event) => event.type === 'plan.proposed')).toBe(false);
+  });
+
+  it('baseRevision 过期阻断；事实自基线后变化只给 stale_fact 警告', () => {
+    const svc = makeService('论证项目');
+    const version = addVersion(svc);
+    const item = addNode(svc, version, '事项 A');
+    const base = svc.revision;
+    svc.dispatch({ type: 'update_node', nodeId: item, patch: { name: '事项 A 改名' } });
+    const changedAt = svc.revision;
+
+    const built = buildRequirementProposalCommand(
+      svc.state,
+      {
+        draft: draft(version, base, [
+          { kind: 'evidence', text: '事项变了', refs: [`item:${item}`] },
+          { kind: 'evidence', text: '版本没变', refs: [`version:${version}`] },
+        ]),
+        proposalId: 'proposal:stale-fact',
+      },
+      context(),
+    );
+
+    expect(built.ok).toBe(false);
+    if (built.ok) throw new Error('期望过期基线被阻断');
+    const staleBase = built.findings.filter((finding) => finding.code === 'stale_base');
+    expect(staleBase).toHaveLength(1);
+    expect(staleBase[0]!.severity).toBe('blocking');
+    // 只有基线之后真正变过的事实才给提示；未变化的事实不猜。
+    const staleFacts = built.findings.filter((finding) => finding.code === 'stale_fact');
+    expect(staleFacts).toHaveLength(1);
+    expect(staleFacts[0]).toMatchObject({
+      severity: 'warning',
+      entryIndex: 0,
+      ref: `item:${item}@r${changedAt}`,
+    });
+
+    // 同一草案换成当前基线即可提案：警告不是结论，也不阻断。
+    const fresh = buildRequirementProposalCommand(
+      svc.state,
+      {
+        draft: draft(version, changedAt, [
+          { kind: 'evidence', text: '事项变了', refs: [`item:${item}`] },
+        ]),
+        proposalId: 'proposal:fresh',
+      },
+      context(),
+    );
+    expect(fresh.ok).toBe(true);
+  });
+
+  it('proposal 前后除新增 plan.proposed 外实体 / 条件 / 证据 / 进度 / 版本字段不变', () => {
+    const svc = makeService('论证项目');
+    const version = addVersion(svc);
+    const goal = addGoal(svc, version, '目标 A');
+    const item = addNode(svc, version, '事项 A', {
+      criteria: [{ description: '测试通过' }],
+    });
+    const criterionId = svc.state.items[item]!.criteria[0]!.id;
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'https://example.test/report',
+      criterionIds: [criterionId],
+    });
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item,
+      kind: 'implementation',
+      content: '完成一半',
+    });
+    svc.dispatch({ type: 'set_progress', nodeId: item, value: 0.5 });
+
+    const snapshot = () => {
+      const { revision: _revision, updatedAt: _updatedAt, ...project } = svc.state.project;
+      return JSON.parse(
+        JSON.stringify({
+          project,
+          versions: svc.state.versions,
+          items: svc.state.items,
+          systems: svc.state.systems,
+          goals: svc.state.goals,
+        }),
+      ) as unknown;
+    };
+    const before = snapshot();
+    const eventCount = svc.state.events.length;
+
+    const built = buildRequirementProposalCommand(
+      svc.state,
+      {
+        draft: draft(version, svc.revision, [
+          {
+            kind: 'problem',
+            text: '问题',
+            refs: [`item:${item}`, `goal:${goal}`],
+          },
+        ]),
+        proposalId: 'proposal:readonly',
+      },
+      context(),
+    );
+    expect(built.ok).toBe(true);
+    if (!built.ok) throw new Error('期望提案可记录');
+    expect(snapshot()).toEqual(before);
+
+    svc.dispatch(built.command);
+    expect(snapshot()).toEqual(before);
+    expect(svc.state.events.length).toBe(eventCount + 1);
+    expect(svc.state.events.at(-1)!.type).toBe('plan.proposed');
   });
 });

@@ -82,7 +82,7 @@ export const REQUIREMENT_REF_MAX_LENGTH = 200;
 export const REQUIREMENT_REFS_LIMIT = 20;
 
 /** 单条论证最多取代多少条旧论证。 */
-export const REQUIREMENT_SUPERSEDES_LIMIT = 20;
+export const REQUIREMENT_SUPERSEDES_LIMIT = 10;
 
 /** 提案 reason 上限；与 record_proposal 的 reason 校验一致。 */
 export const REQUIREMENT_PROPOSAL_REASON_LIMIT = 500;
@@ -225,8 +225,10 @@ function stringArrayOf(value: unknown): string[] | null {
  * 不伪造默认值；可选字段缺失保持 null / 空数组。
  */
 export function requirementRecordedOfEvent(event: DomainEvent): RequirementEntry | null {
+  if (event === null || typeof event !== 'object') return null;
   if (event.type !== REQUIREMENT_RECORDED_EVENT_TYPE) return null;
-  const payload = event.payload ?? {};
+  const payload = event.payload;
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return null;
   const requirementId = nonEmptyTextOf(payload['requirementId']);
   const versionId = nonEmptyTextOf(payload['versionId']);
   const kind = payload['kind'];
@@ -237,6 +239,7 @@ export function requirementRecordedOfEvent(event: DomainEvent): RequirementEntry
   const refs = stringArrayOf(payload['refs']);
   const supersedes = stringArrayOf(payload['supersedes']);
   if (refs === null || supersedes === null) return null;
+  const revision = factRevisionOfEvent(event);
   return {
     requirementId,
     versionId,
@@ -248,20 +251,49 @@ export function requirementRecordedOfEvent(event: DomainEvent): RequirementEntry
     reason: nonEmptyTextOf(payload['reason']),
     status: 'active',
     supersededBy: null,
-    projectId: event.projectId,
-    eventId: event.eventId,
-    projectRevision: event.projectRevision,
-    recordedAt: event.occurredAt,
-    actorId: event.actorId,
+    projectId: typeof event.projectId === 'string' ? event.projectId : '',
+    eventId: typeof event.eventId === 'string' ? event.eventId : '',
+    projectRevision: revision ?? 0,
+    recordedAt: typeof event.occurredAt === 'string' ? event.occurredAt : '',
+    actorId: typeof event.actorId === 'string' ? event.actorId : '',
     actorType: event.actorType,
   };
+}
+
+/** 环上的论证 id；自指边在构图前已排除，坏边（目标不存在）也已忽略。 */
+function cyclicRequirementIds(edges: ReadonlyMap<string, ReadonlySet<string>>): Set<string> {
+  const visitState = new Map<string, 0 | 1 | 2>();
+  const stack: string[] = [];
+  const cyclic = new Set<string>();
+  const visit = (node: string): void => {
+    visitState.set(node, 1);
+    stack.push(node);
+    for (const next of edges.get(node) ?? []) {
+      const status = visitState.get(next) ?? 0;
+      if (status === 0) {
+        visit(next);
+      } else if (status === 1) {
+        const at = stack.lastIndexOf(next);
+        for (let index = at; index < stack.length; index += 1) cyclic.add(stack[index]!);
+      }
+    }
+    stack.pop();
+    visitState.set(node, 2);
+  };
+  for (const node of edges.keys()) {
+    if ((visitState.get(node) ?? 0) === 0) visit(node);
+  }
+  return cyclic;
 }
 
 /**
  * 指定版本的全部论证，按 revision / 事件顺序排列。
  *
  * 取代关系只由要求里的 supersedes 推导：被取代的论证标 superseded，
- * 同一目标只认第一条取代事实，不静默回退。坏 payload 跳过。
+ * 同一目标只认第一条取代事实，不静默回退。
+ *
+ * 旧 / 畸形事件守卫：坏 payload 跳过；同一 requirementId 只认最早一条；
+ * 自指边和成环边被忽略（相关条目保持 active），不伪造一个环上的状态。
  */
 export function requirementEntriesOfVersion(
   state: ProjectState,
@@ -270,6 +302,7 @@ export function requirementEntriesOfVersion(
   const events = Array.isArray(state.events) ? state.events : [];
   const indexed: Array<{ entry: RequirementEntry; index: number }> = [];
   events.forEach((event, index) => {
+    if (event === null || typeof event !== 'object') return;
     if (event.projectId !== state.project.id) return;
     const entry = requirementRecordedOfEvent(event);
     if (entry === null || entry.versionId !== versionId) return;
@@ -280,16 +313,31 @@ export function requirementEntriesOfVersion(
       left.entry.projectRevision - right.entry.projectRevision || left.index - right.index,
   );
   const byId = new Map<string, RequirementEntry>();
-  for (const { entry } of indexed) byId.set(entry.requirementId, entry);
   for (const { entry } of indexed) {
+    if (!byId.has(entry.requirementId)) byId.set(entry.requirementId, entry);
+  }
+  const edges = new Map<string, Set<string>>();
+  for (const entry of byId.values()) {
+    const targets = new Set<string>();
     for (const targetId of entry.supersedes) {
+      if (targetId === entry.requirementId) continue;
+      if (!byId.has(targetId)) continue;
+      targets.add(targetId);
+    }
+    edges.set(entry.requirementId, targets);
+  }
+  const cyclic = cyclicRequirementIds(edges);
+  for (const entry of byId.values()) {
+    if (cyclic.has(entry.requirementId)) continue;
+    for (const targetId of edges.get(entry.requirementId) ?? []) {
+      if (cyclic.has(targetId)) continue;
       const target = byId.get(targetId);
       if (target === undefined || target.status !== 'active') continue;
       target.status = 'superseded';
       target.supersededBy = entry.requirementId;
     }
   }
-  return indexed.map((item) => item.entry);
+  return [...byId.values()];
 }
 
 function entryCounts(entries: readonly RequirementEntry[]): RequirementEntryCounts {
@@ -372,6 +420,21 @@ export interface RequirementFact {
   label: string;
   /** 来源自身状态 / 分类；没有时为 null。 */
   detail: string | null;
+  /**
+   * 来源最后一次变化的项目 revision；无法从事件流计算（例如调用方注入的 Q&A）时为 null。
+   * 只用于识别「同一事实是否在基线之后变化」，不解释变化语义。
+   */
+  sourceRevision: number | null;
+}
+
+/**
+ * 事实指纹：事实 id + 来源 revision。
+ * 只回答「是不是同一修订」，不回答「改了什么」；来源 revision 未知时显式写 unknown。
+ */
+export function requirementFactFingerprint(
+  fact: Pick<RequirementFact, 'ref' | 'sourceRevision'>,
+): string {
+  return `${fact.ref}@${fact.sourceRevision === null ? 'unknown' : `r${fact.sourceRevision}`}`;
 }
 
 /** 一条对账子句；没有对账时为 delivery 伪子句。 */
@@ -584,8 +647,107 @@ function factOf(
   id: string,
   label: string,
   detail: string | null = null,
+  sourceRevision: number | null = null,
 ): RequirementFact {
-  return { ref: `${kind}:${id}`, kind, id, label, detail };
+  return { ref: `${kind}:${id}`, kind, id, label, detail, sourceRevision };
+}
+
+/** 事件的项目 revision；缺失 / 非法时为 null，不猜测。 */
+function factRevisionOfEvent(event: DomainEvent): number | null {
+  const value = (event as { projectRevision?: unknown }).projectRevision;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+}
+
+/** payload 里可能标识来源实体的字段；只按 id 建索引，不读文本语义。 */
+const FACT_ID_KEYS: ReadonlySet<string> = new Set([
+  'goalId',
+  'goalIds',
+  'itemId',
+  'itemIds',
+  'versionId',
+  'versionIds',
+  'systemIds',
+  'inquiryId',
+  'requirementId',
+  'conclusionId',
+  'decisionId',
+  'targetId',
+  'findingId',
+  'criterionId',
+  'evidenceId',
+  'changeId',
+  'proposalId',
+  'planId',
+  'reviewId',
+  'key',
+]);
+
+interface FactRevisionIndex {
+  /** 任意事件 nodeId → 最大 revision。 */
+  byNode: Map<string, number>;
+  /** payload 中出现的稳定 id → 最大 revision。 */
+  byPayload: Map<string, number>;
+  /** 版本自身事件（version.*）→ 最大 revision。 */
+  byVersionEvent: Map<string, number>;
+}
+
+function bumpRevision(map: Map<string, number>, id: string, revision: number): void {
+  if (id.length === 0) return;
+  const current = map.get(id);
+  if (current === undefined || revision > current) map.set(id, revision);
+}
+
+/** 递归收集 payload 里的 id 字符串；只认固定字段名，不把自由文本当引用。 */
+function collectFactIds(value: unknown, key: string, apply: (id: string) => void): void {
+  if (typeof value === 'string') {
+    if (FACT_ID_KEYS.has(key)) apply(value.trim());
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectFactIds(item, key, apply);
+    return;
+  }
+  if (value === null || typeof value !== 'object') return;
+  for (const [childKey, child] of Object.entries(value as Record<string, unknown>)) {
+    collectFactIds(child, childKey, apply);
+  }
+}
+
+/**
+ * 只读事件索引：把每条来源事实映射到它最后一次变化的项目 revision。
+ * 旧 / 畸形事件按字段守卫跳过，不重放、不修复。
+ */
+function buildFactRevisionIndex(state: ProjectState): FactRevisionIndex {
+  const index: FactRevisionIndex = {
+    byNode: new Map(),
+    byPayload: new Map(),
+    byVersionEvent: new Map(),
+  };
+  const events = Array.isArray(state.events) ? state.events : [];
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue;
+    if (event.projectId !== state.project.id) continue;
+    const revision = factRevisionOfEvent(event);
+    if (revision === null) continue;
+    const nodeId = typeof event.nodeId === 'string' ? event.nodeId : null;
+    if (nodeId !== null) {
+      bumpRevision(index.byNode, nodeId, revision);
+      if (typeof event.type === 'string' && event.type.startsWith('version.')) {
+        bumpRevision(index.byVersionEvent, nodeId, revision);
+      }
+    }
+    collectFactIds(event.payload, '', (id) => bumpRevision(index.byPayload, id, revision));
+  }
+  return index;
+}
+
+/** 事实 id 的来源 revision：node 与 payload 索引取最大；都不命中为 null。 */
+function sourceRevisionOf(index: FactRevisionIndex, id: string): number | null {
+  const byNode = index.byNode.get(id);
+  const byPayload = index.byPayload.get(id);
+  if (byNode === undefined) return byPayload ?? null;
+  if (byPayload === undefined) return byNode;
+  return Math.max(byNode, byPayload);
 }
 
 /**
@@ -775,6 +937,7 @@ export function buildRequirementContext(
   const limits = resolveLimits(options.limit);
   const version = resolveVersion(state, versionRef);
   const scope = effectiveScope(state, version.id, { generatedAt: options.generatedAt });
+  const revisions = buildFactRevisionIndex(state);
 
   const versionRecord = state.versions[version.id]!;
   const clauseEntries: RequirementClauseEntry[] =
@@ -805,7 +968,13 @@ export function buildRequirementContext(
 
   // 事实索引的各节先取全量，再由统一 limit 截断。
   const goalAll: RequirementFact[] = scope.goals.map((goal) =>
-    factOf('goal', goal.id, goal.name, `${goal.kind} · ${goal.status}`),
+    factOf(
+      'goal',
+      goal.id,
+      goal.name,
+      `${goal.kind} · ${goal.status}`,
+      sourceRevisionOf(revisions, goal.id),
+    ),
   );
   const itemsAll: ItemRecord[] = descendantItemIds(state, version.id)
     .map((id) => state.items[id])
@@ -814,7 +983,9 @@ export function buildRequirementContext(
         item !== undefined && item.deletedAt === null && item.status !== 'cancelled',
     )
     .sort((left, right) => compareText(left.id, right.id));
-  const itemFactsAll = itemsAll.map((item) => factOf('item', item.id, item.name, item.status));
+  const itemFactsAll = itemsAll.map((item) =>
+    factOf('item', item.id, item.name, item.status, sourceRevisionOf(revisions, item.id)),
+  );
   const qaAll = [...(options.versionQa ?? [])]
     .filter((entry) => entry.confirmed && entry.versionId === version.id)
     .sort(
@@ -826,7 +997,15 @@ export function buildRequirementContext(
     generatedAt: options.generatedAt,
     version: version.id,
     status: 'active',
-  }).entries.map((entry) => factOf('memory', entry.id, entry.text, entry.kind));
+  }).entries.map((entry) =>
+    factOf(
+      'memory',
+      entry.id,
+      entry.text,
+      entry.kind,
+      sourceRevisionOf(revisions, entry.source.id),
+    ),
+  );
   const eventCount = Array.isArray(state.events) ? state.events.length : 0;
   const inScope = versionInquiryScope(state, version.id);
   const openInquiries = buildInquiries(state, {
@@ -835,7 +1014,13 @@ export function buildRequirementContext(
     limit: Math.max(1, eventCount + 1),
   }).entries.filter(inScope);
   const inquiryAll = openInquiries.map((entry) =>
-    factOf('inquiry', entry.id, entry.question, entry.blocking ? 'blocking' : null),
+    factOf(
+      'inquiry',
+      entry.id,
+      entry.question,
+      entry.blocking ? 'blocking' : null,
+      entry.askedRevision,
+    ),
   );
   const itemIdSet = new Set(descendantItemIds(state, version.id));
   const openFindings = projectFindings(state).filter(
@@ -845,7 +1030,13 @@ export function buildRequirementContext(
       itemIdSet.has(finding.itemId),
   );
   const findingAll = openFindings.map((finding) =>
-    factOf('finding', finding.findingId, finding.note, `${finding.kind} · ${finding.findingStatus}`),
+    factOf(
+      'finding',
+      finding.findingId,
+      finding.note,
+      `${finding.kind} · ${finding.findingStatus}`,
+      finding.recordedRevision,
+    ),
   );
   const scopeAll = scope.decisions.map((decision) =>
     factOf(
@@ -853,11 +1044,18 @@ export function buildRequirementContext(
       decision.decisionId,
       `${decision.targetKind}:${decision.targetId}`,
       decision.resolution,
+      decision.projectRevision,
     ),
   );
 
   const facts: RequirementFact[] = [
-    factOf('version', version.id, version.name, version.status),
+    factOf(
+      'version',
+      version.id,
+      version.name,
+      version.status,
+      revisions.byVersionEvent.get(version.id) ?? null,
+    ),
     ...clauses.map((clause) =>
       factOf(
         'clause',
@@ -870,6 +1068,9 @@ export function buildRequirementContext(
             : clause.explained
               ? 'explained'
               : 'uncovered',
+        clause.source === 'delivery'
+          ? (revisions.byVersionEvent.get(version.id) ?? null)
+          : (revisions.byPayload.get(clause.key) ?? null),
       ),
     ),
     ...goalAll.slice(0, limits.goals),
@@ -1218,6 +1419,21 @@ export function parseRequirementDraft(value: unknown): RequirementDraft {
   }
   const requirements = rawRequirements.map(parseDraftEntry);
 
+  // 同一条论证只写一次：kind + text 完全相同的条目是重复，直接拒绝。
+  const seenEntries = new Map<string, number>();
+  requirements.forEach((entry, index) => {
+    const key = `${entry.kind}\u0000${entry.text}`;
+    const first = seenEntries.get(key);
+    if (first !== undefined) {
+      throw new DomainError(
+        'DUPLICATE',
+        `requirements[${index}] 与 requirements[${first}] 重复：${entry.kind} + 相同文本`,
+        { kind: entry.kind, text: entry.text, index, firstIndex: first },
+      );
+    }
+    seenEntries.set(key, index);
+  });
+
   return {
     schemaVersion: REQUIREMENT_DRAFT_SCHEMA_VERSION,
     version,
@@ -1251,21 +1467,72 @@ export function requirementDraftCommands(
   }));
 }
 
-/** 草案 refs 必须全部命中来源事实索引；未知引用一次列全，fail fast。 */
-function assertDraftRefs(draft: RequirementDraft, facts: readonly RequirementFact[]): void {
-  const known = new Set(facts.map((fact) => fact.ref));
-  for (const [index, entry] of draft.requirements.entries()) {
-    const unknown = (entry.refs ?? []).filter((ref) => !known.has(ref));
-    if (unknown.length === 0) continue;
-    throw invalid(
-      `第 ${index + 1} 条 refs 未命中来源事实索引：${unknown.join('、')}`,
-      {
-        index,
-        unknown,
-        known: [...known].slice(0, 50),
-      },
-    );
-  }
+/** 草案级 finding；code 固定小写，便于 CLI / Agent 稳定判断。 */
+export interface RequirementProposalFinding {
+  code: string;
+  severity: 'blocking' | 'warning';
+  message: string;
+  /** 0 开始的草案条目下标；草案级问题为 null。 */
+  entryIndex: number | null;
+  /** 相关事实指纹或取代目标；无法定位时为 null。 */
+  ref: string | null;
+  commandIndex: number | null;
+  entityId: string | null;
+}
+
+/** 固定 finding code 顺序；同 code 保持产生顺序。 */
+export const REQUIREMENT_PROPOSAL_FINDING_CODES = [
+  'stale_base',
+  'unknown_fact',
+  'stale_fact',
+] as const;
+
+function requirementFinding(
+  code: string,
+  severity: RequirementProposalFinding['severity'],
+  message: string,
+  extra: Partial<
+    Pick<RequirementProposalFinding, 'entryIndex' | 'ref' | 'commandIndex' | 'entityId'>
+  > = {},
+): RequirementProposalFinding {
+  return {
+    code,
+    severity,
+    message,
+    entryIndex: extra.entryIndex ?? null,
+    ref: extra.ref ?? null,
+    commandIndex: extra.commandIndex ?? null,
+    entityId: extra.entityId ?? null,
+  };
+}
+
+/** 稳定排序：已知 requirement code 按固定顺序，其余（plan 规则）保持原相对顺序排在后面。 */
+export function sortRequirementFindings(
+  findings: readonly RequirementProposalFinding[],
+): RequirementProposalFinding[] {
+  const rank = new Map<string, number>(
+    REQUIREMENT_PROPOSAL_FINDING_CODES.map((code, index) => [code, index]),
+  );
+  return findings
+    .map((finding, index) => ({ finding, index }))
+    .sort((left, right) => {
+      const leftRank = rank.get(left.finding.code) ?? REQUIREMENT_PROPOSAL_FINDING_CODES.length;
+      const rightRank = rank.get(right.finding.code) ?? REQUIREMENT_PROPOSAL_FINDING_CODES.length;
+      return leftRank - rightRank || left.index - right.index;
+    })
+    .map((entry) => entry.finding);
+}
+
+function planFindingToRequirement(finding: PlanCheckFinding): RequirementProposalFinding {
+  return {
+    code: finding.code,
+    severity: finding.severity,
+    message: finding.message,
+    entryIndex: null,
+    ref: null,
+    commandIndex: finding.commandIndex,
+    entityId: finding.entityId,
+  };
 }
 
 export interface BuildRequirementProposalInput {
@@ -1287,7 +1554,7 @@ export interface RequirementProposalSummary {
   requirementCount: number;
   blocking: number;
   warning: number;
-  findings: PlanCheckFinding[];
+  findings: RequirementProposalFinding[];
 }
 
 export type BuildRequirementProposalResult =
@@ -1306,7 +1573,8 @@ export type BuildRequirementProposalResult =
  *
  * 分工：
  * - 结构 / 长度 / 草案内唯一性由 parseRequirementDraft 校验；
- * - baseRevision 必须等于当前 revision，refs 必须命中当前上下文的事实索引；
+ * - baseRevision 过期报 stale_base（blocking），refs 未命中报 unknown_fact（blocking），
+ *   ref 仍在但来源 revision 晚于基线报 stale_fact（warning，不阻断）；
  * - 版本存在性、状态、supersedes 有效性由命令层预演校验；
  * - 只记录提案，不批准、不执行内嵌命令。
  *
@@ -1323,26 +1591,69 @@ export function buildRequirementProposalCommand(
     generatedAt: state.project.updatedAt,
     ...(input.versionQa === undefined ? {} : { versionQa: input.versionQa }),
   });
-
-  if (draft.baseRevision !== requirementContext.baseRevision) {
-    throw new DomainError(
-      'VERSION_CONFLICT',
-      `草案基线 revision ${draft.baseRevision} 已过期：当前 revision ${requirementContext.baseRevision}`,
-      {
-        baselineRevision: draft.baseRevision,
-        currentRevision: requirementContext.baseRevision,
-        versionId: version.id,
-      },
-    );
-  }
-  assertDraftRefs(draft, requirementContext.facts);
-
   const commands = requirementDraftCommands(version.id, draft);
   const proposalId = (draft.proposalId ?? input.proposalId ?? '').trim();
   if (proposalId.length === 0) {
     throw invalid('缺少提案 id：草案 proposalId 或调用方生成的 proposalId');
   }
   const planId = draft.planId ?? proposalId;
+
+  const findings: RequirementProposalFinding[] = [];
+  if (draft.baseRevision !== requirementContext.baseRevision) {
+    findings.push(
+      requirementFinding(
+        'stale_base',
+        'blocking',
+        `草案基线 revision ${draft.baseRevision} 已过期：当前 revision ${requirementContext.baseRevision}，请重新读取 requirement context`,
+        { entityId: version.id },
+      ),
+    );
+  }
+
+  const factByRef = new Map(requirementContext.facts.map((fact) => [fact.ref, fact]));
+  draft.requirements.forEach((entry, entryIndex) => {
+    for (const ref of entry.refs ?? []) {
+      const fact = factByRef.get(ref);
+      if (fact === undefined) {
+        findings.push(
+          requirementFinding(
+            'unknown_fact',
+            'blocking',
+            `requirements[${entryIndex}].refs 未命中来源事实索引：${ref}`,
+            { entryIndex, ref },
+          ),
+        );
+        continue;
+      }
+      if (fact.sourceRevision === null || fact.sourceRevision <= draft.baseRevision) continue;
+      const fingerprint = requirementFactFingerprint(fact);
+      findings.push(
+        requirementFinding(
+          'stale_fact',
+          'warning',
+          `requirements[${entryIndex}].refs 引用的事实自基线后已变化：${fingerprint}（草案基线 r${draft.baseRevision}，来源 r${fact.sourceRevision}）；请重新核对，不自动套用`,
+          { entryIndex, ref: fingerprint, entityId: fact.id },
+        ),
+      );
+    }
+  });
+
+  const ordered = sortRequirementFindings(findings);
+  const blocking = ordered.filter((finding) => finding.severity === 'blocking').length;
+  const warning = ordered.length - blocking;
+  if (blocking > 0) {
+    return {
+      ok: false,
+      proposalId,
+      planId,
+      baselineRevision: draft.baseRevision,
+      versionId: version.id,
+      requirementCount: commands.length,
+      blocking,
+      warning,
+      findings: ordered,
+    };
+  }
 
   const built = buildRecordProposalCommand(
     state,
@@ -1357,16 +1668,14 @@ export function buildRequirementProposalCommand(
     context,
   );
 
+  const merged = sortRequirementFindings([
+    ...ordered,
+    ...built.findings.map(planFindingToRequirement),
+  ]);
+  const mergedBlocking = merged.filter((finding) => finding.severity === 'blocking').length;
+  const mergedWarning = merged.length - mergedBlocking;
+
   if (!built.ok) {
-    const stale = built.findings.find((finding) => finding.code === 'baseline_stale');
-    if (stale !== undefined) {
-      throw new DomainError('VERSION_CONFLICT', stale.message, {
-        proposalId: built.proposalId,
-        planId: built.planId,
-        baselineRevision: built.baselineRevision,
-        currentRevision: state.project.revision,
-      });
-    }
     return {
       ok: false,
       proposalId: built.proposalId,
@@ -1374,9 +1683,9 @@ export function buildRequirementProposalCommand(
       baselineRevision: built.baselineRevision,
       versionId: version.id,
       requirementCount: commands.length,
-      blocking: built.blocking,
-      warning: built.warning,
-      findings: built.findings,
+      blocking: mergedBlocking,
+      warning: mergedWarning,
+      findings: merged,
     };
   }
 
@@ -1387,9 +1696,9 @@ export function buildRequirementProposalCommand(
     baselineRevision: built.baselineRevision,
     versionId: version.id,
     requirementCount: commands.length,
-    blocking: built.blocking,
-    warning: built.warning,
-    findings: built.findings,
+    blocking: mergedBlocking,
+    warning: mergedWarning,
+    findings: merged,
     command: built.command,
     commands,
     diff: built.diff,

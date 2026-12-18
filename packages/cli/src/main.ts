@@ -377,7 +377,8 @@ const HELP = `研发中台 CLI（rdhub）
                                         来源事实索引、草案合同与固定提示（只读）
   requirement propose --from <文件> [--dry-run] [--json]
                                         把 requirement-draft/v1 草案编译成一条 record_proposal
-                                        （只含 record_requirement）；--dry-run 只校验与预演，不落库
+                                        （只含 record_requirement）；基线过期 / 引用不存在阻断，
+                                        事实自基线后变化只警告；--dry-run 只校验与预演，不落库
 
  版本 Q&A（沉淀疑问与结论）
    qa list [--version <版本id>]           列出版本 Q&A（未确认的标记为讨论中）

@@ -3208,7 +3208,7 @@ describe('MCP 论证工具', () => {
         draft: requirementDraft(versionId, revision - 1, [{ kind: 'problem', text: '问题' }], {
           proposalId: 'proposal:mcp-requirement-stale',
         }),
-        code: 'VERSION_CONFLICT',
+        code: 'PLAN_CHECK_BLOCKED',
       },
       {
         label: '未知引用',
@@ -3218,7 +3218,7 @@ describe('MCP 论证工具', () => {
           [{ kind: 'problem', text: '问题', refs: ['memory:missing'] }],
           { proposalId: 'proposal:mcp-requirement-bad-ref' },
         ),
-        code: 'INVALID_ARGUMENT',
+        code: 'PLAN_CHECK_BLOCKED',
       },
       {
         label: 'assumption 缺可证伪条件',

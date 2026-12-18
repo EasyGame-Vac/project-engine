@@ -357,7 +357,7 @@ describe('propose 请求：只预演，不落库', () => {
     expect(summary.some((line) => line.includes('blocking 0 / warning 0'))).toBe(true);
   });
 
-  it('未知引用与过期基线走 core 错误，并映射为领域错误', () => {
+  it('未知引用与过期基线由 core 给出 blocking findings', () => {
     const svc = makeService();
     const versionId = addVersion(svc);
     const read = readRequirementContext(svc.state, versionId, { generatedAt: GENERATED_AT });
@@ -374,19 +374,28 @@ describe('propose 请求：只预演，不落库', () => {
       proposalId: 'proposal:web-2',
       context: context(),
     });
-    expect(unknownRef.ok).toBe(false);
-    if (unknownRef.ok) throw new Error('期望未知引用被拒绝');
-    expect(unknownRef.kind).toBe('domain');
-    expect(unknownRef.code).toBe('INVALID_ARGUMENT');
+    expect(unknownRef.ok).toBe(true);
+    if (!unknownRef.ok) throw new Error(unknownRef.message);
+    expect(unknownRef.result.ok).toBe(false);
+    expect(
+      unknownRef.result.findings.some(
+        (finding) => finding.code === 'unknown_fact' && finding.severity === 'blocking',
+      ),
+    ).toBe(true);
 
     const stale = proposeRequirementDraft(svc.state, {
       text: JSON.stringify({ ...skeleton, baseRevision: skeleton.baseRevision - 1 }),
       proposalId: 'proposal:web-3',
       context: context(),
     });
-    expect(stale.ok).toBe(false);
-    if (stale.ok) throw new Error('期望过期基线被拒绝');
-    expect(stale.code).toBe('VERSION_CONFLICT');
+    expect(stale.ok).toBe(true);
+    if (!stale.ok) throw new Error(stale.message);
+    expect(stale.result.ok).toBe(false);
+    expect(
+      stale.result.findings.some(
+        (finding) => finding.code === 'stale_base' && finding.severity === 'blocking',
+      ),
+    ).toBe(true);
   });
 
   it('命令层预演失败时返回 blocking，而不是成功或半成品提案', () => {
