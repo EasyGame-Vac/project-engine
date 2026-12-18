@@ -361,6 +361,38 @@ describe('承诺答辩上下文 promise-review/v1', () => {
     expect(open.message).toContain('用户会逐条回答');
   });
 
+  it('hints 固定 code 顺序并覆盖全部 9 个 code，每条 heuristic: true 且带 closeHint', () => {
+    expect([...PROMISE_REVIEW_HINT_CODES]).toEqual([
+      'expectation_missing',
+      'expectation_stale',
+      'alignment_missing',
+      'alignment_stale',
+      'clause_unserved',
+      'goal_unmapped',
+      'goal_without_verifiable_item',
+      'qa_unconfirmed',
+      'open_assumption',
+    ]);
+    const rich = richVersion();
+    const review = buildPromiseReview(rich.svc.state, rich.versionId, {
+      generatedAt: rich.svc.state.project.updatedAt,
+      versionQa: rich.versionQa,
+    });
+    for (const hint of review.hints) {
+      expect(hint.heuristic).toBe(true);
+      expect(hint.closeHint.length).toBeGreaterThan(0);
+    }
+
+    const noExpectationSvc = makeService('无预期项目');
+    const noExpectation = addVersion(noExpectationSvc, 'V0.2', '尚未定义预期的交付');
+    const missing = buildPromiseReview(noExpectationSvc.state, noExpectation, {
+      generatedAt: noExpectationSvc.state.project.updatedAt,
+    });
+    expect(missing.hints.map((hint) => hint.code)).toContain('expectation_missing');
+    expect(missing.hints.every((hint) => hint.heuristic === true)).toBe(true);
+    expect(missing.hints.every((hint) => hint.closeHint.length > 0)).toBe(true);
+  });
+
   it('无对账版本：显式空态，不伪造承诺', () => {
     const svc = makeService('空版本项目');
     const versionId = addVersion(svc, 'V0.1', '尚未对账');
@@ -511,6 +543,68 @@ describe('承诺草案 promise-draft/v1', () => {
     expect(parse({ reason: 'x'.repeat(2001) }).message).toContain('不能超过');
   });
 
+  it('重复 (kind, 引用) 稳定拒绝；不同 kind 引用同一对象允许', () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ kind: 'clause', clauseKey: 'clause-1' }, 'clauseKey'],
+      [{ kind: 'goal', goalId: 'goal-1' }, 'goalId'],
+      [{ kind: 'qa', qaId: 'qa-1' }, 'qaId'],
+      [{ kind: 'memory', memoryId: 'memory-1' }, 'memoryId'],
+      [{ kind: 'inquiry', inquiryId: 'inquiry-1' }, 'inquiryId'],
+    ];
+    for (const [overrides, field] of cases) {
+      const error = catchDomainError(() =>
+        parsePromiseDraft({
+          ...validDraft('version_1', [validIssue(overrides), validIssue(overrides)]),
+        }),
+      );
+      expect(error.code).toBe('DUPLICATE');
+      expect(error.details['field']).toBe(field);
+      expect(error.details['id']).toBeDefined();
+      expect(error.details['issueIndex']).toBe(1);
+      expect(error.details['firstIndex']).toBe(0);
+    }
+
+    const differentKinds = parsePromiseDraft({
+      ...validDraft('version_1', [
+        validIssue({ kind: 'clause', clauseKey: 'shared-1' }),
+        validIssue({ kind: 'goal', clauseKey: 'shared-1' }),
+        validIssue({ kind: 'clause', clauseKey: 'clause-2' }),
+      ]),
+    });
+    expect(differentKinds.issues).toHaveLength(3);
+  });
+
+  it('blocking issue 最多 5 条：恰好 5 条允许，第 6 条稳定拒绝；非 blocking 不受此限', () => {
+    const five = parsePromiseDraft({
+      ...validDraft(
+        'version_1',
+        Array.from({ length: 5 }, () => validIssue({ blocking: true })),
+      ),
+    });
+    expect(five.issues).toHaveLength(5);
+
+    const error = catchDomainError(() =>
+      parsePromiseDraft({
+        ...validDraft(
+          'version_1',
+          Array.from({ length: 6 }, () => validIssue({ blocking: true })),
+        ),
+      }),
+    );
+    expect(error.code).toBe('INVALID_ARGUMENT');
+    expect(error.details['field']).toBe('issues');
+    expect(error.details['blocking']).toBe(6);
+    expect(error.details['limit']).toBe(5);
+
+    const nonBlocking = parsePromiseDraft({
+      ...validDraft(
+        'version_1',
+        Array.from({ length: 10 }, () => validIssue({ blocking: false })),
+      ),
+    });
+    expect(nonBlocking.issues).toHaveLength(10);
+  });
+
   it('引用校验：版本、子句、目标、Q&A、记忆、问询存在且未回答', () => {
     const rich = richVersion();
     const baseIssue = validIssue({
@@ -543,8 +637,14 @@ describe('承诺草案 promise-draft/v1', () => {
     expectMissing({ kind: 'clause', clauseKey: 'clause_missing' }, 'clauseKey');
     expectMissing({ kind: 'goal', goalId: 'goal_missing' }, 'goalId');
     expectMissing({ kind: 'qa', qaId: 'qa_missing' }, 'qaId');
+    expectMissing({ kind: 'qa', qaId: 'qa-other-version' }, 'qaId');
     expectMissing({ kind: 'memory', memoryId: 'memory_missing' }, 'memoryId');
     expectMissing({ kind: 'inquiry', inquiryId: 'inquiry_missing' }, 'inquiryId');
+
+    // 归属校验：别的版本的目标不能引用。
+    const otherVersion = addVersion(rich.svc, 'V9.9', '其它版本交付');
+    const otherGoalId = addGoal(rich.svc, otherVersion, '其它版本目标');
+    expectMissing({ kind: 'goal', goalId: otherGoalId }, 'goalId');
 
     const answeredDraft = parsePromiseDraft({
       ...validDraft(rich.versionId, [validIssue({ kind: 'inquiry', inquiryId: rich.answeredInquiryId })]),

@@ -2586,10 +2586,10 @@ function renderPromiseReview(context: PromiseReview): string {
     lines.push(`  - [${finding.severity}] ${finding.code}：${finding.message}`);
   }
   lines.push('');
-  lines.push(`启发式提示（${context.hints.length}，不是结论）：`);
+  lines.push(`启发式提示（${context.hints.length}，启发式、不是结论）：`);
   if (context.hints.length === 0) lines.push('  （无）');
   for (const hint of context.hints) {
-    lines.push(`  - [${hint.severity}] ${hint.code}：${hint.message}`);
+    lines.push(`  - [启发式/${hint.severity}] ${hint.code}：${hint.message}`);
     if (hint.refs.length > 0) lines.push(`      refs：${hint.refs.join(', ')}`);
     lines.push(`      关闭：${hint.closeHint}`);
   }
@@ -2600,7 +2600,7 @@ function renderPromiseReview(context: PromiseReview): string {
     `  协议：${context.draft.schemaVersion} · issue kind：${context.draft.issueKinds.join(' / ')}`,
   );
   lines.push(
-    `  上限：issues ${context.draft.limits.issues} / reason ${context.draft.limits.reason} / text ${context.draft.limits.text} / options ${context.draft.limits.options} / proposal reason ${context.draft.limits.proposalReason}`,
+    `  上限：issues ${context.draft.limits.issues} / blocking ${context.draft.limits.blocking} / reason ${context.draft.limits.reason} / text ${context.draft.limits.text} / options ${context.draft.limits.options} / proposal reason ${context.draft.limits.proposalReason}`,
   );
   lines.push(`  版本：${context.draft.versionId}`);
   lines.push(`  issue：${context.draft.issue}`);

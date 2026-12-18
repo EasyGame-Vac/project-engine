@@ -311,7 +311,7 @@ export function promiseReviewSummaryLines(review: PromiseReview): string[] {
     `Q&A 已确认 ${review.confirmedQa.length} 条 / 讨论中 ${review.unconfirmedQa.length} 条`,
     `有效记忆 ${memory.entries.length} 条（共 ${memory.total} 条${memory.truncated ? '，已截断' : ''}）`,
     `未答问询 ${inquiries.entries.length} 条（共 ${inquiries.total} 条${inquiries.truncated ? '，已截断' : ''}）`,
-    `当前发现 ${review.findings.length} 条 · 启发式提示 ${review.hints.length} 条`,
+    `当前发现 ${review.findings.length} 条 · 启发式提示 ${review.hints.length} 条（启发式，不是结论）`,
   ];
 }
 
@@ -466,7 +466,7 @@ export function promiseDraftContractLines(draft: PromiseReview['draft']): string
   const limits = draft.limits;
   return [
     `协议：${draft.schemaVersion} · issue kind：${draft.issueKinds.join(' / ')}`,
-    `上限：issues ${limits.issues} 条 · reason ${limits.reason} 字 · claim/question/note ${limits.text} 字 · options ${limits.options} 条 · intent ${limits.intent} 字 · 提案 reason ${limits.proposalReason} 字`,
+    `上限：issues ${limits.issues} 条 · blocking ${limits.blocking} 条 · reason ${limits.reason} 字 · claim/question/note ${limits.text} 字 · options ${limits.options} 条 · intent ${limits.intent} 字 · 提案 reason ${limits.proposalReason} 字`,
     `版本：${draft.versionId}`,
     `issue：${draft.issue}`,
     `校验：${draft.check}`,

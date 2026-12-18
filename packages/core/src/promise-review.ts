@@ -12,6 +12,9 @@
  * promise-draft/v1 只做结构与引用校验：
  * - 每条 issue 固定映射为一条 record_inquiry（scope=version、scopeId=versionId、
  *   blocking 缺省 false）；
+ * - 同一 (kind, 引用) 重复稳定拒绝；blocking issue 最多 5 条，超出稳定拒绝；
+ * - 每类引用都校验存在性与归属 / 时效（clauseKey 当前对账、goalId 属于版本、
+ *   qaId 来自注入的版本 Q&A、memoryId 在版本 / 项目有效范围、inquiryId 仍未回答）；
  * - 领域语义（版本 / 目标 / 问询是否存在、实体是否活跃、基线是否过期…）全部交给命令层
  *   execute / checkPlan / simulatePlan，不复制第二套规则。
  *
@@ -76,6 +79,9 @@ export const PROMISE_REVIEW_LIMIT = 50;
 
 /** 一份草案最多多少条 issue：与 record_proposal 内嵌命令上限一致。 */
 export const PROMISE_DRAFT_ISSUE_LIMIT = PROPOSAL_COMMAND_LIMIT;
+
+/** 一份草案最多多少条 blocking issue；超过稳定拒绝，避免一次塞入几十条阻塞问题。 */
+export const PROMISE_DRAFT_BLOCKING_LIMIT = 5;
 
 /** 草案 reason 上限；同时作为提案原因的一部分，实际落库还须满足提案的 500 字上限。 */
 export const PROMISE_DRAFT_REASON_LIMIT = 2000;
@@ -235,6 +241,7 @@ export interface PromiseDraftContract {
   issueKinds: readonly PromiseIssueKind[];
   limits: {
     issues: number;
+    blocking: number;
     reason: number;
     text: number;
     options: number;
@@ -325,6 +332,7 @@ function draftContractOf(): PromiseDraftContract {
     issueKinds: PROMISE_ISSUE_KINDS,
     limits: {
       issues: PROMISE_DRAFT_ISSUE_LIMIT,
+      blocking: PROMISE_DRAFT_BLOCKING_LIMIT,
       reason: PROMISE_DRAFT_REASON_LIMIT,
       text: PROMISE_DRAFT_TEXT_LIMIT,
       options: INQUIRY_OPTION_LIMIT,
@@ -352,7 +360,7 @@ function boundaryOf(): PromiseContextBoundary {
     facts:
       '版本承诺 / 预期 / 目标来自 brief/v1，对账子句与范围决定来自 alignment/v1，记忆来自 memory/v1，问询来自 inquiry/v1，发现来自 mission/v1；本包不重算规则。',
     hints: '提示汇总既有投影并固定标注 heuristic: true；只是注意力，不是结论，不改变任何状态。',
-    draft: '草案只校验结构与引用存在性；领域语义由命令层 execute / checkPlan / simulatePlan 校验。',
+    draft: '草案只校验结构（含重复引用与 blocking 上限）与引用时效 / 归属；领域语义由命令层 execute / checkPlan / simulatePlan 校验。',
     apply: 'promise propose 只写提案；批准与应用是独立步骤，应用前版本 / 目标 / 事项 / 问询不变。',
     statement:
       '问题是输入，不是结论：草案只是待回答的问题，回答也不替代验收门禁；所有写入只能通过显式提案与批准完成。',
@@ -914,11 +922,65 @@ function parseIssue(value: unknown, index: number): PromiseDraftIssue {
   };
 }
 
+/** issue 上需要做引用时效 / 归属校验的字段；顺序固定，供重复引用守卫稳定报错。 */
+const ISSUE_REFERENCE_FIELDS = [
+  'clauseKey',
+  'goalId',
+  'qaId',
+  'memoryId',
+  'inquiryId',
+] as const;
+
+type IssueReferenceField = (typeof ISSUE_REFERENCE_FIELDS)[number];
+
+/** 同一 kind 重复引用同一对象稳定拒绝；与 kind 一起构成 (kind, 引用) 键。 */
+function assertUniqueIssueReferences(issues: readonly PromiseDraftIssue[]): void {
+  const seen = new Map<string, { index: number }>();
+  issues.forEach((issue, index) => {
+    for (const field of ISSUE_REFERENCE_FIELDS) {
+      const id = issue[field];
+      if (id === undefined) continue;
+      const key = `${issue.kind}\u0000${field}\u0000${id}`;
+      const first = seen.get(key);
+      if (first !== undefined) {
+        throw new DomainError(
+          'DUPLICATE',
+          `同一 kind 重复引用同一对象：${issue.kind} / ${field} = ${id}`,
+          {
+            field,
+            kind: issue.kind,
+            id,
+            issueIndex: index,
+            firstIndex: first.index,
+          },
+        );
+      }
+      seen.set(key, { index });
+    }
+  });
+}
+
+/** blocking issue 有上限；超过稳定拒绝，不依赖模型自觉。 */
+function assertBlockingIssueLimit(issues: readonly PromiseDraftIssue[]): void {
+  const blocking = issues.filter((issue) => issue.blocking === true).length;
+  if (blocking > PROMISE_DRAFT_BLOCKING_LIMIT) {
+    throw invalid(
+      `blocking issue 不能超过 ${PROMISE_DRAFT_BLOCKING_LIMIT} 条：${blocking}`,
+      {
+        field: 'issues',
+        blocking,
+        limit: PROMISE_DRAFT_BLOCKING_LIMIT,
+      },
+    );
+  }
+}
+
 /**
  * 解析 promise-draft/v1 的结构。
  *
- * 只做形状 / 类型 / 长度 / 数组上限 / 选项内部一致性校验；引用是否存在需要 state，
- * 见 assertPromiseDraftReferences；领域语义交给命令层 execute / checkPlan / simulatePlan。
+ * 只做形状 / 类型 / 长度 / 数组上限 / 选项内部一致性 / 重复引用与 blocking 上限校验；
+ * 引用是否存在 / 归属 / 是否仍未回答需要 state，见 assertPromiseDraftReferences；
+ * 领域语义交给命令层 execute / checkPlan / simulatePlan。
  */
 export function parsePromiseDraft(value: unknown): PromiseDraft {
   const record = draftRecord(value, '草案');
@@ -960,6 +1022,8 @@ export function parsePromiseDraft(value: unknown): PromiseDraft {
     );
   }
   const issues = rawIssues.map(parseIssue);
+  assertUniqueIssueReferences(issues);
+  assertBlockingIssueLimit(issues);
 
   return {
     schemaVersion: PROMISE_DRAFT_SCHEMA_VERSION,
@@ -994,6 +1058,8 @@ export function assertPromiseDraftReferences(
   draft: PromiseDraft,
   options: PromiseDraftReferenceOptions = {},
 ): void {
+  assertUniqueIssueReferences(draft.issues);
+  assertBlockingIssueLimit(draft.issues);
   const brief = buildVersionBrief(state, draft.versionId, {
     generatedAt: state.project.updatedAt,
     ...(options.versionQa === undefined ? {} : { versionQa: options.versionQa }),
