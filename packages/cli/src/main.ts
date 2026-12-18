@@ -42,6 +42,7 @@ import {
   buildBrief,
   buildCaptureContext,
   buildCaptureProposalCommand,
+  buildConverge,
   buildDeliveryReview,
   buildDeliveryJudgment,
   buildDeliveryProposalCommand,
@@ -138,6 +139,7 @@ import {
   type BriefInquiries,
   type BriefMemory,
   type BriefVersionQa,
+  type ConvergePlan,
   type DeliveryReview,
   type Handoff,
   type Inbox,
@@ -258,6 +260,8 @@ const HELP = `研发中台 CLI（rdhub）
                                        --dry-run 只校验与预演，不落库；批准与应用仍由人完成
   proof <版本> [--limit N] [--json]    承诺证明投影 promise-proof/v1：子句 → 目标 → 事项 → 条件 / 检查 / 审查，
                                         按固定 gap code 聚合计数并给出启发式提示（只读，不写事件）
+  converge <版本> [--json]            收敛计划 converge/v1：把交付审查、承诺证明、未决发现与未答问询
+                                        合成固定阶段行动清单（来源 code / 引用 / 严重度 / 命令或 TODO；只读）
   audit context <事项> [--json]
                                        核对上下文包：事项与版本承诺、必要条件的证据 / 检查（含输出尾部）/
                                        改动 / 发现 / 可证伪提示、本地 diff 工件（可用或不可用原因；只读）
@@ -3397,6 +3401,61 @@ async function sendCommand(
   return ctx.client.command(projectId, command, state.project.revision);
 }
 
+/** 收敛计划的人读输出；不在这里重算规则，全部字段来自 converge/v1。 */
+function renderConverge(plan: ConvergePlan): string {
+  const lines: string[] = [];
+  lines.push(`收敛计划：${plan.version.name}  (${plan.schemaVersion})`);
+  lines.push(
+    `  revision：${plan.revision}  状态：${plan.version.status}  预期：${
+      plan.version.expectation ?? '（未定义）'
+    }  交付进度：${formatPercent(plan.version.progress)}`,
+  );
+  lines.push(
+    `  动作：${plan.counts.total} 条（blocking ${plan.counts.blocking} / warning ${
+      plan.counts.warning
+    }）${plan.truncated ? '  （存在截断）' : ''}`,
+  );
+  if (plan.empty) lines.push('  （空态：没有需要收敛的来源条目）');
+
+  for (const stage of plan.stages) {
+    lines.push('');
+    lines.push(
+      `[${stage.stage}] ${stage.kept}/${stage.total} 条${stage.sourceTruncated ? '（来源已截断）' : ''}`,
+    );
+    if (stage.total === 0) {
+      lines.push('  （无）');
+      continue;
+    }
+    if (stage.truncated) {
+      lines.push(`  已截断：只显示前 ${stage.limit} 条，完整 ${stage.total} 条`);
+    }
+    for (const action of stage.actions) {
+      lines.push(`  [${action.severity}] ${action.code}  ref=${action.refId}`);
+      lines.push(`      为什么：${action.why}`);
+      if (action.command !== null) lines.push(`      命令：${action.command}`);
+      else lines.push(`      TODO：${action.todo ?? '来源没有给出关闭方式'}`);
+      if (action.refs.length > 0) {
+        lines.push(
+          `      引用：${action.refs.join('、')}${action.refsTruncated ? '（已截断）' : ''}`,
+        );
+      }
+    }
+  }
+
+  lines.push('');
+  if (plan.unknowns.length === 0) {
+    lines.push('未知：（无）');
+  } else {
+    lines.push(`未知：${plan.unknowns.length} 类`);
+    for (const unknown of plan.unknowns) {
+      lines.push(`  - [${unknown.stage}] ${unknown.code} ×${unknown.count}：${unknown.message}`);
+      if (unknown.refs.length > 0) lines.push(`      refs：${unknown.refs.join('、')}`);
+    }
+  }
+  lines.push(`revision：${plan.revision}（生成于 ${plan.generatedAt}）`);
+  return lines.join('\n');
+}
+
 /** 承诺证明的人读输出；--json 时才输出完整协议。 */
 function renderPromiseProof(proof: PromiseProof): string {
   const lines: string[] = [];
@@ -5867,6 +5926,32 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderPromiseProof(proof)}\n`);
+  },
+
+  /**
+   * 收敛计划：把版本已有的诊断投影合成固定阶段的只读行动计划。
+   * 只搬运来源 code / 引用 / 严重度 / 说明与关闭提示，不重判规则；
+   * generatedAt 注入 project.updatedAt，同一 revision 输出稳定，不产生事件。
+   */
+  async converge(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub converge <版本> [--json]');
+    const { project, state } = await loadModel(ctx, args);
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    let plan: ConvergePlan;
+    try {
+      plan = buildConverge(state, ref, {
+        generatedAt: state.project.updatedAt,
+        ...(versionQa.length === 0 ? {} : { versionQa }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(plan);
+      return;
+    }
+    process.stdout.write(`${renderConverge(plan)}\n`);
   },
 
   /**

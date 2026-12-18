@@ -47,3 +47,4 @@ export * from './retro-review.js';
 export * from './agent.js';
 export * from './promise-review.js';
 export * from './promise-proof.js';
+export * from './converge.js';
