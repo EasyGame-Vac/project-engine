@@ -33,6 +33,8 @@ import {
   buildAcceptanceProposalCommand,
   buildAlignment,
   buildAlignmentPacket,
+  buildAskContext,
+  buildAskProposalCommand,
   buildAuditContext,
   buildAuditProposalCommand,
   buildBrief,
@@ -48,7 +50,6 @@ import {
   buildInbox,
   buildInquiries,
   buildIntakeContext,
-  buildIntentRoute,
   buildJudgment,
   buildMemoryProposalCommand,
   buildMemoryReview,
@@ -144,6 +145,8 @@ import {
   type IntakeContext,
   type IntakeEntityKind,
   type IntentRoute,
+  type AskContext,
+  type AskSection,
   type MemoryEntry,
   type MemoryReview,
   type PromiseReview,
@@ -282,8 +285,12 @@ const HELP = `研发中台 CLI（rdhub）
   intake <文本> [--version <版本>] [--json]
                                        意图上下文：命中事项/系统/版本/目标/风险与版本上下文（只读）
   ask <文本> [--version <版本>] [--json]
-                                       意图路由：一句话 → 推荐流程 + 上下文命令 / 草案协议 / 提案命令 / 人的决定点
-                                       （只读建议，绝不自动执行；歧义时只提问）
+                                       问答上下文 ask-context/v1：问题 → 固定分节事实包 + 回答合同 + 路由
+                                       （只读；不声称理解语义，歧义时只给固定关键词分类）
+  ask propose --from <文件> [--version <版本>] [--dry-run] [--json]
+                                       把 answer-draft/v1 落成一条 record_proposal：每条 claim 至少一个引用，
+                                       引用必须存在于同一 revision 重算的事实包；校验通过后只记录提案，
+                                       不批准、不应用，也没有其它写入路径
   memory [--version <版本>] [--query <文本>] [--status active|superseded|retracted|all] [--limit N] [--json]
                                        项目记忆：方向/预期/推进/提案/裁决/目标移除/显式结论的只读结论账本
   memory add <文本> --kind decision|note|assumption --scope project|version|goal|item|system
@@ -2511,6 +2518,83 @@ function renderIntentRoute(route: IntentRoute): string {
 
   lines.push('');
   lines.push(`说明：${route.explanation}`);
+  return lines.join('\n');
+}
+
+const ASK_SECTION_TITLES: Record<string, string> = {
+  entities: '实体',
+  focus: '焦点',
+  blocking: '阻塞',
+  pending: '待决事项',
+  evidence: '证据与检查',
+  changes: '最近改动',
+  events: '相关事件',
+  memory: '记忆',
+};
+
+function renderAskSection(title: string, section: AskSection): string[] {
+  const lines: string[] = [];
+  lines.push(
+    `${title}：${section.total} 条${
+      section.truncated ? `（已截断，保留 ${section.kept}/${section.limit}）` : ''
+    }`,
+  );
+  if (section.facts.length === 0) {
+    lines.push('  （无）');
+    return lines;
+  }
+  for (const entry of section.facts) {
+    lines.push(
+      `  - ${entry.id}  ${entry.label}${entry.status === null ? '' : `  状态=${entry.status}`}`,
+    );
+    if (entry.detail !== null) lines.push(`      ${entry.detail}`);
+  }
+  return lines;
+}
+
+/** 问答上下文的人读分节；--json 时才输出完整协议。 */
+function renderAskContext(context: AskContext): string {
+  const lines: string[] = [];
+  lines.push(
+    `问答上下文：${context.schemaVersion} · revision ${context.revision} · 生成于 ${context.generatedAt}`,
+  );
+  lines.push(`问题：${context.question.length === 0 ? '（空）' : context.question}`);
+  lines.push(
+    `类别：${context.category}（${context.categoryReasons.join('、')}） · 焦点版本：${
+      context.focusVersionId ?? '（未确定）'
+    }`,
+  );
+  for (const id of [
+    'entities',
+    'focus',
+    'blocking',
+    'pending',
+    'evidence',
+    'changes',
+    'events',
+    'memory',
+  ] as const) {
+    lines.push('');
+    lines.push(...renderAskSection(ASK_SECTION_TITLES[id] ?? id, context[id]));
+  }
+  lines.push('');
+  lines.push(`未知：${context.unknown.length} 条`);
+  if (context.unknown.length === 0) lines.push('  （无）');
+  for (const entry of context.unknown) lines.push(`  - ${entry.code}  ${entry.message}`);
+  lines.push('');
+  lines.push(`提示：${context.hints.length} 条`);
+  for (const hint of context.hints) {
+    lines.push(`  - [${hint.severity}] ${hint.code}  ${hint.message}`);
+  }
+  lines.push('');
+  lines.push(`回答合同：${context.answer.schemaVersion}`);
+  lines.push(`  ${context.answer.claims}`);
+  lines.push(`  ${context.answer.citations}`);
+  lines.push(`  ${context.answer.action}`);
+  lines.push(`  ${context.answer.check}`);
+  lines.push(`  ${context.answer.propose}`);
+  lines.push('');
+  lines.push(renderIntentRoute(context.route));
   return lines.join('\n');
 }
 
@@ -4886,8 +4970,9 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
-   * 意图路由：一句话 → 推荐流程 + 下一步命令（只读建议，绝不自动执行）。
-   * 复用 intake/v1 的实体命中；generatedAt 注入 project.updatedAt，同一 revision 输出稳定。
+   * 问答上下文：问题 → 固定分节事实包 + 回答合同 + 路由（只读）。
+   * 复用 intake/v1 的实体命中与 intent-route/v1 的路由；generatedAt 注入 project.updatedAt，
+   * 同一 revision 与同一问题输出完全一致。
    */
   async ask(ctx, args) {
     const intent = args.positionals.join(' ').trim();
@@ -4898,9 +4983,9 @@ const handlers: Record<string, Handler> = {
     }
 
     const { state } = await loadModel(ctx, args);
-    let route: IntentRoute;
+    let context: AskContext;
     try {
-      route = buildIntentRoute(state, intent, {
+      context = buildAskContext(state, intent, {
         generatedAt: state.project.updatedAt,
         ...(version === undefined ? {} : { version }),
       });
@@ -4909,10 +4994,138 @@ const handlers: Record<string, Handler> = {
     }
 
     if (flagBool(args.flags, 'json')) {
-      print(route);
+      print(context);
       return;
     }
-    process.stdout.write(`${renderIntentRoute(route)}\n`);
+    process.stdout.write(`${renderAskContext(context)}\n`);
+  },
+
+  /**
+   * 回答提案：answer-draft/v1 → 一条 record_proposal。
+   * claim 引用在同一 revision 重算的事实包里校验；action 只编译成提案，不批准、不应用。
+   */
+  async 'ask propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub ask propose --from <文件> [--version <版本>] [--dry-run] [--json]');
+    }
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+    let draft: unknown;
+    try {
+      draft = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取回答草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof buildAskProposalCommand>;
+    try {
+      built = buildAskProposalCommand(
+        state,
+        {
+          draft,
+          proposalId: `proposal:${randomUUID()}`,
+          generatedAt: state.project.updatedAt,
+          ...(version === undefined ? {} : { version }),
+        },
+        createSystemContext({ actor: { id: 'ask-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          question: built.question,
+          revision: built.revision,
+          factCount: built.factCount,
+          claims: built.claims,
+          citations: built.citations,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where =
+            finding.claimIndex === null ? '' : `  claim ${finding.claimIndex + 1}`;
+          const citation = finding.citation === null ? '' : `  引用 ${finding.citation}`;
+          const command =
+            finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条命令`;
+          lines.push(
+            `  [${finding.severity}] ${finding.code}${where}${citation}${command}  ${finding.message}`,
+          );
+        }
+        lines.push('修正后重新运行 ask propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      question: built.question,
+      baselineRevision: built.baselineRevision,
+      factCount: built.factCount,
+      claims: built.claims,
+      citations: built.citations,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '回答草案可落成提案（未写入）：',
+        `  问题：${built.question}`,
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  引用：${built.citations} 个事实 · 命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  问题：${built.question}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  引用：${built.citations} 个事实 · 命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
   /**
@@ -8648,6 +8861,8 @@ async function main(): Promise<void> {
   }
   // capture 默认是单段只读命令（capture <事项>）；只有 capture propose 才是写入子命令。
   if (first === 'capture' && second === 'propose') key = 'capture propose';
+  // ask 默认是单段只读命令（ask <文本>）；只有 ask propose 才是写入子命令。
+  if (first === 'ask' && second === 'propose') key = 'ask propose';
   // experience 默认是单段只读命令（experience <版本>）；只有 experience propose 才是写入子命令。
   if (first === 'experience' && second === 'propose') key = 'experience propose';
   // memory 默认是单段只读命令；memory add / memory retract / review / propose 才是写入 / 子命令。
