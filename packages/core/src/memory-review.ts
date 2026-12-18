@@ -236,7 +236,7 @@ function assumptionStatusOf(
 }
 
 /** 假设所属版本；project 范围始终适用，无法确定时为 null。 */
-function assumptionVersionId(state: ProjectState, entry: AssumptionEntry): string | null {
+export function assumptionVersionId(state: ProjectState, entry: AssumptionEntry): string | null {
   if (entry.scope === 'version') return entry.scopeId;
   if (entry.scope === 'goal') {
     const goal = entry.scopeId === null ? undefined : state.goals?.[entry.scopeId];
@@ -249,7 +249,7 @@ function assumptionVersionId(state: ProjectState, entry: AssumptionEntry): strin
   return null;
 }
 
-function assumptionInVersion(state: ProjectState, entry: AssumptionEntry, versionId: string): boolean {
+export function assumptionInVersion(state: ProjectState, entry: AssumptionEntry, versionId: string): boolean {
   if (entry.scope === 'project') return true;
   return assumptionVersionId(state, entry) === versionId;
 }
@@ -794,14 +794,21 @@ const RECORD_ASSUMPTION_REVIEW_FIELDS = [
   'evidenceUri',
 ] as const;
 
-function draftRecord(value: unknown, field: string): Record<string, unknown> {
+/**
+ * 草案字段的公共解析器：对象、已知字段、必填 / 可选文本、id 数组。
+ *
+ * 导出给其它草案协议（如 risk-draft/v1）复用，保证「未知字段拒绝、去空白、
+ * 长度上限、数组去重」只有一套口径；各协议只自己声明字段白名单。
+ */
+export function parseDraftObject(value: unknown, field: string): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw invalid(`${field} 必须是对象`, { field });
   }
   return value as Record<string, unknown>;
 }
 
-function assertDraftFields(
+/** 未知字段直接拒绝：草案协议只接受自己声明的字段。 */
+export function assertDraftFields(
   record: Record<string, unknown>,
   allowed: readonly string[],
   field: string,
@@ -817,7 +824,8 @@ function assertDraftFields(
   }
 }
 
-function requiredText(
+/** 必填文本：去空白后非空，并检查长度上限。 */
+export function requiredDraftText(
   record: Record<string, unknown>,
   key: string,
   field: string,
@@ -841,14 +849,15 @@ function requiredText(
   return text;
 }
 
-function optionalText(
+/** 可选文本：字段缺失返回 undefined；出现就必须通过 requiredDraftText。 */
+export function optionalDraftText(
   record: Record<string, unknown>,
   key: string,
   field: string,
   limit?: number,
 ): string | undefined {
   if (record[key] === undefined) return undefined;
-  return requiredText(record, key, field, limit);
+  return requiredDraftText(record, key, field, limit);
 }
 
 function optionalRevision(record: Record<string, unknown>): number | undefined {
@@ -861,7 +870,7 @@ function optionalRevision(record: Record<string, unknown>): number | undefined {
 }
 
 /** 字符串 id 数组：去空白、拒绝空 id 与重复；上限固定。 */
-function idArray(value: unknown, field: string, limit: number, allowEmpty: boolean): string[] {
+export function draftIdArray(value: unknown, field: string, limit: number, allowEmpty: boolean): string[] {
   if (!Array.isArray(value)) {
     throw invalid(`${field} 必须是数组`, { field });
   }
@@ -896,7 +905,7 @@ function idArray(value: unknown, field: string, limit: number, allowEmpty: boole
 
 function parseOperation(value: unknown, index: number): MemoryDraftOperation {
   const field = `operations[${index}]`;
-  const record = draftRecord(value, field);
+  const record = parseDraftObject(value, field);
   const type = record['type'];
   if (
     type !== 'record_conclusion' &&
@@ -908,8 +917,8 @@ function parseOperation(value: unknown, index: number): MemoryDraftOperation {
       { field, type },
     );
   }
-  const reason = requiredText(record, 'reason', `${field}.reason`, MEMORY_OPERATION_REASON_LIMIT);
-  const evidence = idArray(record['evidence'], `${field}.evidence`, MEMORY_DRAFT_EVIDENCE_LIMIT, false);
+  const reason = requiredDraftText(record, 'reason', `${field}.reason`, MEMORY_OPERATION_REASON_LIMIT);
+  const evidence = draftIdArray(record['evidence'], `${field}.evidence`, MEMORY_DRAFT_EVIDENCE_LIMIT, false);
 
   if (type === 'record_conclusion') {
     assertDraftFields(record, RECORD_CONCLUSION_FIELDS, field);
@@ -920,7 +929,7 @@ function parseOperation(value: unknown, index: number): MemoryDraftOperation {
         kind,
       });
     }
-    const text = requiredText(record, 'text', `${field}.text`, MEMORY_DRAFT_TEXT_LIMIT);
+    const text = requiredDraftText(record, 'text', `${field}.text`, MEMORY_DRAFT_TEXT_LIMIT);
     const scope = record['scope'];
     if (!CONCLUSION_SCOPES.includes(scope as ConclusionScope)) {
       throw invalid(
@@ -928,7 +937,7 @@ function parseOperation(value: unknown, index: number): MemoryDraftOperation {
         { field, scope },
       );
     }
-    const scopeId = optionalText(record, 'scopeId', `${field}.scopeId`);
+    const scopeId = optionalDraftText(record, 'scopeId', `${field}.scopeId`);
     if (scope === 'project' && scopeId !== undefined) {
       throw invalid(`${field}：project 范围不接受 scopeId`, { field, scopeId });
     }
@@ -938,7 +947,7 @@ function parseOperation(value: unknown, index: number): MemoryDraftOperation {
     const supersedes =
       record['supersedes'] === undefined
         ? undefined
-        : idArray(
+        : draftIdArray(
             record['supersedes'],
             `${field}.supersedes`,
             MEMORY_DRAFT_SUPERSEDES_LIMIT,
@@ -960,12 +969,38 @@ function parseOperation(value: unknown, index: number): MemoryDraftOperation {
     assertDraftFields(record, RETRACT_CONCLUSION_FIELDS, field);
     return {
       type,
-      conclusionId: requiredText(record, 'conclusionId', `${field}.conclusionId`),
+      conclusionId: requiredDraftText(record, 'conclusionId', `${field}.conclusionId`),
       reason,
       evidence,
     };
   }
 
+  return {
+    type: 'record_assumption_review',
+    ...parseAssumptionReviewFields(record, field),
+    reason,
+    evidence,
+  };
+}
+
+/** record_assumption_review 的协议字段（不含 reason / evidence）。 */
+export interface AssumptionReviewDraftFields {
+  conclusionId: string;
+  status: AssumptionReviewStatus;
+  /** 可选证据地址（uri），映射到命令的 evidence 字段。 */
+  evidenceUri?: string;
+}
+
+/**
+ * record_assumption_review 的字段校验：memory-draft/v1 与 risk-draft/v1 共用。
+ *
+ * 未知字段、非法 status、超长 evidenceUri 都在这里拒绝；
+ * 目标是否存在、是否已撤回等语义仍由命令层校验。
+ */
+export function parseAssumptionReviewFields(
+  record: Record<string, unknown>,
+  field: string,
+): AssumptionReviewDraftFields {
   assertDraftFields(record, RECORD_ASSUMPTION_REVIEW_FIELDS, field);
   const status = record['status'];
   if (status !== 'confirmed' && status !== 'refuted') {
@@ -974,18 +1009,15 @@ function parseOperation(value: unknown, index: number): MemoryDraftOperation {
       status,
     });
   }
-  const evidenceUri = optionalText(
+  const evidenceUri = optionalDraftText(
     record,
     'evidenceUri',
     `${field}.evidenceUri`,
     ASSUMPTION_EVIDENCE_MAX_LENGTH,
   );
   return {
-    type,
-    conclusionId: requiredText(record, 'conclusionId', `${field}.conclusionId`),
+    conclusionId: requiredDraftText(record, 'conclusionId', `${field}.conclusionId`),
     status,
-    reason,
-    evidence,
     ...(evidenceUri === undefined ? {} : { evidenceUri }),
   };
 }
@@ -997,7 +1029,7 @@ function parseOperation(value: unknown, index: number): MemoryDraftOperation {
  * assertMemoryDraftEvidence；目标状态、取代关系等语义交给命令层。
  */
 export function parseMemoryDraft(value: unknown): MemoryDraft {
-  const record = draftRecord(value, '草案');
+  const record = parseDraftObject(value, '草案');
   assertDraftFields(record, DRAFT_FIELDS, '草案');
   const schemaVersion = record['schemaVersion'];
   if (schemaVersion !== MEMORY_DRAFT_SCHEMA_VERSION) {
@@ -1006,11 +1038,11 @@ export function parseMemoryDraft(value: unknown): MemoryDraft {
       { field: 'schemaVersion' },
     );
   }
-  const proposalId = optionalText(record, 'proposalId', 'proposalId');
-  const planId = optionalText(record, 'planId', 'planId');
+  const proposalId = optionalDraftText(record, 'proposalId', 'proposalId');
+  const planId = optionalDraftText(record, 'planId', 'planId');
   const baselineRevision = optionalRevision(record);
-  const reason = requiredText(record, 'reason', 'reason', MEMORY_PROPOSAL_REASON_LIMIT);
-  const intent = optionalText(record, 'intent', 'intent', MEMORY_DRAFT_INTENT_LIMIT);
+  const reason = requiredDraftText(record, 'reason', 'reason', MEMORY_PROPOSAL_REASON_LIMIT);
+  const intent = optionalDraftText(record, 'intent', 'intent', MEMORY_DRAFT_INTENT_LIMIT);
 
   const rawOperations = record['operations'];
   if (!Array.isArray(rawOperations)) {
@@ -1028,20 +1060,7 @@ export function parseMemoryDraft(value: unknown): MemoryDraft {
   const operations = rawOperations.map(parseOperation);
 
   // 跨操作重复引用事件同样是结构错误；事件是否存在需要 state，见 assertMemoryDraftEvidence。
-  const seenEvidence = new Map<string, number>();
-  operations.forEach((operation, index) => {
-    for (const eventId of operation.evidence) {
-      const previous = seenEvidence.get(eventId);
-      if (previous !== undefined) {
-        throw new DomainError(
-          'DUPLICATE',
-          `同一草案重复引用事件：${eventId}（operations[${previous}] 与 operations[${index}]）`,
-          { eventId, firstOperationIndex: previous, operationIndex: index },
-        );
-      }
-      seenEvidence.set(eventId, index);
-    }
-  });
+  assertUniqueDraftEvidence(operations);
 
   return {
     schemaVersion: MEMORY_DRAFT_SCHEMA_VERSION,
@@ -1054,21 +1073,52 @@ export function parseMemoryDraft(value: unknown): MemoryDraft {
   };
 }
 
+/** 草案里带 evidence 的最小操作形状；memory / risk 草案共用。 */
+export interface EvidenceBearingDraftOperation {
+  evidence: readonly string[];
+}
+
 /**
- * 校验草案的 evidence 引用：
+ * 跨操作 evidence 去重：同一 eventId 在一份草案里只能出现一次。
+ * 只做结构检查，不需要 state。
+ */
+export function assertUniqueDraftEvidence(
+  operations: readonly EvidenceBearingDraftOperation[],
+): void {
+  const seen = new Map<string, number>();
+  operations.forEach((operation, index) => {
+    for (const eventId of operation.evidence) {
+      const previous = seen.get(eventId);
+      if (previous !== undefined) {
+        throw new DomainError(
+          'DUPLICATE',
+          `同一草案重复引用事件：${eventId}（operations[${previous}] 与 operations[${index}]）`,
+          { eventId, firstOperationIndex: previous, operationIndex: index },
+        );
+      }
+      seen.set(eventId, index);
+    }
+  });
+}
+
+/**
+ * 校验 evidence 的 eventId 引用：
  * - 每个 eventId 必须存在于当前项目事件流；
  * - 同一 eventId 在一份草案里只能出现一次（跨操作也拒绝）。
  *
  * 不做任何领域语义判断，也不修改 state。
  */
-export function assertMemoryDraftEvidence(state: ProjectState, draft: MemoryDraft): void {
+export function assertDraftEvidenceEvents(
+  state: ProjectState,
+  operations: readonly EvidenceBearingDraftOperation[],
+): void {
   const known = new Set(
     (Array.isArray(state.events) ? state.events : [])
       .filter((event) => event.projectId === state.project.id)
       .map((event) => event.eventId),
   );
   const seen = new Map<string, number>();
-  draft.operations.forEach((operation, index) => {
+  operations.forEach((operation, index) => {
     for (const eventId of operation.evidence) {
       if (!known.has(eventId)) {
         throw new DomainError(
@@ -1088,6 +1138,14 @@ export function assertMemoryDraftEvidence(state: ProjectState, draft: MemoryDraf
       seen.set(eventId, index);
     }
   });
+}
+
+/**
+ * 校验草案的 evidence 引用（memory-draft/v1）。
+ * 规则见 assertDraftEvidenceEvents；不做领域语义判断。
+ */
+export function assertMemoryDraftEvidence(state: ProjectState, draft: MemoryDraft): void {
+  assertDraftEvidenceEvents(state, draft.operations);
 }
 
 /** 固定 reason 后缀：evidence 是 eventId，不是自由文本。 */

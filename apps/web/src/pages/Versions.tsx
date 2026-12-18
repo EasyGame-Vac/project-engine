@@ -50,6 +50,13 @@ import { createGoalProgressResolver } from '../lib/goal-progress';
 import { flattenItems } from '../data/workspace';
 import { allVersionViews, canWrite, copyText, entityName, isDefectEntity, matches, nodeOptions, type PageProps } from './shared';
 import { summarizeRetro } from './retro';
+import {
+  readRiskReviewContext,
+  riskCountText,
+  riskDispositionStatusLabel,
+  riskSignalLabel,
+  riskSignalTone,
+} from './riskReview';
 import { deliveryJudgmentView } from './delivery';
 import {
   ALIGNMENT_STATUS_LABEL,
@@ -261,6 +268,17 @@ export function VersionsPage({
   const writable = canWrite(me.role);
 
   const selected = versions.find((v) => v.id === versionId) ?? versions[0] ?? null;
+  // 未决复查：只读 risk-review/v1；generatedAt 注入项目时间，不读系统时钟。
+  const riskReview = useMemo(
+    () =>
+      selected === null
+        ? null
+        : readRiskReviewContext(state, {
+            generatedAt: state.project.updatedAt,
+            version: selected.id,
+          }),
+    [state, selected?.id],
+  );
   const versionGoals = useMemo(
     () =>
       listGoals(state).filter(
@@ -1963,6 +1981,110 @@ export function VersionsPage({
                   </button>
                 ) : null}
               </div>
+              </section>
+            ) : null}
+
+            {tab === 'overview' && riskReview !== null ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>未决复查</h2>
+                    <p className="muted small">
+                      风险处置与假设的只读交叉引用（risk-review/v1）；不写任何状态，unknown 不按 0 显示。
+                    </p>
+                  </div>
+                  <span className="muted small">{riskReview.ready ? '只读' : '读取失败'}</span>
+                </div>
+                {!riskReview.ready ? (
+                  <p className="version-inline-warn">风险复核读取失败：{riskReview.error}</p>
+                ) : riskReview.review === null || riskReview.empty ? (
+                  <p className="muted small">该版本没有风险或假设。</p>
+                ) : (
+                  <>
+                    <div className="version-accept-list">
+                      {riskReview.summaryLines.map((line, index) => (
+                        <div key={index}><span>{line}</span></div>
+                      ))}
+                    </div>
+                    {riskReview.truncationLines.map((line, index) => (
+                      <p key={index} className="muted small is-warn-text">{line}</p>
+                    ))}
+                    <h3 className="scenario-section-title">风险（{riskReview.review.risks.length}）</h3>
+                    {riskReview.review.risks.length === 0 ? (
+                      <p className="muted small">（无）</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {riskReview.review.risks.map((risk) => (
+                          <li key={risk.riskId}>
+                            <b>{risk.name}</b>
+                            <span className="muted small">[{risk.status}]</span>
+                            <Tag tone={risk.severity === null ? 'neutral' : 'warn'}>
+                              严重度 {risk.severity ?? '未知'}
+                            </Tag>
+                            <Tag
+                              tone={
+                                risk.disposition.status === 'expired'
+                                  ? 'danger'
+                                  : risk.disposition.status === 'none'
+                                    ? 'warn'
+                                    : 'ok'
+                              }
+                            >
+                              {riskDispositionStatusLabel(risk.disposition.status)}
+                              {risk.disposition.reviewAt === null ? '' : ` · ${risk.disposition.reviewAt}`}
+                            </Tag>
+                            <span className="muted small">
+                              处置后 evidence {riskCountText(risk.counts.evidence)} / check {riskCountText(risk.counts.check)} / change {riskCountText(risk.counts.change)} / finding {riskCountText(risk.counts.finding)} / inquiry {riskCountText(risk.counts.inquiry)}
+                            </span>
+                            {risk.signals.map((signal) => (
+                              <Tag key={signal.code} tone={riskSignalTone(signal.severity)} title={signal.message}>
+                                {riskSignalLabel(signal.code)}{signal.unknown ? ' · unknown' : ''}
+                              </Tag>
+                            ))}
+                            <span className="muted small" title={risk.closeHint}>关闭：{risk.closeHint}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <h3 className="scenario-section-title">假设（{riskReview.review.assumptions.length}）</h3>
+                    {riskReview.review.assumptions.length === 0 ? (
+                      <p className="muted small">（无）</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {riskReview.review.assumptions.map((assumption) => (
+                          <li key={`${assumption.source}:${assumption.id}`}>
+                            <b>{assumption.text}</b>
+                            <Tag tone={assumption.source === 'memory' ? 'accent' : 'neutral'}>
+                              {assumption.source}/{assumption.status}
+                            </Tag>
+                            {assumption.falsify === null ? null : (
+                              <span className="muted small">可证伪：{assumption.falsify}</span>
+                            )}
+                            {assumption.signals.map((signal) => (
+                              <Tag key={signal.code} tone={riskSignalTone(signal.severity)} title={signal.message}>
+                                {riskSignalLabel(signal.code)}
+                              </Tag>
+                            ))}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {riskReview.review.hints.length > 0 ? (
+                      <>
+                        <h3 className="scenario-section-title">提示（启发式，不是结论）</h3>
+                        <ul className="mission-list">
+                          {riskReview.review.hints.map((hint) => (
+                            <li key={hint.code}>
+                              <Tag tone={riskSignalTone(hint.severity)}>{riskSignalLabel(hint.code)}</Tag>
+                              <span>{hint.count} 个条目</span>
+                              <span className="muted small">关闭：{hint.closeHint}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    ) : null}
+                  </>
+                )}
               </section>
             ) : null}
 

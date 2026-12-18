@@ -60,6 +60,8 @@ import {
   buildJudgment,
   buildMemoryProposalCommand,
   buildMemoryReview,
+  buildRiskProposalCommand,
+  buildRiskReview,
   buildMissionBoard,
   buildProjectMemory,
   buildPromiseProof,
@@ -176,6 +178,7 @@ import {
   type FindingRecord,
   type FindingResolution,
   type RiskDispositionDecision,
+  type RiskReview,
   type VersionBrief,
   type VersionRetro,
   type WorkBrief,
@@ -240,6 +243,12 @@ const HELP = `研发中台 CLI（rdhub）
                                        记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
   risk dispositions [--risk <风险>] [--json]
                                        风险处置投影（最新在前，只读；处置 ≠ 关闭，风险状态不变）
+  risk review [<版本>] [--limit N] [--today YYYY-MM-DD] [--json]
+                                       风险复核 risk-review/v1：风险 / 最新处置 / 处置后计数 / 固定信号，
+                                       以及 memory 假设与需求论证 assumption 的只读交叉引用
+  risk propose --from <文件> [--dry-run] [--json]
+                                       把 risk-draft/v1 草案落成一条 record_proposal：先逐条预演，
+                                       只记录提案，不批准、不应用；--dry-run 不落库
   review <事项> [--json]               审查包：契约 / 条件与证据 / 检查 / 可证伪性 / 未决问题 / 未处置发现 / 最新结论与历史（只读）
   judge <事项> [--json]                判断请求：review 事项逐条必要条件给出证据 / 最新检查（含 fail / stale）/
                                        最近改动 / 历史发现 / 可证伪提示；非 review 返回 decision:null 与原因（只读，不产生事件）
@@ -2913,6 +2922,151 @@ function renderMemoryReview(review: MemoryReview): string {
   return lines.join('\n');
 }
 
+/** 计数：unknown 显式显示，绝不显示成 0。 */
+function renderRiskCount(value: number | 'unknown'): string {
+  return value === 'unknown' ? 'unknown' : String(value);
+}
+
+/** 风险复核的人读分节；--json 时才输出完整协议。 */
+function renderRiskReview(review: RiskReview): string {
+  const lines: string[] = [];
+  lines.push(
+    `风险复核：${review.schemaVersion} · revision ${review.projectRevision} · 今天 ${review.today} · 生成于 ${review.generatedAt}`,
+  );
+  lines.push(
+    `范围：${
+      review.scope.versionId === null
+        ? '全部版本'
+        : `${review.scope.versionName ?? '（未命名）'}（${review.scope.versionId}）`
+    }`,
+  );
+  const risks = review.counts.risks;
+  lines.push(
+    `风险：${risks.total} 条（开放 ${risks.open} / 关闭 ${risks.closed}） · 严重度 低 ${risks.severity.low} / 中 ${risks.severity.medium} / 高 ${risks.severity.high} / 严重 ${risks.severity.critical} / 未知 ${risks.severity.unknown}`,
+  );
+  const dispositions = review.counts.dispositions;
+  lines.push(
+    `处置：当前 ${dispositions.current} / 已过期 ${dispositions.expired} / 未处置 ${dispositions.none}`,
+  );
+  const memory = review.counts.assumptions.memory;
+  const requirement = review.counts.assumptions.requirement;
+  lines.push(
+    `假设：memory ${memory.total}（待审查 ${memory.open} / 确认 ${memory.confirmed} / 推翻 ${memory.refuted} / 撤回 ${memory.retracted}） · 论证 ${requirement.total}（有效 ${requirement.active} / 被取代 ${requirement.superseded}）`,
+  );
+  const truncation = review.truncation;
+  lines.push(
+    `截断：风险 ${truncation.risks.kept}/${truncation.risks.total}${truncation.risks.truncated ? '（已截断）' : ''} · 假设 ${truncation.assumptions.kept}/${truncation.assumptions.total}${truncation.assumptions.truncated ? '（已截断）' : ''}`,
+  );
+
+  lines.push('');
+  lines.push(`风险（${review.risks.length}，开放 / 信号优先）：`);
+  if (review.risks.length === 0) lines.push('  （无）');
+  for (const risk of review.risks) {
+    const disposition = risk.disposition;
+    lines.push(
+      `  - ${risk.name}（${risk.riskId}） [${risk.status}] 严重度=${risk.severity ?? '未知'}${
+        risk.mitigation === null ? '' : ` 应对=${risk.mitigation}`
+      }`,
+    );
+    lines.push(
+      `      关联事项：${risk.relatedItemIds.length === 0 ? '（无）' : risk.relatedItemIds.join(', ')} · 关联目标：${
+        risk.relatedGoalIds.length === 0 ? '（无）' : risk.relatedGoalIds.join(', ')
+      }`,
+    );
+    lines.push(
+      `      最新处置：${disposition.decision ?? '未知决策'} · 状态 ${disposition.status} · 复核 ${
+        disposition.reviewAt ?? '未设置'
+      } · revision ${disposition.revision ?? '（无）'}`,
+    );
+    if (disposition.reason !== null) lines.push(`      reason：${disposition.reason}`);
+    lines.push(
+      `      处置后（since ${risk.counts.sinceRevision ?? '（无可比较处置）'}）：evidence ${renderRiskCount(
+        risk.counts.evidence,
+      )} / check ${renderRiskCount(risk.counts.check)} / change ${renderRiskCount(
+        risk.counts.change,
+      )} / finding ${renderRiskCount(risk.counts.finding)} / inquiry ${renderRiskCount(
+        risk.counts.inquiry,
+      )}`,
+    );
+    lines.push(
+      `      信号：${
+        risk.signals.length === 0
+          ? '（无）'
+          : risk.signals
+              .map(
+                (signal) =>
+                  `[${signal.severity}${signal.unknown ? '/unknown' : ''}] ${signal.code}`,
+              )
+              .join(' ')
+      }`,
+    );
+    lines.push(`      关闭：${risk.closeHint}`);
+  }
+
+  lines.push('');
+  lines.push(`假设（${review.assumptions.length}，memory 在前）：`);
+  if (review.assumptions.length === 0) lines.push('  （无）');
+  for (const assumption of review.assumptions) {
+    lines.push(
+      `  - [${assumption.source}/${assumption.status}] ${assumption.text}（${assumption.id}）`,
+    );
+    lines.push(
+      `      范围：${assumption.scope ?? '（未知）'}${
+        assumption.scopeId === null ? '' : `/${assumption.scopeId}`
+      } · 版本 ${assumption.versionId ?? '（未定）'}${
+        assumption.falsify === null ? '' : ` · 可证伪：${assumption.falsify}`
+      }`,
+    );
+    const latest = assumption.latestReview;
+    if (latest !== null) {
+      lines.push(
+        `      最新审查：${latest.status} · revision ${latest.revision ?? '（未知）'} · ${latest.reviewedAt}${
+          latest.reason === null ? '' : ` · ${latest.reason}`
+        }`,
+      );
+    }
+    lines.push(
+      `      信号：${
+        assumption.signals.length === 0
+          ? '（无）'
+          : assumption.signals.map((signal) => `${signal.code}（${signal.severity}）`).join(' ')
+      }`,
+    );
+    lines.push(`      关闭：${assumption.closeHint}`);
+  }
+
+  lines.push('');
+  lines.push(`启发式提示（${review.hints.length}，不是审查结论）：`);
+  if (review.hints.length === 0) lines.push('  （无）');
+  for (const hint of review.hints) {
+    lines.push(`  - [${hint.severity}] ${hint.code} × ${hint.count}：${hint.message}`);
+    if (hint.refs.length > 0) lines.push(`      refs：${hint.refs.join(', ')}`);
+    lines.push(`      关闭：${hint.closeHint}`);
+  }
+
+  lines.push('');
+  lines.push('信号计数：');
+  for (const entry of review.counts.signals) {
+    lines.push(`  - ${entry.code} [${entry.severity}] × ${entry.count}`);
+  }
+
+  lines.push('');
+  lines.push('草案合同：');
+  lines.push(
+    `  协议：${review.contract.schemaVersion} · 操作：${review.contract.operations.join(' / ')}`,
+  );
+  lines.push(
+    `  上限：操作 ${review.contract.limits.operations} / 每操作 evidence ${review.contract.limits.evidence} / reason ${review.contract.limits.reason}`,
+  );
+  lines.push(`  evidence：${review.contract.evidence}`);
+  lines.push(`  后缀：${review.contract.reasonSuffix}`);
+  lines.push(`  校验：${review.contract.check}`);
+  lines.push(`  提案：${review.contract.propose}`);
+  lines.push(`  批准：${review.contract.approve}`);
+  lines.push(`  应用：${review.contract.apply}`);
+  return lines.join('\n');
+}
+
 /** 承诺答辩上下文的人读分节；--json 时才输出完整协议。 */
 function renderPromiseReview(context: PromiseReview): string {
   const lines: string[] = [];
@@ -4408,7 +4562,142 @@ const handlers: Record<string, Handler> = {
       return;
     }
 
-    fail('用法：rdhub risk dispose <风险> accept|mitigate|watch --reason <原因> | rdhub risk dispositions [--risk <风险>] [--json]');
+    if (sub === 'review') {
+      const versionRef = args.positionals[1];
+      const limitRaw = flagString(args.flags, 'limit');
+      if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+        fail('--limit 需要正整数');
+      }
+      const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+      if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+        fail(`--limit 必须是正整数：${limitRaw}`);
+      }
+      const today = flagString(args.flags, 'today');
+      if (args.flags['today'] !== undefined && today === undefined) {
+        fail('--today 需要 YYYY-MM-DD');
+      }
+      if (today !== undefined && !isRiskReviewDate(today)) {
+        fail('--today 必须是 YYYY-MM-DD 的真实日期');
+      }
+      const { state } = await loadModel(ctx, args);
+      let review: RiskReview;
+      try {
+        review = buildRiskReview(state, {
+          generatedAt: state.project.updatedAt,
+          ...(versionRef === undefined ? {} : { version: versionRef }),
+          ...(limit === undefined ? {} : { limit }),
+          ...(today === undefined ? {} : { today }),
+        });
+      } catch (error) {
+        return failDomain(error);
+      }
+      if (flagBool(args.flags, 'json')) {
+        print(review);
+        return;
+      }
+      process.stdout.write(`${renderRiskReview(review)}\n`);
+      return;
+    }
+
+    if (sub === 'propose') {
+      const file = flagString(args.flags, 'from');
+      if (file === undefined) {
+        fail('用法：rdhub risk propose --from <文件> [--dry-run] [--json]');
+      }
+      let draft: unknown;
+      try {
+        draft = JSON.parse(readFileSync(file, 'utf8'));
+      } catch (error) {
+        fail(`无法读取风险草案：${error instanceof Error ? error.message : String(error)}`);
+      }
+      const { project, state } = await loadModel(ctx, args);
+      const dryRun = flagBool(args.flags, 'dry-run');
+      let built: ReturnType<typeof buildRiskProposalCommand>;
+      try {
+        built = buildRiskProposalCommand(
+          state,
+          { draft, proposalId: `proposal:${randomUUID()}` },
+          createSystemContext({ actor: { id: 'risk-propose', type: 'agent' } }),
+        );
+      } catch (error) {
+        failDomain(error);
+      }
+
+      if (!built.ok) {
+        if (flagBool(args.flags, 'json')) {
+          print({
+            ok: false,
+            dryRun,
+            proposalId: built.proposalId,
+            planId: built.planId,
+            baselineRevision: built.baselineRevision,
+            blocking: built.blocking,
+            warning: built.warning,
+            findings: built.findings,
+          });
+        } else {
+          const lines = [
+            `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+          ];
+          for (const finding of built.findings) {
+            const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+            lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+          }
+          lines.push('修正后重新运行 risk propose；不会记录半成品提案。');
+          process.stdout.write(`${lines.join('\n')}\n`);
+        }
+        process.exitCode = 1;
+        return;
+      }
+
+      const summary = {
+        ok: true,
+        dryRun,
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        commands: built.commands.length,
+        check: { blocking: built.blocking, warning: built.warning },
+        diff: built.diff,
+      };
+      if (dryRun) {
+        if (flagBool(args.flags, 'json')) {
+          print({ ...summary, revision: null });
+          return;
+        }
+        const lines = [
+          '风险草案可落成提案（未写入）：',
+          `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+          `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+          `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+          `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+          '  去掉 --dry-run 即写入提案。',
+        ];
+        process.stdout.write(`${lines.join('\n')}\n`);
+        return;
+      }
+
+      const result = await ctx.client.commandBatch(project.id, {
+        commands: [built.command],
+        expectedRevision: state.project.revision,
+      });
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+        return;
+      }
+      const lines = [
+        `提案已记录：${built.proposalId}`,
+        `  变更集：${built.planId}`,
+        `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+        `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        `  批准：rdhub plan approve ${built.proposalId}`,
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    fail('用法：rdhub risk dispose <风险> accept|mitigate|watch --reason <原因> | rdhub risk dispositions [--risk <风险>] [--json] | rdhub risk review [<版本>] [--limit N] [--today YYYY-MM-DD] [--json] | rdhub risk propose --from <文件> [--dry-run] [--json]');
   },
 
   /**
