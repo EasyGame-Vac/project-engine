@@ -18,6 +18,7 @@ import {
   PROMISE_PROOF_LIMIT_MAX,
   PROPOSAL_COMMAND_LIMIT,
   ProjectService,
+  REQUIREMENT_DRAFT_SCHEMA_VERSION,
   askFactIds,
   buildAskContext,
   buildAuditContext,
@@ -29,6 +30,7 @@ import {
   buildMemoryReview,
   buildPromiseProof,
   buildPromiseReview,
+  buildRequirementContext,
   buildScope,
   createSequentialIds,
   createSteppingClock,
@@ -45,6 +47,7 @@ import {
   MCP_LATEST_PROTOCOL_VERSION,
   MCP_PROTOCOL_VERSIONS,
   PROMISE_PROOF_DEFAULT_LIMIT,
+  REQUIREMENT_CONTEXT_DEFAULT_LIMIT,
   createHubAgentBackend,
   createMcpSession,
   runMcpServer,
@@ -316,7 +319,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定三十一个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定三十三个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -359,6 +362,8 @@ describe('MCP stdio 协议帧', () => {
       'propose_answer',
       'converge_context',
       'propose_convergence',
+      'requirement_context',
+      'propose_requirement',
     ]);
     // 只有读取 / 提案入口：不暴露完成、批准或应用工具。
     expect(
@@ -383,6 +388,12 @@ describe('MCP stdio 协议帧', () => {
       const converge = tools.find((tool) => tool['name'] === name)!;
       expect(converge['description']).toContain('不是验收、不是裁决、不是自动执行');
     }
+    const requirementContext = tools.find((tool) => tool['name'] === 'requirement_context')!;
+    expect(requirementContext['description']).toContain('只读');
+    expect(requirementContext['description']).toContain('不写库');
+    const proposeRequirement = tools.find((tool) => tool['name'] === 'propose_requirement')!;
+    expect(proposeRequirement['description']).toContain('不批准');
+    expect(proposeRequirement['description']).toContain('不应用');
   });
 
   it('judge_item 与 core buildJudgment 同源：非 review 明确 null，review 给出请求且只读', async () => {
@@ -2942,6 +2953,371 @@ describe('MCP 收敛工具', () => {
     });
     expect(missingDraft).toMatchObject({
       id: 10,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+  });
+});
+
+describe('MCP 论证工具', () => {
+  function requirementDraft(
+    version: string,
+    baseRevision: number,
+    requirements: unknown[],
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      schemaVersion: REQUIREMENT_DRAFT_SCHEMA_VERSION,
+      version,
+      baseRevision,
+      reason: '补齐本版需求论证',
+      requirements,
+      ...overrides,
+    };
+  }
+
+  function makeRequirementProject() {
+    const project = makeScopeProject();
+    for (let index = 0; index < 6; index += 1) {
+      project.svc.dispatch({
+        type: 'create_node',
+        parentId: project.versionId,
+        input: { name: `论证事项 ${index + 1}`, type: 'task' },
+      });
+    }
+    return project;
+  }
+
+  it('requirement_context 与 buildRequirementContext 同源：默认限量、只读且不产生事件', async () => {
+    const { svc, backend, dispatch, versionId } = makeRequirementProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildRequirementContext(svc.state, versionId, {
+          generatedAt: svc.state.project.updatedAt,
+          limit: REQUIREMENT_CONTEXT_DEFAULT_LIMIT,
+        }),
+      ),
+    ) as Record<string, unknown>;
+
+    const byId = toolPayload(
+      await callToolFrame(session, 'requirement_context', { version: versionId }, 1),
+    );
+    expect(byId.isError).toBe(false);
+    expect(byId.parsed).toEqual(expected);
+    expect(byId.parsed['schemaVersion']).toBe('requirement-context/v1');
+    expect(byId.parsed['baseRevision']).toBe(revision);
+    expect(byId.parsed['boundary']).toMatchObject({ readOnly: true, writes: [] });
+    expect(byId.parsed['truncation']).toMatchObject({
+      items: {
+        // makeScopeProject 自带 1 个事项，这里再追加 6 个。
+        total: 7,
+        kept: REQUIREMENT_CONTEXT_DEFAULT_LIMIT,
+        limit: REQUIREMENT_CONTEXT_DEFAULT_LIMIT,
+        truncated: true,
+      },
+    });
+    expect(
+      (byId.parsed['counts'] as { facts: { byKind: { item: number } } }).facts.byKind.item,
+    ).toBe(REQUIREMENT_CONTEXT_DEFAULT_LIMIT);
+
+    const versionName = svc.state.versions[versionId]!.name;
+    const byName = toolPayload(
+      await callToolFrame(session, 'requirement_context', { version: versionName }, 2),
+    );
+    expect(byName.isError).toBe(false);
+    expect(byName.parsed).toEqual(expected);
+
+    const tight = toolPayload(
+      await callToolFrame(session, 'requirement_context', { version: versionId, limit: 1 }, 3),
+    );
+    expect(tight.isError).toBe(false);
+    expect(tight.parsed['truncation']).toMatchObject({
+      items: { total: 7, kept: 1, limit: 1, truncated: true },
+    });
+    expect(
+      (tight.parsed['counts'] as { requirements: { total: number } }).requirements.total,
+    ).toBe(0);
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('requirement_context 参数校验：缺 / 空版本与非法 limit 是协议错误；未知版本是工具错误', async () => {
+    const { svc, backend, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const cases: Array<Record<string, unknown>> = [
+      {},
+      { version: '' },
+      { version: 1 },
+      { version: versionId, limit: 0 },
+      { version: versionId, limit: -1 },
+      { version: versionId, limit: 1.5 },
+      { version: versionId, limit: '2' },
+      { version: versionId, extra: true },
+    ];
+    for (const [index, args] of cases.entries()) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id: index + 1,
+        method: 'tools/call',
+        params: { name: 'requirement_context', arguments: args },
+      });
+      expect(response, JSON.stringify(args)).toMatchObject({
+        id: index + 1,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+
+    const unknown = toolPayload(
+      await callToolFrame(session, 'requirement_context', { version: '不存在' }, 99),
+    );
+    expect(unknown.isError).toBe(true);
+    expect(unknown.parsed['code']).toBe('NODE_NOT_FOUND');
+    expect(typeof unknown.parsed['message']).toBe('string');
+    expect(unknown.parsed['details']).toBeTruthy();
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('propose_requirement dryRun 只校验不落库，返回提案摘要', async () => {
+    const { svc, backend, dispatch, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_requirement',
+        {
+          draft: requirementDraft(
+            versionId,
+            revision,
+            [{ kind: 'problem', text: '玩家不知道怎么开始', refs: [`version:${versionId}`] }],
+            { proposalId: 'proposal:mcp-requirement-dry' },
+          ),
+          dryRun: true,
+        },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: true,
+      proposalId: 'proposal:mcp-requirement-dry',
+      planId: 'proposal:mcp-requirement-dry',
+      baselineRevision: revision,
+      versionId,
+      requirementCount: 1,
+      commands: 1,
+      blocking: 0,
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  it('propose_requirement 只写一条 record_proposal（内含 record_requirement），不执行内嵌命令', async () => {
+    const { svc, backend, dispatch, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const beforeVersion = JSON.stringify(svc.state.versions[versionId]);
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_requirement',
+        {
+          draft: requirementDraft(
+            versionId,
+            revision,
+            [
+              { kind: 'problem', text: '玩家不知道怎么开始', refs: [`version:${versionId}`] },
+              { kind: 'assumption', text: '玩家会回来', falsify: '次日留存低于 10%' },
+            ],
+            { proposalId: 'proposal:mcp-requirement' },
+          ),
+        },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: false,
+      proposalId: 'proposal:mcp-requirement',
+      planId: 'proposal:mcp-requirement',
+      baselineRevision: revision,
+      versionId,
+      requirementCount: 2,
+      commands: 2,
+      blocking: 0,
+      warning: 0,
+      diff: { added: 0, updated: 0, removed: 0 },
+      revision: revision + 1,
+    });
+    expect(payload.parsed['eventIds']).toHaveLength(1);
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.map((command) => command.type)).toEqual([
+      'record_requirement',
+      'record_requirement',
+    ]);
+    expect(dispatch.mock.calls[0]![1]).toBe(revision);
+
+    expect(svc.state.events.filter((event) => event.type === 'plan.proposed')).toHaveLength(1);
+    expect(svc.state.events.filter((event) => event.type === 'requirement.recorded')).toHaveLength(
+      0,
+    );
+    expect(
+      svc.state.events.filter(
+        (event) => event.type === 'plan.approved' || event.type === 'plan.rejected',
+      ),
+    ).toHaveLength(0);
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: 'proposal:mcp-requirement', status: 'proposed' },
+    ]);
+    expect(JSON.stringify(svc.state.versions[versionId])).toBe(beforeVersion);
+    expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('propose_requirement 业务拒绝以 isError:true 的 { code, message, details } 返回且不写库', async () => {
+    const { svc, backend, dispatch, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const cases: Array<{ label: string; draft: Record<string, unknown>; code: string }> = [
+      {
+        label: '未知版本',
+        draft: requirementDraft('missing_version', revision, [{ kind: 'problem', text: '问题' }], {
+          proposalId: 'proposal:mcp-requirement-missing-version',
+        }),
+        code: 'NODE_NOT_FOUND',
+      },
+      {
+        label: '基线过期',
+        draft: requirementDraft(versionId, revision - 1, [{ kind: 'problem', text: '问题' }], {
+          proposalId: 'proposal:mcp-requirement-stale',
+        }),
+        code: 'VERSION_CONFLICT',
+      },
+      {
+        label: '未知引用',
+        draft: requirementDraft(
+          versionId,
+          revision,
+          [{ kind: 'problem', text: '问题', refs: ['memory:missing'] }],
+          { proposalId: 'proposal:mcp-requirement-bad-ref' },
+        ),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: 'assumption 缺可证伪条件',
+        draft: requirementDraft(
+          versionId,
+          revision,
+          [{ kind: 'assumption', text: '假设' }],
+          { proposalId: 'proposal:mcp-requirement-no-falsify' },
+        ),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '空论证列表',
+        draft: requirementDraft(versionId, revision, [], {
+          proposalId: 'proposal:mcp-requirement-empty',
+        }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '空原因',
+        draft: requirementDraft(versionId, revision, [{ kind: 'problem', text: '问题' }], {
+          proposalId: 'proposal:mcp-requirement-bad-reason',
+          reason: '   ',
+        }),
+        code: 'INVALID_ARGUMENT',
+      },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'propose_requirement', { draft: entry.draft }, index + 1),
+      );
+      expect(payload.isError, entry.label).toBe(true);
+      expect(payload.parsed['code'], entry.label).toBe(entry.code);
+      expect(typeof payload.parsed['message'], entry.label).toBe('string');
+      expect(payload.parsed['details'], entry.label).toBeTruthy();
+      expect(svc.revision, entry.label).toBe(revision);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    // 内嵌命令预演失败：返回 PLAN_CHECK_BLOCKED，也不写库。
+    const cancelledVersionId = svc.dispatch({
+      type: 'create_node',
+      parentId: svc.rootId,
+      input: { name: '已取消版本', type: 'version' },
+    }).find((event) => event.type === 'version.created')!.nodeId!;
+    svc.dispatch({ type: 'cancel_node', nodeId: cancelledVersionId, reason: '这一版不做了' });
+    const cancelledRevision = svc.revision;
+    const blocked = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_requirement',
+        {
+          draft: requirementDraft(
+            cancelledVersionId,
+            cancelledRevision,
+            [{ kind: 'problem', text: '取消后的版本' }],
+            { proposalId: 'proposal:mcp-requirement-blocked' },
+          ),
+        },
+        20,
+      ),
+    );
+    expect(blocked.isError).toBe(true);
+    expect(blocked.parsed['code']).toBe('PLAN_CHECK_BLOCKED');
+    expect(blocked.parsed['details']).toMatchObject({
+      proposalId: 'proposal:mcp-requirement-blocked',
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const missingDraft = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'propose_requirement', arguments: {} },
+    });
+    expect(missingDraft).toMatchObject({
+      id: 10,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+
+    const badDryRun = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: {
+        name: 'propose_requirement',
+        arguments: {
+          draft: requirementDraft(cancelledVersionId, cancelledRevision, [
+            { kind: 'problem', text: 'x' },
+          ]),
+          dryRun: 'yes',
+        },
+      },
+    });
+    expect(badDryRun).toMatchObject({
+      id: 11,
       error: { code: JSON_RPC_ERROR_CODES.invalidParams },
     });
   });

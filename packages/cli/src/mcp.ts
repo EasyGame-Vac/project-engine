@@ -28,6 +28,8 @@ import {
   buildPromiseProof,
   buildPromiseProposalCommand,
   buildPromiseReview,
+  buildRequirementContext,
+  buildRequirementProposalCommand,
   buildReviewProposalCommand,
   callAgentTool,
   checkVersionDraft,
@@ -60,6 +62,7 @@ import {
   type PromiseProof,
   type PromiseReview,
   type ProposalDiffSummary,
+  type RequirementContext,
   type Scope,
   type ScopeResolution,
   type ScopeTargetKind,
@@ -785,6 +788,63 @@ const CONVERGE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const REQUIREMENT_CONTEXT_NAME = 'requirement_context';
+const PROPOSE_REQUIREMENT_NAME = 'propose_requirement';
+
+/** MCP 论证上下文的默认每节上限：比 core 的固定上限更小，避免事实包撑爆上下文。 */
+export const REQUIREMENT_CONTEXT_DEFAULT_LIMIT = 5;
+
+/**
+ * 论证工具：读只调用 core 的 buildRequirementContext，写只把 requirement-draft/v1
+ * 交给 core 的 buildRequirementProposalCommand 并落成一条 record_proposal；
+ * MCP 不复制规则，也不提供批准 / 应用 / 完成入口。
+ */
+const REQUIREMENT_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: REQUIREMENT_CONTEXT_NAME,
+    description:
+      '读取版本论证上下文 requirement-context/v1：版本承诺 / 预期、对账子句、活动论证、来源事实索引、计数与截断、启发式提示与草案合同。只读；与 CLI `rdhub requirement` 同源。limit 只截断各节（默认较小值，counts 仍按全量），不改变事实与 revision；MCP 不注入版本 Q&A。不写库、不产生事件。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '版本 id 或唯一名称。',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description: `可选：每节条数上限（正整数）；省略时用 ${REQUIREMENT_CONTEXT_DEFAULT_LIMIT}。`,
+        },
+      },
+      required: ['version'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: PROPOSE_REQUIREMENT_NAME,
+    description:
+      '把论证草案落成提案：requirement-draft/v1 的结构、长度、基线、版本与 refs 引用全部由 core 的 buildRequirementProposalCommand 校验，只编译白名单命令 record_requirement，再包成一条 record_proposal，复用既有 checkPlan 预演与事实 diff，最后由命令层写入。只记录提案，不执行内嵌命令，不批准、不应用。dryRun 时只校验并返回摘要，不写入。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        draft: {
+          type: 'object',
+          description:
+            '论证草案对象（requirement-draft/v1：{ schemaVersion, version, baseRevision, reason, intent?, proposalId?, planId?, requirements }）。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '可选：只校验并返回提案摘要，不写入。',
+        },
+      },
+      required: ['draft'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -799,6 +859,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...EXPERIENCE_TOOL_DEFINITIONS,
     ...ASK_TOOL_DEFINITIONS,
     ...CONVERGE_TOOL_DEFINITIONS,
+    ...REQUIREMENT_TOOL_DEFINITIONS,
   ];
 }
 
@@ -1933,6 +1994,116 @@ async function proposeConvergence(
   };
 }
 
+/**
+ * 论证上下文：只读 getState 后调用 core 的 buildRequirementContext，与 CLI 同口径。
+ * limit 只截断各节（默认较小值）；MCP 不注入版本 Q&A；不写库、不产生事件、不改 revision。
+ */
+async function requirementContext(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<RequirementContext> {
+  const tool = REQUIREMENT_CONTEXT_NAME;
+  const args = input as Record<string, unknown>;
+  const versionRef = requireScopeString(args['version'], 'version', tool);
+  const limit = optionalScopeLimit(args['limit'], tool) ?? REQUIREMENT_CONTEXT_DEFAULT_LIMIT;
+
+  const state = await backend.getState();
+  return buildRequirementContext(state, versionRef, {
+    generatedAt: state.project.updatedAt,
+    limit,
+  });
+}
+
+interface ProposeRequirementOutput {
+  ok: true;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  versionId: string;
+  requirementCount: number;
+  commands: number;
+  blocking: number;
+  warning: number;
+  diff: ProposalDiffSummary;
+  /** 写入后的 revision；dryRun 时为 null。 */
+  revision: number | null;
+  eventIds: string[];
+}
+
+/**
+ * 论证提案：只构造并（可选）写入 record_proposal，不执行内嵌的 record_requirement。
+ * 草案解析、引用校验与 plan 检查复用 core 的 buildRequirementProposalCommand，
+ * MCP 不新增规则或门禁，也不批准、不应用。
+ */
+async function proposeRequirement(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeRequirementOutput> {
+  const tool = PROPOSE_REQUIREMENT_NAME;
+  const args = input as Record<string, unknown>;
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', { tool, field: 'dryRun' });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+  const built = buildRequirementProposalCommand(
+    state,
+    { draft: args['draft'], proposalId: context.ids.next('proposal') },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        versionId: built.versionId,
+        requirementCount: built.requirementCount,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  const summary = {
+    ok: true as const,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    versionId: built.versionId,
+    requirementCount: built.requirementCount,
+    commands: built.commands.length,
+    blocking: built.blocking,
+    warning: built.warning,
+    diff: built.diff,
+  };
+
+  if (dryRun) {
+    return { ...summary, dryRun: true, revision: null, eventIds: [] };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ...summary,
+    dryRun: false,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -1993,6 +2164,10 @@ async function callTool(
       output = await convergeContext(backend, args);
     } else if (name === PROPOSE_CONVERGENCE_NAME) {
       output = await proposeConvergence(backend, args);
+    } else if (name === REQUIREMENT_CONTEXT_NAME) {
+      output = await requirementContext(backend, args);
+    } else if (name === PROPOSE_REQUIREMENT_NAME) {
+      output = await proposeRequirement(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }
