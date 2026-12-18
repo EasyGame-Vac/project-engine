@@ -1,12 +1,16 @@
 import { PassThrough, type Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  ANSWER_DRAFT_SCHEMA_VERSION,
+  ASK_FACT_SECTION_IDS,
   CAPTURE_DRAFT_SCHEMA_VERSION,
   DomainError,
   EXPERIENCE_DRAFT_SCHEMA_VERSION,
   MEMORY_DRAFT_SCHEMA_VERSION,
   PROMISE_DRAFT_SCHEMA_VERSION,
   ProjectService,
+  askFactIds,
+  buildAskContext,
   buildAuditContext,
   buildCaptureContext,
   buildDeliveryJudgment,
@@ -21,9 +25,11 @@ import {
   type AgentToolBackend,
   type AgentToolDispatchResult,
   type Command,
+  type ProjectState,
 } from '@project-engine/core';
 import { HubClient } from '../src/client.js';
 import {
+  ASK_CONTEXT_DEFAULT_LIMIT,
   JSON_RPC_ERROR_CODES,
   MCP_LATEST_PROTOCOL_VERSION,
   MCP_PROTOCOL_VERSIONS,
@@ -298,7 +304,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定二十六个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定二十八个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -336,6 +342,8 @@ describe('MCP stdio 协议帧', () => {
       'propose_capture',
       'experience_context',
       'propose_experience',
+      'ask_context',
+      'propose_answer',
     ]);
     // 只有读取 / 提案入口：不暴露完成、批准或应用工具。
     expect(
@@ -2191,6 +2199,268 @@ describe('MCP 体验工具', () => {
       id: 10,
       error: { code: JSON_RPC_ERROR_CODES.invalidParams },
     });
+  });
+});
+
+describe('MCP 问答工具', () => {
+  function makeAskProject() {
+    const project = makeProject();
+    const itemIds = [project.itemId];
+    for (let index = 0; index < 6; index += 1) {
+      const events = project.svc.dispatch({
+        type: 'create_node',
+        parentId: project.svc.rootId,
+        input: { name: `登录 ${index + 2}`, type: 'task', status: 'in_progress' },
+      });
+      const id = events.find((event) => event.type === 'item.created')?.nodeId;
+      if (typeof id === 'string') itemIds.push(id);
+    }
+    return { ...project, itemIds };
+  }
+
+  function askNodeCitation(state: ProjectState, question: string): string {
+    const context = buildAskContext(state, question, { generatedAt: state.project.updatedAt });
+    const id = [...askFactIds(context)].find((entry) => entry.startsWith('node:'));
+    if (id === undefined) throw new Error('事实包里没有 node: 事实');
+    return id;
+  }
+
+  function answerDraft(question: string, citation: string, itemId: string) {
+    return {
+      schemaVersion: ANSWER_DRAFT_SCHEMA_VERSION,
+      question,
+      claims: [{ text: '回答', citations: [citation] }],
+      action: {
+        reason: '把回答里的动作记录成提案',
+        commands: [
+          {
+            type: 'add_progress_record',
+            nodeId: itemId,
+            kind: 'implementation',
+            content: '问答提案',
+          },
+        ],
+      },
+    };
+  }
+
+  it('ask_context 与 buildAskContext 同源：默认分节预算较小且截断显式标注，只读', async () => {
+    const { svc, backend, dispatch } = makeAskProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'ask_context', { question: '登录', version: svc.rootId }),
+    );
+    expect(payload.isError).toBe(false);
+    const expected = buildAskContext(svc.state, '登录', {
+      generatedAt: svc.state.project.updatedAt,
+      version: svc.rootId,
+    });
+    expect(payload.parsed['schemaVersion']).toBe(expected.schemaVersion);
+    expect(payload.parsed['projectId']).toBe(expected.projectId);
+    expect(payload.parsed['revision']).toBe(revision);
+    expect(payload.parsed['question']).toBe(expected.question);
+    expect(payload.parsed['category']).toBe(expected.category);
+    expect(payload.parsed['focusVersionId']).toBe(svc.rootId);
+    expect(payload.parsed['answer']).toEqual(expected.answer);
+    expect(payload.parsed['route']).toEqual(expected.route);
+    expect(payload.parsed['unknown']).toEqual(expected.unknown);
+    expect(payload.parsed['hints']).toEqual(expected.hints);
+
+    // 默认 limit 小于 core 的固定分节上限：实体节确实被截断并显式标注。
+    expect(expected.entities.total).toBeGreaterThan(ASK_CONTEXT_DEFAULT_LIMIT);
+    const entities = payload.parsed['entities'] as {
+      total: number;
+      kept: number;
+      limit: number;
+      truncated: boolean;
+      facts: Array<{ id: string }>;
+    };
+    expect(entities.total).toBe(expected.entities.total);
+    expect(entities.limit).toBe(Math.min(ASK_CONTEXT_DEFAULT_LIMIT, expected.entities.limit));
+    expect(entities.kept).toBe(ASK_CONTEXT_DEFAULT_LIMIT);
+    expect(entities.facts).toHaveLength(ASK_CONTEXT_DEFAULT_LIMIT);
+    expect(entities.truncated).toBe(true);
+
+    for (const id of ASK_FACT_SECTION_IDS) {
+      const section = payload.parsed[id] as {
+        total: number;
+        kept: number;
+        limit: number;
+        truncated: boolean;
+        facts: unknown[];
+      };
+      const source = expected[id];
+      expect(section.total).toBe(source.total);
+      expect(section.limit).toBe(Math.min(ASK_CONTEXT_DEFAULT_LIMIT, source.limit));
+      expect(section.kept).toBe(section.facts.length);
+      expect(section.truncated).toBe(section.total > section.kept);
+    }
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.state.project.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+  });
+
+  it('ask_context 的 limit 只缩小小节预算；参数校验与未知版本', async () => {
+    const { backend } = makeAskProject();
+    const session = createMcpSession(backend);
+
+    const tight = toolPayload(
+      await callToolFrame(session, 'ask_context', { question: '登录', limit: 2 }, 1),
+    );
+    const loose = toolPayload(
+      await callToolFrame(session, 'ask_context', { question: '登录', limit: 1000 }, 2),
+    );
+    expect(tight.isError).toBe(false);
+    expect(loose.isError).toBe(false);
+    for (const id of ASK_FACT_SECTION_IDS) {
+      const small = tight.parsed[id] as {
+        total: number;
+        kept: number;
+        limit: number;
+        truncated: boolean;
+        facts: unknown[];
+      };
+      const large = loose.parsed[id] as {
+        total: number;
+        kept: number;
+        limit: number;
+        truncated: boolean;
+        facts: unknown[];
+      };
+      expect(small.limit).toBeLessThanOrEqual(2);
+      expect(small.facts.length).toBeLessThanOrEqual(2);
+      expect(small.total).toBe(large.total);
+      expect(large.facts.length).toBeGreaterThanOrEqual(small.facts.length);
+      expect(small.truncated).toBe(small.total > small.kept);
+      expect(large.truncated).toBe(large.total > large.kept);
+    }
+    // 非事实字段不受 limit 影响。
+    for (const key of [
+      'schemaVersion',
+      'projectId',
+      'revision',
+      'question',
+      'category',
+      'focusVersionId',
+      'unknown',
+      'hints',
+      'answer',
+      'route',
+    ]) {
+      expect(tight.parsed[key]).toEqual(loose.parsed[key]);
+    }
+
+    const missing = await callToolFrame(session, 'ask_context', {}, 3);
+    expect(missing).toMatchObject({ error: { code: JSON_RPC_ERROR_CODES.invalidParams } });
+
+    const blank = toolPayload(await callToolFrame(session, 'ask_context', { question: '   ' }, 4));
+    expect(blank.isError).toBe(true);
+    expect(blank.parsed['code']).toBe('INVALID_ARGUMENT');
+
+    for (const limit of [0, -1, 1.5, '2']) {
+      const bad = await callToolFrame(session, 'ask_context', { question: '登录', limit }, 5);
+      expect(bad).toMatchObject({ error: { code: JSON_RPC_ERROR_CODES.invalidParams } });
+    }
+
+    const unknownVersion = toolPayload(
+      await callToolFrame(session, 'ask_context', { question: '登录', version: '不存在' }, 6),
+    );
+    expect(unknownVersion.isError).toBe(true);
+    expect(unknownVersion.parsed['code']).toBe('NODE_NOT_FOUND');
+  });
+
+  it('propose_answer 只写一条 record_proposal：返回提案 id，不执行内嵌命令、不批准不应用', async () => {
+    const { svc, itemId, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const citation = askNodeCitation(svc.state, '实现登录');
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'propose_answer', {
+        draft: answerDraft('实现登录', citation, itemId),
+      }),
+    );
+
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      question: '实现登录',
+      baselineRevision: revision,
+      revision: revision + 1,
+      claims: 1,
+      citations: 1,
+      commands: 1,
+      blocking: 0,
+      warning: 0,
+    });
+    const proposalId = payload.parsed['proposalId'];
+    expect(typeof proposalId).toBe('string');
+    expect(payload.parsed['planId']).toBe(proposalId);
+    expect(payload.parsed['eventIds']).toHaveLength(1);
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.proposalId).toBe(proposalId);
+    expect(sent.commands).toHaveLength(1);
+    expect(sent.commands[0]!.type).toBe('add_progress_record');
+
+    // 只记录提案：内嵌命令未执行，也没有批准 / 应用事件。
+    expect(svc.state.progressRecords).toHaveLength(0);
+    expect(
+      svc.state.events.filter(
+        (event) => event.type === 'plan.approved' || event.type === 'plan.rejected',
+      ),
+    ).toHaveLength(0);
+    expect(
+      projectProposals(svc.state).find((entry) => entry.proposalId === proposalId)?.status,
+    ).toBe('proposed');
+  });
+
+  it('propose_answer 悬空引用：业务拒绝以 isError:true 文本 JSON 返回且不写库', async () => {
+    const { svc, itemId, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'propose_answer', {
+        draft: answerDraft('实现登录', 'node:missing', itemId),
+      }),
+    );
+
+    expect(payload.isError).toBe(true);
+    expect(payload.parsed['code']).toBe('PLAN_CHECK_BLOCKED');
+    expect(typeof payload.parsed['message']).toBe('string');
+    const details = payload.parsed['details'] as {
+      findings: Array<{ code: string; citation: string | null }>;
+    };
+    expect(details.findings.map((entry) => entry.code)).toContain('unknown_fact');
+    expect(details.findings.find((entry) => entry.code === 'unknown_fact')?.citation).toBe(
+      'node:missing',
+    );
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toHaveLength(0);
+  });
+
+  it('propose_answer 参数校验：缺草案是协议错误，非法草案是工具错误', async () => {
+    const { backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+
+    const missing = await callToolFrame(session, 'propose_answer', {}, 1);
+    expect(missing).toMatchObject({ error: { code: JSON_RPC_ERROR_CODES.invalidParams } });
+
+    const invalidDraft = toolPayload(
+      await callToolFrame(session, 'propose_answer', { draft: { schemaVersion: 'wrong' } }, 2),
+    );
+    expect(invalidDraft.isError).toBe(true);
+    expect(invalidDraft.parsed['code']).toBe('INVALID_ARGUMENT');
+    expect(dispatch).not.toHaveBeenCalled();
   });
 });
 

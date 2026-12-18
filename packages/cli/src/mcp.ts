@@ -1,9 +1,12 @@
 import type { Readable, Writable } from 'node:stream';
 import {
+  ASK_FACT_SECTION_IDS,
   DomainError,
   SCOPE_REASON_MAX_LENGTH,
   SCOPE_RESOLUTIONS,
   SCOPE_TARGET_KINDS,
+  buildAskContext,
+  buildAskProposalCommand,
   buildAuditContext,
   buildAuditProposalCommand,
   buildCaptureContext,
@@ -28,6 +31,8 @@ import {
   type AgentToolBackend,
   type AgentToolDefinition,
   type AgentToolDispatchResult,
+  type AskContext,
+  type AskSection,
   type AuditContext,
   type CaptureContext,
   type Command,
@@ -617,6 +622,69 @@ const EXPERIENCE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const ASK_CONTEXT_NAME = 'ask_context';
+const PROPOSE_ANSWER_NAME = 'propose_answer';
+
+/** MCP 问答上下文的默认分节预算：比 core 的固定上限更小，避免事实包撑爆上下文。 */
+export const ASK_CONTEXT_DEFAULT_LIMIT = 5;
+
+/**
+ * 问答工具：读只调用 core 的 buildAskContext，写只把 answer-draft/v1
+ * 构造成一条 record_proposal 并交给命令层；MCP 不复制规则，
+ * 也不提供批准 / 应用 / 完成入口。
+ */
+const ASK_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: ASK_CONTEXT_NAME,
+    description:
+      '读取问答上下文 ask-context/v1：问题 → 固定分节事实包 + 回答合同 + 路由。只读；与 CLI `rdhub ask` 同源。limit 只截断事实分节（默认较小值，total / kept / limit / truncated 显式标注），不改变事实与 revision。不写库、不产生事件。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: {
+          type: 'string',
+          minLength: 1,
+          description: '问题文本；只做空白规范化与固定关键词分类，不推断语义。',
+        },
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '可选：版本 id 或唯一名称，限定回答范围。',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description: `可选：每个事实分节的条数上限（正整数）；省略时用 ${ASK_CONTEXT_DEFAULT_LIMIT}。`,
+        },
+      },
+      required: ['question'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: PROPOSE_ANSWER_NAME,
+    description:
+      '把回答草案落成提案：answer-draft/v1 校验结构、上限与事实引用后，只构造一条 record_proposal 并交给命令层，返回提案 id。引用必须在同一 revision 重算的 ask 事实包里；草案命令由既有 checkPlan 预演。只记录提案，不执行内嵌命令，不批准、不应用，也没有其它写入路径。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        draft: {
+          type: 'object',
+          description:
+            '回答草案对象（answer-draft/v1：{ schemaVersion, question, claims, action? }）。',
+        },
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '可选：与 ask 相同口径的版本范围。',
+        },
+      },
+      required: ['draft'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -629,6 +697,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...PROMISE_TOOL_DEFINITIONS,
     ...CAPTURE_TOOL_DEFINITIONS,
     ...EXPERIENCE_TOOL_DEFINITIONS,
+    ...ASK_TOOL_DEFINITIONS,
   ];
 }
 
@@ -1438,6 +1507,140 @@ async function proposeExperience(
   };
 }
 
+/** 只截断已经算好的事实分节；total 保留截断前总数，truncated 显式标注。 */
+function limitAskSection(section: AskSection, limit: number): AskSection {
+  const budget = Math.min(limit, section.limit);
+  const facts = section.facts.slice(0, budget);
+  return {
+    ...section,
+    limit: budget,
+    kept: facts.length,
+    truncated: section.total > facts.length,
+    facts,
+  };
+}
+
+function limitAskContext(context: AskContext, limit: number): AskContext {
+  const limited: AskContext = { ...context };
+  for (const id of ASK_FACT_SECTION_IDS) {
+    limited[id] = limitAskSection(context[id], limit);
+  }
+  return limited;
+}
+
+/**
+ * 问答上下文：只读 getState 后调用 core 的 buildAskContext，与 CLI `rdhub ask` 同源。
+ * limit 只缩小小节预算；不写库、不产生事件、不改 revision。
+ */
+async function askContext(backend: AgentToolBackend, input: unknown): Promise<AskContext> {
+  const tool = ASK_CONTEXT_NAME;
+  const args = input as Record<string, unknown>;
+  const question = requireScopeString(args['question'], 'question', tool);
+  const version =
+    args['version'] === undefined
+      ? undefined
+      : requireScopeString(args['version'], 'version', tool);
+  const limit = optionalScopeLimit(args['limit'], tool) ?? ASK_CONTEXT_DEFAULT_LIMIT;
+
+  const state = await backend.getState();
+  const context = buildAskContext(state, question, {
+    generatedAt: state.project.updatedAt,
+    ...(version === undefined ? {} : { version }),
+  });
+  return limitAskContext(context, limit);
+}
+
+interface ProposeAnswerOutput {
+  ok: true;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  question: string;
+  /** 写入后的 revision。 */
+  revision: number;
+  factCount: number;
+  claims: number;
+  citations: number;
+  commands: number;
+  blocking: number;
+  warning: number;
+  diff: ProposalDiffSummary;
+  eventIds: string[];
+}
+
+/**
+ * 回答提案：只构造并写入 record_proposal，不执行内嵌命令。
+ * 草案解析、引用校验与 plan 检查复用 core 的 buildAskProposalCommand，
+ * MCP 不新增规则或门禁，也不批准、不应用。
+ */
+async function proposeAnswer(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeAnswerOutput> {
+  const tool = PROPOSE_ANSWER_NAME;
+  const args = input as Record<string, unknown>;
+  const version =
+    args['version'] === undefined
+      ? undefined
+      : requireScopeString(args['version'], 'version', tool);
+
+  const state = await backend.getState();
+  const context = createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+  const built = buildAskProposalCommand(
+    state,
+    {
+      draft: args['draft'],
+      proposalId: context.ids.next('proposal'),
+      generatedAt: state.project.updatedAt,
+      ...(version === undefined ? {} : { version }),
+    },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        question: built.question,
+        revision: built.revision,
+        factCount: built.factCount,
+        claims: built.claims,
+        citations: built.citations,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ok: true,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    question: built.question,
+    revision: result.revision,
+    factCount: built.factCount,
+    claims: built.claims,
+    citations: built.citations,
+    commands: built.commands.length,
+    blocking: built.blocking,
+    warning: built.warning,
+    diff: built.diff,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -1488,6 +1691,10 @@ async function callTool(
       output = await experienceContext(backend, args);
     } else if (name === PROPOSE_EXPERIENCE_NAME) {
       output = await proposeExperience(backend, args);
+    } else if (name === ASK_CONTEXT_NAME) {
+      output = await askContext(backend, args);
+    } else if (name === PROPOSE_ANSWER_NAME) {
+      output = await proposeAnswer(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }
