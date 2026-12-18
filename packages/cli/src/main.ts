@@ -41,6 +41,8 @@ import {
   buildDeliveryJudgment,
   buildDeliveryProposalCommand,
   buildDraftContext,
+  buildExperienceContext,
+  buildExperienceProposalCommand,
   buildHandoff,
   buildInbox,
   buildInquiries,
@@ -114,6 +116,7 @@ import {
   type Command,
   type CaptureContext,
   type DraftContext,
+  type ExperienceContext,
   type NodeStatus,
   type PlanCheckFinding,
   type ProjectState,
@@ -322,6 +325,11 @@ const HELP = `研发中台 CLI（rdhub）
   scenario import <JSON文件>             批量导入体验场景
   scenario update <id> <JSON文件>        更新一条体验场景（局部字段）
   scenario rm <id>                       删除一条体验场景
+  experience <版本> [--json]            体验上下文：版本交付 / 预期、每个场景的最新观察、
+                                        未答问询与固定提示（只读，不产生事件）
+  experience propose --from <文件> [--dry-run] [--json]
+                                        把 experience-draft/v1 草案落成一条 record_proposal
+                                        （只含 record_experience）；--dry-run 只校验与预演，不落库
 
  版本 Q&A（沉淀疑问与结论）
    qa list [--version <版本id>]           列出版本 Q&A（未确认的标记为讨论中）
@@ -1795,6 +1803,41 @@ function renderDraftContext(context: DraftContext): string {
   lines.push(
     `  输出合同：${context.outputContract.schemaVersion} · 顺序 ${context.outputContract.order.join(' → ')}`,
   );
+  return lines.join('\n');
+}
+
+/** 体验上下文的人读分节；--json 时才输出完整协议。 */
+function renderExperienceContext(context: ExperienceContext): string {
+  const lines: string[] = [
+    `体验上下文：${context.version.name}（${context.version.id}）· revision ${context.baseRevision}`,
+    `  状态：${context.version.status}`,
+    `  交付：${context.version.delivery || '（空）'}`,
+    `  预期：${context.version.expectation ?? '（未设置）'}`,
+    `  最新观察：${context.observations.length} 个场景（pass ${context.counts.pass} / fail ${context.counts.fail} / unknown ${context.counts.unknown}）`,
+  ];
+  if (context.observations.length === 0) lines.push('    （无）');
+  for (const observation of context.observations) {
+    lines.push(`    · [${observation.outcome}] ${observation.scenarioKey} · ${observation.title}`);
+    lines.push(`      预期：${observation.expectation}`);
+    lines.push(`      说明：${observation.description}`);
+    lines.push(
+      `      r${observation.projectRevision} ${observation.recordedAt} by ${observation.actorId}`,
+    );
+  }
+  lines.push(`  未答问询：${context.inquiries.length} 条`);
+  for (const inquiry of context.inquiries) {
+    lines.push(`    ? ${inquiry.question}${inquiry.blocking ? '（阻塞）' : ''}  id=${inquiry.id}`);
+  }
+  lines.push(`  启发式提示（${context.hints.length}，启发式、不是结论、不阻断提案）：`);
+  for (const hint of context.hints) {
+    lines.push(`    - [${hint.severity}] ${hint.code}：${hint.message}`);
+  }
+  lines.push(`  草案合同：${context.draft.schemaVersion} · 命令 ${context.draft.command}`);
+  lines.push(`    校验：${context.draft.check}`);
+  lines.push(`    提案：${context.draft.propose}`);
+  lines.push(`    批准：${context.draft.approve}`);
+  lines.push(`    应用：${context.draft.apply}`);
+  lines.push(`    读回：${context.draft.readBack}`);
   return lines.join('\n');
 }
 
@@ -6550,6 +6593,138 @@ const handlers: Record<string, Handler> = {
     process.stdout.write(`${renderDraftContext(context)}\n`);
   },
 
+  /**
+   * 体验上下文：只读投影，不产生事件。
+   * generatedAt 注入 project.updatedAt，同一 revision 输出稳定。
+   */
+  async experience(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub experience <版本> [--json]');
+    const { state } = await loadModel(ctx, args);
+    let context: ExperienceContext;
+    try {
+      context = buildExperienceContext(state, ref, {
+        generatedAt: state.project.updatedAt,
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderExperienceContext(context)}\n`);
+  },
+
+  /**
+   * 体验提案：experience-draft/v1 → 一条 record_proposal（只含 record_experience）。
+   * 结构 / 长度由 core 校验；版本存在性与状态复用命令层预演；--dry-run 不落库。
+   */
+  async 'experience propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub experience propose --from <文件> [--dry-run] [--json]');
+    }
+    let draft: unknown;
+    try {
+      draft = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取体验草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof buildExperienceProposalCommand>;
+    try {
+      built = buildExperienceProposalCommand(
+        state,
+        { draft, proposalId: `proposal:${randomUUID()}` },
+        createSystemContext({ actor: { id: 'experience-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          versionId: built.versionId,
+          observationCount: built.observationCount,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 experience propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: built.versionId,
+      observationCount: built.observationCount,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '体验草案可落成提案（未写入）：',
+        `  版本：${built.versionId}`,
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  观察：${built.observationCount} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  版本：${built.versionId}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  观察：${built.observationCount} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+      `  读回：rdhub experience ${built.versionId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
   /** 草案校验：只读当前状态并跑核心缺口规则，不发出任何命令。 */
   async 'draft check'(ctx, args) {
     const file = args.positionals[0];
@@ -8373,6 +8548,8 @@ async function main(): Promise<void> {
   }
   // capture 默认是单段只读命令（capture <事项>）；只有 capture propose 才是写入子命令。
   if (first === 'capture' && second === 'propose') key = 'capture propose';
+  // experience 默认是单段只读命令（experience <版本>）；只有 experience propose 才是写入子命令。
+  if (first === 'experience' && second === 'propose') key = 'experience propose';
   // memory 默认是单段只读命令；memory add / memory retract / review / propose 才是写入 / 子命令。
   if (
     first === 'memory' &&

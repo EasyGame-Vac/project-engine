@@ -17,6 +17,16 @@ import {
   SCOPE_TARGET_KINDS,
   scopeDecisions,
 } from './scope.js';
+import {
+  EXPERIENCE_DESCRIPTION_MAX_LENGTH,
+  EXPERIENCE_EXPECTATION_MAX_LENGTH,
+  EXPERIENCE_OUTCOMES,
+  EXPERIENCE_REASON_MAX_LENGTH,
+  EXPERIENCE_SCENARIO_KEY_MAX_LENGTH,
+  EXPERIENCE_TITLE_MAX_LENGTH,
+  isExperienceOutcome,
+  isExperienceScenarioKey,
+} from './experience.js';
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
 import { CHECK_OUTPUT_LIMIT } from './checks.js';
 import {
@@ -124,6 +134,8 @@ import type {
   CriterionStatus,
   DeliveryDecision,
   EvaluationConfig,
+  ExperienceOutcome,
+  ExperienceRecordedPayload,
   FindingResolution,
   GoalDelta,
   InquiryOptionInput,
@@ -462,6 +474,23 @@ export type Command =
       code: WorkReconcileCode;
       /** 与 code 一起定位当前偏差的来源实体 id。 */
       entityId: string;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+    }
+  | {
+      type: 'record_experience';
+      /** 必须存在、未删除且未取消的版本。 */
+      versionId: string;
+      /** 去空白后 1–64 位字母、数字、点、下划线或连字符；同一草案内唯一。 */
+      scenarioKey: string;
+      /** 去空白后 1–200 字。 */
+      title: string;
+      /** 去空白后 1–2000 字。 */
+      expectation: string;
+      /** 去空白后 1–2000 字。 */
+      description: string;
+      /** pass | fail | unknown。 */
+      outcome: ExperienceOutcome;
       /** 去空白后 1–2000 字。 */
       reason: string;
     };
@@ -3396,6 +3425,88 @@ export function execute(
             reason,
           ),
         ],
+        ctx,
+      );
+    }
+
+    case 'record_experience': {
+      // 体验观察是事实：只追加一条 experience.recorded，不改版本字段、状态或进度。
+      const version = state.versions[command.versionId];
+      if (version === undefined || version.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `版本不存在或已删除：${command.versionId}`, {
+          versionId: command.versionId,
+        });
+      }
+      if (version.status === 'cancelled') {
+        throw new DomainError('INVALID_ARGUMENT', `已取消版本不能记录体验观察：${version.name}`, {
+          versionId: version.id,
+          status: version.status,
+        });
+      }
+      const scenarioKey =
+        typeof command.scenarioKey === 'string' ? command.scenarioKey.trim() : '';
+      if (!isExperienceScenarioKey(scenarioKey)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `scenarioKey 必须是去空白后 1–${EXPERIENCE_SCENARIO_KEY_MAX_LENGTH} 位字母、数字、点、下划线或连字符：${scenarioKey}`,
+          { scenarioKey: command.scenarioKey },
+        );
+      }
+      const title = typeof command.title === 'string' ? command.title.trim() : '';
+      if (title.length === 0 || title.length > EXPERIENCE_TITLE_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `体验标题去空白后必须是 1–${EXPERIENCE_TITLE_MAX_LENGTH} 字：${title.length}`,
+          { length: title.length, limit: EXPERIENCE_TITLE_MAX_LENGTH },
+        );
+      }
+      const expectation =
+        typeof command.expectation === 'string' ? command.expectation.trim() : '';
+      if (expectation.length === 0 || expectation.length > EXPERIENCE_EXPECTATION_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `体验预期去空白后必须是 1–${EXPERIENCE_EXPECTATION_MAX_LENGTH} 字：${expectation.length}`,
+          { length: expectation.length, limit: EXPERIENCE_EXPECTATION_MAX_LENGTH },
+        );
+      }
+      const description =
+        typeof command.description === 'string' ? command.description.trim() : '';
+      if (description.length === 0 || description.length > EXPERIENCE_DESCRIPTION_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `体验说明去空白后必须是 1–${EXPERIENCE_DESCRIPTION_MAX_LENGTH} 字：${description.length}`,
+          { length: description.length, limit: EXPERIENCE_DESCRIPTION_MAX_LENGTH },
+        );
+      }
+      if (!isExperienceOutcome(command.outcome)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `outcome 非法：${String(command.outcome)}（可选 ${EXPERIENCE_OUTCOMES.join(' / ')}）`,
+          { outcome: command.outcome },
+        );
+      }
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > EXPERIENCE_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `体验原因去空白后必须是 1–${EXPERIENCE_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: EXPERIENCE_REASON_MAX_LENGTH },
+        );
+      }
+      const payload: ExperienceRecordedPayload = {
+        experienceId: ctx.ids.next('experience'),
+        versionId: version.id,
+        scenarioKey,
+        title,
+        expectation,
+        description,
+        outcome: command.outcome,
+        reason,
+        reviewedRevision: state.project.revision,
+      };
+      return commit(
+        state,
+        [draftEvent('experience.recorded', version.id, { ...payload }, reason)],
         ctx,
       );
     }

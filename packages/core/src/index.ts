@@ -26,6 +26,7 @@ export * from './service.js';
 export * from './plan.js';
 export * from './draft.js';
 export * from './draft-context.js';
+export * from './experience.js';
 export * from './capture.js';
 export * from './proposal.js';
 export * from './brief.js';

@@ -280,7 +280,8 @@ export type DomainEventType =
   | 'alignment.recorded'
   | 'scope.changed'
   | 'work.contract_recorded'
-  | 'work.deviation_acknowledged';
+  | 'work.deviation_acknowledged'
+  | 'experience.recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -560,6 +561,32 @@ export interface WorkDeviationAcknowledgedPayload {
   code: WorkReconcileCode;
   entityId: string;
   reason: string;
+}
+
+// ---------------------------------------------------------------------------
+// 体验观察：experience.recorded 事件的 payload
+// ---------------------------------------------------------------------------
+
+/** 一次体验观察的结果：通过 / 不通过 / 未能判断。 */
+export type ExperienceOutcome = 'pass' | 'fail' | 'unknown';
+
+/**
+ * experience.recorded 事件 payload。
+ *
+ * 只追加观察事实，不改版本字段、状态或进度；
+ * scenarioKey 在同一版本内稳定复用，最新一条观察即该场景的当前结论。
+ */
+export interface ExperienceRecordedPayload {
+  experienceId: string;
+  versionId: string;
+  scenarioKey: string;
+  title: string;
+  expectation: string;
+  description: string;
+  outcome: ExperienceOutcome;
+  reason: string;
+  /** 记录时被观察的 revision；事件自身提交后项目 revision 为 +1。 */
+  reviewedRevision: number;
 }
 
 // ---------------------------------------------------------------------------

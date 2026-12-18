@@ -493,6 +493,27 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     // 与 core 同口径：去空白后 1–2000 字。
     reason: z.string().trim().min(1).max(2000),
   }),
+  z.object({
+    type: z.literal('record_experience'),
+    versionId: z.string().min(1),
+    // 与 core 同口径：去空白后 1–64 位字母、数字、点、下划线或连字符。
+    scenarioKey: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .regex(/^[A-Za-z0-9._-]+$/, 'scenarioKey 只能包含字母、数字、点、下划线、连字符'),
+    // 与 core 同口径：去空白后 1–200 字。
+    title: z.string().trim().min(1).max(200),
+    // 与 core 同口径：去空白后 1–2000 字。
+    expectation: z.string().trim().min(1).max(2000),
+    // 与 core 同口径：去空白后 1–2000 字。
+    description: z.string().trim().min(1).max(2000),
+    // outcome 固定三种；命令层再次校验。
+    outcome: z.enum(['pass', 'fail', 'unknown']),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+  }),
 ]);
 
 const proposalCheckFindingSchema = z.object({
