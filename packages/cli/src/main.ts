@@ -48,6 +48,7 @@ import {
   buildInbox,
   buildInquiries,
   buildIntakeContext,
+  buildIntentRoute,
   buildJudgment,
   buildMemoryProposalCommand,
   buildMemoryReview,
@@ -142,6 +143,7 @@ import {
   type InquiryStatusFilter,
   type IntakeContext,
   type IntakeEntityKind,
+  type IntentRoute,
   type MemoryEntry,
   type MemoryReview,
   type PromiseReview,
@@ -279,6 +281,9 @@ const HELP = `研发中台 CLI（rdhub）
                                        判断队列：跨版本聚合待判断事实（只读；默认只看未取消版本）
   intake <文本> [--version <版本>] [--json]
                                        意图上下文：命中事项/系统/版本/目标/风险与版本上下文（只读）
+  ask <文本> [--version <版本>] [--json]
+                                       意图路由：一句话 → 推荐流程 + 上下文命令 / 草案协议 / 提案命令 / 人的决定点
+                                       （只读建议，绝不自动执行；歧义时只提问）
   memory [--version <版本>] [--query <文本>] [--status active|superseded|retracted|all] [--limit N] [--json]
                                        项目记忆：方向/预期/推进/提案/裁决/目标移除/显式结论的只读结论账本
   memory add <文本> --kind decision|note|assumption --scope project|version|goal|item|system
@@ -2454,6 +2459,58 @@ function renderIntake(context: IntakeContext): string {
     }
   }
 
+  return lines.join('\n');
+}
+
+/** 意图路由的人读分节；--json 时才输出完整协议。 */
+function renderIntentRoute(route: IntentRoute): string {
+  const lines: string[] = [];
+  lines.push(
+    `意图路由：${route.schemaVersion} · revision ${route.revision} · 生成于 ${route.generatedAt}`,
+  );
+  lines.push(`意图：${route.intent.length === 0 ? '（空）' : route.intent}`);
+
+  if (route.entities.length === 0) {
+    lines.push('实体命中：（无）');
+  } else {
+    lines.push(`实体命中：${route.entities.length} 个`);
+    for (const entity of route.entities) {
+      lines.push(`  - ${entity.name}（${entity.id}） 类型=${entity.kind} 状态=${entity.status}`);
+    }
+  }
+
+  lines.push('');
+  if (route.recommended === null) {
+    lines.push('推荐流程：（无法唯一确定）');
+  } else {
+    lines.push(`推荐流程：${route.recommended}`);
+    lines.push(`  上下文：${route.contextCommand ?? '（无）'}`);
+    lines.push(`  草案：${route.draft ?? '（无草案）'}`);
+    lines.push(`  提案：${route.proposeCommand ?? '（无）'}`);
+    if (route.applyCommand !== null) lines.push(`  应用：${route.applyCommand}`);
+    lines.push(`  决定：${route.decision ?? '（无）'}`);
+  }
+  if (route.missingInputs.length > 0) {
+    lines.push(`缺失输入：${route.missingInputs.join('、')}（命令中的 <...> 是占位符）`);
+  }
+
+  if (route.question !== null) {
+    lines.push('');
+    lines.push(`问题：${route.question.question}`);
+    route.question.options.forEach((option, index) => {
+      lines.push(`  ${index + 1}) ${option.label} → ${option.contextCommand}`);
+    });
+  }
+
+  lines.push('');
+  lines.push('候选流程（固定排序）：');
+  route.candidates.forEach((candidate, index) => {
+    lines.push(`  ${index + 1}. ${candidate.label}（${candidate.workflow}） 分数=${candidate.score}`);
+    for (const reason of candidate.reasons) lines.push(`       ${reason}`);
+  });
+
+  lines.push('');
+  lines.push(`说明：${route.explanation}`);
   return lines.join('\n');
 }
 
@@ -4826,6 +4883,36 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderIntake(context)}\n`);
+  },
+
+  /**
+   * 意图路由：一句话 → 推荐流程 + 下一步命令（只读建议，绝不自动执行）。
+   * 复用 intake/v1 的实体命中；generatedAt 注入 project.updatedAt，同一 revision 输出稳定。
+   */
+  async ask(ctx, args) {
+    const intent = args.positionals.join(' ').trim();
+    if (!intent) fail('用法：rdhub ask <文本> [--version <版本>] [--json]');
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+
+    const { state } = await loadModel(ctx, args);
+    let route: IntentRoute;
+    try {
+      route = buildIntentRoute(state, intent, {
+        generatedAt: state.project.updatedAt,
+        ...(version === undefined ? {} : { version }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print(route);
+      return;
+    }
+    process.stdout.write(`${renderIntentRoute(route)}\n`);
   },
 
   /**

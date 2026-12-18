@@ -36,6 +36,7 @@ export * from './mission.js';
 export * from './delivery-review.js';
 export * from './inbox.js';
 export * from './intake.js';
+export * from './intent-route.js';
 export * from './memory.js';
 export * from './memory-review.js';
 export * from './assumption.js';
