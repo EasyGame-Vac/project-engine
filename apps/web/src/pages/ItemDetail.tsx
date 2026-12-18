@@ -4,6 +4,8 @@ import {
   FINDING_RESOLUTIONS,
   buildAuditContext,
   buildAuditProposalCommand,
+  buildCaptureContext,
+  buildCaptureProposalCommand,
   buildJudgment,
   buildReviewPacket,
   changesForItem,
@@ -12,6 +14,8 @@ import {
   listGoals,
   listProgressRecords,
   type BuildAuditProposalResult,
+  type BuildCaptureProposalResult,
+  type CaptureContext,
   type Command,
   type GoalRecord,
   type ItemReadModel,
@@ -61,6 +65,19 @@ import {
   groupAuditHints,
   parseAuditDraftText,
 } from './audit';
+import {
+  CAPTURE_WINDOW_EMPTY_TEXT,
+  captureChangeLine,
+  captureDraftPreviewText,
+  captureEmptyStates,
+  captureErrorText,
+  captureProposalView,
+  captureRecordMeta,
+  captureTurnView,
+  captureWindowSummary,
+  parseCaptureDraftText,
+  parseCaptureSince,
+} from './capture';
 import { reviewErrorText, reviewHistoryView, REVIEW_FINDING_STATUS_LABEL, reviewFindingKindLabel } from './review';
 import {
   inquiryAgeText,
@@ -86,6 +103,11 @@ function flatten(node: ItemReadModel): ItemReadModel[] {
 /** 提案 id 只需在项目内唯一；随机片段避免同一毫秒内重复。 */
 function newAuditProposalId(): string {
   return `proposal:web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** 收工提案与核对提案分开前缀，便于在提案列表里区分来源。 */
+function newCaptureProposalId(): string {
+  return `proposal:web-capture-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function stamp(iso: string): string {
@@ -485,6 +507,38 @@ export function ItemDetailPage({
     result: BuildAuditProposalResult;
   } | null>(null);
   const [auditNotice, setAuditNotice] = useState<string | null>(null);
+  const [captureSince, setCaptureSince] = useState('');
+  const [captureDraftText, setCaptureDraftText] = useState('');
+  const [captureDraftError, setCaptureDraftError] = useState<string | null>(null);
+  const [capturePreview, setCapturePreview] = useState<{
+    revision: number;
+    result: BuildCaptureProposalResult;
+  } | null>(null);
+  const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+
+  // 收工归档来自 core 的 capture-context/v1（与 CLI `rdhub capture` 同一函数）；
+  // since 只做语法解析，范围是否合法由 core 校验，页面不重算窗口规则。
+  const captureSinceParse = useMemo(() => parseCaptureSince(captureSince), [captureSince]);
+  const captureBuild = useMemo((): {
+    context: CaptureContext | null;
+    error: string | null;
+  } => {
+    if (!selectedNodeId) return { context: null, error: null };
+    if (!captureSinceParse.ok) return { context: null, error: captureSinceParse.message };
+    try {
+      return {
+        context: buildCaptureContext(state, selectedNodeId, {
+          generatedAt: state.project.updatedAt,
+          ...(captureSinceParse.value === null
+            ? {}
+            : { sinceRevision: captureSinceParse.value }),
+        }),
+        error: null,
+      };
+    } catch (caught) {
+      return { context: null, error: captureErrorText(caught) };
+    }
+  }, [state, selectedNodeId, captureSinceParse]);
 
   // 待处理预审提案来自 core 的提案投影；页面只按事项收窄，不重算状态。
   const preReviewProposals = useMemo(
@@ -523,6 +577,10 @@ export function ItemDetailPage({
     setAuditDraftError(null);
     setAuditPreview(null);
     setAuditNotice(null);
+    setCaptureDraftText('');
+    setCaptureDraftError(null);
+    setCapturePreview(null);
+    setCaptureNotice(null);
   }, [selectedNodeId]);
 
   if (!node) {
@@ -662,6 +720,51 @@ export function ItemDetailPage({
     );
     setAuditPreview(null);
     setAuditDraftError(null);
+  };
+
+  /**
+   * 预演收工草案：JSON → core 的 buildCaptureProposalCommand（与 CLI `capture propose` 同一函数）。
+   * 只读：结构、引用与领域规则都在 core / 命令层校验，页面不复制第二套。
+   */
+  const previewCaptureProposal = () => {
+    const parsed = parseCaptureDraftText(captureDraftText);
+    if (!parsed.ok) {
+      setCapturePreview(null);
+      setCaptureDraftError(parsed.message);
+      setCaptureNotice(null);
+      return;
+    }
+    try {
+      const result = buildCaptureProposalCommand(
+        state,
+        { draft: parsed.draft, proposalId: newCaptureProposalId() },
+        createSystemContext({ actor: { id: me.id, type: 'user' } }),
+      );
+      setCapturePreview({ revision: state.project.revision, result });
+      setCaptureDraftError(null);
+      setCaptureNotice(null);
+    } catch (caught) {
+      setCapturePreview(null);
+      setCaptureDraftError(captureErrorText(caught));
+      setCaptureNotice(null);
+    }
+  };
+
+  /** 记录收工提案：只提交预演得到的既有 record_proposal 命令，走页面统一的 onCommand。 */
+  const recordCaptureProposal = () => {
+    if (capturePreview === null || !capturePreview.result.ok || !writable) return;
+    if (capturePreview.revision !== state.project.revision) {
+      setCaptureDraftError(
+        `revision 已从 ${capturePreview.revision} 前进到 ${state.project.revision}，请重新预演`,
+      );
+      return;
+    }
+    onCommand(capturePreview.result.command);
+    setCaptureNotice(
+      `已提交提案 ${capturePreview.result.proposalId}；批准与应用在「预审提案」中进行。`,
+    );
+    setCapturePreview(null);
+    setCaptureDraftError(null);
   };
 
   const docLinks: { url: string; title?: string }[] = Array.isArray(node.metadata['docLinks'])
@@ -1451,6 +1554,302 @@ export function ItemDetailPage({
     </div>
   );
 
+  const captureContext = captureBuild.context;
+  const captureWindowView =
+    captureContext === null ? null : captureWindowSummary(captureContext.window);
+  const captureEmpty = captureContext === null ? null : captureEmptyStates(captureContext);
+  const capturePreviewView =
+    capturePreview === null ? null : captureProposalView(capturePreview.result);
+
+  /**
+   * 收工归档分节：窗口 / 改动 / 回合 / 记录 / 记忆 / 问询全部来自 capture-context/v1；
+   * 草案预演与提案命令来自 buildCaptureProposalCommand（与 CLI `rdhub capture` / `capture propose` 同源）。
+   * 页面只负责分组、文案与输入，不重算任何规则。
+   */
+  const capturePanel = (
+    <div className="panel">
+      <div className="between">
+        <h2>收工归档</h2>
+        {captureContext === null ? null : (
+          <span className="muted small">
+            {captureContext.schemaVersion} · revision {captureContext.baseRevision}
+          </span>
+        )}
+      </div>
+      <p className="muted small">
+        与 CLI `rdhub capture` 同源：窗口、改动、回合、记录、记忆与问询只读展示；
+        草案只通过提案落库，不直接改事项。
+      </p>
+      <label className="field">
+        <span>since revision（不含；留空从项目开始）</span>
+        <input
+          value={captureSince}
+          inputMode="numeric"
+          placeholder={`0–${state.project.revision}`}
+          onChange={(event) => {
+            setCaptureSince(event.target.value);
+            setCaptureDraftError(null);
+            setCaptureNotice(null);
+          }}
+        />
+      </label>
+      {captureBuild.error === null ? null : (
+        <p className="notice notice-warn">{captureBuild.error}</p>
+      )}
+      {captureContext === null || captureWindowView === null || captureEmpty === null ? null : (
+        <>
+          <p className="muted small">
+            窗口 {captureWindowView.revisionLabel} · {captureWindowView.sinceLabel} · 改动{' '}
+            {captureWindowView.changes.total} 条 · 回合 {captureWindowView.turns.total} 个
+            {captureWindowView.empty ? ` · ${CAPTURE_WINDOW_EMPTY_TEXT}` : ''}
+          </p>
+
+          <h4>改动 ({captureContext.window.changes.total})</h4>
+          {captureEmpty.changes === null ? (
+            <>
+              <ul className="finding-list">
+                {captureContext.window.changes.entries.map((change) => (
+                  <li key={change.changeId}>
+                    <div className="timeline-head">
+                      <Tag tone="neutral">revision {change.recordedRevision}</Tag>
+                      {change.filesTruncated ? <Tag tone="warn">文件已截断</Tag> : null}
+                    </div>
+                    <p>{captureChangeLine(change)}</p>
+                  </li>
+                ))}
+              </ul>
+              {captureWindowView.changes.truncatedText === null ? null : (
+                <p className="muted small">{captureWindowView.changes.truncatedText}</p>
+              )}
+            </>
+          ) : (
+            <p className="muted small">{captureEmpty.changes}</p>
+          )}
+
+          <h4>回合 ({captureContext.window.turns.total})</h4>
+          {captureEmpty.turns === null ? (
+            <>
+              <ul className="finding-list">
+                {captureContext.window.turns.entries.map((turn) => {
+                  const view = captureTurnView(turn);
+                  return (
+                    <li key={turn.workPlanId}>
+                      <div className="timeline-head">
+                        <Tag tone="neutral">revision {turn.revision}</Tag>
+                        <Tag tone={turn.handoff === 'applied' ? 'ok' : 'warn'}>
+                          {view.handoffLabel}
+                        </Tag>
+                        <code>{turn.workPlanId}</code>
+                      </div>
+                      <p className="muted small">
+                        裁决 {turn.verdict} · 回流 {turn.handoffPlanId}
+                      </p>
+                      <p className="muted small">命令：{view.commandTypesText}</p>
+                    </li>
+                  );
+                })}
+              </ul>
+              {captureWindowView.turns.truncatedText === null ? null : (
+                <p className="muted small">{captureWindowView.turns.truncatedText}</p>
+              )}
+            </>
+          ) : (
+            <p className="muted small">{captureEmpty.turns}</p>
+          )}
+
+          <h4>最近推进记录 ({captureContext.records.length})</h4>
+          {captureEmpty.records === null ? (
+            <ul className="finding-list">
+              {captureContext.records.map((record) => (
+                <li key={record.id}>
+                  <div className="timeline-head">
+                    <small>{stamp(record.createdAt)}</small>
+                  </div>
+                  <p>{record.content}</p>
+                  <p className="muted small">{captureRecordMeta(record)}</p>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="muted small">{captureEmpty.records}</p>
+          )}
+
+          <h4>有效记忆 ({captureContext.memory.total})</h4>
+          {captureEmpty.memory === null ? (
+            <>
+              <ul className="finding-list">
+                {captureContext.memory.entries.map((entry) => (
+                  <li key={entry.id}>
+                    <p>{entry.text}</p>
+                    <p className="muted small">
+                      {entry.kind} · {entry.status} · revision {entry.source.revision}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+              {captureContext.memory.truncated ? (
+                <p className="muted small">
+                  仅显示前 {captureContext.memory.entries.length} 条，共{' '}
+                  {captureContext.memory.total} 条（已截断）
+                </p>
+              ) : null}
+            </>
+          ) : (
+            <p className="muted small">{captureEmpty.memory}</p>
+          )}
+
+          <h4>未回答问询 ({captureContext.inquiries.total})</h4>
+          {captureEmpty.inquiries === null ? (
+            <ul className="finding-list">
+              {captureContext.inquiries.entries.map((entry) => (
+                <li key={entry.id}>
+                  <div className="timeline-head">
+                    <Tag tone={entry.blocking ? 'danger' : 'warn'}>
+                      {entry.blocking ? '阻塞' : '待回答'}
+                    </Tag>
+                    <span className="muted small">revision {entry.askedRevision}</span>
+                    {entry.scopeName === null ? null : (
+                      <span className="muted small">{entry.scopeName}</span>
+                    )}
+                  </div>
+                  <p>{entry.question}</p>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="muted small">{captureEmpty.inquiries}</p>
+          )}
+
+          <h4>收工草案</h4>
+          <p className="muted small">
+            结构与引用由 core 校验（{captureContext.outputContract.schemaVersion}）：先预演，再记录提案。
+            五节映射：
+            {captureContext.outputContract.sections
+              .map(
+                (section) =>
+                  `${section} → ${captureContext.outputContract.commands[section]}`,
+              )
+              .join('；')}
+          </p>
+          <label className="field">
+            <span>草案 JSON</span>
+            <textarea
+              rows={8}
+              value={captureDraftText}
+              placeholder={`{"schemaVersion":"capture-draft/v1","item":"${node.id}","reason":"收工整理","progress":{"value":0.5}}`}
+              onChange={(event) => {
+                setCaptureDraftText(event.target.value);
+                setCaptureDraftError(null);
+                setCaptureNotice(null);
+                setCapturePreview(null);
+              }}
+            />
+          </label>
+          <p className="muted small">预览：{captureDraftPreviewText(captureDraftText)}</p>
+          <div className="proposal-actions">
+            <button
+              type="button"
+              disabled={captureDraftText.trim().length === 0}
+              onClick={previewCaptureProposal}
+            >
+              预演
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={
+                !writable ||
+                capturePreview === null ||
+                !capturePreview.result.ok ||
+                capturePreview.revision !== state.project.revision
+              }
+              onClick={recordCaptureProposal}
+            >
+              记录提案
+            </button>
+          </div>
+          {writable ? null : (
+            <p className="muted small">只读成员可以预演，但不能记录提案。</p>
+          )}
+          {captureDraftError === null ? null : (
+            <p className="notice notice-warn">{captureDraftError}</p>
+          )}
+          {captureNotice === null ? null : (
+            <p className="notice notice-ok">{captureNotice}</p>
+          )}
+          {capturePreview === null || capturePreviewView === null ? null : (
+            <section className="plan-result">
+              <div className="panel-head">
+                <h3>预演：{capturePreviewView.proposalId}</h3>
+                <span
+                  className={`plan-badge${capturePreviewView.ok ? ' is-applied' : ''}`}
+                >
+                  {capturePreviewView.ok ? '可记录' : '未通过'}
+                </span>
+              </div>
+              <p className="muted small">
+                基线 revision {capturePreviewView.baselineRevision} · 预演时当前{' '}
+                {capturePreview.revision} · 现在 {state.project.revision} · blocking{' '}
+                {capturePreviewView.blocking} / warning {capturePreviewView.warning}
+                {capturePreviewView.diffText === null
+                  ? ''
+                  : ` · 差异 ${capturePreviewView.diffText}`}
+              </p>
+              {capturePreview.revision === state.project.revision ? null : (
+                <p className="notice notice-warn">revision 已变化：重新预演后再记录。</p>
+              )}
+              <p className="muted small">
+                命令 {capturePreviewView.totalCommands} 条：
+                {capturePreviewView.sections
+                  .map((entry) => `${entry.label} ${entry.count}`)
+                  .join(' · ')}
+              </p>
+              {capturePreviewView.commandPreview.lines.length === 0 ? (
+                <p className="muted small">草案没有编译出命令。</p>
+              ) : (
+                <ul className="proposal-findings">
+                  {capturePreviewView.commandPreview.lines.map((line) => (
+                    <li key={line} className="proposal-finding">
+                      <span>{line}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {capturePreviewView.commandPreview.truncatedText === null ? null : (
+                <p className="muted small">
+                  {capturePreviewView.commandPreview.truncatedText}
+                </p>
+              )}
+              {capturePreviewView.findings.length === 0 ? (
+                <p className="muted small">没有检查发现。</p>
+              ) : (
+                <ul className="proposal-findings">
+                  {capturePreviewView.findings.map((finding, index) => (
+                    <li
+                      key={`${finding.code}-${finding.commandIndex ?? 'plan'}-${index}`}
+                      className={`proposal-finding is-${
+                        finding.severity === 'blocking' ? 'blocking' : 'warning'
+                      }`}
+                    >
+                      <Tag tone={finding.severity === 'blocking' ? 'danger' : 'warn'}>
+                        {finding.severity}
+                      </Tag>
+                      <span>{finding.code}</span>
+                      {finding.commandIndex === null ? null : (
+                        <span className="muted small">第 {finding.commandIndex + 1} 条</span>
+                      )}
+                      <span>{finding.message}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
+        </>
+      )}
+    </div>
+  );
+
   /**
    * 预审提案裁决面：展示 AI 当时看到的同一份事实（裁决 / 发现 / 差异），
    * 接受只走既有 plan apply，驳回只走既有 plan reject；不在这里重算合法性。
@@ -1993,6 +2392,7 @@ export function ItemDetailPage({
         {tab === 'all' || tab === 'reviews' ? preReviewPanel : null}
         {tab === 'all' || tab === 'reviews' ? judgmentPanel : null}
         {tab === 'all' || tab === 'reviews' ? auditPanel : null}
+        {tab === 'all' ? capturePanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewFindingsPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewPanel : null}
         {tab === 'all' ? inquiryPanel : null}
