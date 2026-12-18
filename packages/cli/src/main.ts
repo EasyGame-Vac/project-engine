@@ -35,6 +35,8 @@ import {
   buildAuditContext,
   buildAuditProposalCommand,
   buildBrief,
+  buildCaptureContext,
+  buildCaptureProposalCommand,
   buildDeliveryReview,
   buildDeliveryJudgment,
   buildDeliveryProposalCommand,
@@ -110,6 +112,7 @@ import {
   type Scope,
   type ScopeChangeFile,
   type Command,
+  type CaptureContext,
   type DraftContext,
   type NodeStatus,
   type PlanCheckFinding,
@@ -302,6 +305,13 @@ const HELP = `研发中台 CLI（rdhub）
                                        无审查或审查已过期不阻断；这是回合裁决规则，不改变 complete 的验收门禁；
                                        --handoff 额外生成并应用可逆的版本意图回流建议（独立变更集）
   thread <事项> [--json]               工作线程：全部回合（裁决/回流/命令/产出）+ 未决清单（只读）
+  capture <事项> [--since <revision>] [--json]
+                                       收工上下文：事项身份 / 状态 / 进度 / 验收摘要、所属版本承诺与预期、
+                                       since 窗口内的改动与回合、最近推进记录、有效记忆与未答问询、固定提示（只读）
+  capture propose --from <文件> [--dry-run] [--json]
+                                       把 capture-draft/v1 草案编译成一条 record_proposal：progress / record /
+                                       changes / conclusions / inquiries 五节全部映射到既有命令；
+                                       --dry-run 只校验与预演，不落库；批准与应用仍由人完成
   state                                 完整事实状态（JSON）
   events [--limit N]                    事件流（JSON）
   export [--out <文件>]                 导出 project-engine/v1
@@ -587,6 +597,73 @@ function renderWorkBrief(brief: WorkBrief): string {
   for (const action of brief.next.forbidden) lines.push(`    - ${action.id}：${action.reason}`);
   lines.push('');
   lines.push(`revision：${brief.revision}（生成于 ${brief.generatedAt}）`);
+  return lines.join('\n');
+}
+
+/** 收工上下文的人读分节；--json 时才输出完整协议。 */
+function renderCaptureContext(context: CaptureContext): string {
+  const lines: string[] = [];
+  lines.push(`收工上下文：${context.item.name}  (id=${context.item.id})`);
+  lines.push(
+    `  类型：${context.item.type}  状态：${context.item.status}  进度：${formatPercent(context.progress.value)}  验收：${context.acceptance.accepted ? '通过' : '未通过'}  叶子：${context.item.isLeaf ? '是' : '否'}`,
+  );
+  if (context.item.goal) lines.push(`  目标说明：${context.item.goal}`);
+  lines.push(
+    `  所属版本：${context.version === null ? '（无）' : `${context.version.name} (${context.version.id})`}`,
+  );
+  if (context.version !== null) {
+    lines.push(`    承诺：${context.version.promise || '（空）'}`);
+    lines.push(`    预期：${context.version.expectation ?? '（未设置）'}`);
+  }
+  lines.push('');
+
+  lines.push(`验收条件：${context.acceptance.criteria.length} 条`);
+  if (context.acceptance.criteria.length === 0) lines.push('  （无）');
+  for (const criterion of context.acceptance.criteria) {
+    const mark = criterion.status === 'met' ? '✓' : criterion.status === 'unmet' ? '✗' : '?';
+    lines.push(
+      `  ${mark} ${criterion.description}${criterion.required ? '（必要）' : '（可选）'}  id=${criterion.id}`,
+    );
+  }
+  for (const reason of context.acceptance.reasons) lines.push(`  - ${reason}`);
+  lines.push('');
+
+  lines.push(
+    `窗口：revision ${context.window.sinceRevision} 之后（当前 ${context.window.currentRevision}）`,
+  );
+  lines.push(
+    `  改动：${context.window.changes.entries.length}/${context.window.changes.total}${context.window.changes.truncated ? '（已截断）' : ''}`,
+  );
+  for (const change of context.window.changes.entries) {
+    lines.push(`    · ${change.commit} ${change.summary}`);
+  }
+  lines.push(
+    `  回合：${context.window.turns.entries.length}/${context.window.turns.total}${context.window.turns.truncated ? '（已截断）' : ''}`,
+  );
+  for (const turn of context.window.turns.entries) {
+    lines.push(
+      `    · r${turn.revision} ${turn.workPlanId}  裁决 ${turn.verdict}  回流 ${turn.handoff}`,
+    );
+  }
+
+  lines.push(`最近推进记录：${context.records.length} 条`);
+  for (const record of context.records) lines.push(`  · [${record.kind}] ${record.content}`);
+  lines.push(
+    `有效记忆：${context.memory.entries.length}/${context.memory.total}${context.memory.truncated ? '（已截断）' : ''}`,
+  );
+  for (const entry of context.memory.entries) lines.push(`  · [${entry.kind}] ${entry.text}`);
+  lines.push(
+    `未答问询：${context.inquiries.entries.length}/${context.inquiries.total}${context.inquiries.truncated ? '（已截断）' : ''}`,
+  );
+  for (const inquiry of context.inquiries.entries) {
+    lines.push(`  ? ${inquiry.question}${inquiry.blocking ? '（阻塞）' : ''}  id=${inquiry.id}`);
+  }
+  lines.push('');
+
+  lines.push('提示：');
+  for (const rule of context.rules) lines.push(`  - ${rule}`);
+  lines.push('');
+  lines.push(`revision：${context.baseRevision}（生成于 ${context.generatedAt}）`);
   return lines.join('\n');
 }
 
@@ -5649,6 +5726,132 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 收工上下文：只读投影，复用 core capture-context/v1。
+   * generatedAt 注入 project.updatedAt，同一 revision 输出稳定；不产生事件。
+   */
+  async capture(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub capture <事项> [--since <revision>] [--json]');
+    const { state } = await loadModel(ctx, args);
+    const sinceRevision = parseSinceRevision(state, args);
+    let context: CaptureContext;
+    try {
+      context = buildCaptureContext(state, ref, {
+        generatedAt: state.project.updatedAt,
+        ...(sinceRevision === undefined ? {} : { sinceRevision }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderCaptureContext(context)}\n`);
+  },
+
+  /**
+   * 收工提案：capture-draft/v1 → 一条 record_proposal。
+   * 五节只编译白名单命令；--dry-run 不落库，批准与应用仍由 plan 完成。
+   */
+  async 'capture propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub capture propose --from <文件> [--dry-run] [--json]');
+    }
+    let draft: unknown;
+    try {
+      draft = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取收工草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof buildCaptureProposalCommand>;
+    try {
+      built = buildCaptureProposalCommand(
+        state,
+        { draft, proposalId: `proposal:${randomUUID()}` },
+        createSystemContext({ actor: { id: 'capture-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 capture propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '收工草案可落成提案（未写入）：',
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
    * 回合裁决：把「接受 / 打回 / 改向」组合成已有命令。
    * 先在本地 simulatePlan 校验门禁与 planId，再走批量接口（dry-run 不落库）。
    * planId 固定为 work:<itemId>:<revision>：同一回合重复应用会被拒绝。
@@ -8158,6 +8361,8 @@ async function main(): Promise<void> {
   if (first === 'work' && (second === 'close' || second === 'contract' || second === 'ack')) {
     key = `work ${second}`;
   }
+  // capture 默认是单段只读命令（capture <事项>）；只有 capture propose 才是写入子命令。
+  if (first === 'capture' && second === 'propose') key = 'capture propose';
   // memory 默认是单段只读命令；memory add / memory retract / review / propose 才是写入 / 子命令。
   if (
     first === 'memory' &&
