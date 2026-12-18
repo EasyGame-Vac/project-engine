@@ -8,6 +8,8 @@ import {
   EXPERIENCE_DRAFT_SCHEMA_VERSION,
   MEMORY_DRAFT_SCHEMA_VERSION,
   PROMISE_DRAFT_SCHEMA_VERSION,
+  PROMISE_PROOF_LIMIT,
+  PROMISE_PROOF_LIMIT_MAX,
   ProjectService,
   askFactIds,
   buildAskContext,
@@ -17,6 +19,7 @@ import {
   buildExperienceContext,
   buildJudgment,
   buildMemoryReview,
+  buildPromiseProof,
   buildPromiseReview,
   buildScope,
   createSequentialIds,
@@ -33,6 +36,7 @@ import {
   JSON_RPC_ERROR_CODES,
   MCP_LATEST_PROTOCOL_VERSION,
   MCP_PROTOCOL_VERSIONS,
+  PROMISE_PROOF_DEFAULT_LIMIT,
   createHubAgentBackend,
   createMcpSession,
   runMcpServer,
@@ -304,7 +308,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定二十八个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定二十九个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -337,6 +341,7 @@ describe('MCP stdio 协议帧', () => {
       'audit_context',
       'propose_audit',
       'promise_review',
+      'promise_proof',
       'propose_promise',
       'capture_context',
       'propose_capture',
@@ -361,6 +366,9 @@ describe('MCP stdio 协议帧', () => {
     expect(reviewDraft['description']).toContain('只读');
     expect(reviewDraft['description']).toContain('不应用');
     expect(reviewDraft['description']).toContain('不改变项目');
+    const promiseProof = tools.find((tool) => tool['name'] === 'promise_proof')!;
+    expect(promiseProof['description']).toContain('事实与投影');
+    expect(promiseProof['description']).toContain('不是审查结论或验收通过');
   });
 
   it('judge_item 与 core buildJudgment 同源：非 review 明确 null，review 给出请求且只读', async () => {
@@ -1466,6 +1474,127 @@ describe('MCP 承诺答辩工具', () => {
       id: 4,
       error: { code: JSON_RPC_ERROR_CODES.invalidParams },
     });
+  });
+
+  it('promise_proof 与 buildPromiseProof 同源：默认较小 limit，只读不写库', async () => {
+    const { svc, backend, dispatch, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    expect(PROMISE_PROOF_DEFAULT_LIMIT).toBeLessThan(PROMISE_PROOF_LIMIT);
+
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildPromiseProof(svc.state, versionId, {
+          generatedAt: svc.state.project.updatedAt,
+          limit: PROMISE_PROOF_DEFAULT_LIMIT,
+        }),
+      ),
+    ) as Record<string, unknown>;
+    const byId = toolPayload(
+      await callToolFrame(session, 'promise_proof', { version: versionId }, 1),
+    );
+    expect(byId.isError).toBe(false);
+    expect(byId.parsed).toEqual(expected);
+    expect(byId.parsed['schemaVersion']).toBe('promise-proof/v1');
+
+    const versionName = svc.state.versions[versionId]!.name;
+    const byName = toolPayload(
+      await callToolFrame(session, 'promise_proof', { version: versionName }, 2),
+    );
+    expect(byName.isError).toBe(false);
+    expect(byName.parsed).toEqual(expected);
+
+    const limited = toolPayload(
+      await callToolFrame(session, 'promise_proof', { version: versionId, limit: 1 }, 3),
+    );
+    expect(limited.isError).toBe(false);
+    expect(limited.parsed).toEqual(
+      JSON.parse(
+        JSON.stringify(
+          buildPromiseProof(svc.state, versionId, {
+            generatedAt: svc.state.project.updatedAt,
+            limit: 1,
+          }),
+        ),
+      ) as Record<string, unknown>,
+    );
+    expect(limited.parsed['clauses']).toHaveLength(1);
+    expect(limited.parsed['truncated']).toBe(true);
+    expect((limited.parsed['counts'] as { clauses: number }).clauses).toBe(2);
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('promise_proof 参数校验：缺 / 空 version、非法 limit、超上限与未知参数都是协议错误', async () => {
+    const { svc, backend, versionId } = makeScopeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const cases: Array<Record<string, unknown>> = [
+      {},
+      { version: '' },
+      { version: 1 },
+      { version: versionId, limit: 0 },
+      { version: versionId, limit: -1 },
+      { version: versionId, limit: 1.5 },
+      { version: versionId, limit: '2' },
+      { version: versionId, limit: PROMISE_PROOF_LIMIT_MAX + 1 },
+      { version: versionId, extra: true },
+    ];
+    for (const [index, args] of cases.entries()) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id: index + 1,
+        method: 'tools/call',
+        params: { name: 'promise_proof', arguments: args },
+      });
+      expect(response, JSON.stringify(args)).toMatchObject({
+        id: index + 1,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('promise_proof 未知 / 重名版本：isError:true 的 { code, message, details } 且不写库', async () => {
+    const { svc, backend, dispatch } = makeScopeProject();
+    const session = createMcpSession(backend);
+    for (let index = 0; index < 2; index += 1) {
+      svc.dispatch({
+        type: 'create_node',
+        parentId: svc.rootId,
+        input: { name: '重名版本', type: 'version' },
+      });
+    }
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const unknown = toolPayload(
+      await callToolFrame(session, 'promise_proof', { version: '不存在' }, 1),
+    );
+    expect(unknown.isError).toBe(true);
+    expect(unknown.parsed).toMatchObject({
+      code: 'NODE_NOT_FOUND',
+      details: { target: '不存在' },
+    });
+    expect(typeof unknown.parsed['message']).toBe('string');
+
+    const duplicate = toolPayload(
+      await callToolFrame(session, 'promise_proof', { version: '重名版本' }, 2),
+    );
+    expect(duplicate.isError).toBe(true);
+    expect(duplicate.parsed['code']).toBe('DUPLICATE');
+    expect(typeof duplicate.parsed['message']).toBe('string');
+    expect(duplicate.parsed['details']).toMatchObject({ target: '重名版本' });
+    expect((duplicate.parsed['details'] as { candidates: unknown[] }).candidates).toHaveLength(2);
+    expect(Object.keys(duplicate.parsed).sort()).toEqual(['code', 'details', 'message']);
+    expect(JSON.parse(duplicate.text)).toEqual(duplicate.parsed);
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
   });
 
   it('propose_promise dryRun 只校验不落库，返回提案摘要', async () => {

@@ -2,6 +2,7 @@ import type { Readable, Writable } from 'node:stream';
 import {
   ASK_FACT_SECTION_IDS,
   DomainError,
+  PROMISE_PROOF_LIMIT_MAX,
   SCOPE_REASON_MAX_LENGTH,
   SCOPE_RESOLUTIONS,
   SCOPE_TARGET_KINDS,
@@ -16,6 +17,7 @@ import {
   buildDeliveryJudgment,
   buildExperienceContext,
   buildExperienceProposalCommand,
+  buildPromiseProof,
   buildPromiseProposalCommand,
   buildPromiseReview,
   buildReviewProposalCommand,
@@ -40,6 +42,7 @@ import {
   type ErrorCode,
   type Judgment,
   type ProjectState,
+  type PromiseProof,
   type PromiseReview,
   type ProposalDiffSummary,
   type Scope,
@@ -466,7 +469,11 @@ const AUDIT_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
 ];
 
 const PROMISE_REVIEW_NAME = 'promise_review';
+const PROMISE_PROOF_NAME = 'promise_proof';
 const PROPOSE_PROMISE_NAME = 'propose_promise';
+
+/** MCP 承诺证明默认子句上限：取较小值，避免事实包撑爆上下文；可用 limit 覆盖。 */
+export const PROMISE_PROOF_DEFAULT_LIMIT = 5;
 
 /**
  * 承诺答辩工具：读只调用 core 的 buildPromiseReview，写只把 promise-draft/v1
@@ -485,6 +492,29 @@ const PROMISE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
           type: 'string',
           minLength: 1,
           description: '版本 id 或唯一名称。',
+        },
+      },
+      required: ['version'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: PROMISE_PROOF_NAME,
+    description:
+      '读取承诺证明投影 promise-proof/v1：子句 → 目标 → 事项 → 条件 / 检查 / 审查的只读链条，与 CLI `rdhub proof` 同源。只返回事实与投影，不是审查结论或验收通过；supported 只表示链条没有 gap。limit 只截断子句列表（默认较小值；counts / hints / unknowns 仍按全量），不改 revision。不写库、不产生事件。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '版本 id 或唯一名称。',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: PROMISE_PROOF_LIMIT_MAX,
+          description: `可选：子句条数上限（1..${PROMISE_PROOF_LIMIT_MAX}）；省略时用 ${PROMISE_PROOF_DEFAULT_LIMIT}。`,
         },
       },
       required: ['version'],
@@ -1200,6 +1230,23 @@ async function promiseReview(backend: AgentToolBackend, input: unknown): Promise
   return buildPromiseReview(state, versionRef, { generatedAt: state.project.updatedAt });
 }
 
+/**
+ * 承诺证明：只读 getState 后调用 core 的 buildPromiseProof，与 CLI `rdhub proof` 同源。
+ * limit 只截断子句列表（默认较小值），counts / hints / unknowns 仍按全量；
+ * 不写库、不产生事件、不改 revision。
+ */
+async function promiseProof(backend: AgentToolBackend, input: unknown): Promise<PromiseProof> {
+  const tool = PROMISE_PROOF_NAME;
+  const args = input as Record<string, unknown>;
+  const versionRef = requireScopeString(args['version'], 'version', tool);
+  const limit = optionalScopeLimit(args['limit'], tool) ?? PROMISE_PROOF_DEFAULT_LIMIT;
+  const state = await backend.getState();
+  return buildPromiseProof(state, versionRef, {
+    generatedAt: state.project.updatedAt,
+    limit,
+  });
+}
+
 interface ProposePromiseOutput {
   ok: true;
   dryRun: boolean;
@@ -1681,6 +1728,8 @@ async function callTool(
       output = await proposeAudit(backend, args);
     } else if (name === PROMISE_REVIEW_NAME) {
       output = await promiseReview(backend, args);
+    } else if (name === PROMISE_PROOF_NAME) {
+      output = await promiseProof(backend, args);
     } else if (name === PROPOSE_PROMISE_NAME) {
       output = await proposePromise(backend, args);
     } else if (name === CAPTURE_CONTEXT_NAME) {
