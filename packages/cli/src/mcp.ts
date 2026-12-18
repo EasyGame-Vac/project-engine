@@ -9,6 +9,8 @@ import {
   buildScope,
   buildJudgment,
   buildDeliveryJudgment,
+  buildPromiseProposalCommand,
+  buildPromiseReview,
   buildReviewProposalCommand,
   callAgentTool,
   checkVersionDraft,
@@ -28,6 +30,7 @@ import {
   type ErrorCode,
   type Judgment,
   type ProjectState,
+  type PromiseReview,
   type ProposalDiffSummary,
   type Scope,
   type ScopeResolution,
@@ -452,6 +455,55 @@ const AUDIT_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const PROMISE_REVIEW_NAME = 'promise_review';
+const PROPOSE_PROMISE_NAME = 'propose_promise';
+
+/**
+ * 承诺答辩工具：读只调用 core 的 buildPromiseReview，写只把 promise-draft/v1
+ * 编译成 N 条 record_inquiry 再包成一条 record_proposal 并交给命令层；
+ * MCP 不复制规则，也不提供批准 / 应用 / 完成入口。
+ */
+const PROMISE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: PROMISE_REVIEW_NAME,
+    description:
+      '读取版本承诺答辩上下文 promise-review/v1：版本承诺与预期、目标与事项、对账子句与范围决定、Q&A、记忆、未答问询、当前发现与启发式提示。只读；与 CLI `rdhub promise review` 同源。不写库、不产生事件、不改 revision；提示固定标注 heuristic: true，不是结论。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '版本 id 或唯一名称。',
+        },
+      },
+      required: ['version'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: PROPOSE_PROMISE_NAME,
+    description:
+      '把承诺草案落成提案：promise-draft/v1 的每条 issue 编译成一条 record_inquiry，再包成一条 record_proposal，复用既有 checkPlan 预演与事实 diff，最后由命令层写入。草案结构与引用由 core 校验；只记录提案，不执行内嵌的 record_inquiry，不批准、不应用。dryRun 时只校验并返回摘要，不写入。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        draft: {
+          type: 'object',
+          description:
+            '承诺草案对象（promise-draft/v1：{ schemaVersion, versionId, reason, issues, intent?, baselineRevision?, proposalId?, planId? }）。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '可选：只校验并返回提案摘要，不写入。',
+        },
+      },
+      required: ['draft'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -461,6 +513,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...DELIVERY_JUDGMENT_TOOL_DEFINITIONS,
     ...REVIEW_PROPOSAL_TOOL_DEFINITIONS,
     ...AUDIT_TOOL_DEFINITIONS,
+    ...PROMISE_TOOL_DEFINITIONS,
   ];
 }
 
@@ -944,6 +997,114 @@ async function proposeAudit(
   };
 }
 
+/**
+ * 承诺答辩上下文：只读 getState 后调用 core 的 buildPromiseReview，与 CLI 同口径。
+ * MCP 不注入版本 Q&A；不写库、不产生事件、不改 revision。
+ */
+async function promiseReview(backend: AgentToolBackend, input: unknown): Promise<PromiseReview> {
+  const args = input as Record<string, unknown>;
+  const versionRef = requireScopeString(args['version'], 'version', PROMISE_REVIEW_NAME);
+  const state = await backend.getState();
+  return buildPromiseReview(state, versionRef, { generatedAt: state.project.updatedAt });
+}
+
+interface ProposePromiseOutput {
+  ok: true;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  versionId: string;
+  issueCount: number;
+  blocking: number;
+  warning: number;
+  diff: ProposalDiffSummary;
+  /** 写入后的 revision；dryRun 时为 null。 */
+  revision: number | null;
+  eventIds: string[];
+}
+
+/**
+ * 承诺提案：只构造并（可选）写入 record_proposal，不执行内嵌的 record_inquiry。
+ * 草案解析、引用校验与 plan 检查复用 core 的 buildPromiseProposalCommand，
+ * MCP 不新增规则或门禁，也不批准、不应用。
+ */
+async function proposePromise(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposePromiseOutput> {
+  const tool = PROPOSE_PROMISE_NAME;
+  const args = input as Record<string, unknown>;
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', { tool, field: 'dryRun' });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+  const built = buildPromiseProposalCommand(
+    state,
+    { draft: args['draft'], proposalId: context.ids.next('proposal') },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        versionId: built.versionId,
+        issueCount: built.issueCount,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: built.versionId,
+      issueCount: built.issueCount,
+      blocking: built.blocking,
+      warning: built.warning,
+      diff: built.diff,
+      revision: null,
+      eventIds: [],
+    };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ok: true,
+    dryRun: false,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    versionId: built.versionId,
+    issueCount: built.issueCount,
+    blocking: built.blocking,
+    warning: built.warning,
+    diff: built.diff,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -982,6 +1143,10 @@ async function callTool(
       output = await auditContext(backend, args);
     } else if (name === PROPOSE_AUDIT_NAME) {
       output = await proposeAudit(backend, args);
+    } else if (name === PROMISE_REVIEW_NAME) {
+      output = await promiseReview(backend, args);
+    } else if (name === PROPOSE_PROMISE_NAME) {
+      output = await proposePromise(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }
