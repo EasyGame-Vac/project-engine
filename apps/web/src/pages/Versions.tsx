@@ -57,6 +57,7 @@ import {
   riskSignalLabel,
   riskSignalTone,
 } from './riskReview';
+import { learnHintTone, learnSectionLabel, readLearnContext } from './learn';
 import { deliveryJudgmentView } from './delivery';
 import {
   ALIGNMENT_STATUS_LABEL,
@@ -279,6 +280,19 @@ export function VersionsPage({
           }),
     [state, selected?.id],
   );
+  // 交付学习：只读 learn-context/v1；generatedAt 注入项目时间，limit 收紧页面展示。
+  const learn = useMemo(
+    () =>
+      selected === null
+        ? null
+        : readLearnContext(state, {
+            generatedAt: state.project.updatedAt,
+            version: selected.id,
+            limit: 5,
+          }),
+    [state, selected?.id],
+  );
+  const learnContext = learn?.context ?? null;
   const versionGoals = useMemo(
     () =>
       listGoals(state).filter(
@@ -2077,6 +2091,76 @@ export function VersionsPage({
                             <li key={hint.code}>
                               <Tag tone={riskSignalTone(hint.severity)}>{riskSignalLabel(hint.code)}</Tag>
                               <span>{hint.count} 个条目</span>
+                              <span className="muted small">关闭：{hint.closeHint}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    ) : null}
+                  </>
+                )}
+              </section>
+            ) : null}
+
+            {tab === 'overview' && learn !== null ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>交付学习</h2>
+                    <p className="muted small">
+                      交付证据 → 下一版输入的只读投影（learn-context/v1）；每节独立上限，unknown 不按 0 显示。
+                    </p>
+                  </div>
+                  <span className="muted small">{learn.ready ? '只读' : '读取失败'}</span>
+                </div>
+                {!learn.ready ? (
+                  <p className="version-inline-warn">交付学习读取失败：{learn.error}</p>
+                ) : learnContext === null || learn.empty ? (
+                  <p className="muted small">该版本没有可学习的交付证据。</p>
+                ) : (
+                  <>
+                    <div className="version-accept-list">
+                      {learn.summaryLines.map((line, index) => (
+                        <div key={index}><span>{line}</span></div>
+                      ))}
+                    </div>
+                    {learn.truncationLines.map((line, index) => (
+                      <p key={index} className="muted small is-warn-text">{line}</p>
+                    ))}
+                    {learnContext.sections.map((section) => {
+                      const facts = learnContext.facts.filter((fact) => fact.section === section.key);
+                      return (
+                        <details key={section.key}>
+                          <summary>
+                            {learnSectionLabel(section.key)}（{section.keptLength}/{section.originalLength}）
+                            {section.unknown > 0 ? ` · unknown ${section.unknown}` : ''}
+                          </summary>
+                          {facts.length === 0 ? (
+                            <p className="muted small">（无）</p>
+                          ) : (
+                            <ul className="mission-list">
+                              {facts.map((fact) => (
+                                <li key={fact.ref}>
+                                  <b>{fact.label}</b>
+                                  <Tag tone={fact.unknown ? 'warn' : 'neutral'}>
+                                    {fact.unknown ? 'unknown' : fact.ref}
+                                  </Tag>
+                                  <span className="muted small">{fact.detail}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </details>
+                      );
+                    })}
+                    {learnContext.hints.length > 0 ? (
+                      <>
+                        <h3 className="scenario-section-title">提示（启发式，不是结论）</h3>
+                        <ul className="mission-list">
+                          {learnContext.hints.map((hint) => (
+                            <li key={hint.code}>
+                              <Tag tone={learnHintTone(hint.severity)}>{hint.code}</Tag>
+                              <span>{hint.message}</span>
                               <span className="muted small">关闭：{hint.closeHint}</span>
                             </li>
                           ))}
