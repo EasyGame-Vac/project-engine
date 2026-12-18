@@ -1,15 +1,23 @@
 import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
+  DomainError,
   SCOPE_REASON_MAX_LENGTH,
   buildDeliveryJudgment,
   buildDraftContext,
+  buildPromiseProposalCommand,
+  buildPromiseReview,
   buildScope,
   buildVersionRetro,
+  createSystemContext,
   evaluateVersion,
   findExpectation,
   listGoals,
   listProgressRecords,
+  parsePromiseDraft,
+  type BuildPromiseProposalResult,
+  type PromiseDraft,
+  type PromiseReview,
   type ScopeDecisionView,
   type VersionDraftPhase,
 } from '@project-engine/core';
@@ -62,8 +70,28 @@ import {
   summarizeDraft,
   type DraftFailureView,
 } from './draft';
+import {
+  groupPromiseFindings,
+  groupPromiseHints,
+  groupPromiseIssues,
+  parsePromiseDraftText,
+  promiseDraftContractLines,
+  promiseDraftPreviewText,
+  promiseFindingEmptyText,
+  promiseHintEmptyText,
+  promiseInactiveVersionText,
+  promiseInquiryEmptyText,
+  promiseIssueView,
+  promiseMemoryEmptyText,
+  promiseNoAlignmentText,
+  promiseProposalSummaryLines,
+  promiseQaAnswerText,
+  promiseQaEmptyText,
+  promiseQaStatusLabel,
+  promiseVersionActive,
+} from './promise';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -154,6 +182,13 @@ export function VersionsPage({
   });
   const [scopeBusy, setScopeBusy] = useState(false);
   const [scopeError, setScopeError] = useState<string | null>(null);
+  const [promiseDraftText, setPromiseDraftText] = useState('');
+  const [promiseDraftError, setPromiseDraftError] = useState<string | null>(null);
+  const [promisePreview, setPromisePreview] = useState<{
+    revision: number;
+    result: BuildPromiseProposalResult;
+  } | null>(null);
+  const [promiseNotice, setPromiseNotice] = useState<string | null>(null);
   const writable = canWrite(me.role);
 
   const selected = versions.find((v) => v.id === versionId) ?? versions[0] ?? null;
@@ -488,6 +523,120 @@ export function VersionsPage({
   useEffect(() => {
     void loadRelated();
   }, [loadRelated]);
+
+  useEffect(() => {
+    // 切换版本后旧草案与预演结果不再属于当前版本；只清展示，不改服务端事实。
+    setPromiseDraftText('');
+    setPromiseDraftError(null);
+    setPromisePreview(null);
+    setPromiseNotice(null);
+  }, [selected?.id]);
+
+  // 承诺答辩只读上下文直接消费 core promise-review/v1；Q&A 来自本页已加载的版本数据。
+  // 非活跃版本显式空态：不构建上下文，也不提供记录提案入口。
+  const promiseReviewState = useMemo((): {
+    review: PromiseReview | null;
+    error: string | null;
+    inactive: string | null;
+  } => {
+    if (!selected) return { review: null, error: null, inactive: null };
+    if (!promiseVersionActive(selected.status)) {
+      return {
+        review: null,
+        error: null,
+        inactive: promiseInactiveVersionText(selected.status),
+      };
+    }
+    if (tab !== 'promise') return { review: null, error: null, inactive: null };
+    try {
+      return {
+        review: buildPromiseReview(state, selected.id, {
+          generatedAt: state.project.updatedAt,
+          versionQa: qaEntries,
+        }),
+        error: null,
+        inactive: null,
+      };
+    } catch (caught) {
+      return { review: null, error: describePromiseError(caught), inactive: null };
+    }
+  }, [tab, state, selected?.id, selected?.status, qaEntries]);
+  const promiseReview = promiseReviewState.review;
+
+  // 草案框：JSON 语法由本页纯函数解析，结构与引用规则仍交给 core 的 parsePromiseDraft /
+  // buildPromiseProposalCommand；这里只用于即时展示 draft issue 分组。
+  const promiseDraftParsed = useMemo(
+    () => parsePromiseDraftText(promiseDraftText),
+    [promiseDraftText],
+  );
+  const promiseDraftCore = useMemo((): { draft: PromiseDraft | null; error: string | null } => {
+    if (promiseDraftText.trim().length === 0) return { draft: null, error: null };
+    if (!promiseDraftParsed.ok) return { draft: null, error: promiseDraftParsed.message };
+    try {
+      return { draft: parsePromiseDraft(promiseDraftParsed.draft), error: null };
+    } catch (caught) {
+      return { draft: null, error: describePromiseError(caught) };
+    }
+  }, [promiseDraftText, promiseDraftParsed]);
+  const promiseDraftIssueGroups = useMemo(
+    () => (promiseDraftCore.draft === null ? [] : groupPromiseIssues(promiseDraftCore.draft.issues)),
+    [promiseDraftCore.draft],
+  );
+  const promiseFindingGroups = useMemo(
+    () => (promiseReview === null ? [] : groupPromiseFindings(promiseReview.findings)),
+    [promiseReview],
+  );
+  const promiseHintGroups = useMemo(
+    () => (promiseReview === null ? [] : groupPromiseHints(promiseReview.hints)),
+    [promiseReview],
+  );
+
+  /**
+   * 预演草案：与 CLI `promise propose --dry-run` 同源，直接调用
+   * core 的 buildPromiseProposalCommand；只读，不修改 state / 不写事件。
+   */
+  const previewPromiseProposal = () => {
+    if (!selected || !promiseVersionActive(selected.status)) return;
+    const parsed = parsePromiseDraftText(promiseDraftText);
+    if (!parsed.ok) {
+      setPromisePreview(null);
+      setPromiseDraftError(parsed.message);
+      setPromiseNotice(null);
+      return;
+    }
+    try {
+      const result = buildPromiseProposalCommand(
+        state,
+        { draft: parsed.draft, proposalId: newPromiseProposalId(), versionQa: qaEntries },
+        createSystemContext({ actor: { id: me.id, type: 'user' } }),
+      );
+      setPromisePreview({ revision: state.project.revision, result });
+      setPromiseDraftError(null);
+      setPromiseNotice(null);
+    } catch (caught) {
+      setPromisePreview(null);
+      setPromiseDraftError(describePromiseError(caught));
+      setPromiseNotice(null);
+    }
+  };
+
+  /** 记录提案：只提交预演得到的既有 record_proposal 命令，走页面统一的 onCommand。 */
+  const recordPromiseProposal = () => {
+    if (!selected || !promiseVersionActive(selected.status)) return;
+    if (promisePreview === null || !promisePreview.result.ok || !writable) return;
+    if (promisePreview.revision !== state.project.revision) {
+      setPromiseDraftError(
+        `revision 已从 ${promisePreview.revision} 前进到 ${state.project.revision}，请重新预演`,
+      );
+      return;
+    }
+    onCommand(promisePreview.result.command);
+    setPromiseNotice(
+      `已提交提案 ${promisePreview.result.proposalId}；批准与应用在「预审提案」中进行。`,
+    );
+    setPromisePreview(null);
+    setPromiseDraftError(null);
+  };
 
   const openGoalDialog = (kind: DialogKind, goal?: Goal) => {
     setError(null);
@@ -1037,10 +1186,27 @@ export function VersionsPage({
   };
 
   const nameOf = (id: string | null) => (id ? entityName(state, id) : '—');
+  const promiseNoAlignment = promiseReview ? promiseNoAlignmentText(promiseReview) : null;
+  const promiseQaEmpty = promiseReview ? promiseQaEmptyText(promiseReview) : null;
+  const promiseMemoryEmpty = promiseReview ? promiseMemoryEmptyText(promiseReview) : null;
+  const promiseInquiryEmpty = promiseReview ? promiseInquiryEmptyText(promiseReview) : null;
+  const promiseFindingEmpty = promiseReview ? promiseFindingEmptyText(promiseReview) : null;
+  const promiseHintEmpty = promiseReview ? promiseHintEmptyText(promiseReview) : null;
+  const promiseDraftErrorText =
+    promiseDraftError ??
+    (promiseDraftText.trim().length === 0 ? null : promiseDraftCore.error);
 
   /** 搜索时给出「匹配 / 总数」，避免页签计数和筛选结果看起来互相矛盾。 */
   const filterSummary = ((): { label: string; matched: number; total: number } | null => {
-    if (!query.trim() || tab === 'overview' || tab === 'scope' || tab === 'draft') return null;
+    if (
+      !query.trim() ||
+      tab === 'overview' ||
+      tab === 'scope' ||
+      tab === 'promise' ||
+      tab === 'draft'
+    ) {
+      return null;
+    }
     if (tab === 'scenarios') return { label: '个体验场景', matched: visibleScenarios.length, total: scenarios.length };
     if (tab === 'goals') return { label: '个目标', matched: goals.length, total: versionGoals.length };
     if (tab === 'items') return { label: '个实现事项', matched: visibleItems.length, total: versionItems.length };
@@ -1054,7 +1220,9 @@ export function VersionsPage({
         page="versions"
         query={query}
         onQuery={onQuery}
-        searchable={tab !== 'overview' && tab !== 'scope' && tab !== 'draft'}
+        searchable={
+          tab !== 'overview' && tab !== 'scope' && tab !== 'promise' && tab !== 'draft'
+        }
         searchPlaceholder={
           tab === 'goals'
             ? '搜索版本目标'
@@ -1154,6 +1322,12 @@ export function VersionsPage({
               </button>
               <button type="button" className={tab === 'scope' ? 'tab active' : 'tab'} onClick={() => setTab('scope')}>
                 范围 <span className={`tab-count${(scope?.counts.drift ?? 0) > 0 ? ' is-warn' : ''}`}>{scope ? scope.counts.drift : '—'}</span>
+              </button>
+              <button type="button" className={tab === 'promise' ? 'tab active' : 'tab'} onClick={() => setTab('promise')}>
+                承诺答辩{' '}
+                <span className={`tab-count${(promiseReview?.hints.length ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {promiseReview ? promiseReview.hints.length : '—'}
+                </span>
               </button>
               <button type="button" className={tab === 'draft' ? 'tab active' : 'tab'} onClick={() => setTab('draft')}>
                 草案
@@ -2102,6 +2276,553 @@ export function VersionsPage({
               </section>
             ) : null}
 
+            {tab === 'promise' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>承诺答辩</h2>
+                    <p className="muted small">
+                      只读消费 core 的 promise-review/v1，草案预演与提案命令直接调用
+                      buildPromiseProposalCommand；页面只分组、格式化与截断，不重算规则。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {promiseReview
+                        ? `${promiseReview.schemaVersion} · revision ${promiseReview.revision}`
+                        : '—'}
+                    </span>
+                    {promiseReviewState.inactive === null && !writable ? (
+                      <Tag tone="neutral">只读</Tag>
+                    ) : null}
+                  </div>
+                </div>
+
+                {promiseReviewState.inactive !== null ? (
+                  <div className="notice notice-warn">
+                    <b>非活跃版本</b>
+                    <p>{promiseReviewState.inactive}</p>
+                  </div>
+                ) : promiseReviewState.error !== null ? (
+                  <div className="notice notice-warn">
+                    <b>无法构建承诺答辩上下文</b>
+                    <p>{promiseReviewState.error}</p>
+                  </div>
+                ) : promiseReview === null ? (
+                  <p className="muted small">还没有选中版本。</p>
+                ) : (
+                  <>
+                    <h3 className="scenario-section-title">承诺</h3>
+                    <div className="version-accept-list">
+                      <div>
+                        <span>版本交付承诺</span>
+                        <b title={promiseReview.version.delivery}>
+                          {promiseReview.version.delivery || '（未填写版本交付）'}
+                        </b>
+                      </div>
+                      <div>
+                        <span>最近对账承诺</span>
+                        <b title={promiseReview.version.promise ?? undefined}>
+                          {promiseReview.version.promise ?? '（无对账记录）'}
+                        </b>
+                      </div>
+                      <div>
+                        <span>对账状态</span>
+                        <b>
+                          <Tag tone={alignmentStatusTone(promiseReview.version.status)}>
+                            {ALIGNMENT_STATUS_LABEL[promiseReview.version.status]}
+                          </Tag>
+                          {promiseReview.version.staleReasons.length > 0 ? (
+                            <span className="muted small">
+                              {' '}
+                              {promiseReview.version.staleReasons
+                                .map((reason) => ALIGNMENT_STALE_REASON_LABEL[reason])
+                                .join('、')}
+                            </span>
+                          ) : null}
+                        </b>
+                      </div>
+                      <div>
+                        <span>生成时间</span>
+                        <b className="muted small">{formatDateTime(promiseReview.generatedAt)}</b>
+                      </div>
+                    </div>
+                    <p className="muted small">{promiseReview.boundary.statement}</p>
+
+                    <h3 className="scenario-section-title">预期</h3>
+                    <p
+                      className={promiseReview.version.expectation ? undefined : 'is-warn-text'}
+                      title={promiseReview.version.expectation ?? undefined}
+                    >
+                      {promiseReview.version.expectation ?? '（尚未定义预期）'}
+                    </p>
+                    {promiseReview.version.expectationRevisions.length === 0 ? (
+                      <p className="muted small">（暂无预期修订历史）</p>
+                    ) : (
+                      <details className="version-expect-history">
+                        <summary>
+                          预期修订历史 {promiseReview.version.expectationRevisions.length} 条
+                        </summary>
+                        {promiseReview.version.expectationRevisions.map((entry, index) => (
+                          <p key={index} className="muted small">
+                            {formatDateTime(entry.changedAt)} · {entry.text}
+                            {entry.reason ? ` · 依据：${entry.reason}` : ''}
+                          </p>
+                        ))}
+                      </details>
+                    )}
+
+                    <h3 className="scenario-section-title">子句</h3>
+                    {promiseNoAlignment ? (
+                      <p className="muted small">{promiseNoAlignment}</p>
+                    ) : null}
+                    <div className="version-accept-list">
+                      <div>
+                        <span>子句</span>
+                        <b>{promiseReview.version.counts.clauses}</b>
+                      </div>
+                      <div>
+                        <span>已覆盖</span>
+                        <b>{promiseReview.version.counts.covered}</b>
+                      </div>
+                      <div>
+                        <span>未覆盖</span>
+                        <b
+                          className={
+                            promiseReview.version.counts.uncovered > 0 ? 'is-warn-text' : undefined
+                          }
+                        >
+                          {promiseReview.version.counts.uncovered}
+                        </b>
+                      </div>
+                      <div>
+                        <span>未映射目标</span>
+                        <b
+                          className={
+                            promiseReview.version.counts.unmappedGoals > 0
+                              ? 'is-warn-text'
+                              : undefined
+                          }
+                        >
+                          {promiseReview.version.counts.unmappedGoals}
+                        </b>
+                      </div>
+                      <div>
+                        <span>有效范围决定</span>
+                        <b>{promiseReview.version.counts.decisions}</b>
+                      </div>
+                      <div>
+                        <span>失效范围决定</span>
+                        <b
+                          className={
+                            promiseReview.version.counts.invalidDecisions > 0
+                              ? 'is-warn-text'
+                              : undefined
+                          }
+                        >
+                          {promiseReview.version.counts.invalidDecisions}
+                        </b>
+                      </div>
+                    </div>
+
+                    <h4>对账子句（{promiseReview.version.clauses.length}）</h4>
+                    {promiseReview.version.clauses.length === 0 ? (
+                      <p className="muted small">
+                        {promiseNoAlignment ?? '（没有对账子句）'}
+                      </p>
+                    ) : (
+                      <ul className="mission-list">
+                        {promiseReview.version.clauses.map((clause) => (
+                          <li key={clause.key}>
+                            <Tag
+                              tone={
+                                clause.explained
+                                  ? 'ok'
+                                  : clause.covered
+                                    ? 'accent'
+                                    : 'warn'
+                              }
+                            >
+                              {clause.explained ? '已解释' : clause.covered ? '已覆盖' : '未覆盖'}
+                            </Tag>
+                            <code>{clause.key}</code>
+                            <span>{clause.text}</span>
+                            {clause.goalIds.length > 0 ? (
+                              <span className="muted small">
+                                目标：{clause.goalIds.join('、')}
+                              </span>
+                            ) : null}
+                            {clause.decision ? (
+                              <span className="muted small">
+                                决定：{clause.decision.resolution} · {clause.decision.reason}
+                              </span>
+                            ) : null}
+                            {clause.note ? (
+                              <span className="muted small">备注：{clause.note}</span>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h4>未映射目标（{promiseReview.version.unmappedGoals.length}）</h4>
+                    {promiseReview.version.unmappedGoals.length === 0 ? (
+                      <p className="muted small">（没有未映射目标）</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {promiseReview.version.unmappedGoals.map((goal) => (
+                          <li key={goal.id}>
+                            <Tag tone={goal.explained ? 'ok' : 'warn'}>
+                              {goal.explained ? '已解释' : '未映射'}
+                            </Tag>
+                            <code>{goal.id}</code>
+                            <span>{goal.name}</span>
+                            <span className="muted small">状态 {goal.status}</span>
+                            {goal.decision ? (
+                              <span className="muted small">
+                                决定：{goal.decision.resolution} · {goal.decision.reason}
+                              </span>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">问题清单</h3>
+
+                    <h4>任务台发现（{promiseReview.findings.length}）</h4>
+                    {promiseFindingEmpty ? (
+                      <p className="muted small">{promiseFindingEmpty}</p>
+                    ) : (
+                      promiseFindingGroups.map((group) => (
+                        <div key={group.severity}>
+                          <b>
+                            {group.label}（{group.findings.length}）
+                          </b>
+                          <ul className="finding-list">
+                            {group.findings.map((finding, index) => (
+                              <li key={`${finding.code}-${finding.entityId}-${index}`}>
+                                <div className="finding-head">
+                                  <Tag tone={finding.severity === 'blocking' ? 'danger' : 'warn'}>
+                                    {group.label}
+                                  </Tag>
+                                  <code>{finding.code}</code>
+                                  <span className="muted small">{finding.entityId}</span>
+                                </div>
+                                <p>{finding.message}</p>
+                                <p className="muted small">关闭：{finding.closeHint}</p>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))
+                    )}
+
+                    <h4>启发式提示（{promiseReview.hints.length}）</h4>
+                    {promiseHintEmpty ? (
+                      <p className="muted small">{promiseHintEmpty}</p>
+                    ) : (
+                      promiseHintGroups.map((group) => (
+                        <div key={group.code}>
+                          <div className="finding-head">
+                            <Tag
+                              tone={
+                                group.severity === 'blocking'
+                                  ? 'danger'
+                                  : group.severity === 'warning'
+                                    ? 'warn'
+                                    : 'neutral'
+                              }
+                            >
+                              {group.severityLabel}
+                            </Tag>
+                            <b>{group.label}</b>
+                            <code>{group.code}</code>
+                            <span className="muted small">
+                              启发式 · {group.hints.length} 条
+                            </span>
+                          </div>
+                          <ul className="version-ready-notes">
+                            {group.messages.map((message, index) => (
+                              <li key={`${group.code}-${index}`}>{message}</li>
+                            ))}
+                          </ul>
+                          {group.refs.length > 0 ? (
+                            <p className="muted small">相关：{group.refs.join('、')}</p>
+                          ) : null}
+                          {group.closeHints.map((hint, index) => (
+                            <p key={`${group.code}-close-${index}`} className="muted small">
+                              关闭：{hint}
+                            </p>
+                          ))}
+                        </div>
+                      ))
+                    )}
+
+                    <h4>
+                      未答问询（{promiseReview.inquiries.entries.length}/
+                      {promiseReview.inquiries.total}
+                      {promiseReview.inquiries.truncated ? '，已截断' : ''}）
+                    </h4>
+                    {promiseInquiryEmpty ? (
+                      <p className="muted small">{promiseInquiryEmpty}</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {promiseReview.inquiries.entries.map((entry) => (
+                          <li key={entry.id}>
+                            <Tag tone={entry.blocking ? 'danger' : 'neutral'}>
+                              {entry.blocking ? '阻塞' : '非阻塞'}
+                            </Tag>
+                            <code>{entry.id}</code>
+                            <span>{entry.question}</span>
+                            <span className="muted small">
+                              范围：{entry.scope}
+                              {entry.scopeName
+                                ? ` · ${entry.scopeName}`
+                                : entry.scopeId
+                                  ? ` · ${entry.scopeId}`
+                                  : ''}
+                              {entry.age === null ? '' : ` · ${entry.age} 天`}
+                            </span>
+                            {entry.options.length > 0 ? (
+                              <span className="muted small">
+                                选项：{entry.options.map((option) => option.label).join(' / ')}
+                              </span>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h4>版本 Q&amp;A</h4>
+                    {relatedState === 'loading' ? (
+                      <p className="muted small">版本 Q&amp;A 加载中…</p>
+                    ) : relatedState === 'error' ? (
+                      <p className="muted small">
+                        版本 Q&amp;A 加载失败，点上方「重试」；当前上下文可能不含最新 Q&amp;A。
+                      </p>
+                    ) : promiseQaEmpty ? (
+                      <p className="muted small">{promiseQaEmpty}</p>
+                    ) : (
+                      <div className="version-qa-list">
+                        {[...promiseReview.unconfirmedQa, ...promiseReview.confirmedQa].map(
+                          (entry) => (
+                            <article
+                              key={entry.id}
+                              className={`version-qa${entry.confirmed ? ' is-confirmed' : ''}`}
+                            >
+                              <div className="version-qa-head">
+                                <h3>{entry.question}</h3>
+                                <Tag tone={entry.confirmed ? 'accent' : 'warn'}>
+                                  {promiseQaStatusLabel(entry.confirmed)}
+                                </Tag>
+                              </div>
+                              <p className="version-qa-answer">{promiseQaAnswerText(entry)}</p>
+                              <p className="muted small">
+                                <code>{entry.id}</code>
+                                {entry.relatedRef ? ` · 关联：${entry.relatedRef}` : ''}
+                              </p>
+                            </article>
+                          ),
+                        )}
+                      </div>
+                    )}
+
+                    <h4>
+                      有效记忆（{promiseReview.memory.entries.length}/
+                      {promiseReview.memory.total}
+                      {promiseReview.memory.truncated ? '，已截断' : ''}）
+                    </h4>
+                    {promiseMemoryEmpty ? (
+                      <p className="muted small">{promiseMemoryEmpty}</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {promiseReview.memory.entries.map((entry) => (
+                          <li key={entry.id}>
+                            <Tag tone="neutral">{entry.kind}</Tag>
+                            <code>{entry.id}</code>
+                            <span>{entry.text}</span>
+                            {entry.reason ? (
+                              <span className="muted small">原因：{entry.reason}</span>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">草案框</h3>
+                    <p className="muted small">
+                      结构与引用由 core 校验（{promiseReview.draft.schemaVersion}）：先预演，
+                      再记录提案；每条 issue 会落成该版本的一条未答问询。
+                    </p>
+                    <label className="field field-wide">
+                      <span>承诺草案 JSON（{promiseReview.draft.schemaVersion}）</span>
+                      <textarea
+                        rows={10}
+                        value={promiseDraftText}
+                        placeholder={`{\n  "schemaVersion": "promise-draft/v1",\n  "versionId": "${promiseReview.versionId}",\n  "reason": "承诺答辩发现的问题",\n  "issues": [\n    {\n      "kind": "goal",\n      "claim": "当前事实",\n      "question": "需要回答的问题",\n      "options": [{ "label": "选项 A" }, { "label": "选项 B" }]\n    }\n  ]\n}`}
+                        onChange={(event) => {
+                          setPromiseDraftText(event.target.value);
+                          setPromiseDraftError(null);
+                          setPromiseNotice(null);
+                          setPromisePreview(null);
+                        }}
+                      />
+                    </label>
+                    <p className="muted small">
+                      预览：{promiseDraftPreviewText(promiseDraftText)}
+                    </p>
+                    <details className="version-expect-history">
+                      <summary>草案合同与上限</summary>
+                      {promiseDraftContractLines(promiseReview.draft).map((line, index) => (
+                        <p key={index} className="muted small">
+                          {line}
+                        </p>
+                      ))}
+                    </details>
+                    {promiseDraftErrorText ? (
+                      <p className="notice notice-warn">{promiseDraftErrorText}</p>
+                    ) : null}
+                    {promiseDraftCore.draft !== null ? (
+                      <div className="version-accept-gaps">
+                        <span>
+                          草案版本 <code>{promiseDraftCore.draft.versionId}</code> · issue{' '}
+                          {promiseDraftCore.draft.issues.length} 条 · 基线{' '}
+                          {promiseDraftCore.draft.baselineRevision ?? '当前 revision'}
+                        </span>
+                        {promiseDraftIssueGroups.map((group) => (
+                          <div key={group.kind}>
+                            <b>
+                              {group.label}（{group.issues.length}）
+                            </b>
+                            <ul className="mission-list">
+                              {group.issues.map((issue, index) => {
+                                const view = promiseIssueView(issue, index);
+                                return (
+                                  <li key={`${group.kind}-${index}`}>
+                                    <Tag tone={view.blocking ? 'danger' : 'neutral'}>
+                                      {view.blockingLabel}
+                                    </Tag>
+                                    <code>{view.kind}</code>
+                                    <b>{view.claim}</b>
+                                    <p>{view.question}</p>
+                                    <p className="muted small">{view.refsText}</p>
+                                    {view.options.length > 0 ? (
+                                      <ul>
+                                        {view.options.map((option) => (
+                                          <li key={option.index}>
+                                            {option.recommended ? '★ ' : ''}
+                                            {option.index + 1}. {option.label}
+                                            {option.tradeoff ? `（${option.tradeoff}）` : ''}
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    ) : null}
+                                    {view.recommendationLabel ? (
+                                      <p className="muted small">{view.recommendationLabel}</p>
+                                    ) : null}
+                                    {view.note ? (
+                                      <p className="muted small">备注：{view.note}</p>
+                                    ) : null}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                    <div className="proposal-actions">
+                      <button
+                        type="button"
+                        disabled={promiseDraftText.trim().length === 0}
+                        onClick={previewPromiseProposal}
+                      >
+                        预演
+                      </button>
+                    </div>
+
+                    {promisePreview === null ? null : (
+                      <section className="plan-result">
+                        <div className="panel-head">
+                          <h3>预演结果：{promisePreview.result.proposalId}</h3>
+                          <span
+                            className={`plan-badge${
+                              promisePreview.result.ok ? ' is-applied' : ''
+                            }`}
+                          >
+                            {promisePreview.result.ok ? '可记录' : '未通过'}
+                          </span>
+                        </div>
+                        {promiseProposalSummaryLines(promisePreview.result).map(
+                          (line, index) => (
+                            <p key={index} className="muted small">
+                              {line}
+                            </p>
+                          ),
+                        )}
+                        {promisePreview.revision === state.project.revision ? null : (
+                          <p className="notice notice-warn">
+                            revision 已从 {promisePreview.revision} 变化为{' '}
+                            {state.project.revision}：请重新预演后再记录。
+                          </p>
+                        )}
+                        {promisePreview.result.findings.length === 0 ? (
+                          <p className="muted small">没有检查发现。</p>
+                        ) : (
+                          <ul className="proposal-findings">
+                            {promisePreview.result.findings.map((finding, index) => (
+                              <li
+                                key={`${finding.code}-${finding.commandIndex ?? 'plan'}-${index}`}
+                                className={`proposal-finding is-${
+                                  finding.severity === 'blocking' ? 'blocking' : 'warning'
+                                }`}
+                              >
+                                <Tag
+                                  tone={finding.severity === 'blocking' ? 'danger' : 'warn'}
+                                >
+                                  {finding.severity}
+                                </Tag>
+                                <span>{finding.code}</span>
+                                {finding.commandIndex === null ? null : (
+                                  <span className="muted small">
+                                    第 {finding.commandIndex + 1} 条
+                                  </span>
+                                )}
+                                <span>{finding.message}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </section>
+                    )}
+
+                    <div className="proposal-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={
+                          !writable ||
+                          promisePreview === null ||
+                          !promisePreview.result.ok ||
+                          promisePreview.revision !== state.project.revision
+                        }
+                        onClick={recordPromiseProposal}
+                      >
+                        记录提案
+                      </button>
+                      {writable ? null : (
+                        <span className="muted small">只读成员可以预演，但不能记录提案。</span>
+                      )}
+                    </div>
+                    {promiseNotice === null ? null : (
+                      <p className="notice notice-ok">{promiseNotice}</p>
+                    )}
+                  </>
+                )}
+              </section>
+            ) : null}
+
             {tab === 'draft' ? (
               <section className="version-panel">
                 <div className="version-panel-head">
@@ -2513,6 +3234,15 @@ export function VersionsPage({
 
 function describeError(caught: unknown): string {
   return caught instanceof ApiError ? `${caught.code}：${caught.message}` : String(caught);
+}
+
+function describePromiseError(caught: unknown): string {
+  if (caught instanceof DomainError) return `${caught.code}：${caught.message}`;
+  return caught instanceof Error ? caught.message : String(caught);
+}
+
+function newPromiseProposalId(): string {
+  return `proposal:web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 /** 场景目标/系统 chips：长按删除，右侧「＋」直接添加。 */
