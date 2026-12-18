@@ -599,6 +599,7 @@ const TRUNCATION_LABEL: Record<keyof DraftContext['truncation'], string> = {
   inquiries: '问询',
   decisions: '范围决定',
   versionQa: '版本 Q&A',
+  requirements: '论证',
 };
 
 function truncationLabel(

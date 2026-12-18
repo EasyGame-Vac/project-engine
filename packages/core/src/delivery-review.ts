@@ -7,6 +7,7 @@ import { descendantItemIds } from './graph.js';
 import { buildMissionBoard, type MissionFindingCode } from './mission.js';
 import { projectProposals } from './proposal.js';
 import { buildPromiseProof } from './promise-proof.js';
+import { requirementEntriesOfVersion } from './requirement.js';
 import { projectReviews, type ReviewRecord } from './review.js';
 import {
   currentRiskDisposition,
@@ -54,7 +55,9 @@ export type DeliveryRuleCode =
   | 'experience_missing'
   | 'experience_failed'
   | 'experience_unknown'
-  | 'promise_clause_unproven';
+  | 'promise_clause_unproven'
+  | 'requirement_missing'
+  | 'requirement_assumption_open';
 
 export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'unfinished_items',
@@ -69,6 +72,8 @@ export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'experience_failed',
   'experience_unknown',
   'promise_clause_unproven',
+  'requirement_missing',
+  'requirement_assumption_open',
   'version_status',
 ];
 
@@ -686,6 +691,42 @@ export function buildDeliveryReview(
   const promiseUnproven = promiseUnprovenEntry(state, version, options, board.generatedAt);
   if (promiseUnproven !== null) {
     push(promiseUnproven, deliveryRank('promise_clause_unproven'));
+  }
+
+  // 交付级提醒：需求论证。只在版本处于 review 时提示：
+  // 没有活动 problem 说明还没说清要解决的问题；活动 assumption 说明还有未验证的假设。
+  // 只提醒：severity 固定 warning，不改变 blocking / ready，也不替代交付裁决。
+  if (version.status === 'review') {
+    const activeRequirements = requirementEntriesOfVersion(state, version.id).filter(
+      (entry) => entry.status === 'active',
+    );
+    if (!activeRequirements.some((entry) => entry.kind === 'problem')) {
+      push(
+        {
+          code: 'requirement_missing',
+          severity: 'warning',
+          source: 'delivery',
+          message: `版本「${version.name}」处于审查中，但没有活动的 problem 论证：交付前没有说清要解决的问题`,
+          entityId: version.id,
+          closeHint: `rdhub requirement ${version.name} 查看论证；用 rdhub requirement propose --from <文件> 补一条 problem。审查是启发式的：只有交付裁决事实是 ship 门禁依据。`,
+        },
+        deliveryRank('requirement_missing'),
+      );
+    }
+    const assumptions = activeRequirements.filter((entry) => entry.kind === 'assumption');
+    if (assumptions.length > 0) {
+      push(
+        {
+          code: 'requirement_assumption_open',
+          severity: 'warning',
+          source: 'delivery',
+          message: `版本「${version.name}」有 ${assumptions.length} 条活动 assumption 论证：假设尚未验证，交付风险不可见`,
+          entityId: version.id,
+          closeHint: `rdhub requirement ${version.name} 查看假设与可证伪条件；补充证据或记录新论证取代它。审查是启发式的：只有交付裁决事实是 ship 门禁依据。`,
+        },
+        deliveryRank('requirement_assumption_open'),
+      );
+    }
   }
 
   // 交付级规则：版本状态。放在最后，才能判断「已完成但仍阻塞」的不一致。

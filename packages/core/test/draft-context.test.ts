@@ -14,6 +14,24 @@ import { addNode, catchDomainError, makeService } from './helpers.js';
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
 type RecordScopeCommand = Extract<Command, { type: 'record_scope_change' }>;
+type RecordRequirementCommand = Extract<Command, { type: 'record_requirement' }>;
+
+function recordRequirement(
+  svc: ProjectService,
+  versionId: string,
+  kind: RecordRequirementCommand['kind'],
+  text: string,
+  supersedes: string[] = [],
+): string {
+  return svc.dispatch({
+    type: 'record_requirement',
+    versionId,
+    kind,
+    text,
+    ...(supersedes.length === 0 ? {} : { supersedes }),
+    ...(kind === 'assumption' ? { falsify: `如果「${text}」不成立则推翻` } : {}),
+  })[0]!.payload['requirementId'] as string;
+}
 
 function addVersion(svc: ProjectService, name: string, delivery: string): string {
   const id = addNode(svc, svc.rootId, name, { type: 'version' });
@@ -105,7 +123,13 @@ describe('草案上下文 draft-context/v1', () => {
       },
     ]);
     expect(context.versionQa).toEqual([]);
+    expect(context.requirements).toEqual([]);
     expect(context.truncation.clauses).toMatchObject({ total: 1, kept: 1, truncated: false });
+    expect(context.truncation.requirements).toMatchObject({
+      total: 0,
+      kept: 0,
+      truncated: false,
+    });
 
     const skeleton = parseVersionDraft(context.skeleton);
     expect(skeleton.version).toBe(version);
@@ -233,6 +257,46 @@ describe('草案上下文 draft-context/v1', () => {
     expect(context.truncation.decisions).toMatchObject({ total: 2, kept: 1, truncated: true });
   });
 
+  it('活动论证按 problem / boundary / assumption 优先，固定上限并显式截断', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.8', '论证要进入拆解上下文');
+
+    const oldEvidence = recordRequirement(svc, version, 'evidence', '旧证据');
+    recordRequirement(svc, version, 'alternative', '备选方案');
+    recordRequirement(svc, version, 'assumption', '玩家会读提示');
+    recordRequirement(svc, version, 'boundary', '不处理离线');
+    recordRequirement(svc, version, 'problem', '玩家不知道怎么开始');
+    recordRequirement(svc, version, 'evidence', '新证据', [oldEvidence]);
+
+    const full = buildDraftContext(svc.state, version, { generatedAt: GENERATED_AT });
+    expect(full.requirements.map((entry) => entry.kind)).toEqual([
+      'problem',
+      'boundary',
+      'assumption',
+      'evidence',
+      'alternative',
+    ]);
+    expect(full.requirements.every((entry) => entry.status === 'active')).toBe(true);
+    expect(full.requirements.some((entry) => entry.text === '旧证据')).toBe(false);
+    expect(full.truncation.requirements).toMatchObject({
+      total: 5,
+      kept: 5,
+      truncated: false,
+    });
+
+    const capped = buildDraftContext(svc.state, version, {
+      generatedAt: GENERATED_AT,
+      limits: { requirements: 2 },
+    });
+    expect(capped.requirements.map((entry) => entry.kind)).toEqual(['problem', 'boundary']);
+    expect(capped.truncation.requirements).toMatchObject({
+      total: 5,
+      kept: 2,
+      limit: 2,
+      truncated: true,
+    });
+  });
+
   it('同一 revision 连续输出完全一致', () => {
     const svc = makeService();
     const version = addVersion(svc, 'V0.4', '稳定输出');
@@ -304,7 +368,7 @@ describe('草案上下文 draft-context/v1', () => {
   it('非法上限 fail fast', () => {
     const svc = makeService();
     const version = addVersion(svc, 'V0.7', '非法上限');
-    for (const limits of [{ items: 0 }, { memory: -1 }, { versionQa: 1.5 }]) {
+    for (const limits of [{ items: 0 }, { memory: -1 }, { versionQa: 1.5 }, { requirements: 0 }]) {
       const error = catchDomainError(() =>
         buildDraftContext(svc.state, version, { generatedAt: GENERATED_AT, limits }),
       );

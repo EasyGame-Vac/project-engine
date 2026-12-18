@@ -113,6 +113,21 @@ function recordExperience(
   });
 }
 
+function recordRequirement(
+  svc: ReturnType<typeof makeService>,
+  versionId: string,
+  kind: 'problem' | 'boundary' | 'assumption' | 'evidence' | 'alternative',
+  text: string,
+): string {
+  return svc.dispatch({
+    type: 'record_requirement',
+    versionId,
+    kind,
+    text,
+    ...(kind === 'assumption' ? { falsify: `如果「${text}」不成立则推翻` } : {}),
+  })[0]!.payload['requirementId'] as string;
+}
+
 describe('交付审查 delivery/v1', () => {
   it('协议版本固定，输出 ready / blocking / warning / completion.reasons', () => {
     expect(DELIVERY_SCHEMA_VERSION).toBe('delivery/v1');
@@ -129,6 +144,8 @@ describe('交付审查 delivery/v1', () => {
       'experience_failed',
       'experience_unknown',
       'promise_clause_unproven',
+      'requirement_missing',
+      'requirement_assumption_open',
       'version_status',
     ]);
 
@@ -908,6 +925,77 @@ describe('交付审查 delivery/v1', () => {
       [...review.blocking, ...review.warning].map(deliveryFindingKey),
     );
     expect(payload['findingKeys'] as string[]).toContain(`experience_missing:${version}`);
+  });
+
+  it('需求论证提醒：review 时缺 problem / 有 assumption 才提示，且不改变 blocking / ready / 裁决', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+
+    // 非 review：没有论证也不提示。
+    expect(
+      delivery(svc.state, version).warning.some((entry) =>
+        entry.code.startsWith('requirement_'),
+      ),
+    ).toBe(false);
+
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    const baseline = delivery(svc.state, version);
+    const baselineJudgment = buildDeliveryJudgment(svc.state, version, {
+      generatedAt: GENERATED_AT,
+    });
+    const missing = baseline.warning.find((entry) => entry.code === 'requirement_missing');
+    expect(missing).toMatchObject({
+      code: 'requirement_missing',
+      severity: 'warning',
+      source: 'delivery',
+      entityId: version,
+    });
+    expect(missing?.closeHint).toContain('rdhub requirement');
+    expect(
+      baseline.warning.some((entry) => entry.code === 'requirement_assumption_open'),
+    ).toBe(false);
+
+    recordRequirement(svc, version, 'problem', '玩家不知道怎么开始');
+    const withProblem = delivery(svc.state, version);
+    expect(
+      withProblem.warning.some((entry) => entry.code === 'requirement_missing'),
+    ).toBe(false);
+
+    recordRequirement(svc, version, 'assumption', '玩家会读提示');
+    recordRequirement(svc, version, 'assumption', '网络始终可用');
+    const withAssumptions = delivery(svc.state, version);
+    const assumption = withAssumptions.warning.find(
+      (entry) => entry.code === 'requirement_assumption_open',
+    );
+    expect(assumption).toMatchObject({
+      severity: 'warning',
+      source: 'delivery',
+      entityId: version,
+    });
+    expect(assumption?.message).toContain('2 条');
+
+    // 提醒不是门禁：blocking / ready / completion 与基线完全一致，ship / hold 允许性不变。
+    expect(withAssumptions.blocking).toEqual(baseline.blocking);
+    expect(withAssumptions.ready).toBe(baseline.ready);
+    expect(withAssumptions.completion).toEqual(baseline.completion);
+    const afterJudgment = buildDeliveryJudgment(svc.state, version, {
+      generatedAt: GENERATED_AT,
+    });
+    expect(afterJudgment.allowed).toEqual(baselineJudgment.allowed);
+
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '已知假设风险仍然交付',
+    });
+    expect(delivery(svc.state, version).decision?.decision).toBe('ship');
+    expect(assertDeliveryShipCurrent(svc.state, version).decision).toBe('ship');
   });
 });
 

@@ -8,6 +8,8 @@
  * - 有当前对账时子句取 scope/v1 同一投影（effectiveScope），没有对账时
  *   退化成一条 delivery 伪子句并显式标 source: 'delivery'；
  * - 每节固定上限并显式标注截断，不静默丢；
+ * - 活动需求论证复用 requirement/v1 的取代推导，problem / boundary / assumption
+ *   优先，其余按记录顺序；已被取代的条目不进入上下文；
  * - 版本 Q&A 只能由调用方通过 API 读取后注入，core 不读数据库、不发请求。
  */
 import {
@@ -25,7 +27,11 @@ import {
 } from './alignment.js';
 import { VERSION_DRAFT_SCHEMA_VERSION, exportVersionDraft, type VersionDraft } from './draft.js';
 import { DomainError } from './errors.js';
-import type { ProjectState } from './types.js';
+import {
+  requirementEntriesOfVersion,
+  type RequirementEntry,
+} from './requirement.js';
+import type { ProjectState, RequirementKind } from './types.js';
 
 export const DRAFT_CONTEXT_SCHEMA_VERSION = 'draft-context/v1' as const;
 
@@ -36,6 +42,16 @@ export const DRAFT_CONTEXT_MEMORY_LIMIT = ALIGNMENT_PACKET_MEMORY_LIMIT;
 export const DRAFT_CONTEXT_INQUIRY_LIMIT = ALIGNMENT_PACKET_INQUIRY_LIMIT;
 export const DRAFT_CONTEXT_DECISION_LIMIT = ALIGNMENT_CLAUSE_LIMIT;
 export const DRAFT_CONTEXT_VERSION_QA_LIMIT = 20;
+export const DRAFT_CONTEXT_REQUIREMENT_LIMIT = 20;
+
+/** 论证展示优先级：先放约束拆解最需要的种类，其余按记录顺序。 */
+export const DRAFT_CONTEXT_REQUIREMENT_PRIORITY: readonly RequirementKind[] = [
+  'problem',
+  'boundary',
+  'assumption',
+  'evidence',
+  'alternative',
+];
 
 /** 固定拆解规则文案：给 Agent 的同一份约定，不随项目变化。 */
 export const DRAFT_CONTEXT_RULES: readonly string[] = [
@@ -124,6 +140,7 @@ export interface DraftContextTruncations {
   inquiries: DraftContextTruncation;
   decisions: DraftContextTruncation;
   versionQa: DraftContextTruncation;
+  requirements: DraftContextTruncation;
 }
 
 /** 可调整的上限；未传的节使用默认值。 */
@@ -134,6 +151,7 @@ export interface DraftContextLimits {
   inquiries: number;
   decisions: number;
   versionQa: number;
+  requirements: number;
 }
 
 export interface BuildDraftContextOptions {
@@ -158,6 +176,8 @@ export interface DraftContext {
   versionQa: DraftContextVersionQaEntry[];
   memory: AlignmentPacketMemory[];
   inquiries: AlignmentPacketInquiry[];
+  /** 当前活动论证：problem / boundary / assumption 优先，已取代的不列出。 */
+  requirements: RequirementEntry[];
   items: AlignmentPacketItem[];
   /** 现有版本的同构草案树（exportVersionDraft）。 */
   tree: VersionDraft;
@@ -186,6 +206,7 @@ const DEFAULT_LIMITS: DraftContextLimits = {
   inquiries: DRAFT_CONTEXT_INQUIRY_LIMIT,
   decisions: DRAFT_CONTEXT_DECISION_LIMIT,
   versionQa: DRAFT_CONTEXT_VERSION_QA_LIMIT,
+  requirements: DRAFT_CONTEXT_REQUIREMENT_LIMIT,
 };
 
 function invalid(message: string, details: Record<string, unknown> = {}): DomainError {
@@ -316,6 +337,22 @@ export function buildDraftContext(
   const items = packet.items.slice(0, limits.items);
   const memory = packet.memory.slice(0, limits.memory);
   const inquiries = packet.inquiries.slice(0, limits.inquiries);
+  const requirementEntries = requirementEntriesOfVersion(state, versionId).filter(
+    (entry) => entry.status === 'active',
+  );
+  const requirementPriority = (kind: RequirementKind): number => {
+    const index = DRAFT_CONTEXT_REQUIREMENT_PRIORITY.indexOf(kind);
+    return index === -1 ? DRAFT_CONTEXT_REQUIREMENT_PRIORITY.length : index;
+  };
+  const requirements = requirementEntries
+    .map((entry, index) => ({ entry, index }))
+    .sort(
+      (left, right) =>
+        requirementPriority(left.entry.kind) - requirementPriority(right.entry.kind) ||
+        left.index - right.index,
+    )
+    .slice(0, limits.requirements)
+    .map(({ entry }) => entry);
   const tree = exportVersionDraft(state, versionId);
 
   const skeleton: VersionDraft = {
@@ -341,6 +378,7 @@ export function buildDraftContext(
     versionQa,
     memory,
     inquiries,
+    requirements,
     items,
     tree,
     skeleton,
@@ -372,6 +410,11 @@ export function buildDraftContext(
       ),
       decisions: truncationOf(decisionTotal, decisionKept, limits.decisions),
       versionQa: truncationOf(versionQaAll.length, versionQa.length, limits.versionQa),
+      requirements: truncationOf(
+        requirementEntries.length,
+        requirements.length,
+        limits.requirements,
+      ),
     },
   };
 }
