@@ -1,11 +1,13 @@
 import { PassThrough, type Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  CAPTURE_DRAFT_SCHEMA_VERSION,
   DomainError,
   MEMORY_DRAFT_SCHEMA_VERSION,
   PROMISE_DRAFT_SCHEMA_VERSION,
   ProjectService,
   buildAuditContext,
+  buildCaptureContext,
   buildDeliveryJudgment,
   buildJudgment,
   buildMemoryReview,
@@ -294,7 +296,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定二十二个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定二十四个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -328,6 +330,8 @@ describe('MCP stdio 协议帧', () => {
       'propose_audit',
       'promise_review',
       'propose_promise',
+      'capture_context',
+      'propose_capture',
     ]);
     // 只有读取 / 提案入口：不暴露完成、批准或应用工具。
     expect(
@@ -1722,6 +1726,222 @@ describe('MCP 记忆维护工具', () => {
     expect(dispatch).not.toHaveBeenCalled();
     expect(svc.revision).toBe(revision);
     expect(projectProposals(svc.state)).toEqual([]);
+  });
+});
+
+describe('MCP 收工工具', () => {
+  function captureDraft(item: string, overrides: Record<string, unknown> = {}) {
+    return {
+      schemaVersion: CAPTURE_DRAFT_SCHEMA_VERSION,
+      item,
+      reason: '收工整理本回合事实',
+      progress: { value: 0.5, reason: '完成一半' },
+      ...overrides,
+    };
+  }
+
+  it('capture_context 与 buildCaptureContext 同源：只读，不产生事件、不推进 revision', async () => {
+    const { svc, itemId, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildCaptureContext(svc.state, itemId, {
+          generatedAt: svc.state.project.updatedAt,
+        }),
+      ),
+    ) as Record<string, unknown>;
+
+    const byId = toolPayload(await callToolFrame(session, 'capture_context', { item: itemId }, 1));
+    expect(byId.isError).toBe(false);
+    expect(byId.parsed).toEqual(expected);
+    expect(byId.parsed['schemaVersion']).toBe('capture-context/v1');
+    expect(byId.parsed['baseRevision']).toBe(revision);
+
+    const byName = toolPayload(
+      await callToolFrame(session, 'capture_context', { item: '实现登录' }, 2),
+    );
+    expect(byName.isError).toBe(false);
+    expect(byName.parsed).toEqual(expected);
+
+    const unknown = toolPayload(
+      await callToolFrame(session, 'capture_context', { item: '不存在' }, 3),
+    );
+    expect(unknown.isError).toBe(true);
+    expect(unknown.parsed['code']).toBe('NODE_NOT_FOUND');
+    expect(typeof unknown.parsed['message']).toBe('string');
+    expect(unknown.parsed['details']).toBeTruthy();
+
+    const badSince = toolPayload(
+      await callToolFrame(session, 'capture_context', { item: itemId, since: revision + 1 }, 4),
+    );
+    expect(badSince.isError).toBe(true);
+    expect(badSince.parsed['code']).toBe('INVALID_ARGUMENT');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+
+    const missing = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'capture_context', arguments: {} },
+    });
+    expect(missing).toMatchObject({
+      id: 5,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+  });
+
+  it('propose_capture dryRun 只校验不落库，返回提案摘要', async () => {
+    const { svc, itemId, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_capture',
+        { draft: captureDraft(itemId, { proposalId: 'proposal:mcp-capture-dry' }), dryRun: true },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: true,
+      proposalId: 'proposal:mcp-capture-dry',
+      planId: 'proposal:mcp-capture-dry',
+      baselineRevision: revision,
+      item: itemId,
+      commands: 1,
+      blocking: 0,
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  it('propose_capture 只写一条 record_proposal，不执行内嵌命令', async () => {
+    const { svc, itemId, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const beforeItem = JSON.stringify(svc.state.items[itemId]);
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_capture',
+        {
+          draft: captureDraft(itemId, {
+            proposalId: 'proposal:mcp-capture',
+            record: { kind: 'implementation', content: '实现登录' },
+            conclusions: [{ kind: 'note', text: '登录沿用会话' }],
+          }),
+        },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: false,
+      proposalId: 'proposal:mcp-capture',
+      planId: 'proposal:mcp-capture',
+      baselineRevision: revision,
+      item: itemId,
+      commands: 3,
+      revision: revision + 1,
+    });
+    expect(payload.parsed['eventIds']).toHaveLength(1);
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.map((command) => command.type)).toEqual([
+      'set_progress',
+      'add_progress_record',
+      'record_conclusion',
+    ]);
+    expect(dispatch.mock.calls[0]![1]).toBe(revision);
+
+    expect(svc.state.events.filter((event) => event.type === 'plan.proposed')).toHaveLength(1);
+    expect(
+      svc.state.events.filter((event) =>
+        ['item.progress_changed', 'progress_record.added', 'conclusion.recorded'].includes(
+          event.type,
+        ),
+      ),
+    ).toHaveLength(0);
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: 'proposal:mcp-capture', status: 'proposed' },
+    ]);
+    expect(JSON.stringify(svc.state.items[itemId])).toBe(beforeItem);
+    expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('propose_capture 业务拒绝以 isError:true 的 { code, message, details } 返回且不写库', async () => {
+    const { svc, itemId, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const cases: Array<{ label: string; draft: Record<string, unknown>; code: string }> = [
+      {
+        label: '未知事项',
+        draft: captureDraft('missing_item', { proposalId: 'proposal:mcp-capture-missing-item' }),
+        code: 'NODE_NOT_FOUND',
+      },
+      {
+        label: '基线过期',
+        draft: captureDraft(itemId, {
+          proposalId: 'proposal:mcp-capture-stale',
+          baselineRevision: revision - 1,
+        }),
+        code: 'VERSION_CONFLICT',
+      },
+      {
+        label: '空原因',
+        draft: captureDraft(itemId, { proposalId: 'proposal:mcp-capture-bad', reason: '   ' }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '五节全空',
+        draft: captureDraft(itemId, {
+          proposalId: 'proposal:mcp-capture-empty',
+          progress: undefined,
+        }),
+        code: 'INVALID_ARGUMENT',
+      },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'propose_capture', { draft: entry.draft }, index + 1),
+      );
+      expect(payload.isError, entry.label).toBe(true);
+      expect(payload.parsed['code'], entry.label).toBe(entry.code);
+      expect(typeof payload.parsed['message'], entry.label).toBe('string');
+      expect(payload.parsed['details'], entry.label).toBeTruthy();
+      expect(svc.revision, entry.label).toBe(revision);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const missingDraft = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'propose_capture', arguments: {} },
+    });
+    expect(missingDraft).toMatchObject({
+      id: 9,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
   });
 });
 

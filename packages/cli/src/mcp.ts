@@ -6,6 +6,8 @@ import {
   SCOPE_TARGET_KINDS,
   buildAuditContext,
   buildAuditProposalCommand,
+  buildCaptureContext,
+  buildCaptureProposalCommand,
   buildScope,
   buildJudgment,
   buildDeliveryJudgment,
@@ -25,6 +27,7 @@ import {
   type AgentToolDefinition,
   type AgentToolDispatchResult,
   type AuditContext,
+  type CaptureContext,
   type Command,
   type DeliveryJudgment,
   type ErrorCode,
@@ -504,6 +507,65 @@ const PROMISE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const CAPTURE_CONTEXT_NAME = 'capture_context';
+const PROPOSE_CAPTURE_NAME = 'propose_capture';
+
+/**
+ * 收工工具：读只调用 core 的 buildCaptureContext，写只把 capture-draft/v1
+ * 构造成一条 record_proposal 并交给命令层；MCP 不复制规则，
+ * 也不提供批准 / 应用 / 完成入口。
+ */
+const CAPTURE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: CAPTURE_CONTEXT_NAME,
+    description:
+      '读取收工上下文 capture-context/v1：事项事实与进度、验收、所属版本、窗口内的改动与回合、推进记录、有效记忆与未答问询。只读；与 CLI `rdhub capture` 同源。不写库、不产生事件、不改 revision。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        item: {
+          type: 'string',
+          minLength: 1,
+          description: '事项 id 或唯一名称。',
+        },
+        since: {
+          type: 'integer',
+          minimum: 0,
+          description: '窗口起点 revision（不含）；必须是 0..当前 revision。',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description: 'changes / turns 每节条数上限（正整数）；省略时使用默认值。',
+        },
+      },
+      required: ['item'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: PROPOSE_CAPTURE_NAME,
+    description:
+      '把收工草案落成提案：capture-draft/v1 的五节编译成白名单命令，再包成一条 record_proposal，复用既有 checkPlan 预演与事实 diff，最后由命令层写入。草案结构与引用由 core 校验；只记录提案，不执行内嵌命令，不批准、不应用。dryRun 时只校验并返回摘要，不写入。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        draft: {
+          type: 'object',
+          description:
+            '收工草案对象（capture-draft/v1：{ schemaVersion, item, reason, intent?, proposalId?, planId?, baselineRevision?, progress?, record?, changes?, conclusions?, inquiries? }）。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '可选：只校验并返回提案摘要，不写入。',
+        },
+      },
+      required: ['draft'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -514,6 +576,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...REVIEW_PROPOSAL_TOOL_DEFINITIONS,
     ...AUDIT_TOOL_DEFINITIONS,
     ...PROMISE_TOOL_DEFINITIONS,
+    ...CAPTURE_TOOL_DEFINITIONS,
   ];
 }
 
@@ -539,6 +602,14 @@ function optionalExpectedRevision(value: unknown, tool: string): number | undefi
       tool,
       field: 'expectedRevision',
     });
+  }
+  return value;
+}
+
+function optionalRevision(value: unknown, field: string, tool: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new DomainError('INVALID_ARGUMENT', `${field} 必须是非负整数`, { tool, field });
   }
   return value;
 }
@@ -1105,6 +1176,111 @@ async function proposePromise(
   };
 }
 
+/**
+ * 收工上下文：只读 getState 后调用 core 的 buildCaptureContext，与 CLI 同口径。
+ * generatedAt 注入 project.updatedAt，同一 revision 输出稳定；不写库、不改 revision。
+ */
+async function captureContext(backend: AgentToolBackend, input: unknown): Promise<CaptureContext> {
+  const tool = CAPTURE_CONTEXT_NAME;
+  const args = input as Record<string, unknown>;
+  const itemRef = requireScopeString(args['item'], 'item', tool);
+  const sinceRevision = optionalRevision(args['since'], 'since', tool);
+  const limit = optionalScopeLimit(args['limit'], tool);
+  const state = await backend.getState();
+  return buildCaptureContext(state, itemRef, {
+    generatedAt: state.project.updatedAt,
+    ...(sinceRevision === undefined ? {} : { sinceRevision }),
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+interface ProposeCaptureOutput {
+  ok: true;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  item: string;
+  commands: number;
+  blocking: number;
+  warning: number;
+  diff: ProposalDiffSummary;
+  /** 写入后的 revision；dryRun 时为 null。 */
+  revision: number | null;
+  eventIds: string[];
+}
+
+/**
+ * 收工提案：只构造并（可选）写入 record_proposal，不执行内嵌命令。
+ * 草案解析、引用校验与 plan 检查复用 core 的 buildCaptureProposalCommand，
+ * MCP 不新增规则或门禁，也不批准、不应用。
+ */
+async function proposeCapture(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeCaptureOutput> {
+  const tool = PROPOSE_CAPTURE_NAME;
+  const args = input as Record<string, unknown>;
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', { tool, field: 'dryRun' });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+  const built = buildCaptureProposalCommand(
+    state,
+    { draft: args['draft'], proposalId: context.ids.next('proposal') },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        item: built.draft.item,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  const summary = {
+    ok: true as const,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    item: built.draft.item,
+    commands: built.commands.length,
+    blocking: built.blocking,
+    warning: built.warning,
+    diff: built.diff,
+  };
+
+  if (dryRun) {
+    return { ...summary, dryRun: true, revision: null, eventIds: [] };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ...summary,
+    dryRun: false,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -1147,6 +1323,10 @@ async function callTool(
       output = await promiseReview(backend, args);
     } else if (name === PROPOSE_PROMISE_NAME) {
       output = await proposePromise(backend, args);
+    } else if (name === CAPTURE_CONTEXT_NAME) {
+      output = await captureContext(backend, args);
+    } else if (name === PROPOSE_CAPTURE_NAME) {
+      output = await proposeCapture(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }
