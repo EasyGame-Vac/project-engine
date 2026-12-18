@@ -51,16 +51,18 @@ function ask(svc: ProjectService, question: string) {
 }
 
 interface DraftOptions {
+  baseRevision: number;
   question?: string;
   citations?: string[];
   commandNodeId?: string;
   expectedRevision?: number;
 }
 
-function answerDraft(citation: string, itemId: string, options: DraftOptions = {}) {
+function answerDraft(citation: string, itemId: string, options: DraftOptions) {
   return {
     schemaVersion: ANSWER_DRAFT_SCHEMA_VERSION,
     question: options.question ?? '登录',
+    baseRevision: options.baseRevision,
     claims: [
       {
         text: '登录事项存在',
@@ -171,7 +173,9 @@ describe('回答草案校验', () => {
     const { svc, item, citation } = fixture();
     const check = checkAskDraft({
       state: svc.state,
-      draftText: JSON.stringify(answerDraft(citation, item)),
+      draftText: JSON.stringify(
+        answerDraft(citation, item, { baseRevision: svc.state.project.revision }),
+      ),
       proposalId: 'proposal:web-ask-ok',
       actorId: 'tester',
     });
@@ -185,9 +189,11 @@ describe('回答草案校验', () => {
     });
     expect(check.claims[0]?.citations[0]?.fact?.id).toBe(citation);
     expect(check.baseline).toEqual({
+      baseRevision: svc.state.project.revision,
       expectedRevision: null,
       currentRevision: svc.state.project.revision,
       stale: false,
+      staleAnswer: false,
     });
     expect(check.unknownCitations).toEqual([]);
     if (check.result.ok) expect(check.result.command.type).toBe('record_proposal');
@@ -197,7 +203,12 @@ describe('回答草案校验', () => {
     const { svc, item, citation } = fixture();
     const check = checkAskDraft({
       state: svc.state,
-      draftText: JSON.stringify(answerDraft(citation, item, { citations: ['node:missing'] })),
+      draftText: JSON.stringify(
+        answerDraft(citation, item, {
+          baseRevision: svc.state.project.revision,
+          citations: ['node:missing'],
+        }),
+      ),
       proposalId: 'proposal:web-ask-dangling',
       actorId: 'tester',
     });
@@ -220,7 +231,10 @@ describe('回答草案校验', () => {
     const check = checkAskDraft({
       state: svc.state,
       draftText: JSON.stringify(
-        answerDraft(citation, item, { expectedRevision: staleRevision }),
+        answerDraft(citation, item, {
+          baseRevision: svc.state.project.revision,
+          expectedRevision: staleRevision,
+        }),
       ),
       proposalId: 'proposal:web-ask-stale',
       actorId: 'tester',
@@ -237,9 +251,47 @@ describe('回答草案校验', () => {
     expect(check.result.findings.map((finding) => finding.code)).toContain('baseline_stale');
   });
 
+  it('回答基线过期：stale_answer 阻断，引用仍在时给 stale_fact 警告', () => {
+    const { svc, item, citation } = fixture();
+    const baseRevision = svc.state.project.revision;
+    svc.dispatch({
+      type: 'create_node',
+      parentId: svc.rootId,
+      input: { name: '新事项', status: 'in_progress' },
+    });
+    const check = checkAskDraft({
+      state: svc.state,
+      draftText: JSON.stringify(answerDraft(citation, item, { baseRevision })),
+      proposalId: 'proposal:web-ask-stale-answer',
+      actorId: 'tester',
+    });
+
+    expect(check.kind).toBe('checked');
+    if (check.kind !== 'checked') return;
+    expect(check.result.ok).toBe(false);
+    const codes = check.result.findings.map((finding) => finding.code);
+    expect(codes).toContain('stale_answer');
+    expect(codes).toContain('stale_fact');
+    expect(
+      check.result.findings.find((finding) => finding.code === 'stale_answer')?.severity,
+    ).toBe('blocking');
+    expect(
+      check.result.findings.find((finding) => finding.code === 'stale_fact')?.severity,
+    ).toBe('warning');
+    expect(check.claims[0]?.citations[0]).toMatchObject({
+      id: citation,
+      dangling: false,
+      stale: true,
+    });
+    expect(check.staleCitations).toEqual([citation]);
+    expect(check.baseline.staleAnswer).toBe(true);
+  });
+
   it('缺 action 时仍展示 claim 映射，但不产生可提交命令', () => {
     const { svc, item, citation } = fixture();
-    const draft = answerDraft(citation, item) as Record<string, unknown>;
+    const draft = answerDraft(citation, item, {
+      baseRevision: svc.state.project.revision,
+    }) as Record<string, unknown>;
     delete draft['action'];
     const check = checkAskDraft({
       state: svc.state,
@@ -260,7 +312,10 @@ describe('回答草案校验', () => {
     const check = checkAskDraft({
       state: svc.state,
       draftText: JSON.stringify(
-        answerDraft(citation, item, { commandNodeId: 'node:missing' }),
+        answerDraft(citation, item, {
+          baseRevision: svc.state.project.revision,
+          commandNodeId: 'node:missing',
+        }),
       ),
       proposalId: 'proposal:web-ask-bad-command',
       actorId: 'tester',
@@ -291,6 +346,21 @@ describe('回答草案校验', () => {
     expect(invalidDraft.kind).toBe('draft-error');
     if (invalidDraft.kind === 'draft-error') {
       expect(invalidDraft.message).toContain('schemaVersion');
+    }
+
+    const noBaseRevision = answerDraft('node:missing', svc.rootId, {
+      baseRevision: svc.state.project.revision,
+    }) as Record<string, unknown>;
+    delete noBaseRevision['baseRevision'];
+    const missingBase = checkAskDraft({
+      state: svc.state,
+      draftText: JSON.stringify(noBaseRevision),
+      proposalId: 'proposal:web-ask-base-missing',
+      actorId: 'tester',
+    });
+    expect(missingBase.kind).toBe('draft-error');
+    if (missingBase.kind === 'draft-error') {
+      expect(missingBase.message).toContain('baseRevision');
     }
   });
 });

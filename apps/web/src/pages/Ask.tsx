@@ -57,7 +57,7 @@ export function askSectionViews(context: AskContext): AskSectionView[] {
       section,
       empty: section.facts.length === 0,
       truncation: section.truncated
-        ? `已截断：显示 ${section.kept}/${section.total} 条（每节上限 ${section.limit}）`
+        ? `已截断：truncated=${section.truncated} originalLength=${section.originalLength} keptLength=${section.keptLength}（每节上限 ${section.limit}）`
         : null,
     };
   });
@@ -101,11 +101,20 @@ export function renderAskContextText(context: AskContext): string {
       context.focusVersionId ?? '（未确定）'
     }`,
   );
+  lines.push(
+    `预算：keptLength ${context.budget.keptLength}/${context.budget.limit}${
+      context.budget.truncated
+        ? `（truncated=true originalLength=${context.budget.originalLength}）`
+        : ''
+    }`,
+  );
   for (const view of askSectionViews(context)) {
     lines.push('');
     lines.push(
-      `${view.title}：${view.section.total} 条${
-        view.section.truncated ? `（已截断，保留 ${view.section.kept}/${view.section.limit}）` : ''
+      `${view.title}：${view.section.originalLength} 条${
+        view.section.truncated
+          ? `（已截断，keptLength ${view.section.keptLength}/${view.section.limit}）`
+          : ''
       }`,
     );
     if (view.section.facts.length === 0) {
@@ -128,9 +137,13 @@ export function renderAskContextText(context: AskContext): string {
   for (const hint of context.hints) lines.push(`  - [${hint.severity}] ${hint.code}  ${hint.message}`);
   lines.push('');
   lines.push(`回答合同：${context.answer.schemaVersion}`);
+  lines.push(`  ${context.answer.baseRevision}`);
   lines.push(`  ${context.answer.claims}`);
   lines.push(`  ${context.answer.citations}`);
+  lines.push(`  ${context.answer.unknowns}`);
+  lines.push(`  ${context.answer.budget}`);
   lines.push(`  ${context.answer.action}`);
+  lines.push(`  ${context.answer.findings}`);
   lines.push(`  ${context.answer.check}`);
   lines.push(`  ${context.answer.propose}`);
   lines.push('');
@@ -150,6 +163,8 @@ export interface AskClaimCitationView {
   fact: AskFact | null;
   /** 由 core 的 unknown_fact finding 判定，而不是页面自己比对。 */
   dangling: boolean;
+  /** 由 core 的 stale_fact finding 判定：事实仍在，但回答基线已变化。 */
+  stale: boolean;
 }
 
 export interface AskClaimView {
@@ -160,11 +175,15 @@ export interface AskClaimView {
 }
 
 export interface AskBaselineView {
+  /** 草案声明的回答基线；缺失时 Web 入口直接报草案错误。 */
+  baseRevision: number;
   /** 草案 action.expectedRevision；未声明为 null（core 按当前 revision 预演）。 */
   expectedRevision: number | null;
   currentRevision: number;
-  /** 由 core 的 baseline_stale finding 判定。 */
+  /** 任一种基线过期（stale_answer 或 plan 的 baseline_stale）。 */
   stale: boolean;
+  /** 回答基线过期：core 的 stale_answer。 */
+  staleAnswer: boolean;
 }
 
 export type AskDraftCheck =
@@ -181,6 +200,8 @@ export type AskDraftCheck =
       baseline: AskBaselineView;
       /** 所有被 core 判为 unknown_fact 的引用 id，去重保序。 */
       unknownCitations: string[];
+      /** 所有被 core 判为 stale_fact 的引用 id，去重保序。 */
+      staleCitations: string[];
     };
 
 function errorMessage(caught: unknown): string {
@@ -242,17 +263,19 @@ export function checkAskDraft(input: {
 
   const factsById = new Map(askFacts(context).map((fact) => [fact.id, fact]));
   const danglingByClaim = new Map<number, Set<string>>();
+  const staleByClaim = new Map<number, Set<string>>();
   for (const finding of result.findings) {
-    if (
-      finding.code !== 'unknown_fact' ||
-      finding.claimIndex === null ||
-      finding.citation === null
-    ) {
-      continue;
+    if (finding.claimIndex === null || finding.citation === null) continue;
+    if (finding.code === 'unknown_fact') {
+      const citations = danglingByClaim.get(finding.claimIndex) ?? new Set<string>();
+      citations.add(finding.citation);
+      danglingByClaim.set(finding.claimIndex, citations);
     }
-    const citations = danglingByClaim.get(finding.claimIndex) ?? new Set<string>();
-    citations.add(finding.citation);
-    danglingByClaim.set(finding.claimIndex, citations);
+    if (finding.code === 'stale_fact') {
+      const citations = staleByClaim.get(finding.claimIndex) ?? new Set<string>();
+      citations.add(finding.citation);
+      staleByClaim.set(finding.claimIndex, citations);
+    }
   }
 
   const claims: AskClaimView[] = draft.claims.map((claim, index) => ({
@@ -262,6 +285,7 @@ export function checkAskDraft(input: {
       id,
       fact: factsById.get(id) ?? null,
       dangling: danglingByClaim.get(index)?.has(id) ?? false,
+      stale: staleByClaim.get(index)?.has(id) ?? false,
     })),
     findingCodes: result.findings
       .filter((finding) => finding.claimIndex === index)
@@ -269,6 +293,7 @@ export function checkAskDraft(input: {
   }));
 
   const expectedRevision = draft.action?.expectedRevision ?? null;
+  const staleAnswer = result.findings.some((finding) => finding.code === 'stale_answer');
   return {
     kind: 'checked',
     draft,
@@ -276,14 +301,23 @@ export function checkAskDraft(input: {
     result,
     claims,
     baseline: {
+      baseRevision: draft.baseRevision,
       expectedRevision,
       currentRevision: state.project.revision,
-      stale: result.findings.some((finding) => finding.code === 'baseline_stale'),
+      stale: staleAnswer || result.findings.some((finding) => finding.code === 'baseline_stale'),
+      staleAnswer,
     },
     unknownCitations: [
       ...new Set(
         claims.flatMap((claim) =>
           claim.citations.filter((citation) => citation.dangling).map((citation) => citation.id),
+        ),
+      ),
+    ],
+    staleCitations: [
+      ...new Set(
+        claims.flatMap((claim) =>
+          claim.citations.filter((citation) => citation.stale).map((citation) => citation.id),
         ),
       ),
     ],
@@ -359,10 +393,19 @@ function CheckResult({
           : `校验未通过：blocking ${result.blocking} / warning ${result.warning}；修正后重新校验`}
       </p>
       <p className="muted small">
-        基线：草案 {baseline.expectedRevision ?? `未声明（按当前 revision ${baseline.currentRevision}）`} ·
+        基线：回答 baseRevision {baseline.baseRevision} · 提案 expectedRevision{' '}
+        {baseline.expectedRevision ?? `未声明（按当前 revision ${baseline.currentRevision}）`} ·
         当前 revision {baseline.currentRevision}
-        {baseline.stale ? ' · 基线已过期，请基于当前 revision 重新生成回答' : ''}
+        {!baseline.staleAnswer && baseline.stale
+          ? ' · baseline_stale：提案基线已过期，请基于当前 revision 重新生成'
+          : ''}
       </p>
+      {baseline.staleAnswer ? (
+        <p className="notice notice-warn">
+          stale_answer：回答基线 {baseline.baseRevision} 与当前 revision{' '}
+          {baseline.currentRevision} 不一致，请重新生成回答后再提交。
+        </p>
+      ) : null}
       {result.revision !== currentRevision ? (
         <p className="notice notice-warn">
           校验结果基于 revision {result.revision}，当前已是 {currentRevision}：请重新校验后再提交。
@@ -387,12 +430,19 @@ function CheckResult({
                     <div className="plan-diff-entry-body">
                       <div className="plan-diff-entry-title">
                         <code>{citation.id}</code>
-                        <strong>{citation.dangling ? '悬空引用' : citation.fact?.kind ?? '未知'}</strong>
+                        <strong>
+                          {citation.dangling
+                            ? '悬空引用'
+                            : citation.stale
+                              ? '事实已变化'
+                              : citation.fact?.kind ?? '未知'}
+                        </strong>
                       </div>
                       <p className="muted small">
                         {citation.fact === null
                           ? '不在本次事实包中'
                           : `${citation.fact.label}${citation.fact.detail === null ? '' : ` · ${citation.fact.detail}`}`}
+                        {citation.stale ? ' · stale_fact：回答基线之后可能已变化' : ''}
                       </p>
                     </div>
                   </li>
@@ -408,6 +458,11 @@ function CheckResult({
 
       {check.unknownCitations.length === 0 ? null : (
         <p className="notice notice-warn">悬空引用：{check.unknownCitations.join('、')}</p>
+      )}
+      {check.staleCitations.length === 0 ? null : (
+        <p className="notice notice-warn">
+          stale_fact（事实仍在但基线已变化）：{check.staleCitations.join('、')}
+        </p>
       )}
 
       <h3>findings（{result.findings.length}）</h3>
@@ -664,9 +719,13 @@ export function AskPage({ workspace, me, query, onQuery, onRunCommands }: PagePr
                 <h2>回答合同：{context.answer.schemaVersion}</h2>
                 <ul className="plan-diff-list">
                   {[
+                    context.answer.baseRevision,
                     context.answer.claims,
                     context.answer.citations,
+                    context.answer.unknowns,
+                    context.answer.budget,
                     context.answer.action,
+                    context.answer.findings,
                     context.answer.check,
                     context.answer.propose,
                     context.answer.approve,
@@ -701,7 +760,7 @@ export function AskPage({ workspace, me, query, onQuery, onRunCommands }: PagePr
                   setDraftText(event.target.value);
                   resetOutcome();
                 }}
-                placeholder={'{\n  "schemaVersion": "answer-draft/v1",\n  "question": "…",\n  "claims": [{ "text": "…", "citations": ["node:…"] }],\n  "action": { "reason": "…", "commands": [{ "type": "…" }] }\n}'}
+                placeholder={'{\n  "schemaVersion": "answer-draft/v1",\n  "question": "…",\n  "baseRevision": 0,\n  "claims": [{ "text": "…", "citations": ["node:…"] }],\n  "action": { "reason": "…", "commands": [{ "type": "…" }] }\n}'}
               />
             </label>
             <div className="plan-input-row">

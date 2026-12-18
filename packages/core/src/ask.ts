@@ -113,6 +113,21 @@ export const ASK_SECTION_LIMITS: Readonly<Record<AskFactSectionId, number>> = {
   memory: 8,
 };
 
+/** 全部事实分节的合计上限；单节限额之外还要受总预算约束。 */
+export const ASK_FACT_TOTAL_LIMIT = 40;
+
+/** 问题类别对应的相关事实分节；类别没有事实时 unknown 必须非空。 */
+const ASK_CATEGORY_FACT_SECTIONS: Readonly<
+  Record<AskQuestionCategory, readonly AskFactSectionId[]>
+> = {
+  blocked: ['blocking'],
+  pending: ['pending'],
+  evidence: ['evidence'],
+  change: ['changes'],
+  memory: ['memory'],
+  general: ASK_FACT_SECTION_IDS,
+};
+
 /** 固定问题类别；数组顺序就是同分时的优先级。 */
 export const ASK_QUESTION_CATEGORIES = [
   'blocked',
@@ -162,11 +177,25 @@ export interface AskFact {
 
 /** 一个事实分节：total 是截断前的去重总数，kept 是实际输出。 */
 export interface AskSection {
+  /** 兼容字段：等于 originalLength。 */
   total: number;
+  /** 兼容字段：等于 keptLength。 */
   kept: number;
   limit: number;
   truncated: boolean;
+  /** 截断前的去重候选总数。 */
+  originalLength: number;
+  /** 实际保留的事实数。 */
+  keptLength: number;
   facts: AskFact[];
+}
+
+/** 事实包总预算：合计上限与显式截断信息。 */
+export interface AskBudget {
+  limit: number;
+  truncated: boolean;
+  originalLength: number;
+  keptLength: number;
 }
 
 /** 未知项不是事实：没有稳定实体 id，只说明缺什么、可怎么补。 */
@@ -188,14 +217,18 @@ export interface AskHint {
 /** 回答合同：草案字段、引用规则与唯一写入路径。 */
 export interface AskAnswerContract {
   schemaVersion: typeof ANSWER_DRAFT_SCHEMA_VERSION;
+  baseRevision: string;
   question: string;
   claims: string;
   citations: string;
+  unknowns: string;
+  budget: string;
   action: string;
   check: string;
   propose: string;
   approve: string;
   apply: string;
+  findings: string;
   limits: {
     claims: number;
     citationsPerClaim: number;
@@ -218,6 +251,8 @@ export interface AskContext {
   categoryReasons: string[];
   /** 焦点版本：显式 --version 或唯一命中的版本；否则 null。 */
   focusVersionId: string | null;
+  /** 分节预算与总量上限的显式截断结果。 */
+  budget: AskBudget;
   entities: AskSection;
   focus: AskSection;
   blocking: AskSection;
@@ -398,12 +433,14 @@ function buildSection(
     seen.add(candidate.id);
     unique.push(candidate);
   }
-  const facts = unique.slice(0, limit);
+  const facts = unique.slice(0, Math.max(0, limit));
   return {
     total: unique.length,
     kept: facts.length,
     limit,
     truncated: unique.length > facts.length,
+    originalLength: unique.length,
+    keptLength: facts.length,
     facts,
   };
 }
@@ -421,16 +458,24 @@ function sectionFacts(context: Pick<AskContext, AskFactSectionId>): AskFact[] {
 function answerContractOf(): AskAnswerContract {
   return {
     schemaVersion: ANSWER_DRAFT_SCHEMA_VERSION,
+    baseRevision:
+      'baseRevision：必填非负整数，是回答所依据事实包的 revision；与当前 revision 不一致时给 stale_answer，ask propose 直接拒绝。',
     question: 'question：必填；ask propose 用它在同一 revision 重算事实包。',
     claims: 'claims[]：每条 claim 必须有非空 text 与至少一个 citations。',
     citations:
-      'citations 只能引用本次 ask 事实包里的稳定 id；重算后不存在的引用报 unknown_fact。',
+      'citations 只能引用本次 ask 事实包里的稳定 id；重算后不存在报 unknown_fact，存在但回答基线已变化报 stale_fact。',
+    unknowns:
+      'unknowns 只陈述不知道，不是事实、不可引用，也不会被当成通过；问题类别没有任何相关事实时 unknown 必须非空。',
+    budget:
+      '每个事实分节有独立预算，并且合计受总量上限约束；截断显式给出 truncated / originalLength / keptLength，不静默丢弃。',
     action:
       'action 只允许 { reason, commands, intent?, expectedRevision? }；ask propose 只把它编译成一条 record_proposal。',
     check: 'rdhub ask propose --from <文件> --dry-run：解析、重算事实包、校验引用并预演；不落库。',
     propose: 'rdhub ask propose --from <文件>：校验通过后只记录一条 record_proposal（plan.proposed）。',
     approve: 'rdhub plan approve <提案 id>：只裁决，不执行。',
     apply: 'rdhub plan apply <提案 id>：整批原子应用；ask propose 绝不自动批准或应用。',
+    findings:
+      'findings 固定 code 顺序：stale_answer / unknown_fact / stale_fact / fact_pack_truncated / missing_citation / empty_claim / missing_action；新规则中只有 stale_answer 与 unknown_fact 阻断提案，stale_fact 与 fact_pack_truncated 只警告。',
     limits: {
       claims: ASK_ANSWER_CLAIM_LIMIT,
       citationsPerClaim: ASK_ANSWER_CITATION_LIMIT,
@@ -445,11 +490,7 @@ function unknownEntriesOf(input: {
   entityCount: number;
   focusVersionId: string | null;
   category: AskQuestionCategory;
-  blocking: AskSection;
-  pending: AskSection;
-  evidence: AskSection;
-  changes: AskSection;
-  memory: AskSection;
+  sections: Pick<AskContext, AskFactSectionId>;
 }): AskUnknown[] {
   const unknown: AskUnknown[] = [];
   if (input.entityCount === 0) {
@@ -466,42 +507,66 @@ function unknownEntriesOf(input: {
       refs: [],
     });
   }
-  if (input.category === 'blocked' && input.blocking.facts.length === 0) {
+  if (input.category === 'blocked' && input.sections.blocking.facts.length === 0) {
     unknown.push({
       code: 'no_blocking_fact',
       message: '问题像在问阻塞，但事实包里没有未完成前置。',
       refs: [],
     });
   }
-  if (input.category === 'pending' && input.pending.facts.length === 0) {
+  if (input.category === 'pending' && input.sections.pending.facts.length === 0) {
     unknown.push({
       code: 'no_pending_fact',
       message: '问题像在问待决事项，但事实包里没有开放问询或待决提案。',
       refs: [],
     });
   }
-  if (input.category === 'evidence' && input.evidence.facts.length === 0) {
+  if (input.category === 'evidence' && input.sections.evidence.facts.length === 0) {
     unknown.push({
       code: 'no_check_fact',
       message: '问题像在问证据或检查，但事实包里没有相关条件检查。',
       refs: [],
     });
   }
-  if (input.category === 'change' && input.changes.facts.length === 0) {
+  if (input.category === 'change' && input.sections.changes.facts.length === 0) {
     unknown.push({
       code: 'no_change_fact',
       message: '问题像在问改动，但事实包里没有改动记录。',
       refs: [],
     });
   }
-  if (input.category === 'memory' && input.memory.facts.length === 0) {
+  if (input.category === 'memory' && input.sections.memory.facts.length === 0) {
     unknown.push({
       code: 'no_memory_fact',
       message: '问题像在问记忆，但事实包里没有有效记忆条目。',
       refs: [],
     });
   }
+  const relevant = ASK_CATEGORY_FACT_SECTIONS[input.category];
+  if (unknown.length === 0 && relevant.every((id) => input.sections[id].facts.length === 0)) {
+    unknown.push({
+      code: 'no_relevant_fact',
+      message: `问题类别 ${input.category} 没有任何相关事实；回答只能说明不知道。`,
+      refs: [],
+    });
+  }
   return unknown;
+}
+
+/**
+ * 回答基线不变量：问题类别没有相关事实时，unknown 必须非空。
+ *
+ * unknowns 只陈述不知道，不是事实，也不被当成通过；违反时 Fail Fast。
+ */
+export function assertAskUnknowns(context: AskContext): void {
+  const relevant = ASK_CATEGORY_FACT_SECTIONS[context.category];
+  const hasFacts = relevant.some((id) => context[id].facts.length > 0);
+  if (hasFacts || context.unknown.length > 0) return;
+  throw new DomainError(
+    'INVALID_ARGUMENT',
+    `问题类别 ${context.category} 没有任何相关事实，unknown 必须非空`,
+    { category: context.category },
+  );
 }
 
 function hintsOf(input: {
@@ -606,11 +671,21 @@ export function buildAskContext(
   if (focusVersionId !== null) relevant.add(focusVersionId);
 
   const seen = new Set<string>();
+  // 总量预算：每个分节先取 min(单节上限, 剩余总量)，再扣减实际保留数。
+  let remaining = ASK_FACT_TOTAL_LIMIT;
+  const sectionLimit = (id: AskFactSectionId): number =>
+    Math.min(ASK_SECTION_LIMITS[id], remaining);
+  const recordSection = (section: AskSection): AskSection => {
+    remaining = Math.max(0, remaining - section.keptLength);
+    return section;
+  };
 
-  const entities = buildSection(
-    intake.entities.map((entity) => entityFactOf(state, entity)),
-    ASK_SECTION_LIMITS.entities,
-    seen,
+  const entities = recordSection(
+    buildSection(
+      intake.entities.map((entity) => entityFactOf(state, entity)),
+      sectionLimit('entities'),
+      seen,
+    ),
   );
 
   const focusCandidates: AskFact[] = [];
@@ -640,7 +715,9 @@ export function buildAskContext(
       }
     }
   }
-  const focus = buildSection(focusCandidates, ASK_SECTION_LIMITS.focus, seen);
+  const focus = recordSection(
+    buildSection(focusCandidates, sectionLimit('focus'), seen),
+  );
 
   // 候选事项：先命中实体，再焦点版本直接拥有的事项，最后命中系统关联的事项。
   const candidateItemIds: string[] = [];
@@ -679,7 +756,9 @@ export function buildAskContext(
       }
     }
   }
-  const blocking = buildSection(blockingCandidates, ASK_SECTION_LIMITS.blocking, seen);
+  const blocking = recordSection(
+    buildSection(blockingCandidates, sectionLimit('blocking'), seen),
+  );
 
   const pendingCandidates: AskFact[] = [];
   const inquiries = buildInquiries(state, { generatedAt: options.generatedAt, status: 'open' });
@@ -713,7 +792,9 @@ export function buildAskContext(
       ),
     );
   }
-  const pending = buildSection(pendingCandidates, ASK_SECTION_LIMITS.pending, seen);
+  const pending = recordSection(
+    buildSection(pendingCandidates, sectionLimit('pending'), seen),
+  );
 
   const evidenceCandidates: AskFact[] = [];
   const evidenceNodeIds: string[] = [];
@@ -756,7 +837,9 @@ export function buildAskContext(
       ),
     );
   }
-  const evidence = buildSection(evidenceCandidates, ASK_SECTION_LIMITS.evidence, seen);
+  const evidence = recordSection(
+    buildSection(evidenceCandidates, sectionLimit('evidence'), seen),
+  );
 
   const changeRecords = projectChanges(state);
   const changeCandidates: AskFact[] = [];
@@ -788,7 +871,9 @@ export function buildAskContext(
       ),
     );
   }
-  const changes = buildSection(changeCandidates, ASK_SECTION_LIMITS.changes, seen);
+  const changes = recordSection(
+    buildSection(changeCandidates, sectionLimit('changes'), seen),
+  );
 
   const payloadIdKeys = [
     'versionId',
@@ -826,7 +911,9 @@ export function buildAskContext(
       ),
     );
   }
-  const events = buildSection(eventCandidates, ASK_SECTION_LIMITS.events, seen);
+  const events = recordSection(
+    buildSection(eventCandidates, sectionLimit('events'), seen),
+  );
 
   const memoryCandidates: AskFact[] = [];
   for (const assumption of projectAssumptions(state)) {
@@ -868,17 +955,25 @@ export function buildAskContext(
       ),
     );
   }
-  const memory = buildSection(memoryCandidates, ASK_SECTION_LIMITS.memory, seen);
+  const memory = recordSection(
+    buildSection(memoryCandidates, sectionLimit('memory'), seen),
+  );
 
-  const unknown = unknownEntriesOf({
-    entityCount: intake.entities.length,
-    focusVersionId,
-    category: classification.category,
+  const sections = {
+    entities,
+    focus,
     blocking,
     pending,
     evidence,
     changes,
+    events,
     memory,
+  } satisfies Pick<AskContext, AskFactSectionId>;
+  const unknown = unknownEntriesOf({
+    entityCount: intake.entities.length,
+    focusVersionId,
+    category: classification.category,
+    sections,
   });
   const hints = hintsOf({
     route,
@@ -888,8 +983,17 @@ export function buildAskContext(
     pending,
     evidence,
   });
+  const budget: AskBudget = {
+    limit: ASK_FACT_TOTAL_LIMIT,
+    truncated: ASK_FACT_SECTION_IDS.some((id) => sections[id].truncated),
+    originalLength: ASK_FACT_SECTION_IDS.reduce(
+      (sum, id) => sum + sections[id].originalLength,
+      0,
+    ),
+    keptLength: ASK_FACT_SECTION_IDS.reduce((sum, id) => sum + sections[id].keptLength, 0),
+  };
 
-  return {
+  const context: AskContext = {
     schemaVersion: ASK_CONTEXT_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
     projectId: state.project.id,
@@ -898,6 +1002,7 @@ export function buildAskContext(
     category: classification.category,
     categoryReasons: classification.reasons,
     focusVersionId,
+    budget,
     entities,
     focus,
     blocking,
@@ -911,6 +1016,8 @@ export function buildAskContext(
     answer: answerContractOf(),
     route,
   };
+  assertAskUnknowns(context);
+  return context;
 }
 
 /** 事实包里的全部稳定事实 id；回答草案的 citations 只能引用这些 id。 */
@@ -938,11 +1045,19 @@ export interface AnswerDraftAction {
 export interface AnswerDraft {
   schemaVersion: typeof ANSWER_DRAFT_SCHEMA_VERSION;
   question: string;
+  /** 回答所依据事实包的 revision；与当前 revision 不一致时提案被拒绝。 */
+  baseRevision: number;
   claims: AnswerDraftClaim[];
   action?: AnswerDraftAction;
 }
 
-const ANSWER_DRAFT_FIELDS = ['schemaVersion', 'question', 'claims', 'action'] as const;
+const ANSWER_DRAFT_FIELDS = [
+  'schemaVersion',
+  'question',
+  'baseRevision',
+  'claims',
+  'action',
+] as const;
 const ANSWER_CLAIM_FIELDS = ['text', 'citations'] as const;
 const ANSWER_ACTION_FIELDS = [
   'reason',
@@ -1006,6 +1121,18 @@ function optionalText(
 ): string | undefined {
   if (record[key] === undefined) return undefined;
   return requiredText(record, key, field, limit);
+}
+
+function requiredRevision(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+): number {
+  const value = record[key];
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw invalid(`${field} 必须是非负整数`, { field, value });
+  }
+  return value;
 }
 
 function parseAnswerClaim(value: unknown, index: number): AnswerDraftClaim {
@@ -1110,6 +1237,7 @@ export function parseAnswerDraft(value: unknown): AnswerDraft {
     );
   }
   const question = requiredText(record, 'question', 'question', 2000);
+  const baseRevision = requiredRevision(record, 'baseRevision', 'baseRevision');
   const claimsValue = record['claims'];
   if (!Array.isArray(claimsValue)) throw invalid('claims 必须是数组', { field: 'claims' });
   if (claimsValue.length > ASK_ANSWER_CLAIM_LIMIT) {
@@ -1124,6 +1252,7 @@ export function parseAnswerDraft(value: unknown): AnswerDraft {
   return {
     schemaVersion: ANSWER_DRAFT_SCHEMA_VERSION,
     question,
+    baseRevision,
     claims,
     ...(action === undefined ? {} : { action }),
   };
@@ -1158,6 +1287,8 @@ export interface AskProposalSummary {
   proposalId: string;
   question: string;
   revision: number;
+  /** 草案声明的回答基线；旧草案缺省时按当前 revision 兼容。 */
+  baseRevision: number;
   factCount: number;
   claims: number;
   citations: number;
@@ -1181,19 +1312,46 @@ export type BuildAskProposalResult =
       baselineRevision: number | null;
     });
 
+/** 固定 finding code 顺序；同 code 保持产生顺序。 */
+export const ASK_PROPOSAL_FINDING_CODES = [
+  'stale_answer',
+  'unknown_fact',
+  'stale_fact',
+  'fact_pack_truncated',
+  'missing_citation',
+  'empty_claim',
+  'missing_action',
+] as const;
+
 function askFinding(
   code: string,
   message: string,
   extra: Partial<Pick<AskProposalFinding, 'claimIndex' | 'citation' | 'commandIndex'>> = {},
+  severity: AskProposalFinding['severity'] = 'blocking',
 ): AskProposalFinding {
   return {
     code,
-    severity: 'blocking',
+    severity,
     message,
     claimIndex: extra.claimIndex ?? null,
     citation: extra.citation ?? null,
     commandIndex: extra.commandIndex ?? null,
   };
+}
+
+/** 稳定排序：已知 ask code 按固定顺序，其余（plan 规则）保持原相对顺序排在后面。 */
+export function sortAskFindings(findings: readonly AskProposalFinding[]): AskProposalFinding[] {
+  const rank = new Map<string, number>(
+    ASK_PROPOSAL_FINDING_CODES.map((code, index) => [code, index]),
+  );
+  return findings
+    .map((finding, index) => ({ finding, index }))
+    .sort((left, right) => {
+      const leftRank = rank.get(left.finding.code) ?? ASK_PROPOSAL_FINDING_CODES.length;
+      const rightRank = rank.get(right.finding.code) ?? ASK_PROPOSAL_FINDING_CODES.length;
+      return leftRank - rightRank || left.index - right.index;
+    })
+    .map((entry) => entry.finding);
 }
 
 function planFindingToAsk(finding: PlanCheckFinding): AskProposalFinding {
@@ -1208,11 +1366,26 @@ function planFindingToAsk(finding: PlanCheckFinding): AskProposalFinding {
 }
 
 /**
+ * 兼容旧调用者（MCP propose_answer 只传 draft）：缺失 baseRevision 时按当前
+ * revision 补齐，再由 parseAnswerDraft 统一校验。CLI / Web 入口会先调用严格的
+ * parseAnswerDraft，因此用户可见路径仍然必须显式携带 baseRevision。
+ */
+function fillLegacyBaseRevision(value: unknown, revision: number): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if (record['schemaVersion'] !== ANSWER_DRAFT_SCHEMA_VERSION) return value;
+  if (record['baseRevision'] !== undefined) return value;
+  return { ...record, baseRevision: revision };
+}
+
+/**
  * 把 answer-draft/v1 落成一条 record_proposal。
  *
  * 分工：
  * - 结构与上限由 parseAnswerDraft 校验；
- * - claim 引用必须存在于同一 revision 重算的 ask 事实包；
+ * - baseRevision 必须与当前 revision 一致，否则 stale_answer 阻断；
+ * - claim 引用必须在同一 revision 重算的 ask 事实包里解析：
+ *   不存在报 unknown_fact（阻断），基线已变化但事实仍在报 stale_fact（警告）；
  * - action 命令的领域规则由 buildRecordProposalCommand 里的 checkPlan + simulatePlan 复用；
  * - 只构造 record_proposal，不批准、不应用，也不直接执行 action 命令。
  *
@@ -1225,7 +1398,7 @@ export function buildAskProposalCommand(
 ): BuildAskProposalResult {
   const proposalId = input.proposalId.trim();
   if (proposalId.length === 0) throw invalid('缺少提案 id：proposalId');
-  const draft = parseAnswerDraft(input.draft);
+  const draft = parseAnswerDraft(fillLegacyBaseRevision(input.draft, state.project.revision));
   const generatedAt = input.generatedAt ?? state.project.updatedAt;
   const askContext = buildAskContext(state, draft.question, {
     generatedAt,
@@ -1233,8 +1406,27 @@ export function buildAskProposalCommand(
   });
   const factIds = askFactIds(askContext);
   const citations = new Set(draft.claims.flatMap((claim) => claim.citations));
+  const answerStale = draft.baseRevision !== askContext.revision;
 
   const findings: AskProposalFinding[] = [];
+  if (answerStale) {
+    findings.push(
+      askFinding(
+        'stale_answer',
+        `回答基线 revision ${draft.baseRevision} 已过期：当前为 ${askContext.revision}，请重新生成回答`,
+      ),
+    );
+  }
+  if (askContext.budget.truncated) {
+    findings.push(
+      askFinding(
+        'fact_pack_truncated',
+        `事实包已截断：originalLength ${askContext.budget.originalLength} / keptLength ${askContext.budget.keptLength}（总量上限 ${askContext.budget.limit}）`,
+        {},
+        'warning',
+      ),
+    );
+  }
   if (draft.claims.length === 0) {
     findings.push(askFinding('empty_claim', 'claims 不能为空：至少给出 1 条带引用的 claim'));
   }
@@ -1252,7 +1444,19 @@ export function buildAskProposalCommand(
       );
     }
     for (const citation of claim.citations) {
-      if (factIds.has(citation)) continue;
+      if (factIds.has(citation)) {
+        if (answerStale) {
+          findings.push(
+            askFinding(
+              'stale_fact',
+              `claims[${claimIndex}] 引用的事实可能已变化：${citation}（回答基线 ${draft.baseRevision} ≠ 当前 ${askContext.revision}）`,
+              { claimIndex, citation },
+              'warning',
+            ),
+          );
+        }
+        continue;
+      }
       findings.push(
         askFinding(
           'unknown_fact',
@@ -1266,18 +1470,20 @@ export function buildAskProposalCommand(
     findings.push(askFinding('missing_action', 'action 缺失：ask propose 只接受可编译成提案的动作'));
   }
 
-  const blocking = findings.filter((entry) => entry.severity === 'blocking').length;
-  const warning = findings.length - blocking;
+  const ordered = sortAskFindings(findings);
+  const blocking = ordered.filter((entry) => entry.severity === 'blocking').length;
+  const warning = ordered.length - blocking;
   const summary: AskProposalSummary = {
     proposalId,
     question: askContext.question,
     revision: state.project.revision,
+    baseRevision: draft.baseRevision,
     factCount: factIds.size,
     claims: draft.claims.length,
     citations: citations.size,
     blocking,
     warning,
-    findings,
+    findings: ordered,
   };
   if (blocking > 0 || draft.action === undefined) {
     return { ...summary, ok: false, planId: null, baselineRevision: null };
@@ -1298,15 +1504,16 @@ export function buildAskProposalCommand(
   );
   if (!built.ok) {
     const planFindings = built.findings.map(planFindingToAsk);
-    const planBlocking = planFindings.filter((entry) => entry.severity === 'blocking').length;
+    const merged = sortAskFindings([...ordered, ...planFindings]);
+    const mergedBlocking = merged.filter((entry) => entry.severity === 'blocking').length;
     return {
       ...summary,
       ok: false,
       planId: built.planId,
       baselineRevision: built.baselineRevision,
-      blocking: planBlocking,
-      warning: planFindings.length - planBlocking,
-      findings: planFindings,
+      blocking: mergedBlocking,
+      warning: merged.length - mergedBlocking,
+      findings: merged,
     };
   }
 

@@ -35,6 +35,7 @@ import {
   buildAlignmentPacket,
   buildAskContext,
   buildAskProposalCommand,
+  parseAnswerDraft,
   buildAuditContext,
   buildAuditProposalCommand,
   buildBrief,
@@ -288,8 +289,10 @@ const HELP = `研发中台 CLI（rdhub）
                                        问答上下文 ask-context/v1：问题 → 固定分节事实包 + 回答合同 + 路由
                                        （只读；不声称理解语义，歧义时只给固定关键词分类）
   ask propose --from <文件> [--version <版本>] [--dry-run] [--json]
-                                       把 answer-draft/v1 落成一条 record_proposal：每条 claim 至少一个引用，
-                                       引用必须存在于同一 revision 重算的事实包；校验通过后只记录提案，
+                                       把 answer-draft/v1 落成一条 record_proposal：必须带 baseRevision，
+                                       每条 claim 至少一个引用，引用必须存在于同一 revision 重算的事实包；
+                                       baseRevision 过期、引用已变化 / 不存在分别给 stale_answer /
+                                       stale_fact / unknown_fact；校验通过后只记录提案，
                                        不批准、不应用，也没有其它写入路径
   memory [--version <版本>] [--query <文本>] [--status active|superseded|retracted|all] [--limit N] [--json]
                                        项目记忆：方向/预期/推进/提案/裁决/目标移除/显式结论的只读结论账本
@@ -2535,8 +2538,10 @@ const ASK_SECTION_TITLES: Record<string, string> = {
 function renderAskSection(title: string, section: AskSection): string[] {
   const lines: string[] = [];
   lines.push(
-    `${title}：${section.total} 条${
-      section.truncated ? `（已截断，保留 ${section.kept}/${section.limit}）` : ''
+    `${title}：${section.originalLength} 条${
+      section.truncated
+        ? `（已截断：truncated=${section.truncated} originalLength=${section.originalLength} keptLength=${section.keptLength} limit=${section.limit}）`
+        : ''
     }`,
   );
   if (section.facts.length === 0) {
@@ -2564,6 +2569,13 @@ function renderAskContext(context: AskContext): string {
       context.focusVersionId ?? '（未确定）'
     }`,
   );
+  lines.push(
+    `预算：keptLength ${context.budget.keptLength}/${context.budget.limit}${
+      context.budget.truncated
+        ? `（truncated=true originalLength=${context.budget.originalLength}）`
+        : ''
+    }`,
+  );
   for (const id of [
     'entities',
     'focus',
@@ -2588,9 +2600,13 @@ function renderAskContext(context: AskContext): string {
   }
   lines.push('');
   lines.push(`回答合同：${context.answer.schemaVersion}`);
+  lines.push(`  ${context.answer.baseRevision}`);
   lines.push(`  ${context.answer.claims}`);
   lines.push(`  ${context.answer.citations}`);
+  lines.push(`  ${context.answer.unknowns}`);
+  lines.push(`  ${context.answer.budget}`);
   lines.push(`  ${context.answer.action}`);
+  lines.push(`  ${context.answer.findings}`);
   lines.push(`  ${context.answer.check}`);
   lines.push(`  ${context.answer.propose}`);
   lines.push('');
@@ -5019,6 +5035,12 @@ const handlers: Record<string, Handler> = {
     } catch (error) {
       fail(`无法读取回答草案：${error instanceof Error ? error.message : String(error)}`);
     }
+    // 用户可见入口严格要求 baseRevision；core 只为旧 MCP 调用者保留缺省兼容。
+    try {
+      parseAnswerDraft(draft);
+    } catch (error) {
+      failDomain(error);
+    }
     const { project, state } = await loadModel(ctx, args);
     const dryRun = flagBool(args.flags, 'dry-run');
     let built: ReturnType<typeof buildAskProposalCommand>;
@@ -5045,6 +5067,7 @@ const handlers: Record<string, Handler> = {
           proposalId: built.proposalId,
           question: built.question,
           revision: built.revision,
+          baseRevision: built.baseRevision,
           factCount: built.factCount,
           claims: built.claims,
           citations: built.citations,
@@ -5081,6 +5104,7 @@ const handlers: Record<string, Handler> = {
       proposalId: built.proposalId,
       planId: built.planId,
       question: built.question,
+      baseRevision: built.baseRevision,
       baselineRevision: built.baselineRevision,
       factCount: built.factCount,
       claims: built.claims,
