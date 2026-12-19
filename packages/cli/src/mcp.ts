@@ -25,6 +25,7 @@ import {
   buildCaptureContext,
   buildCaptureProposalCommand,
   buildConverge,
+  buildDelegationContext,
   buildScope,
   buildWorkAssignment,
   buildJudgment,
@@ -64,6 +65,7 @@ import {
   type ConvergePlan,
   type ConvergeSkippedEntry,
   type ConvergeStage,
+  type DelegationContextOutput,
   type DeliveryJudgment,
   type ErrorCode,
   type Judgment,
@@ -969,6 +971,26 @@ const WORK_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const DELEGATION_CONTEXT_NAME = 'delegation_context';
+
+/**
+ * 授权上下文工具：只读调用 core 的 buildDelegationContext（delegation/v1 台账，
+ * 内部复用 delegation-policy/v1）。只注册读入口：没有记录 / 撤销授权、
+ * 批准或应用工具。
+ */
+const DELEGATION_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: DELEGATION_CONTEXT_NAME,
+    description:
+      '读取委派授权上下文：当前授权码与各自覆盖的命令、单提案 / 批准上限、剩余预算、最近代批与明确不可代批的命令。只读；与 CLI `rdhub authority` 同一投影。不记录 / 撤销授权，不批准、不应用，不写库、不产生事件、不改 revision。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -986,6 +1008,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...REQUIREMENT_TOOL_DEFINITIONS,
     ...REALITY_TOOL_DEFINITIONS,
     ...WORK_TOOL_DEFINITIONS,
+    ...DELEGATION_TOOL_DEFINITIONS,
   ];
 }
 
@@ -2357,6 +2380,15 @@ async function workAssignment(
   });
 }
 
+/**
+ * 授权上下文：只读 getState 后调用 core 的 buildDelegationContext，与 CLI `rdhub authority` 同源。
+ * 不写库、不产生事件、不改 revision；也没有记录 / 撤销授权、批准或应用的入口。
+ */
+async function delegationContext(backend: AgentToolBackend): Promise<DelegationContextOutput> {
+  const state = await backend.getState();
+  return buildDelegationContext(state);
+}
+
 interface ProposeSubmissionOutput {
   ok: true;
   dryRun: boolean;
@@ -2529,6 +2561,8 @@ async function callTool(
       output = await workAssignment(backend, args);
     } else if (name === PROPOSE_SUBMISSION_NAME) {
       output = await proposeSubmission(backend, args);
+    } else if (name === DELEGATION_CONTEXT_NAME) {
+      output = await delegationContext(backend);
     } else {
       output = await callAgentTool(backend, name, args);
     }

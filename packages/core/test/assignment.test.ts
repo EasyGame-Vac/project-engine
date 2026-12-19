@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   ASSIGNMENT_SCHEMA_VERSION,
   ASSIGNMENT_SECTION_LIMIT,
+  DELEGATION_GRANT_CODES,
   SUBMISSION_OPERATION_LIMIT,
   SUBMISSION_OPERATION_TYPES,
   SUBMISSION_SCHEMA_VERSION,
   VERIFICATION_EVIDENCE_LIMIT,
+  buildDelegationPolicy,
   buildVerification,
   buildWorkAssignment,
   compileWorkSubmission,
@@ -211,6 +213,83 @@ describe('作业单 assignment/v1', () => {
       limit: 1,
     });
     expect(JSON.stringify(repeated)).toBe(JSON.stringify(assignment));
+  });
+
+  it('delegation 分节：复用 delegation-policy/v1 投影，授权视图按 limit 截断，预算与摘要不重算', () => {
+    const svc = makeService('授权作业单');
+    const item = addNode(svc, svc.rootId, '登录事项');
+
+    const withoutPolicy = buildWorkAssignment(svc.state, item, { generatedAt: GENERATED_AT });
+    expect(withoutPolicy.delegation).toMatchObject({
+      policyId: null,
+      revoked: false,
+      grants: [],
+      maxCommands: null,
+      budget: null,
+      summary: '无授权',
+    });
+    expect(withoutPolicy.delegation.grantViews.entries).toHaveLength(
+      DELEGATION_GRANT_CODES.length,
+    );
+    expect(withoutPolicy.delegation.grantViews.entries.every((view) => !view.granted)).toBe(
+      true,
+    );
+
+    const revision = svc.state.project.revision;
+    const eventCount = svc.state.events.length;
+    svc.dispatch({
+      type: 'record_delegation_policy',
+      grants: ['delegate_capture', 'delegate_memory'],
+      maxCommands: 4,
+      maxApprovals: 10,
+      reason: '本轮允许记忆与收工命令',
+    });
+
+    const assignment = buildWorkAssignment(svc.state, item, {
+      generatedAt: GENERATED_AT,
+      limit: 1,
+    });
+    const projection = buildDelegationPolicy(svc.state);
+    expect(assignment.delegation.policyId).toBe(projection.policy?.policyId);
+    expect(assignment.delegation.grants).toEqual(['delegate_memory', 'delegate_capture']);
+    expect(assignment.delegation.maxCommands).toBe(4);
+    expect(assignment.delegation.budget).toEqual({
+      used: 0,
+      max: 10,
+      remaining: 10,
+      exhausted: false,
+    });
+    expect(assignment.delegation.summary).toBe(projection.summary);
+    expect(assignment.delegation.grantViews.entries).toHaveLength(1);
+    expect(assignment.delegation.grantViews.total).toBe(DELEGATION_GRANT_CODES.length);
+    expect(assignment.delegation.grantViews.truncated).toBe(true);
+    expect(assignment.delegation.grantViews.entries[0]).toMatchObject({
+      code: 'delegate_memory',
+      granted: true,
+    });
+
+    // 同一 revision 输出稳定；生成作业单不写事件。
+    const repeated = buildWorkAssignment(svc.state, item, {
+      generatedAt: GENERATED_AT,
+      limit: 1,
+    });
+    expect(JSON.stringify(repeated)).toBe(JSON.stringify(assignment));
+    expect(svc.state.project.revision).toBe(revision + 1);
+    expect(svc.state.events.length).toBe(eventCount + 1);
+
+    // 空授权即撤销：预算仍来自同一投影，但 grants 为空、revoked=true。
+    svc.dispatch({
+      type: 'record_delegation_policy',
+      grants: [],
+      maxCommands: 1,
+      maxApprovals: 1,
+      reason: '撤销授权',
+    });
+    const revoked = buildWorkAssignment(svc.state, item, { generatedAt: GENERATED_AT });
+    expect(revoked.delegation.revoked).toBe(true);
+    expect(revoked.delegation.grants).toEqual([]);
+    expect(revoked.delegation.budget).toMatchObject({ max: 1, remaining: 1 });
+    expect(revoked.delegation.summary).toBe('无授权：策略已撤销');
   });
 
   it('limit 必须是正整数；版本目标明确拒绝', () => {

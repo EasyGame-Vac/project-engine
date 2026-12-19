@@ -31,6 +31,11 @@ import type {
   CompletionPolicySource,
   CompletionRequirementSource,
 } from './completion-policy.js';
+import {
+  buildDelegationPolicy,
+  type DelegationApprovalBudget,
+  type DelegationGrantView,
+} from './delegation.js';
 import type { DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import { resolvePlanTarget, type PlanCheckFinding } from './plan.js';
@@ -43,6 +48,7 @@ import type { CommandContext } from './runtime.js';
 import type {
   AcceptanceResult,
   CompletionRequirementCode,
+  DelegationGrantCode,
   LifecycleStatus,
   ProgressKind,
   ProjectState,
@@ -249,6 +255,30 @@ export interface AssignmentPolicy {
   unmetTotal: number;
 }
 
+/**
+ * 作业单的 delegation 分节：本轮可用授权与剩余预算。
+ *
+ * 全部字段来自 delegation-policy/v1 投影（与 MCP `delegation_context`、
+ * CLI `rdhub authority` 同一事件投影）；这里只按 limit 截断授权视图，
+ * 不重新解析事件、不重算预算，也不提供任何写入入口。
+ */
+export interface AssignmentDelegation {
+  /** 当前有效策略 id；没有策略时为 null。 */
+  policyId: string | null;
+  /** 最新策略是空授权（撤销）。 */
+  revoked: boolean;
+  /** 生效授权码，固定顺序。 */
+  grants: DelegationGrantCode[];
+  /** 全部固定授权码及各自覆盖的命令；按 limit 截断。 */
+  grantViews: AssignmentSection<DelegationGrantView>;
+  /** 单份提案的命令上限；没有策略时为 null。 */
+  maxCommands: number | null;
+  /** 批准预算：已用 / 上限 / 剩余 / 是否用尽；没有策略时为 null。 */
+  budget: DelegationApprovalBudget | null;
+  /** 人读结论；与 delegation-policy/v1 逐字一致。 */
+  summary: string;
+}
+
 /** 作业单：brief / work / verify / capture 的定长切片 + 提交合同。 */
 export interface WorkAssignment {
   schemaVersion: typeof ASSIGNMENT_SCHEMA_VERSION;
@@ -290,6 +320,8 @@ export interface WorkAssignment {
   };
   /** completion-policy/v1 切片：来源版本、逐条要求、现状、关闭提示与截断。 */
   policy: AssignmentPolicy;
+  /** delegation-policy/v1 切片：本轮可用授权、上限与剩余预算。 */
+  delegation: AssignmentDelegation;
   submission: AssignmentSubmissionContract;
 }
 
@@ -364,6 +396,26 @@ function policyOf(policy: BriefPolicy, limit: number): AssignmentPolicy {
     satisfied: policy.satisfied,
     empty: policy.empty,
     unmetTotal: policy.unmetTotal,
+  };
+}
+
+/**
+ * 授权分节：只切片 delegation-policy/v1 投影，不重新解析事件或重算预算。
+ * grantViews 按 limit 截断；授权码、上限、预算与摘要保持投影原值。
+ */
+function delegationOf(state: ProjectState, limit: number): AssignmentDelegation {
+  const projection = buildDelegationPolicy(state);
+  return {
+    policyId: projection.policy?.policyId ?? null,
+    revoked: projection.revoked,
+    grants: [...projection.grants],
+    grantViews: sectionOf(
+      projection.grantViews.map((view) => ({ ...view, commands: [...view.commands] })),
+      limit,
+    ),
+    maxCommands: projection.policy?.maxCommands ?? null,
+    budget: projection.budget === null ? null : { ...projection.budget },
+    summary: projection.summary,
   };
 }
 
@@ -457,6 +509,7 @@ function submissionContractOf(
  * 纯函数、只读：
  * - 事项解析与 work/v1 契约直接复用 buildWorkEpisode（内含 brief/v1）；
  * - 验证分节复用 verification-context/v1，捕获分节复用 capture-context/v1；
+ * - 授权分节复用 delegation-policy/v1，只切片不重算；
  * - 每节固定排序并截断到 limit，不写回 state、不产生事件；
  * - generatedAt 由调用方注入，同一 revision 输出稳定。
  */
@@ -570,6 +623,7 @@ export function buildWorkAssignment(
       ),
     },
     policy: policyOf(episode.contract.policy, limit),
+    delegation: delegationOf(state, limit),
     submission: submissionContractOf(state, itemId),
   };
 }

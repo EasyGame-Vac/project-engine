@@ -13,6 +13,8 @@ import {
   CONVERGE_STAGES,
   CONVERGE_STAGE_LIMIT,
   CONVERGE_STAGE_LIMIT_MAX,
+  DELEGATION_FORBIDDEN_COMMANDS,
+  DELEGATION_GRANT_CODES,
   DomainError,
   EXPERIENCE_DRAFT_SCHEMA_VERSION,
   MEMORY_DRAFT_SCHEMA_VERSION,
@@ -44,6 +46,7 @@ import {
   buildWorkAssignment,
   createSequentialIds,
   createSteppingClock,
+  latestDelegationPolicy,
   projectProposals,
   type AgentToolBackend,
   type AgentToolDispatchResult,
@@ -329,7 +332,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定四十一个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定四十二个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -382,6 +385,7 @@ describe('MCP stdio 协议帧', () => {
       'propose_reality',
       'work_assignment',
       'propose_submission',
+      'delegation_context',
     ]);
     // 只有读取 / 提案入口：不暴露完成、批准、应用或提案裁决工具。
     expect(
@@ -431,6 +435,19 @@ describe('MCP stdio 协议帧', () => {
     expect(proposeSubmission['description']).toContain('不批准');
     expect(proposeSubmission['description']).toContain('不应用');
     expect(proposeSubmission['description']).toContain('record_proposal');
+    const delegationContext = tools.find((tool) => tool['name'] === 'delegation_context')!;
+    expect(delegationContext['description']).toContain('只读');
+    expect(delegationContext['description']).toContain('不写库');
+    expect(delegationContext['description']).toContain('不记录 / 撤销授权');
+    expect(
+      Object.keys((delegationContext['inputSchema'] as { properties: object }).properties),
+    ).toEqual([]);
+    // 只注册读入口：没有任何记录 / 撤销授权、批准、应用或裁决工具。
+    expect(
+      tools.map((tool) => String(tool['name'])).filter((name) => name.includes('delegation')),
+    ).toEqual(['delegation_context']);
+    expect(tools.map((tool) => String(tool['name']))).not.toContain('record_delegation_policy');
+    expect(tools.map((tool) => String(tool['name']))).not.toContain('revoke_delegation_policy');
     const challengeContext = tools.find((tool) => tool['name'] === 'challenge_context')!;
     expect(challengeContext['description']).toContain('只读');
     expect(challengeContext['description']).toContain('不写库');
@@ -4490,6 +4507,165 @@ describe('MCP 作业工具', () => {
     }
     expect(dispatch).not.toHaveBeenCalled();
     expect(svc.revision).toBe(revision);
+  });
+});
+
+describe('MCP 授权工具', () => {
+  function makeDelegationProject(
+    grants: Array<'delegate_memory' | 'delegate_inquiry' | 'delegate_capture'> = ['delegate_memory'],
+  ) {
+    const project = makeProject();
+    project.svc.dispatch({
+      type: 'record_delegation_policy',
+      grants,
+      maxCommands: 5,
+      maxApprovals: 20,
+      reason: '授权测试',
+    });
+    return project;
+  }
+
+  it('delegation_context 与 delegation/v1 台账同源：授权码 / 上限 / 预算 / 不可代批命令，只读不改 revision', async () => {
+    const { svc, backend, dispatch } = makeDelegationProject([
+      'delegate_memory',
+      'delegate_capture',
+    ]);
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const policy = latestDelegationPolicy(svc.state)!;
+
+    const payload = toolPayload(await callToolFrame(session, 'delegation_context', {}, 1));
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      schemaVersion: 'agent-tools/v1',
+      revision,
+      policyId: policy.policyId,
+      revoked: false,
+      grants: ['delegate_memory', 'delegate_capture'],
+      limits: { maxCommands: 5, maxApprovals: 20 },
+      budget: { used: 0, max: 20, remaining: 20, exhausted: false },
+      approvals: [],
+      approvalsTotal: 0,
+      approvalsTruncated: false,
+    });
+    expect(String(payload.parsed['summary'])).toContain('delegate_memory');
+
+    const grantViews = payload.parsed['grantViews'] as Array<Record<string, unknown>>;
+    expect(grantViews.map((view) => view['code'])).toEqual([...DELEGATION_GRANT_CODES]);
+    expect(grantViews.find((view) => view['code'] === 'delegate_memory')).toMatchObject({
+      granted: true,
+      commands: ['record_conclusion', 'retract_conclusion', 'record_assumption_review'],
+    });
+    expect(grantViews.find((view) => view['code'] === 'delegate_inquiry')).toMatchObject({
+      granted: false,
+    });
+
+    const nonDelegable = payload.parsed['nonDelegableCommands'] as string[];
+    for (const forbidden of DELEGATION_FORBIDDEN_COMMANDS) {
+      expect(nonDelegable).toContain(forbidden);
+    }
+    expect(nonDelegable).toContain('record_delegation_policy');
+    expect(nonDelegable).not.toContain('record_conclusion');
+    expect(nonDelegable).not.toContain('set_progress');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+
+    // 无参数工具：带任何参数都是协议错误。
+    const withArgs = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'delegation_context', arguments: { limit: 1 } },
+    });
+    expect(withArgs).toMatchObject({
+      id: 2,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+  });
+
+  it('没有策略：无授权、预算与上限为 null，仍列出不可代批命令', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const payload = toolPayload(await callToolFrame(session, 'delegation_context', {}, 1));
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      revision,
+      policyId: null,
+      revoked: false,
+      grants: [],
+      limits: null,
+      budget: null,
+      approvals: [],
+      approvalsTotal: 0,
+      summary: '无授权（历史策略 0 条，代批 0 次）',
+    });
+    expect((payload.parsed['nonDelegableCommands'] as string[]).length).toBeGreaterThan(0);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('最近代批来自台账：Agent 记录提案时代批自动批准，只读返回摘要并消耗预算', async () => {
+    const { svc, backend, dispatch } = makeDelegationProject(['delegate_memory']);
+    svc.withActor({ id: 'agent-1', type: 'agent' });
+    svc.dispatch({
+      type: 'record_proposal',
+      proposalId: 'proposal-delegated',
+      planId: 'proposal-delegated',
+      baselineRevision: svc.state.project.revision,
+      reason: '代批测试',
+      commands: [
+        { type: 'record_conclusion', kind: 'note', text: '代批记忆', scope: 'project' },
+      ],
+      check: { blocking: 0, warning: 0, findings: [] },
+      diff: { added: 0, updated: 0, removed: 0 },
+    });
+    svc.withActor({ id: 'tester', type: 'user' });
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const payload = toolPayload(await callToolFrame(session, 'delegation_context', {}, 1));
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed['budget']).toMatchObject({ used: 1, max: 20, remaining: 19 });
+    expect(payload.parsed['approvals']).toMatchObject([
+      {
+        proposalId: 'proposal-delegated',
+        planId: 'proposal-delegated',
+        grantCodes: ['delegate_memory'],
+        commandCount: 1,
+        commandSummary: 'record_conclusion×1',
+        applied: false,
+      },
+    ]);
+    expect(payload.parsed['approvalsTotal']).toBe(1);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('record_delegation_policy 不是 MCP 工具：调用被拒且不写库', async () => {
+    const { svc, backend, dispatch } = makeDelegationProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'record_delegation_policy',
+        { grants: [], maxCommands: 1, maxApprovals: 1, reason: 'Agent 自授权' },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(true);
+    expect(payload.parsed['code']).toBe('INVALID_ARGUMENT');
+    expect(String(payload.parsed['message'])).toContain('未知工具');
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
   });
 });
 

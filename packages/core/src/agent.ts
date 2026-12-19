@@ -28,6 +28,14 @@ import {
   latestWorkContract,
   type WorkContractStatus,
 } from './contract.js';
+import {
+  DELEGATION_FORBIDDEN_COMMANDS,
+  DELEGATION_GRANT_CODES,
+  buildDelegationLedger,
+  delegationGrantCommandsOf,
+  type DelegationApprovalBudget,
+  type DelegationGrantView,
+} from './delegation.js';
 import { ProjectCalculator } from './derived.js';
 import { DomainError, type ErrorCode } from './errors.js';
 import { childItemIds, descendantItemIds, itemParentId } from './graph.js';
@@ -47,9 +55,10 @@ import {
   type MemoryReview,
 } from './memory-review.js';
 import { checkPlan, type PlanCheckFinding } from './plan.js';
-import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand } from './proposal.js';
+import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand, projectProposals } from './proposal.js';
 import { createSystemContext, type CommandContext } from './runtime.js';
 import type {
+  DelegationGrantCode,
   ItemRecord,
   LifecycleStatus,
   ProjectState,
@@ -212,6 +221,95 @@ export interface ProposeVerificationOutput {
   commands: number;
   diff: ProposalDiffSummary;
   eventIds: string[];
+}
+
+/** 最近一次代批的摘要：只搬运 delegation/v1 台账字段。 */
+export interface DelegationContextApproval {
+  proposalId: string;
+  planId: string;
+  grantCodes: DelegationGrantCode[];
+  commandCount: number;
+  commandSummary: string;
+  approvedAt: string;
+  applied: boolean;
+}
+
+/**
+ * delegation-context/v1：MCP `delegation_context` 的只读输出。
+ *
+ * 授权码、上限、预算与代批历史来自 delegation/v1 台账（内部复用
+ * delegation-policy/v1）；不可代批命令来自固定禁止集合。没有记录 / 撤销授权、
+ * 批准或应用的字段或入口。
+ */
+export interface DelegationContextOutput {
+  schemaVersion: typeof AGENT_TOOL_SCHEMA_VERSION;
+  revision: number;
+  policyId: string | null;
+  revoked: boolean;
+  grants: DelegationGrantCode[];
+  grantViews: DelegationGrantView[];
+  /** 单份提案的命令上限与累计批准上限；没有策略时为 null。 */
+  limits: { maxCommands: number; maxApprovals: number } | null;
+  /** 批准预算：已用 / 上限 / 剩余 / 是否用尽。 */
+  budget: DelegationApprovalBudget | null;
+  /** 最近的代批，最新在前；最多与台账固定上限一致。 */
+  approvals: DelegationContextApproval[];
+  approvalsTotal: number;
+  approvalsTruncated: boolean;
+  /** 明确不可代批的命令（人专属 / 不可逆 / 裁决 / 提案生命周期），固定排序。 */
+  nonDelegableCommands: Command['type'][];
+  summary: string;
+}
+
+/**
+ * 构建 delegation_context 的只读投影：与 CLI `rdhub authority` 同源。
+ *
+ * 纯函数：不修改 state、不写事件、不改 revision；也不提供记录 / 撤销授权、
+ * 批准或应用的入口。
+ */
+export function buildDelegationContext(state: ProjectState): DelegationContextOutput {
+  const ledger = buildDelegationLedger(state, projectProposals(state));
+  return {
+    schemaVersion: AGENT_TOOL_SCHEMA_VERSION,
+    revision: ledger.revision,
+    policyId: ledger.policy?.policyId ?? null,
+    revoked: ledger.revoked,
+    grants: [...ledger.grants],
+    grantViews: DELEGATION_GRANT_CODES.map((code) => ({
+      code,
+      granted: ledger.grants.includes(code),
+      commands: delegationGrantCommandsOf(code),
+    })),
+    limits:
+      ledger.policy === null
+        ? null
+        : {
+            maxCommands: ledger.policy.maxCommands,
+            maxApprovals: ledger.policy.maxApprovals,
+          },
+    budget:
+      ledger.budget === null
+        ? null
+        : {
+            used: ledger.budget.used,
+            max: ledger.budget.max,
+            remaining: ledger.budget.remaining,
+            exhausted: ledger.budget.exhausted,
+          },
+    approvals: ledger.approvals.map((entry) => ({
+      proposalId: entry.proposalId,
+      planId: entry.planId,
+      grantCodes: [...entry.grantCodes],
+      commandCount: entry.commandCount,
+      commandSummary: entry.commandSummary,
+      approvedAt: entry.approvedAt,
+      applied: entry.applied,
+    })),
+    approvalsTotal: ledger.approvalsTotal,
+    approvalsTruncated: ledger.approvalsTruncated,
+    nonDelegableCommands: [...DELEGATION_FORBIDDEN_COMMANDS].sort(),
+    summary: ledger.summary,
+  };
 }
 
 const GET_PROJECT_CONTEXT_NAME = 'get_project_context';

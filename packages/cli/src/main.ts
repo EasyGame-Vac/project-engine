@@ -1472,6 +1472,30 @@ function renderWorkAssignment(assignment: WorkAssignment): string {
     lines.push('');
   }
 
+  // 授权分节：只展示 delegation-policy/v1 投影的切片，不在这里重算预算。
+  const delegation = assignment.delegation;
+  lines.push(
+    `授权：${delegation.grants.length > 0 ? delegation.grants.join('、') : '无'}${
+      delegation.revoked ? '（已撤销）' : ''
+    }  预算：${
+      delegation.budget === null
+        ? '（无策略）'
+        : `${delegation.budget.used}/${delegation.budget.max}（剩余 ${delegation.budget.remaining}）`
+    }`,
+  );
+  lines.push(`  ${delegation.summary}`);
+  for (const view of delegation.grantViews.entries) {
+    lines.push(
+      `  - ${view.code}${view.granted ? '' : '（未授权）'}：${view.commands.join('、')}`,
+    );
+  }
+  if (delegation.grantViews.truncated) {
+    lines.push(
+      `  … 其余 ${delegation.grantViews.total - delegation.grantViews.entries.length} 项已截断`,
+    );
+  }
+  lines.push('');
+
   const submission = assignment.submission;
   lines.push(
     `提交合同 ${submission.schemaVersion}（事项 ${submission.item}，基线 revision ${submission.baseRevision}）：`,
