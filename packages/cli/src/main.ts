@@ -52,6 +52,7 @@ import {
   buildConverge,
   buildConvergeDraft,
   buildDecisions,
+  buildDecisionContext,
   buildDeliveryReview,
   buildDeliveryJudgment,
   buildDeliveryProposalCommand,
@@ -174,6 +175,7 @@ import {
   type Handoff,
   type Agenda,
   type AgendaOverflowReason,
+  type DecisionContext,
   type Inbox,
   type InboxResolvedKind,
   type InquiryBoard,
@@ -270,6 +272,10 @@ const HELP = `研发中台 CLI（rdhub）
   decide resolve <决策> --option <key> --reason <原因> [--dry-run] [--json]
                                        裁决并同批执行所选选项的可逆命令（整批原子）；
                                        含不可逆命令的选项只能转提案；--dry-run 先展示将执行的命令
+  decide context [--target <kind:id>] [--version <版本>] [--limit N] [--json]
+                                       决定简报 decision-context/v1：目标 / 问题 / 事实（稳定引用）/
+                                       可逆与不可逆选项 / 推荐 / 既有决定 / 开放问询与提案 /
+                                       草案合同 / 截断（只读，不写事件）
   risk dispose <风险> accept|mitigate|watch --reason <原因> [--review-at YYYY-MM-DD] [--json]
                                        记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
   risk dispositions [--risk <风险>] [--json]
@@ -2871,6 +2877,94 @@ function renderAgenda(agenda: Agenda): string {
   return lines.join('\n');
 }
 
+/** 决定简报的人读输出：只排版核心字段，规则与引用都来自 decision-context/v1。 */
+function renderDecisionContext(context: DecisionContext): string {
+  const lines: string[] = [];
+  const truncationText = (section: keyof DecisionContext['truncation']): string => {
+    const meta = context.truncation[section];
+    return `${meta.kept}/${meta.total}${meta.truncated ? '（已截断）' : ''}`;
+  };
+
+  lines.push(
+    `决定简报：${context.schemaVersion} · revision ${context.revision} · 生成于 ${context.generatedAt}`,
+  );
+  lines.push(
+    `目标：${
+      context.target === null
+        ? '（无）'
+        : `${context.target.ref} · ${context.target.name}（${context.target.kind}）`
+    }`,
+  );
+  lines.push(`版本：${context.versionId ?? '全部未取消版本'}`);
+  if (context.question !== null) lines.push(`问题：${context.question}`);
+
+  lines.push(`事实：${truncationText('facts')}`);
+  if (context.facts.length === 0) lines.push('  （无）');
+  for (const fact of context.facts) {
+    lines.push(`  - ${fact.ref} [${fact.type}·${fact.severity}] ${fact.message}`);
+    lines.push(`      关闭：${fact.closeHint}`);
+  }
+
+  lines.push(`选项：${truncationText('options')}（可逆 ${context.counts.reversibleOptions} / 不可逆 ${context.counts.irreversibleOptions} / 缺参数 ${context.counts.optionsWithoutCommand}）`);
+  if (context.options.length === 0) lines.push('  （无）');
+  context.options.forEach((option, index) => {
+    const text = option.command ?? option.note ?? '（无说明）';
+    lines.push(
+      `  ${index}. ${option.label}${option.irreversible ? '（不可逆）' : ''}：${text}`,
+    );
+  });
+  lines.push(
+    `推荐：${
+      context.recommendation === null
+        ? `无（${context.recommendationReason ?? '没有可推荐的选项'}）`
+        : `${context.recommendation.label} → ${context.recommendation.command}（${context.recommendationReason ?? ''}）`
+    }`,
+  );
+
+  lines.push(`既有决定：${truncationText('priorDecisions')}`);
+  if (context.priorDecisions.length === 0) lines.push('  （无）');
+  for (const decision of context.priorDecisions) {
+    lines.push(
+      `  - [${decision.status}] ${decision.ref} ${decision.title ?? decision.question ?? ''} · 选项 ${decision.optionCount} 条 · r${decision.projectRevision}`,
+    );
+    if (decision.resolution !== null) {
+      lines.push(
+        `      裁决：${decision.resolution.optionKey}（${decision.resolution.optionLabel}）· 理由：${decision.resolution.reason}`,
+      );
+    }
+  }
+
+  lines.push(`开放问询：${truncationText('openInquiries')}`);
+  if (context.openInquiries.length === 0) lines.push('  （无）');
+  for (const inquiry of context.openInquiries) {
+    lines.push(
+      `  - ${inquiry.ref}${inquiry.blocking ? '（阻塞）' : ''} ${inquiry.question} · 选项 ${inquiry.options.length} 条`,
+    );
+  }
+
+  lines.push(`开放提案：${truncationText('openProposals')}`);
+  if (context.openProposals.length === 0) lines.push('  （无）');
+  for (const proposal of context.openProposals) {
+    lines.push(
+      `  - ${proposal.ref} ${proposal.reason} · 命令 ${proposal.commandCount} 条 · 基线 r${proposal.baselineRevision}`,
+    );
+  }
+
+  lines.push(`草案合同：${context.draftContract.schemaVersion} · 基线 r${context.draftContract.baseRevision}`);
+  lines.push(`  必填：${context.draftContract.required.join(' / ')}；title 或 question 至少一个`);
+  lines.push(
+    `  上限：选项 ${context.draftContract.limits.options} · 单选项命令 ${context.draftContract.limits.optionCommands} · 总命令 ${context.draftContract.limits.totalCommands}`,
+  );
+  lines.push(`  引用：${context.draftContract.references.join('、') || '（无）'}`);
+  lines.push(`  说明：${context.draftContract.note}`);
+
+  lines.push(`提示（全部启发式）：${truncationText('hints')}`);
+  for (const hint of context.hints) {
+    lines.push(`  - [heuristic] ${hint.code}：${hint.message}`);
+  }
+  return lines.join('\n');
+}
+
 /** 意图上下文的固定分组标签。 */
 const INTAKE_KIND_LABEL: Record<IntakeEntityKind, string> = {
   item: '事项',
@@ -5168,6 +5262,50 @@ const handlers: Record<string, Handler> = {
     }
     lines.push(`  变更集：${planId}`, '  读回：rdhub decide');
     process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 决定简报：只读 decision-context/v1。
+   * 目标、版本与上限都交给 core；generatedAt 注入 project.updatedAt，同一 revision 输出稳定。
+   */
+  async 'decide context'(ctx, args) {
+    const target = flagString(args.flags, 'target');
+    if (args.flags['target'] !== undefined && target === undefined) {
+      fail('--target 需要 <kind:id>');
+    }
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      fail(`--limit 必须是正整数：${limitRaw}`);
+    }
+
+    const { project, state } = await loadModel(ctx, args);
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    let context: DecisionContext;
+    try {
+      context = buildDecisionContext(state, {
+        generatedAt: state.project.updatedAt,
+        versionQa,
+        ...(target === undefined ? {} : { target }),
+        ...(version === undefined ? {} : { version }),
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderDecisionContext(context)}\n`);
   },
 
   /**
@@ -11400,8 +11538,11 @@ async function main(): Promise<void> {
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }
-  // decide 默认是单段只读命令；只有 decide record / decide resolve 才是写入子命令。
-  if (first === 'decide' && (second === 'record' || second === 'resolve')) {
+  // decide 默认是单段只读命令；只有 decide record / decide resolve / decide context 才是子命令。
+  if (
+    first === 'decide' &&
+    (second === 'record' || second === 'resolve' || second === 'context')
+  ) {
     key = `decide ${second}`;
   }
   // align 默认是单段命令（align <版本>）；只有 align record / align repair 才是两段子命令。

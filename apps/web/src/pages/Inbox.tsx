@@ -3,12 +3,20 @@ import {
   DomainError,
   INBOX_ENTRY_TYPES,
   INBOX_SEVERITIES,
+  buildAgenda,
+  buildDecisionContext,
   buildInbox,
   buildWorkEpisode,
+  decisionMatchesContextTarget,
   draftWorkVerdictPlan,
   parseWorkPlanId,
+  projectDecisions,
   projectProposals,
+  type Agenda,
+  type AgendaBundle,
   type Command,
+  type DecisionContext,
+  type DecisionRecord,
   type ProposalCheckFindingSummary,
   type ProposalRecord,
   type ProposalResolutionDecision,
@@ -38,6 +46,15 @@ import {
   openInquiries,
   type InquiryAnswerForm,
 } from './inquiry';
+import {
+  DECISION_STATUS_LABEL,
+  commandLabel,
+  commandListLabel,
+  contextTruncationSummary,
+  groupAgendaOptions,
+  groupDecisionOptions,
+  optionTone,
+} from './decision';
 import {
   allVersionViews,
   canWrite,
@@ -372,16 +389,21 @@ type InboxResult =
   | {
       kind: 'ready';
       inbox: Inbox;
+      /** 与 inbox 同源参数生成的议程：bundle 展开后复用同一 target 的决定简报。 */
+      agenda: Agenda;
+      /** 未裁决的已记录决定：决定卡只调用既有 resolve_decision。 */
+      openDecisions: DecisionRecord[];
       /** proposalId → 意图；只用于最近处理就地展示，不改变 inbox/v1 字段。 */
       proposalIntents: ReadonlyMap<string, string | null>;
     }
   | { kind: 'error'; message: string };
 
-/** 判断台就地关闭动作：工作裁决或风险关闭。 */
+/** 判断台就地关闭动作：工作裁决、风险关闭、提案审查或已记录决定的裁决。 */
 type InboxDialog =
   | { kind: 'verdict'; itemId: string }
   | { kind: 'risk'; riskId: string }
-  | { kind: 'proposal'; proposalId: string };
+  | { kind: 'proposal'; proposalId: string }
+  | { kind: 'decision'; decisionId: string; optionKey: string };
 
 function severityTone(severity: InboxSeverity): 'danger' | 'warn' | 'neutral' {
   if (severity === 'blocking') return 'danger';
@@ -1114,6 +1136,505 @@ function ProposalReviewDrawer({
   );
 }
 
+/**
+ * 决定卡里的命令清单：完整命令保留在 title / JSON，列表只给短标签。
+ */
+function DecisionCommandList({ commands }: { commands: readonly Command[] }) {
+  if (commands.length === 0) {
+    return <p className="muted small">无命令（只记录选择）</p>;
+  }
+  return (
+    <ul className="decision-option-commands">
+      {commands.map((command, index) => (
+        <li key={index}>
+          <code>{commandLabel(command)}</code>
+          <span className="muted small" title={JSON.stringify(command)}>
+            {JSON.stringify(command)}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/**
+ * 已记录、未裁决的决定：选项按可逆 / 无命令 / 不可逆分组。
+ * 可逆选项给「裁决」入口；不可逆只显示「转提案」，不生成任何新命令。
+ */
+function OpenDecisionCard({
+  decision,
+  writable,
+  onResolve,
+}: {
+  decision: DecisionRecord;
+  writable: boolean;
+  onResolve: (decisionId: string, optionKey: string) => void;
+}) {
+  const groups = groupDecisionOptions(decision);
+  return (
+    <article className="decision-card">
+      <header className="decision-card-head">
+        <Tag tone="warn">{DECISION_STATUS_LABEL[decision.status]}</Tag>
+        <strong>{decision.title ?? decision.question ?? decision.decisionId}</strong>
+        <code>{decision.decisionId}</code>
+      </header>
+      {decision.title !== null && decision.question !== null ? (
+        <p className="decision-card-question">{decision.question}</p>
+      ) : null}
+      <p className="muted small">
+        原因：{decision.reason} · 记录 r{decision.projectRevision} · 基准 r{decision.baseRevision}
+        {decision.recommendation === null ? '' : ` · 记录时推荐 ${decision.recommendation}`}
+      </p>
+      {groups.map((group) => (
+        <section className="decision-option-group" key={group.tone}>
+          <h5>{group.label}</h5>
+          <ul>
+            {group.options.map((option) => (
+              <li className={`decision-option is-${group.tone}`} key={option.key}>
+                <div className="decision-option-head">
+                  <strong>{option.label}</strong>
+                  <code>{option.key}</code>
+                  {option.tradeoff === null ? null : (
+                    <span className="muted small">权衡：{option.tradeoff}</span>
+                  )}
+                </div>
+                <DecisionCommandList commands={option.commands} />
+                <div className="inbox-entry-actions">
+                  {group.tone === 'irreversible' ? (
+                    <span
+                      className="decision-option-note"
+                      title="不可逆选项不能直接裁决：请转成提案，由人批准后再应用"
+                    >
+                      转提案
+                    </span>
+                  ) : writable ? (
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => onResolve(decision.decisionId, option.key)}
+                    >
+                      裁决
+                    </button>
+                  ) : null}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </article>
+  );
+}
+
+/**
+ * 同源决定简报：事实、选项、推荐、提示与草案合同都来自 core 的 decision-context/v1。
+ * 页面只排版与分组，不重算规则。
+ */
+function DecisionContextPanel({ context }: { context: DecisionContext }) {
+  const optionGroups = groupAgendaOptions(context.options);
+  return (
+    <div className="decision-context">
+      <p className="muted small">
+        {context.schemaVersion} · revision {context.revision} · 目标{' '}
+        {context.target?.ref ?? '（无）'} · {contextTruncationSummary(context)}
+      </p>
+      {context.question === null ? null : (
+        <p className="decision-context-question">{context.question}</p>
+      )}
+
+      <section className="decision-context-section">
+        <h4>
+          事实 <span className="muted small">{context.facts.length}/{context.truncation.facts.total}</span>
+        </h4>
+        {context.facts.length === 0 ? (
+          <p className="muted small">（无）</p>
+        ) : (
+          <ul className="decision-facts">
+            {context.facts.map((fact) => (
+              <li key={fact.ref} className={`decision-fact is-${fact.severity}`}>
+                <div className="decision-fact-head">
+                  <code>{fact.ref}</code>
+                  <Tag tone={severityTone(fact.severity)}>{SEVERITY_LABEL[fact.severity]}</Tag>
+                  <Tag tone="muted">{TYPE_LABEL[fact.type]}</Tag>
+                  <span className="muted small">{fact.versionName}</span>
+                </div>
+                <p>{fact.message}</p>
+                <p className="muted small">关闭：{fact.closeHint}</p>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="decision-context-section">
+        <h4>
+          选项 <span className="muted small">{context.options.length}/{context.truncation.options.total}</span>
+        </h4>
+        {optionGroups.length === 0 ? (
+          <p className="muted small">（无）</p>
+        ) : (
+          optionGroups.map((group) => (
+            <div className="decision-option-group" key={group.tone}>
+              <h5>{group.label}</h5>
+              <ul>
+                {group.options.map((option) => (
+                  <li className={`decision-option is-${group.tone}`} key={option.ref}>
+                    <div className="decision-option-head">
+                      <strong>{option.label}</strong>
+                      <code>{option.ref}</code>
+                    </div>
+                    <p className="decision-option-command">
+                      {option.command === null ? (
+                        <span className="muted small">{option.note ?? '缺参数'}</span>
+                      ) : (
+                        <code>{option.command}</code>
+                      )}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))
+        )}
+      </section>
+
+      <section className="decision-context-section">
+        <h4>推荐</h4>
+        {context.recommendation === null ? (
+          <p className="muted small">无：{context.recommendationReason ?? '没有可推荐选项'}</p>
+        ) : (
+          <p>
+            <strong>{context.recommendation.label}</strong> →{' '}
+            <code>{context.recommendation.command}</code>
+            <span className="muted small">（{context.recommendationReason}）</span>
+          </p>
+        )}
+      </section>
+
+      {context.priorDecisions.length === 0 ? null : (
+        <section className="decision-context-section">
+          <h4>
+            既有决定{' '}
+            <span className="muted small">
+              {context.priorDecisions.length}/{context.truncation.priorDecisions.total}
+            </span>
+          </h4>
+          <ul className="decision-prior-list">
+            {context.priorDecisions.map((decision) => (
+              <li key={decision.ref}>
+                <code>{decision.ref}</code>
+                <Tag tone="muted">{decision.status}</Tag>
+                <span>{decision.title ?? decision.question ?? ''}</span>
+                <span className="muted small">
+                  选项 {decision.optionCount} 条 · r{decision.projectRevision}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {context.openInquiries.length === 0 && context.openProposals.length === 0 ? null : (
+        <section className="decision-context-section">
+          <h4>开放问询 / 提案</h4>
+          <ul className="decision-prior-list">
+            {context.openInquiries.map((inquiry) => (
+              <li key={inquiry.ref}>
+                <code>{inquiry.ref}</code>
+                <Tag tone={inquiry.blocking ? 'danger' : 'muted'}>
+                  {inquiry.blocking ? '阻塞问询' : '问询'}
+                </Tag>
+                <span>{inquiry.question}</span>
+              </li>
+            ))}
+            {context.openProposals.map((proposal) => (
+              <li key={proposal.ref}>
+                <code>{proposal.ref}</code>
+                <Tag tone="muted">提案</Tag>
+                <span>{proposal.reason}</span>
+                <span className="muted small">命令 {proposal.commandCount} 条</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section className="decision-context-section">
+        <h4>
+          提示（启发式）{' '}
+          <span className="muted small">{context.hints.length}/{context.truncation.hints.total}</span>
+        </h4>
+        <ul className="decision-hints">
+          {context.hints.map((hint) => (
+            <li key={hint.code}>
+              <Tag tone="muted">heuristic</Tag>
+              <span>{hint.message}</span>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <details className="decision-contract">
+        <summary>
+          草案合同 <span className="muted small">{context.draftContract.schemaVersion}</span>
+        </summary>
+        <dl className="proposal-meta">
+          <div>
+            <dt>基线</dt>
+            <dd>r{context.draftContract.baseRevision}</dd>
+          </div>
+          <div>
+            <dt>必填</dt>
+            <dd>{context.draftContract.required.join(' / ')}（title 或 question 至少一个）</dd>
+          </div>
+          <div>
+            <dt>选项字段</dt>
+            <dd>{context.draftContract.optionFields.join(' / ')}</dd>
+          </div>
+          <div>
+            <dt>上限</dt>
+            <dd>
+              选项 {context.draftContract.limits.options} · 单选项命令{' '}
+              {context.draftContract.limits.optionCommands} · 总命令{' '}
+              {context.draftContract.limits.totalCommands}
+            </dd>
+          </div>
+          <div>
+            <dt>引用</dt>
+            <dd>{context.draftContract.references.join('、') || '（无）'}</dd>
+          </div>
+          <div>
+            <dt>说明</dt>
+            <dd>{context.draftContract.note}</dd>
+          </div>
+        </dl>
+      </details>
+    </div>
+  );
+}
+
+/**
+ * 一个 agenda bundle：摘要始终可见，展开后显示同一 target 的决定简报与
+ * 已记录未裁决决定的决定卡。
+ */
+function DecisionBundleCard({
+  bundle,
+  state,
+  versionId,
+  versionQa,
+  writable,
+  openDecisions,
+  onResolve,
+}: {
+  bundle: AgendaBundle;
+  state: ProjectState;
+  versionId: string;
+  versionQa: readonly VersionQa[];
+  writable: boolean;
+  openDecisions: readonly DecisionRecord[];
+  onResolve: (decisionId: string, optionKey: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const contextResult = useMemo<
+    { kind: 'ready'; context: DecisionContext } | { kind: 'error'; message: string } | null
+  >(() => {
+    // 折叠时不重算：决定简报只在展开后生成。
+    if (!expanded) return null;
+    try {
+      return {
+        kind: 'ready',
+        context: buildDecisionContext(state, {
+          target: `${bundle.target.kind}:${bundle.target.id}`,
+          ...(versionId.length === 0 ? {} : { version: versionId }),
+          ...(versionQa.length === 0 ? {} : { versionQa }),
+        }),
+      };
+    } catch (caught) {
+      return { kind: 'error', message: inboxErrorText(caught) };
+    }
+  }, [state, bundle, versionId, versionQa, expanded]);
+  const related = openDecisions.filter((decision) =>
+    decisionMatchesContextTarget(decision, bundle.target),
+  );
+
+  return (
+    <article className={`decision-bundle is-${bundle.severity}`}>
+      <header className="decision-bundle-head">
+        <div className="decision-bundle-title">
+          <Tag tone={severityTone(bundle.severity)}>{SEVERITY_LABEL[bundle.severity]}</Tag>
+          <Tag tone="muted">{TYPE_LABEL[bundle.type]}</Tag>
+          <strong>{bundle.title}</strong>
+        </div>
+        <button type="button" className="ghost" onClick={() => setExpanded((value) => !value)}>
+          {expanded ? '收起简报' : '展开简报'}
+        </button>
+      </header>
+      <p className="muted small">
+        target {bundle.target.kind}:{bundle.target.id} · 条目 {bundle.entries.length}/
+        {bundle.entryTotal} · 选项 {bundle.options.length}/{bundle.optionTotal} · 推荐{' '}
+        {bundle.recommended?.label ?? '无'}
+      </p>
+
+      {!expanded || contextResult === null ? null : contextResult.kind === 'error' ? (
+        <p className="notice notice-warn">{contextResult.message}</p>
+      ) : (
+        <DecisionContextPanel context={contextResult.context} />
+      )}
+
+      {!expanded ? null : related.length === 0 ? (
+        <p className="muted small">该 bundle 没有未裁决的已记录决定。</p>
+      ) : (
+        related.map((decision) => (
+          <OpenDecisionCard
+            key={decision.decisionId}
+            decision={decision}
+            writable={writable}
+            onResolve={onResolve}
+          />
+        ))
+      )}
+    </article>
+  );
+}
+
+/**
+ * 已记录决定的裁决对话框：
+ * 只提交既有的 resolve_decision 与所选选项自带命令，二者作为同一批原子提交。
+ */
+function DecisionResolveDialog({
+  state,
+  decisionId,
+  optionKey,
+  onClose,
+  onReload,
+}: {
+  state: ProjectState;
+  decisionId: string;
+  optionKey: string;
+  onClose: () => void;
+  onReload: PageProps['onReload'];
+}) {
+  const decision = projectDecisions(state).find((entry) => entry.decisionId === decisionId) ?? null;
+  const option = decision?.options.find((entry) => entry.key === optionKey) ?? null;
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const tone = option === null ? 'empty' : optionTone(option.commands);
+
+  const submit = (event: { preventDefault(): void }) => {
+    event.preventDefault();
+    if (busy || decision === null || option === null) return;
+    if (tone === 'irreversible') {
+      setError('APPROVAL_REQUIRED：不可逆选项只能转提案，不能直接裁决');
+      return;
+    }
+    const trimmed = reason.trim();
+    if (trimmed.length === 0) {
+      setError('INVALID_ARGUMENT：必须说明裁决原因');
+      return;
+    }
+    if (trimmed.length > 500) {
+      setError(`INVALID_ARGUMENT：裁决原因不能超过 500 字（当前 ${trimmed.length} 字）`);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    void (async () => {
+      try {
+        const commands: Command[] = [
+          {
+            type: 'resolve_decision',
+            decisionId: decision.decisionId,
+            optionKey: option.key,
+            reason: trimmed,
+          },
+          ...option.commands,
+        ];
+        // 同一批提交：decision.resolved 与选项命令一起成功或一起失败。
+        await api.commandBatch(state.project.id, { commands });
+        await onReload();
+        onClose();
+      } catch (caught) {
+        setError(inboxErrorText(caught));
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <form
+        className="modal-card modal-card-wide"
+        onClick={(event) => event.stopPropagation()}
+        onSubmit={submit}
+      >
+        <div className="modal-head">
+          <h2>
+            裁决：{decision?.title ?? decision?.question ?? decisionId}
+          </h2>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="关闭">
+            ×
+          </button>
+        </div>
+        {decision === null || option === null ? (
+          <p className="notice notice-warn">决定或选项已不存在：请刷新后重试。</p>
+        ) : (
+          <>
+            <p className="muted small inbox-dialog-note">
+              提交 resolve_decision 与所选选项命令（同一批原子）；不可逆选项只能转提案。
+            </p>
+            <div className="decision-resolve-summary">
+              <div>
+                <span className="muted small">选项</span>
+                <strong>
+                  {option.key}：{option.label}
+                </strong>
+              </div>
+              <div>
+                <span className="muted small">将执行的命令</span>
+                <span>{commandListLabel(option.commands)}</span>
+              </div>
+              {option.tradeoff === null ? null : (
+                <p className="muted small">权衡：{option.tradeoff}</p>
+              )}
+            </div>
+            <label className="field field-wide">
+              <span>
+                裁决原因<em className="required">必填</em>
+              </span>
+              <textarea
+                rows={3}
+                value={reason}
+                disabled={busy}
+                placeholder="为什么选择这个选项…"
+                onChange={(event) => {
+                  setReason(event.target.value);
+                  setError(null);
+                }}
+              />
+            </label>
+          </>
+        )}
+        {error ? <p className="notice notice-warn">{error}</p> : null}
+        <div className="modal-actions">
+          <button type="button" onClick={onClose}>
+            取消
+          </button>
+          <button
+            type="submit"
+            className="primary"
+            disabled={busy || decision === null || option === null || tone === 'irreversible'}
+          >
+            {busy ? '提交中…' : '提交裁决'}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+
 export function InboxPage({
   workspace,
   me,
@@ -1122,6 +1643,7 @@ export function InboxPage({
   onNavigate,
   onOpenSystem,
   onRunCommands,
+  onReload,
 }: PageProps) {
   const state = workspace.service.state;
   // 与 buildInbox 的默认范围一致：项目锚点版本只是历史容器，不作为交付版本筛选。
@@ -1157,24 +1679,42 @@ export function InboxPage({
 
   const result = useMemo<InboxResult>(() => {
     try {
-      const inbox = buildInbox(state, {
+      const options = {
         // 与 CLI 一致：注入 project.updatedAt，同一 revision 输出稳定。
         generatedAt: state.project.updatedAt,
         ...(versionQa.length === 0 ? {} : { versionQa }),
         ...(versionId.length === 0 ? {} : { version: versionId }),
-      });
+      };
+      const inbox = buildInbox(state, options);
+      const agenda = buildAgenda(state, options);
       // 最近处理里的提案裁决只带 proposalId；按同一投影补意图，不改 inbox 字段。
       const proposalIntents = new Map(
         projectProposals(state).map((proposal) => [proposal.proposalId, proposal.intent ?? null]),
       );
-      return { kind: 'ready', inbox, proposalIntents };
+      const openDecisions = projectDecisions(state).filter(
+        (decision) => decision.status === 'open',
+      );
+      return { kind: 'ready', inbox, agenda, openDecisions, proposalIntents };
     } catch (caught) {
       return { kind: 'error', message: inboxErrorText(caught) };
     }
   }, [state, versionId, versionQa]);
 
   const inbox = result.kind === 'ready' ? result.inbox : null;
+  const agenda = result.kind === 'ready' ? result.agenda : null;
+  const openDecisions = result.kind === 'ready' ? result.openDecisions : [];
   const proposalIntents = result.kind === 'ready' ? result.proposalIntents : null;
+  // 不属于任何 bundle 的未裁决决定也要可见：决定卡不因议程为空而消失。
+  const bundleDecisionIds = new Set(
+    (agenda?.bundles ?? []).flatMap((bundle) =>
+      openDecisions
+        .filter((decision) => decisionMatchesContextTarget(decision, bundle.target))
+        .map((decision) => decision.decisionId),
+    ),
+  );
+  const unboundDecisions = openDecisions.filter(
+    (decision) => !bundleDecisionIds.has(decision.decisionId),
+  );
   const groups = useMemo(() => (inbox ? groupInboxEntries(inbox.entries) : []), [inbox]);
   // 问询卡片复用 inquiry/v1 投影补结构化字段；不按入口 message 反解析。
   const inquiryEntries = useMemo(
@@ -1240,6 +1780,62 @@ export function InboxPage({
               <span>生成于：{formatDateTime(inbox.generatedAt)}</span>
               <span>协议：{inbox.schemaVersion}</span>
             </div>
+
+            {agenda !== null && agenda.bundles.length > 0 ? (
+              <section className="inbox-group decision-bundles">
+                <header className="inbox-group-head">
+                  <h2>决定 bundle</h2>
+                  <span className="muted small">
+                    {agenda.bundles.length}/{agenda.bundleTotal} 个 · 条目{' '}
+                    {agenda.counts.bundled}/{agenda.counts.total} · 展开看同源简报
+                  </span>
+                </header>
+                {agenda.bundleTruncated ? (
+                  <p className="muted small">
+                    bundle 已截断：{agenda.bundles.length}/{agenda.bundleTotal}（CLI 可用 --limit 调整）
+                  </p>
+                ) : null}
+                <div className="decision-bundle-list">
+                  {agenda.bundles.map((bundle) => (
+                    <DecisionBundleCard
+                      key={bundle.bundleId}
+                      bundle={bundle}
+                      state={state}
+                      versionId={versionId}
+                      versionQa={versionQa}
+                      writable={writable}
+                      openDecisions={openDecisions}
+                      onResolve={(decisionId, optionKey) =>
+                        setDialog({ kind: 'decision', decisionId, optionKey })
+                      }
+                    />
+                  ))}
+                </div>
+              </section>
+            ) : null}
+
+            {unboundDecisions.length > 0 ? (
+              <section className="inbox-group">
+                <header className="inbox-group-head">
+                  <h2>未裁决决定</h2>
+                  <span className="muted small">
+                    {unboundDecisions.length} 条 · 不属于当前 bundle · 只调用 resolve_decision
+                  </span>
+                </header>
+                <div className="decision-bundle-list">
+                  {unboundDecisions.map((decision) => (
+                    <OpenDecisionCard
+                      key={decision.decisionId}
+                      decision={decision}
+                      writable={writable}
+                      onResolve={(decisionId, optionKey) =>
+                        setDialog({ kind: 'decision', decisionId, optionKey })
+                      }
+                    />
+                  ))}
+                </div>
+              </section>
+            ) : null}
 
             {inbox.entries.length === 0 ? (
               <section className="mission-empty">
@@ -1344,6 +1940,16 @@ export function InboxPage({
           writable={writable}
           onClose={() => setDialog(null)}
           onRunCommands={onRunCommands}
+        />
+      ) : null}
+      {dialog?.kind === 'decision' ? (
+        <DecisionResolveDialog
+          key={`${dialog.decisionId}:${dialog.optionKey}`}
+          state={state}
+          decisionId={dialog.decisionId}
+          optionKey={dialog.optionKey}
+          onClose={() => setDialog(null)}
+          onReload={onReload}
         />
       ) : null}
     </>

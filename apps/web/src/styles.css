@@ -9522,3 +9522,241 @@ input[type='range'] {
 .challenge-form {
   margin-top: 8px;
 }
+
+/* ---------------- 判断台：决定 bundle 与决定简报 ---------------- */
+.decision-bundle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.decision-bundle {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+
+.decision-bundle.is-blocking {
+  border-left-color: var(--danger);
+}
+
+.decision-bundle.is-warning {
+  border-left-color: var(--warn);
+}
+
+.decision-bundle.is-info {
+  border-left-color: var(--accent);
+}
+
+.decision-bundle-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.decision-bundle-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.decision-context {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.decision-context-question {
+  margin: 0;
+  font-weight: 600;
+}
+
+.decision-context-section h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.decision-facts,
+.decision-option-group ul,
+.decision-prior-list,
+.decision-hints,
+.decision-option-commands {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.decision-fact {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.decision-fact.is-blocking {
+  border-left-color: var(--danger);
+}
+
+.decision-fact.is-warning {
+  border-left-color: var(--warn);
+}
+
+.decision-fact.is-info {
+  border-left-color: var(--accent);
+}
+
+.decision-fact-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.decision-fact p {
+  margin: 4px 0 0;
+}
+
+.decision-option-group h5 {
+  margin: 4px 0 4px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.decision-option {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.decision-option.is-irreversible {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
+.decision-option.is-needs-input {
+  border-style: dashed;
+}
+
+.decision-option-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.decision-option-command {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.decision-option-commands li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--surface-alt);
+  overflow-wrap: anywhere;
+}
+
+.decision-option-note {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--warn-border);
+  border-radius: 999px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+}
+
+.decision-card {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent-border);
+  border-radius: 8px;
+  background: var(--accent-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.decision-card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.decision-card-question {
+  margin: 0;
+}
+
+.decision-prior-list li,
+.decision-hints li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.decision-hints li {
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.decision-contract {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--panel);
+}
+
+.decision-contract > summary {
+  cursor: pointer;
+  color: var(--accent-text);
+}
+
+.decision-contract .proposal-meta {
+  margin-top: 8px;
+}
+
+.decision-resolve-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+
+.decision-resolve-summary > div {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+
+@media (max-width: 640px) {
+  .decision-bundle-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+}
