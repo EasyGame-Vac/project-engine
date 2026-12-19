@@ -5,6 +5,12 @@ import {
   CHALLENGE_OUTCOMES,
   DomainError,
   FINDING_RESOLUTIONS,
+  VERIFICATION_ATTEMPT_MAX_LENGTH,
+  VERIFICATION_DRAFT_INTENT_LIMIT,
+  VERIFICATION_DRAFT_OPERATION_LIMIT,
+  VERIFICATION_EVIDENCE_LIMIT,
+  VERIFICATION_PROPOSAL_REASON_LIMIT,
+  VERIFICATION_REASON_MAX_LENGTH,
   buildAuditContext,
   buildAuditProposalCommand,
   buildCaptureContext,
@@ -12,6 +18,8 @@ import {
   buildChallenge,
   buildJudgment,
   buildReviewPacket,
+  buildVerification,
+  buildVerificationProposalCommand,
   changesForItem,
   createSystemContext,
   isItemActive,
@@ -19,11 +27,14 @@ import {
   listProgressRecords,
   type BuildAuditProposalResult,
   type BuildCaptureProposalResult,
+  type BuildVerificationProposalResult,
   type CaptureContext,
   type Command,
   type GoalRecord,
   type ItemReadModel,
   type ProposalRecord,
+  type VerificationMethod,
+  type VerificationOutcome,
 } from '@project-engine/core';
 import { DetailBar } from '../components/DetailBar';
 import { NodeDialog } from '../components/NodeDialog';
@@ -112,6 +123,20 @@ import {
   checkOutputSummary,
   type PageProps,
 } from './shared';
+import {
+  VERIFICATION_METHOD_OPTIONS,
+  VERIFICATION_OUTCOME_OPTIONS,
+  emptyVerificationForm,
+  groupVerificationHints,
+  groupVerificationCriteria,
+  parseVerificationDraftText,
+  verificationCriterionViews,
+  verificationCountsText,
+  verificationDraftPreviewText,
+  verificationErrorText,
+  verificationFormError,
+  type VerificationForm,
+} from './verification';
 
 function flatten(node: ItemReadModel): ItemReadModel[] {
   return [node, ...node.children.flatMap(flatten)];
@@ -125,6 +150,11 @@ function newAuditProposalId(): string {
 /** 收工提案与核对提案分开前缀，便于在提案列表里区分来源。 */
 function newCaptureProposalId(): string {
   return `proposal:web-capture-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** 验证提案单独前缀：与直接记账的验证记录区分来源。 */
+function newVerificationProposalId(): string {
+  return `proposal:web-verification-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function stamp(iso: string): string {
@@ -528,6 +558,174 @@ function ChallengeRecordForm({
   );
 }
 
+/**
+ * 验证记录表单：字段只做输入与本地校验，写入统一经页面命令入口。
+ * 成功后由命令入口刷新工作区重新读 verification/v1 投影，不做乐观更新。
+ */
+function VerificationRecordForm({
+  itemId,
+  criterionId,
+  evidence,
+  onSubmit,
+}: {
+  itemId: string;
+  criterionId: string;
+  evidence: readonly { id: string; uri: string }[];
+  onSubmit: (commands: readonly Command[]) => Promise<void>;
+}) {
+  const [form, setForm] = useState<VerificationForm>(() => emptyVerificationForm(criterionId));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const lock = useRef(createReviewSubmitLock());
+
+  const patch = (next: Partial<VerificationForm>) => {
+    setForm((current) => ({ ...current, ...next }));
+    setError(null);
+    setNotice(null);
+  };
+
+  const submit = (event: { preventDefault(): void }) => {
+    event.preventDefault();
+    if (busy || !lock.current.tryLock()) return;
+    const invalid = verificationFormError(form, {
+      criteria: [{ id: criterionId }],
+      evidence,
+    });
+    if (invalid !== null) {
+      lock.current.unlock();
+      setError(invalid);
+      setNotice(null);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    const evidenceIds = form.evidenceIds.map((id) => id.trim());
+    const command: Command = {
+      type: 'record_verification',
+      itemId,
+      criterionId: form.criterionId.trim(),
+      method: form.method as VerificationMethod,
+      outcome: form.outcome as VerificationOutcome,
+      attempt: form.attempt.trim(),
+      reason: form.reason.trim(),
+      ...(evidenceIds.length === 0 ? {} : { evidenceIds }),
+    };
+    void (async () => {
+      try {
+        await onSubmit([command]);
+        setForm(emptyVerificationForm(criterionId));
+        setNotice('已记录验证；台账与独立性以服务端刷新后的结果为准。');
+      } catch (caught) {
+        setError(verificationErrorText(caught));
+      } finally {
+        lock.current.unlock();
+        setBusy(false);
+      }
+    })();
+  };
+
+  return (
+    <form className="evo-form finding-form challenge-form" onSubmit={submit}>
+      <div className="form-row">
+        <label>
+          方法<em className="required">必填</em>
+          <select
+            value={form.method}
+            disabled={busy}
+            onChange={(event) =>
+              patch({ method: event.target.value as VerificationForm['method'] })
+            }
+          >
+            <option value="">选择验证方法…</option>
+            {VERIFICATION_METHOD_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          结论<em className="required">必填</em>
+          <select
+            value={form.outcome}
+            disabled={busy}
+            onChange={(event) =>
+              patch({ outcome: event.target.value as VerificationForm['outcome'] })
+            }
+          >
+            <option value="">选择结论…</option>
+            {VERIFICATION_OUTCOME_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <label>
+        尝试<em className="required">必填</em>
+        <textarea
+          rows={2}
+          value={form.attempt}
+          disabled={busy}
+          placeholder={`做了什么尝试（去空白后 1–${VERIFICATION_ATTEMPT_MAX_LENGTH} 字）`}
+          onChange={(event) => patch({ attempt: event.target.value })}
+        />
+      </label>
+      <label>
+        原因<em className="required">必填</em>
+        <textarea
+          rows={2}
+          value={form.reason}
+          disabled={busy}
+          placeholder={`说明为何得出该结论（去空白后 1–${VERIFICATION_REASON_MAX_LENGTH} 字）`}
+          onChange={(event) => patch({ reason: event.target.value })}
+        />
+      </label>
+      <div className="challenge-evidence-field">
+        <span className="muted small">
+          证据（可选，最多 {VERIFICATION_EVIDENCE_LIMIT} 条）
+        </span>
+        {evidence.length === 0 ? (
+          <span className="muted small">（该事项还没有证据）</span>
+        ) : (
+          <div className="challenge-evidence-list">
+            {evidence.map((item) => {
+              const checked = form.evidenceIds.includes(item.id);
+              return (
+                <label key={item.id} className="challenge-evidence-option">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={busy}
+                    onChange={(event) =>
+                      patch({
+                        evidenceIds: event.target.checked
+                          ? [...form.evidenceIds.filter((id) => id !== item.id), item.id]
+                          : form.evidenceIds.filter((id) => id !== item.id),
+                      })
+                    }
+                  />
+                  证据 {item.uri}（{item.id}）
+                </label>
+              );
+            })}
+          </div>
+        )}
+      </div>
+      <div className="form-row">
+        <button type="submit" disabled={busy}>
+          {busy ? '提交中…' : '提交验证'}
+        </button>
+      </div>
+      {error === null ? null : <p className="notice notice-warn">{error}</p>}
+      {notice === null ? null : <p className="notice notice-ok">{notice}</p>}
+    </form>
+  );
+}
+
 /** 事项详情：事项概览 / 挂载目标 / 推进记录三个页签。 */
 export function ItemDetailPage({
   workspace,
@@ -605,6 +803,24 @@ export function ItemDetailPage({
       ),
     };
   }, [state, selectedNodeId, changes, reviewHistory]);
+  // 验证台账来自 core verification/v1 投影；状态、独立性、陈旧与提示全部由 core 派生，
+  // 页面只做文案与分组，不重算规则。
+  const verificationLedger = useMemo(() => {
+    if (!selectedNodeId || !state.items[selectedNodeId]) return null;
+    return buildVerification(state, selectedNodeId);
+  }, [state, selectedNodeId]);
+  const verificationViews = useMemo(
+    () => (verificationLedger === null ? [] : verificationCriterionViews(verificationLedger)),
+    [verificationLedger],
+  );
+  const verificationStatusGroups = useMemo(
+    () => groupVerificationCriteria(verificationViews),
+    [verificationViews],
+  );
+  const verificationHintGroups = useMemo(
+    () => groupVerificationHints(verificationViews),
+    [verificationViews],
+  );
   // 判断请求来自 core 的 judgment/v1 信封（与 CLI judge / MCP judge_item 同一函数）；
   // 非 review 事项明确 decision:null，页面不伪造条件清单。
   const judgment = useMemo(() => {
@@ -714,6 +930,14 @@ export function ItemDetailPage({
     result: BuildCaptureProposalResult;
   } | null>(null);
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+  const [verificationDraftText, setVerificationDraftText] = useState('');
+  const [verificationDraftError, setVerificationDraftError] = useState<string | null>(null);
+  const [verificationPreview, setVerificationPreview] = useState<{
+    revision: number;
+    result: BuildVerificationProposalResult;
+  } | null>(null);
+  const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
+  const [verificationSubmitting, setVerificationSubmitting] = useState(false);
 
   // 收工归档来自 core 的 capture-context/v1（与 CLI `rdhub capture` 同一函数）；
   // since 只做语法解析，范围是否合法由 core 校验，页面不重算窗口规则。
@@ -780,6 +1004,11 @@ export function ItemDetailPage({
     setCaptureDraftError(null);
     setCapturePreview(null);
     setCaptureNotice(null);
+    setVerificationDraftText('');
+    setVerificationDraftError(null);
+    setVerificationPreview(null);
+    setVerificationNotice(null);
+    setVerificationSubmitting(false);
   }, [selectedNodeId]);
 
   if (!node) {
@@ -964,6 +1193,79 @@ export function ItemDetailPage({
     );
     setCapturePreview(null);
     setCaptureDraftError(null);
+  };
+
+  /**
+   * 预演验证草案：JSON → core 的 buildVerificationProposalCommand
+   *（与 CLI `rdhub verify propose --dry-run` 同一函数）。
+   * 只读：结构、引用、基线与领域规则都在 core / 命令层校验，页面不复制第二套。
+   */
+  const previewVerificationProposal = () => {
+    const parsed = parseVerificationDraftText(verificationDraftText);
+    if (!parsed.ok) {
+      setVerificationPreview(null);
+      setVerificationDraftError(parsed.message);
+      setVerificationNotice(null);
+      return;
+    }
+    try {
+      const result = buildVerificationProposalCommand(
+        state,
+        { draft: parsed.draft, proposalId: newVerificationProposalId() },
+        proposalContext,
+      );
+      setVerificationPreview({ revision: state.project.revision, result });
+      setVerificationDraftError(null);
+      setVerificationNotice(null);
+    } catch (caught) {
+      setVerificationPreview(null);
+      setVerificationDraftError(
+        caught instanceof DomainError
+          ? `${caught.code}：${caught.message}`
+          : verificationErrorText(caught),
+      );
+      setVerificationNotice(null);
+    }
+  };
+
+  /**
+   * 记录验证提案：只提交预演得到的 record_proposal，经页面命令入口写入；
+   * 成功刷新后才提示，失败显示服务端错误码，不乐观更新，也不批准 / 应用。
+   */
+  const recordVerificationProposal = () => {
+    const preview = verificationPreview;
+    if (
+      preview === null ||
+      !preview.result.ok ||
+      !writable ||
+      verificationSubmitting
+    ) {
+      return;
+    }
+    if (preview.revision !== state.project.revision) {
+      setVerificationDraftError(
+        `revision 已从 ${preview.revision} 前进到 ${state.project.revision}，请重新预演`,
+      );
+      return;
+    }
+    const command = preview.result.command;
+    const proposalId = preview.result.proposalId;
+    setVerificationSubmitting(true);
+    setVerificationDraftError(null);
+    setVerificationNotice(null);
+    void (async () => {
+      try {
+        await onRunCommands([command]);
+        setVerificationNotice(
+          `已提交提案 ${proposalId}；批准与应用在「预审提案」中进行。`,
+        );
+        setVerificationPreview(null);
+      } catch (caught) {
+        setVerificationDraftError(verificationErrorText(caught));
+      } finally {
+        setVerificationSubmitting(false);
+      }
+    })();
   };
 
   const docLinks: { url: string; title?: string }[] = Array.isArray(node.metadata['docLinks'])
@@ -1460,6 +1762,267 @@ export function ItemDetailPage({
               </li>
             ))}
           </ul>
+        )}
+      </div>
+    );
+
+  const verificationPanel =
+    verificationLedger === null ? null : (
+      <div className="panel">
+        <div className="between">
+          <h2>验证台账 ({verificationLedger.criteria.length})</h2>
+          <span className="muted small">
+            {verificationLedger.schemaVersion} · revision {verificationLedger.revision}
+          </span>
+        </div>
+        <p className="muted small">
+          与 CLI `rdhub verify` 同源：主张基线、尝试、独立性与提示来自 verification/v1；
+          提示是启发式的，不是审查结论，也不改变事项状态或门禁。unknown 不算通过。
+        </p>
+        <p className="muted small verification-counts">
+          {verificationCountsText(verificationLedger.counts)}
+        </p>
+        {verificationStatusGroups.length === 0 ? null : (
+          <p className="muted small">
+            {verificationStatusGroups
+              .map((group) => `${group.label} ${group.criteria.length}`)
+              .join(' · ')}
+          </p>
+        )}
+        {verificationLedger.unresolved.length === 0 ? null : (
+          <div className="notice notice-warn">
+            <strong>未解决的反证 {verificationLedger.unresolved.length} 条：</strong>
+            <ul>
+              {verificationLedger.unresolved.map((entry) => (
+                <li key={`${entry.criterionId}-${entry.verificationId}`}>
+                  <span className="verification-refutation">反证未解决</span>{' '}
+                  {entry.criterionId} · revision {entry.projectRevision} · {entry.attempt} ·{' '}
+                  {stamp(entry.recordedAt)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {verificationViews.length === 0 ? (
+          <p className="muted small">该事项没有验收条件。</p>
+        ) : (
+          <ul className="finding-list verification-list">
+            {verificationViews.map((entry) => (
+              <li
+                key={entry.criterionId}
+                className={`finding-row verification-row verification-row-${entry.status}`}
+              >
+                <div className="finding-head">
+                  <Tag tone={entry.tone}>{entry.statusLabel}</Tag>
+                  {entry.latest === null ? null : (
+                    <span className={`verification-independence is-${entry.independence}`}>
+                      {entry.independenceLabel}
+                    </span>
+                  )}
+                  {entry.notPassed ? <Tag tone="warn">不算通过</Tag> : null}
+                  {entry.refutedUnresolved ? (
+                    <span className="verification-refutation">反证未解决</span>
+                  ) : null}
+                  {entry.required === false ? <Tag tone="muted">非必需</Tag> : null}
+                  <strong>
+                    {entry.description ?? `未知条件（${entry.criterionId}）`}
+                  </strong>
+                  <code className="finding-id">{entry.criterionId}</code>
+                </div>
+                <p className="muted small verification-baseline">{entry.baselineText}</p>
+                <p className="muted small verification-counts">{entry.countsLabel}</p>
+                {entry.unresolvedLabel === null ? null : (
+                  <p className="notice notice-warn">{entry.unresolvedLabel}</p>
+                )}
+                {entry.hints.length === 0 ? null : (
+                  <p className="muted small">验证提示：{entry.hintLabels.join(' / ')}</p>
+                )}
+                {entry.latest === null ? (
+                  <p className="muted small">最新尝试：还没有验证记录。</p>
+                ) : (
+                  <p className="muted small">
+                    最新尝试：{entry.latest.summary} ·{' '}
+                    {stamp(entry.latest.attempt.recordedAt)}
+                  </p>
+                )}
+                {entry.attempts.length === 0 ? null : (
+                  <details>
+                    <summary className="muted small">
+                      历史 {entry.attempts.length} 次
+                    </summary>
+                    <ul>
+                      {entry.attempts.map((attempt) => (
+                        <li key={attempt.attempt.verificationId} className="muted small">
+                          {attempt.summary} · {stamp(attempt.attempt.recordedAt)}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+                {entry.truncationLabel === null ? null : (
+                  <p className="muted small">{entry.truncationLabel}</p>
+                )}
+                {writable && node.status === 'review' ? (
+                  <details className="challenge-record">
+                    <summary>记录验证</summary>
+                    <VerificationRecordForm
+                      key={entry.criterionId}
+                      itemId={node.id}
+                      criterionId={entry.criterionId}
+                      evidence={node.evidence.map((item) => ({
+                        id: item.id,
+                        uri: item.uri,
+                      }))}
+                      onSubmit={onRunCommands}
+                    />
+                  </details>
+                ) : (
+                  <p className="muted small">
+                    {node.status === 'review'
+                      ? '只读成员可以查看验证台账，不能记录验证。'
+                      : '只有 review 中的事项可以记录验证；台账仍可查看。'}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+
+        <h4>提示分组 ({verificationHintGroups.length})</h4>
+        {verificationHintGroups.length === 0 ? (
+          <p className="muted small">没有验证提示。</p>
+        ) : (
+          <ul className="finding-list">
+            {verificationHintGroups.map((group) => (
+              <li key={group.hint}>
+                <div className="finding-head">
+                  <Tag tone="warn">{group.label}</Tag>
+                  <code className="finding-id">{group.hint}</code>
+                </div>
+                <p className="muted small">
+                  {group.criteria
+                    .map(
+                      (entry) =>
+                        `${entry.description ?? '未知条件'}（${entry.criterionId}）`,
+                    )
+                    .join('、')}
+                </p>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        <h4>验证草案</h4>
+        <p className="muted small">
+          草案由 core 校验（verification-draft/v1）：先预演，再记录提案；
+          记录只写 record_proposal，不批准、不应用。
+        </p>
+        <label className="field">
+          <span>草案 JSON</span>
+          <textarea
+            rows={8}
+            value={verificationDraftText}
+            placeholder={`{"schemaVersion":"verification-draft/v1","item":"${node.id}","reason":"验证尝试","baseRevision":${state.project.revision},"operations":[{"type":"record_verification","criterionId":"条件 id","method":"test","outcome":"unknown","attempt":"做了什么","reason":"依据"}]}`}
+            onChange={(event) => {
+              setVerificationDraftText(event.target.value);
+              setVerificationDraftError(null);
+              setVerificationNotice(null);
+              setVerificationPreview(null);
+            }}
+          />
+        </label>
+        <p className="muted small">
+          预览：{verificationDraftPreviewText(verificationDraftText)}
+        </p>
+        <p className="muted small">
+          上限：操作 {VERIFICATION_DRAFT_OPERATION_LIMIT} 条 · attempt{' '}
+          {VERIFICATION_ATTEMPT_MAX_LENGTH} 字 · reason {VERIFICATION_REASON_MAX_LENGTH} 字 ·
+          证据 {VERIFICATION_EVIDENCE_LIMIT} 条 · 提案 reason{' '}
+          {VERIFICATION_PROPOSAL_REASON_LIMIT} 字 · intent {VERIFICATION_DRAFT_INTENT_LIMIT} 字。
+        </p>
+        <div className="proposal-actions">
+          <button
+            type="button"
+            disabled={verificationDraftText.trim().length === 0 || verificationSubmitting}
+            onClick={previewVerificationProposal}
+          >
+            预演
+          </button>
+          <button
+            type="button"
+            className="primary"
+            disabled={
+              !writable ||
+              verificationSubmitting ||
+              verificationPreview === null ||
+              !verificationPreview.result.ok ||
+              verificationPreview.revision !== state.project.revision
+            }
+            onClick={recordVerificationProposal}
+          >
+            {verificationSubmitting ? '记录中…' : '记录提案'}
+          </button>
+        </div>
+        {writable ? null : (
+          <p className="muted small">只读成员可以预演，但不能记录提案。</p>
+        )}
+        {verificationDraftError === null ? null : (
+          <p className="notice notice-warn">{verificationDraftError}</p>
+        )}
+        {verificationNotice === null ? null : (
+          <p className="notice notice-ok">{verificationNotice}</p>
+        )}
+        {verificationPreview === null ? null : (
+          <section className="plan-result">
+            <div className="panel-head">
+              <h3>预演：{verificationPreview.result.proposalId}</h3>
+              <span
+                className={`plan-badge${verificationPreview.result.ok ? ' is-applied' : ''}`}
+              >
+                {verificationPreview.result.ok ? '可记录' : '未通过'}
+              </span>
+            </div>
+            <p className="muted small">
+              基线 revision {verificationPreview.result.baselineRevision} · 预演时当前{' '}
+              {verificationPreview.revision} · 现在 {state.project.revision} · blocking{' '}
+              {verificationPreview.result.blocking} / warning{' '}
+              {verificationPreview.result.warning}
+            </p>
+            {verificationPreview.revision === state.project.revision ? null : (
+              <p className="notice notice-warn">revision 已变化：重新预演后再记录。</p>
+            )}
+            {verificationPreview.result.ok ? (
+              <p className="muted small">
+                草案命令 {verificationPreview.result.commands.length} 条 · 差异 +
+                {verificationPreview.result.diff.added} ~
+                {verificationPreview.result.diff.updated} -
+                {verificationPreview.result.diff.removed}
+              </p>
+            ) : null}
+            {verificationPreview.result.findings.length === 0 ? (
+              <p className="muted small">没有检查发现。</p>
+            ) : (
+              <ul className="proposal-findings">
+                {verificationPreview.result.findings.map((finding, index) => (
+                  <li
+                    key={`${finding.code}-${finding.commandIndex ?? 'plan'}-${index}`}
+                    className={`proposal-finding is-${
+                      finding.severity === 'blocking' ? 'blocking' : 'warning'
+                    }`}
+                  >
+                    <Tag tone={finding.severity === 'blocking' ? 'danger' : 'warn'}>
+                      {finding.severity}
+                    </Tag>
+                    <span>{finding.code}</span>
+                    {finding.commandIndex === null ? null : (
+                      <span className="muted small">第 {finding.commandIndex + 1} 条</span>
+                    )}
+                    <span>{finding.message}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
         )}
       </div>
     );
@@ -2684,6 +3247,7 @@ export function ItemDetailPage({
         {tab === 'all' || tab === 'reviews' ? judgmentPanel : null}
         {tab === 'all' || tab === 'reviews' ? auditPanel : null}
         {tab === 'all' || tab === 'reviews' ? challengePanel : null}
+        {tab === 'all' || tab === 'reviews' ? verificationPanel : null}
         {tab === 'all' ? capturePanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewFindingsPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewPanel : null}
