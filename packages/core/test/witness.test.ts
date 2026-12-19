@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   WITNESS_COMMAND_MAX_LENGTH,
   WITNESS_DEFAULT_TIMEOUT_MS,
+  evaluateWitnessGates,
   projectChecks,
   projectWitnesses,
+  type DomainEvent,
   type ProjectService,
 } from '../src/index.js';
 import { addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
@@ -56,6 +58,27 @@ function satisfyCriterion(svc: ProjectService, nodeId: string, criterionId: stri
     uri: 'file:///report',
     criterionIds: [criterionId],
   });
+}
+
+let changeSequence = 0;
+
+/** 记录一条改动，返回该事件的 revision；commit 每次唯一。 */
+function recordChange(svc: ProjectService, itemId: string, summary = '修改订单校验'): number {
+  changeSequence += 1;
+  const events = svc.dispatch({
+    type: 'record_change',
+    itemId,
+    commit: changeSequence.toString(16).padStart(40, '0'),
+    summary,
+    files: [{ path: 'src/order.ts' }],
+  });
+  return events[0]!.projectRevision;
+}
+
+function gateOf(svc: ProjectService, nodeId: string, criterionId: string) {
+  return evaluateWitnessGates(svc.state, nodeId).find(
+    (gate) => gate.criterionId === criterionId,
+  )!;
 }
 
 describe('set_criterion_witness', () => {
@@ -516,5 +539,213 @@ describe('完成门禁：绑定见证必须匹配且通过', () => {
     expect(svc.acceptanceOf(itemId).accepted).toBe(true);
     svc.dispatch({ type: 'complete_node', nodeId: itemId });
     expect(svc.state.items[itemId]!.status).toBe('completed');
+  });
+});
+
+describe('见证时效：改动让旧结论过期', () => {
+  it('检查后记录改动：见证 stale，完成被阻断；重跑同命令后恢复', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    satisfyCriterion(svc, itemId, criterionId);
+    bindWitness(svc, itemId, criterionId);
+    recordWitnessCheck(svc, itemId, criterionId);
+    submitForReview(svc, itemId);
+
+    expect(witnessOf(svc, itemId, criterionId)).toMatchObject({
+      staleReason: null,
+      check: { matched: true, exitCode: 0, staleReason: null },
+    });
+    expect(svc.acceptanceOf(itemId).accepted).toBe(true);
+
+    const changeRevision = recordChange(svc, itemId);
+    const stale = witnessOf(svc, itemId, criterionId);
+    expect(stale.staleReason).toBe('changed_after_check');
+    expect(stale.check).toMatchObject({
+      matched: true,
+      exitCode: 0,
+      staleReason: 'changed_after_check',
+    });
+    expect(stale.check!.revision).toBeLessThan(changeRevision);
+    expect(gateOf(svc, itemId, criterionId)).toMatchObject({
+      status: 'not_run',
+      staleReason: 'changed_after_check',
+    });
+
+    const acceptance = svc.acceptanceOf(itemId);
+    expect(acceptance.accepted).toBe(false);
+    expect(acceptance.reasons.join('；')).toContain('见证未运行');
+    expect(
+      catchDomainError(() => svc.dispatch({ type: 'complete_node', nodeId: itemId })).code,
+    ).toBe('ACCEPTANCE_NOT_MET');
+
+    recordWitnessCheck(svc, itemId, criterionId);
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBeNull();
+    expect(gateOf(svc, itemId, criterionId).status).toBe('passed');
+    expect(svc.acceptanceOf(itemId).accepted).toBe(true);
+    svc.dispatch({ type: 'complete_node', nodeId: itemId });
+    expect(svc.state.items[itemId]!.status).toBe('completed');
+  });
+
+  it('事项重开后旧见证过期；重跑后恢复', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    satisfyCriterion(svc, itemId, criterionId);
+    bindWitness(svc, itemId, criterionId);
+    recordWitnessCheck(svc, itemId, criterionId);
+    submitForReview(svc, itemId);
+    svc.dispatch({ type: 'complete_node', nodeId: itemId });
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBeNull();
+
+    svc.dispatch({ type: 'reopen_node', nodeId: itemId });
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBe('changed_after_check');
+    expect(gateOf(svc, itemId, criterionId).status).toBe('not_run');
+
+    recordWitnessCheck(svc, itemId, criterionId);
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBeNull();
+  });
+
+  it('条件重置后旧见证过期；只改 required 不算重置', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    bindWitness(svc, itemId, criterionId);
+    recordWitnessCheck(svc, itemId, criterionId);
+
+    svc.dispatch({ type: 'update_criterion', nodeId: itemId, criterionId, required: false });
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBeNull();
+
+    svc.dispatch({
+      type: 'update_criterion',
+      nodeId: itemId,
+      criterionId,
+      description: '新口径',
+    });
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBe('changed_after_check');
+
+    recordWitnessCheck(svc, itemId, criterionId);
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBeNull();
+  });
+
+  it('其它条件的重置不算本见证过期', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId, '条件一');
+    const otherId = addCriterion(svc, itemId, '条件二');
+    bindWitness(svc, itemId, criterionId);
+    recordWitnessCheck(svc, itemId, criterionId);
+
+    svc.dispatch({
+      type: 'update_criterion',
+      nodeId: itemId,
+      criterionId: otherId,
+      description: '另一口径',
+    });
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBeNull();
+  });
+
+  it('没有检查或改动早于检查时不伪造过期', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    bindWitness(svc, itemId, criterionId);
+
+    // 没有检查：未知就是未知。
+    expect(witnessOf(svc, itemId, criterionId)).toMatchObject({
+      check: null,
+      staleReason: null,
+    });
+
+    recordChange(svc, itemId);
+    recordWitnessCheck(svc, itemId, criterionId);
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBeNull();
+  });
+
+  it('按 revision 判断，不依赖事件数组顺序', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    bindWitness(svc, itemId, criterionId);
+    recordChange(svc, itemId);
+    recordWitnessCheck(svc, itemId, criterionId);
+
+    const fresh = { ...svc.state, events: [...svc.state.events].reverse() };
+    expect(projectWitnesses(fresh, itemId)).toEqual(projectWitnesses(svc.state, itemId));
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBeNull();
+
+    recordChange(svc, itemId);
+    const stale = { ...svc.state, events: [...svc.state.events].reverse() };
+    expect(projectWitnesses(stale, itemId)).toEqual(projectWitnesses(svc.state, itemId));
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBe('changed_after_check');
+  });
+
+  it('只影响绑定见证：未绑定条件的检查口径不变', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const boundId = addCriterion(svc, itemId, '已绑定');
+    const unboundId = addCriterion(svc, itemId, '未绑定');
+    bindWitness(svc, itemId, boundId);
+    recordWitnessCheck(svc, itemId, boundId);
+    recordWitnessCheck(svc, itemId, unboundId);
+
+    recordChange(svc, itemId);
+
+    expect(projectChecks(svc.state, itemId).map((entry) => entry.outcome)).toEqual([
+      'pass',
+      'pass',
+    ]);
+    expect(witnessOf(svc, itemId, boundId).staleReason).toBe('changed_after_check');
+    expect(witnessOf(svc, itemId, unboundId)).toMatchObject({
+      command: null,
+      check: null,
+      staleReason: null,
+    });
+  });
+
+  it('清除绑定后不再显示过期', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    bindWitness(svc, itemId, criterionId);
+    recordWitnessCheck(svc, itemId, criterionId);
+    recordChange(svc, itemId);
+    expect(witnessOf(svc, itemId, criterionId).staleReason).toBe('changed_after_check');
+
+    svc.dispatch({ type: 'set_criterion_witness', nodeId: itemId, criterionId });
+    expect(witnessOf(svc, itemId, criterionId)).toMatchObject({
+      command: null,
+      check: null,
+      staleReason: null,
+    });
+  });
+
+  it('兼容旧 change.recorded：nodeId 缺失时按 payload.itemId 归属', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    bindWitness(svc, itemId, criterionId);
+    recordWitnessCheck(svc, itemId, criterionId);
+
+    const legacy: DomainEvent = {
+      eventId: 'legacy-change',
+      projectId: svc.state.project.id,
+      nodeId: null,
+      actorId: 'legacy-user',
+      actorType: 'user',
+      type: 'change.recorded',
+      projectRevision: svc.revision + 1,
+      occurredAt: '2026-12-01T00:00:00.000Z',
+      payload: {
+        itemId,
+        commit: 'f'.repeat(40),
+        summary: '旧改动记录',
+        files: [{ path: 'src/order.ts' }],
+      },
+      correlationId: null,
+      reason: null,
+    };
+    const state = { ...svc.state, events: [...svc.state.events, legacy] };
+    expect(projectWitnesses(state, itemId)[0]!.staleReason).toBe('changed_after_check');
   });
 });

@@ -1,3 +1,4 @@
+import { changeOfEvent } from './changes.js';
 import { DomainError } from './errors.js';
 import { entityKind } from './graph.js';
 import type { Criterion, DomainEvent, ProjectState } from './types.js';
@@ -176,12 +177,22 @@ export const WITNESS_TIMEOUT_MAX_MS = 600_000;
 export const WITNESS_EXPECTED_EXIT_MIN = 0;
 export const WITNESS_EXPECTED_EXIT_MAX = 255;
 
+/**
+ * 见证检查的过期原因。
+ *
+ * 目前只有一种：检查之后又记录了该事项的改动、重开或条件重置，
+ * 旧结论不能再证明当前代码。未知情况保持 null，不猜测。
+ */
+export type WitnessStaleReason = 'changed_after_check';
+
 /** 与绑定命令相同的最新一条检查；matched 表示退出码等于绑定时的期望值。 */
 export interface WitnessCheckResult {
   matched: boolean;
   exitCode: number;
   revision: number;
   occurredAt: string;
+  /** 检查之后有改动 / 重开 / 条件重置时为 changed_after_check；否则 null。 */
+  staleReason: WitnessStaleReason | null;
 }
 
 /** 单条验收条件的见证现状；只读，不写回任何事实。 */
@@ -193,6 +204,8 @@ export interface CriterionWitness {
   timeoutMs: number | null;
   /** 最新一条同命令检查；没有绑定或没有检查时为 null。 */
   check: WitnessCheckResult | null;
+  /** 与 check.staleReason 相同；没有检查时为 null。 */
+  staleReason: WitnessStaleReason | null;
 }
 
 interface WitnessBinding {
@@ -257,11 +270,49 @@ function latestChecksByCommand(state: ProjectState, nodeId: string): Map<string,
 }
 
 /**
+ * 同命令检查之后是否又发生了会让结论过期的事实。
+ *
+ * 只对绑定见证使用，只看已记录事件，按 revision + eventId 比较（不依赖数组顺序）：
+ * - 该事项的 `change.recorded`（兼容旧事件：nodeId 缺失时用 payload.itemId）；
+ * - 该节点的 `item.reopened`；
+ * - 该条件的重置：`criterion.updated` 且 resetStatus / created。
+ *
+ * 没有检查时返回 null：未知就是未知，绝不伪造过期。
+ */
+function witnessStaleReason(
+  state: ProjectState,
+  nodeId: string,
+  criterionId: string,
+  checked: DomainEvent | undefined,
+): WitnessStaleReason | null {
+  if (checked === undefined) return null;
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id) continue;
+    if (!isLater(event, checked)) continue;
+    if (event.type === 'change.recorded') {
+      if (changeOfEvent(event)?.itemId === nodeId) return 'changed_after_check';
+      continue;
+    }
+    if (event.nodeId !== nodeId) continue;
+    if (event.type === 'item.reopened') return 'changed_after_check';
+    if (
+      event.type === 'criterion.updated' &&
+      event.payload['criterionId'] === criterionId &&
+      (event.payload['resetStatus'] === true || event.payload['created'] === true)
+    ) {
+      return 'changed_after_check';
+    }
+  }
+  return null;
+}
+
+/**
  * 从事件流投影每个验收条件的见证现状。
  *
  * 纯函数、只读：
  * - 只取最新一条合法 `criterion.witness_set`；command 为 null 表示已清除；
  * - 检查只匹配与当前绑定命令相同的最新一条 `criterion.checked`；
+ * - 检查之后又有改动 / 重开 / 条件重置时标 staleReason，但不改写检查本身；
  * - 返回值按条件 id 排序并覆盖节点的全部条件，同一 revision 连续投影一致；
  * - 不改变 projectChecks 的口径；只有显式绑定的条件通过 evaluateWitnessGates 参与完成门禁。
  */
@@ -279,9 +330,11 @@ export function projectWitnesses(state: ProjectState, nodeId: string): Criterion
           expectedExitCode: null,
           timeoutMs: null,
           check: null,
+          staleReason: null,
         };
       }
       const checked = checks.get(`${criterion.id}\u0000${binding.command}`);
+      const staleReason = witnessStaleReason(state, nodeId, criterion.id, checked);
       let check: WitnessCheckResult | null = null;
       if (checked !== undefined) {
         const exitCode = checked.payload['exitCode'] as number;
@@ -290,6 +343,7 @@ export function projectWitnesses(state: ProjectState, nodeId: string): Criterion
           exitCode,
           revision: checked.projectRevision,
           occurredAt: checked.occurredAt,
+          staleReason,
         };
       }
       return {
@@ -298,6 +352,7 @@ export function projectWitnesses(state: ProjectState, nodeId: string): Criterion
         expectedExitCode: binding.expectedExitCode,
         timeoutMs: binding.timeoutMs,
         check,
+        staleReason,
       };
     })
     .sort((a, b) => a.criterionId.localeCompare(b.criterionId));
@@ -330,6 +385,8 @@ export interface WitnessGate {
   latestExitCode: number | null;
   /** 与绑定命令相同的最新检查的退出码；没有同命令检查时为 null。 */
   matchedExitCode: number | null;
+  /** 同命令检查的过期原因；没有检查或未过期时为 null。 */
+  staleReason: WitnessStaleReason | null;
 }
 
 /**
@@ -360,6 +417,9 @@ export function evaluateWitnessGates(
         latestCommand !== null && latestCommand !== witness.command
           ? 'command_mismatch'
           : 'not_run';
+    } else if (witness.staleReason !== null) {
+      // 旧结论不再证明当前代码：按「未运行」处理，下一跳仍是 witness run。
+      status = 'not_run';
     } else {
       status = witness.check.matched ? 'passed' : 'exit_mismatch';
     }
@@ -372,6 +432,7 @@ export function evaluateWitnessGates(
       latestCommand,
       latestExitCode: latest?.exitCode ?? null,
       matchedExitCode: witness.check?.exitCode ?? null,
+      staleReason: witness.staleReason,
     });
   }
   return gates;
