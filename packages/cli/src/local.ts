@@ -323,12 +323,8 @@ function sumOf(values: readonly (number | null)[]): number | null {
   return total;
 }
 
-/**
- * 从本地仓库采集一次改动的第一手事实。
- * rev 缺省 HEAD；非 git 仓库、未知 revision、空改动都明确报错。
- * merge 提交按第一父提交取差异，保证有可解释的改动集。
- */
-export function readGitChange(inputRoot: string, rev?: string): GitChange {
+/** 校验本地根是目录且位于 git 工作树内，返回绝对路径。 */
+function gitRootOf(inputRoot: string): string {
   const root = resolve(inputRoot.trim());
   if (!existsSync(root) || !statSync(root).isDirectory()) {
     fail(`本地路径不存在或不是目录：${root}`);
@@ -337,21 +333,24 @@ export function readGitChange(inputRoot: string, rev?: string): GitChange {
   if (!inside.ok || inside.stdout.trim() !== 'true') {
     fail(`不是 git 仓库：${root}`);
   }
-  const target = rev?.trim() ?? '';
-  if (target.startsWith('-')) fail(`未知 revision：${target}`);
-  const revision = target.length === 0 ? 'HEAD' : target;
+  return root;
+}
+
+/** 把 revision 解析成 commit sha；未知 revision 直接 fail fast。 */
+function resolveGitRevision(root: string, revision: string): string {
   const resolved = runGit(root, ['rev-parse', '--verify', '--quiet', `${revision}^{commit}`]);
   if (!resolved.ok || resolved.stdout.trim().length === 0) {
     fail(`未知 revision：${revision}`);
   }
-  const commit = resolved.stdout.trim();
-  const title = gitOrFail(root, ['show', '-s', '--format=%s', commit]).trim();
+  return resolved.stdout.trim();
+}
+
+/** 采集单个 commit 的改动；没有改动时返回 null（范围读取可跳过空提交）。 */
+function collectGitChange(root: string, commit: string, title: string): GitChange | null {
   const nameStatus = parseGitNameStatus(
     gitOrFail(root, ['show', '--format=', '--name-status', '-z', '-m', '--first-parent', commit]),
   );
-  if (nameStatus.length === 0) {
-    fail(`该 revision 没有改动：${revision}`);
-  }
+  if (nameStatus.length === 0) return null;
   const numstat = parseGitNumstat(
     gitOrFail(root, ['show', '--format=', '--numstat', '-z', '-m', '--first-parent', commit]),
   );
@@ -376,6 +375,82 @@ export function readGitChange(inputRoot: string, rev?: string): GitChange {
       deletions: sumOf(files.map((file) => file.deletions)),
     },
   };
+}
+
+/**
+ * 从本地仓库采集一次改动的第一手事实。
+ * rev 缺省 HEAD；非 git 仓库、未知 revision、空改动都明确报错。
+ * merge 提交按第一父提交取差异，保证有可解释的改动集。
+ */
+export function readGitChange(inputRoot: string, rev?: string): GitChange {
+  const root = gitRootOf(inputRoot);
+  const target = rev?.trim() ?? '';
+  if (target.startsWith('-')) fail(`未知 revision：${target}`);
+  const revision = target.length === 0 ? 'HEAD' : target;
+  const commit = resolveGitRevision(root, revision);
+  const title = gitOrFail(root, ['show', '-s', '--format=%s', commit]).trim();
+  const change = collectGitChange(root, commit, title);
+  if (change === null) fail(`该 revision 没有改动：${revision}`);
+  return change;
+}
+
+/** reality git 默认最多读取的提交数。 */
+export const GIT_CHANGE_COMMIT_LIMIT = 50;
+
+export interface ReadGitChangesOptions {
+  /** 范围起点（不含），读取 `<from>..HEAD`；缺省只读 HEAD。 */
+  from?: string;
+  /** 最多读取的提交数；默认 GIT_CHANGE_COMMIT_LIMIT，只在 --from 范围里生效。 */
+  limit?: number;
+}
+
+/**
+ * 按 revision 范围读取多次提交（只读）。
+ *
+ * 复用单提交的 name-status / numstat 解析；跳过 merge 与空提交，避免同一改动
+ * 在合并提交里重复归属。结果按时间顺序（老的在前），便于草案顺序应用。
+ * git 只在 CLI 本地执行，core 不认识 git。
+ */
+export function readGitChanges(
+  inputRoot: string,
+  options: ReadGitChangesOptions = {},
+): GitChange[] {
+  const root = gitRootOf(inputRoot);
+  const limit = options.limit ?? GIT_CHANGE_COMMIT_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1) {
+    fail(`--limit 必须是正整数：${String(options.limit)}`);
+  }
+  const fromRaw = options.from?.trim() ?? '';
+  if (fromRaw.startsWith('-')) fail(`未知 revision：${fromRaw}`);
+
+  let commits: string[];
+  if (fromRaw.length === 0) {
+    commits = [resolveGitRevision(root, 'HEAD')];
+  } else {
+    resolveGitRevision(root, 'HEAD');
+    const from = resolveGitRevision(root, fromRaw);
+    commits = gitOrFail(root, [
+      'rev-list',
+      `--max-count=${limit}`,
+      '--no-merges',
+      `${from}..HEAD`,
+    ])
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .reverse();
+  }
+
+  const changes: GitChange[] = [];
+  for (const commit of commits) {
+    const title = gitOrFail(root, ['show', '-s', '--format=%s', commit]).trim();
+    const change = collectGitChange(root, commit, title);
+    if (change !== null) changes.push(change);
+  }
+  if (changes.length === 0) {
+    fail(`该范围没有可归属的改动：${fromRaw.length === 0 ? 'HEAD' : `${fromRaw}..HEAD`}`);
+  }
+  return changes;
 }
 
 /**

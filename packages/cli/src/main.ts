@@ -78,6 +78,7 @@ import {
   buildPromiseProposalCommand,
   buildPromiseReview,
   buildReality,
+  buildChangeAttribution,
   buildReviewPacket,
   buildReviewProposalCommand,
   buildScope,
@@ -186,6 +187,7 @@ import {
   type PromiseProof,
   type PromiseReview,
   type RealityProjection,
+  type ChangeAttributionProjection,
   type MissionBoard,
   type MissionFinding,
   type ProjectMemory,
@@ -212,7 +214,7 @@ import type { ExperienceScenarioInput, VersionQaInput } from '@project-engine/sc
 import { flagBool, flagList, flagNumber, flagString, parseArgv, type ParsedArgs } from './args.js';
 import { HubClient, HubError, type ProjectListItem } from './client.js';
 import { configPath, loadConfig, readConfigFile, saveConfig, type CliConfig } from './config.js';
-import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, readGitChange, readGitDiff, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
+import { addLocalDoc, addLocalDocs, getLocalProject, localFilePath, readGitChange, readGitChanges, readGitDiff, removeLocalDoc, resolveRepoUri, scanMarkdown, setLocalPath } from './local.js';
 import { createHubAgentBackend, runMcpServer } from './mcp.js';
 import { renderJudgment, renderDeliveryJudgment, renderPlanDiff, renderTree } from './render.js';
 import { registerAuxNodes, resolveNode, resolveProject } from './resolve.js';
@@ -342,6 +344,11 @@ const HELP = `研发中台 CLI（rdhub）
   reality declare <事项> [--path <路径>]... --reason <原因> [--dry-run] [--json]
                                         声明事项拥有的路径：只追加 item.paths_declared；
                                         0–20 条相对路径（拒绝绝对路径与 ..），不改事项状态 / 进度 / 验收 / 证据
+  reality git <版本> [--from <rev>] [--limit N] [--out <文件>]
+                                        按路径声明把本地 git 提交归属到事项：唯一命中生成 record_change 草案，
+                                        多命中记为 ambiguous 只列候选，无命中记为 unassigned；
+                                        匹配规则为「文件等于声明路径或以声明路径为目录前缀」；
+                                        --out 只写本地文件，不写项目；git 只在本地执行
   retro <版本> [--json]                版本复盘：承诺（预期/修订数）、事实（交付/目标/事项/风险/检查）、
                                        未清债务（固定 code 顺序，每条带关闭提示；只读）
   inbox [--version <版本>] [--limit N] [--json]
@@ -1978,6 +1985,38 @@ function renderReality(reality: RealityProjection): string[] {
     `边界：只读（writes ${reality.boundary.writes.length}） · heuristic ${reality.boundary.heuristic ? 'true' : 'false'} · gate ${reality.boundary.gate}`,
   );
   lines.push(`  ${reality.boundary.hints}`);
+  return lines;
+}
+
+/** 改动归属的人读摘要；匹配规则与逐条结论都在这里说明。 */
+function renderChangeAttribution(attribution: ChangeAttributionProjection): string[] {
+  const counts = attribution.counts;
+  const lines = [
+    `改动归属：${attribution.version === null ? '全项目' : `${attribution.version.name}（${attribution.version.id}）`}  (${attribution.schemaVersion})`,
+    `  提交：${counts.commits}（assigned ${counts.assigned} / ambiguous ${counts.ambiguous} / unassigned ${counts.unassigned}）  文件：${counts.files}（assigned ${counts.assignedFiles} / ambiguous ${counts.ambiguousFiles} / unassigned ${counts.unassignedFiles}）`,
+    `  草案：${attribution.commands.length} 条 record_change`,
+    '  规则：',
+    ...attribution.rules.map((rule) => `    - ${rule}`),
+  ];
+  if (attribution.commits.length === 0) lines.push('  （没有提交）');
+  for (const commit of attribution.commits) {
+    lines.push(`  - ${commit.commit.slice(0, 12)} ${commit.outcome}  ${commit.title}`);
+    if (commit.outcome === 'ambiguous') {
+      lines.push(
+        `      候选：${commit.candidates.map((candidate) => `${candidate.name}（${candidate.id}）`).join('、')}`,
+      );
+    } else if (commit.outcome === 'assigned') {
+      const candidate = commit.candidates[0];
+      lines.push(
+        `      归属：${candidate === undefined ? commit.itemIds[0] : `${candidate.name}（${candidate.id}）`}`,
+      );
+    }
+    for (const file of commit.files) {
+      if (file.outcome === 'unassigned') continue;
+      lines.push(`      ${file.outcome} ${file.path} → ${file.itemIds.join('、')}`);
+    }
+    if (commit.filesTruncated) lines.push('      文件清单已截断：只按可见文件归属');
+  }
   return lines;
 }
 
@@ -5847,6 +5886,56 @@ const handlers: Record<string, Handler> = {
         `原因：${reason}\n` +
         `revision：${result.revision}\n`,
     );
+  },
+
+  /**
+   * 改动归属草案：读取本地 git 提交，按各事项最新路径声明做确定性归属。
+   * 只读项目；--out 只写本地文件。无歧义提交生成 record_change 草案，
+   * 跨事项提交记为 ambiguous 并列出候选，不自动归属。
+   */
+  async 'reality git'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub reality git <版本> [--from <rev>] [--limit N] [--out <文件>]');
+    if (args.positionals.length > 1) {
+      fail(`多余参数：${args.positionals.slice(1).join(' ')}`);
+    }
+    const from = flagString(args.flags, 'from');
+    if (args.flags['from'] !== undefined && (from === undefined || from.trim().length === 0)) {
+      fail('--from 需要 revision');
+    }
+    let limit: number | undefined;
+    if (args.flags['limit'] !== undefined) {
+      const raw = flagString(args.flags, 'limit');
+      const parsed = raw === undefined ? Number.NaN : Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 1) fail(`--limit 必须是正整数：${String(raw)}`);
+      limit = parsed;
+    }
+    const out = flagString(args.flags, 'out');
+    if (args.flags['out'] !== undefined && (out === undefined || out.trim().length === 0)) {
+      fail('--out 需要文件路径');
+    }
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    if (state.versions[version.id] === undefined) fail(`不是版本：${ref}`);
+
+    // 本地仓库根：优先项目的 localPath，否则当前目录；git 只在 CLI 本地执行。
+    const root = getLocalProject(project.id).localPath ?? process.cwd();
+    const commits = readGitChanges(root, {
+      ...(from === undefined ? {} : { from }),
+      ...(limit === undefined ? {} : { limit }),
+    });
+    const attribution = buildChangeAttribution(state, commits, { versionId: version.id });
+
+    const lines = renderChangeAttribution(attribution);
+    if (out !== undefined) {
+      writeFileSync(out, `${JSON.stringify({ commands: attribution.commands }, null, 2)}\n`, 'utf8');
+      lines.push('', `草案已写入本地文件：${out}（未写入项目）`, `审查：rdhub plan check ${out}`);
+    } else {
+      lines.push('', '草案（可直接保存为文件）：');
+      lines.push(JSON.stringify({ commands: attribution.commands }, null, 2));
+    }
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
   /**
@@ -11104,8 +11193,9 @@ async function main(): Promise<void> {
   ) {
     key = `challenge ${second}`;
   }
-  // reality 默认是单段只读命令（reality <版本>）；只有 reality declare 才是写入子命令。
+  // reality 默认是单段只读命令（reality <版本>）；declare 写入，git 归属是本地只读子命令。
   if (first === 'reality' && second === 'declare') key = 'reality declare';
+  if (first === 'reality' && second === 'git') key = 'reality git';
   // learn 默认是单段只读命令（learn [<版本>]）；只有 learn propose 才是写入子命令。
   if (first === 'learn' && second === 'propose') key = 'learn propose';
   // memory 默认是单段只读命令；memory add / memory retract / review / propose 才是写入 / 子命令。

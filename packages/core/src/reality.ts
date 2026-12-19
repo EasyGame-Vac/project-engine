@@ -1,4 +1,13 @@
-import { normalizeChangePath, projectChanges, type ChangeRecord } from './changes.js';
+import {
+  CHANGE_SUMMARY_LIMIT,
+  normalizeChangePath,
+  normalizeRecordedChange,
+  projectChanges,
+  type ChangeFileInput,
+  type ChangeFileStatus,
+  type ChangeRecord,
+  type ChangeTotals,
+} from './changes.js';
 import { DomainError } from './errors.js';
 import { childItemIds, versionItemIds } from './graph.js';
 import type { Actor, DomainEvent, ItemRecord, LifecycleStatus, ProjectState } from './types.js';
@@ -518,5 +527,272 @@ export function buildReality(
     entries,
     hints,
     boundary: boundaryOf(),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* 改动归属：从 git 提交到事项的路径映射（change-attribution/v1）        */
+/* ------------------------------------------------------------------ */
+
+/** 改动归属投影的协议版本。 */
+export const CHANGE_ATTRIBUTION_SCHEMA_VERSION = 'change-attribution/v1' as const;
+
+/**
+ * 归属结论：
+ * - assigned：一个 commit 的全部文件只命中一个事项，生成一条 record_change 草案；
+ * - ambiguous：命中多个事项，只列候选，不自动归属；
+ * - unassigned：一个事项都没命中。
+ */
+export type ChangeAttributionOutcome = 'assigned' | 'ambiguous' | 'unassigned';
+
+/**
+ * v1 路径匹配规则（固定文本，写入输出）。
+ * 只做确定性匹配，不做 glob / 模糊 / 大小写折叠，避免规则复杂化。
+ */
+export const CHANGE_ATTRIBUTION_RULES: readonly string[] = [
+  '路径匹配：文件路径等于声明路径，或位于声明路径之下（把声明路径当目录前缀）；不做 glob、模糊或大小写折叠。',
+  '只使用每个事项最新一条 item.paths_declared；未声明（或声明 0 条）的事项不参与匹配。',
+  '一个 commit 的全部文件只命中一个事项时为 assigned，生成一条 record_change 草案；命中多个事项时为 ambiguous，只列候选不归属；一个都不命中时为 unassigned。',
+  '没有命中的文件不产生候选，但仍列在该 commit 的文件里；文件清单被截断时只按可见文件归属。',
+  '草案只是本地输出：--out 只写文件，不写项目；确认前先用 rdhub plan check <文件> 审查。',
+];
+
+/** 一条来自本地 git 的文件事实；core 不认识 git，只接收结构化的改动。 */
+export interface ChangeAttributionInputFile {
+  path: string;
+  status?: ChangeFileStatus;
+  additions?: number | null;
+  deletions?: number | null;
+}
+
+/** 一条来自本地 git 的提交事实：commit + 标题 + 文件 + 可选统计。 */
+export interface ChangeAttributionInputCommit {
+  commit: string;
+  title?: string;
+  files: readonly ChangeAttributionInputFile[];
+  stats?: {
+    files?: number;
+    additions?: number | null;
+    deletions?: number | null;
+  };
+}
+
+/** 一条 record_change 草案命令；结构上就是 Command 的一条。 */
+export interface ChangeAttributionCommand {
+  type: 'record_change';
+  itemId: string;
+  commit: string;
+  summary: string;
+  files: ChangeFileInput[];
+  totals?: ChangeTotals;
+}
+
+/** 单个文件的归属：命中的事项 id（稳定排序）与结论。 */
+export interface ChangeAttributionFile {
+  path: string;
+  itemIds: string[];
+  outcome: ChangeAttributionOutcome;
+}
+
+/** 候选事项：id + 名称，供人处理歧义。 */
+export interface ChangeAttributionCandidate {
+  id: string;
+  name: string;
+}
+
+/** 单个 commit 的归属结果。 */
+export interface ChangeAttributionCommit {
+  commit: string;
+  title: string;
+  outcome: ChangeAttributionOutcome;
+  /** 全部文件命中事项的并集（稳定排序）。 */
+  itemIds: string[];
+  candidates: ChangeAttributionCandidate[];
+  files: ChangeAttributionFile[];
+  /** 文件清单是否被截断；截断时只按可见文件归属。 */
+  filesTruncated: boolean;
+  /** 仅 assigned 时的一条 record_change 草案；其余为 null。 */
+  command: ChangeAttributionCommand | null;
+}
+
+/** 固定计数：全部来自输入的提交与事项声明。 */
+export interface ChangeAttributionCounts {
+  commits: number;
+  assigned: number;
+  ambiguous: number;
+  unassigned: number;
+  files: number;
+  assignedFiles: number;
+  ambiguousFiles: number;
+  unassignedFiles: number;
+}
+
+/** change-attribution/v1 固定输出。 */
+export interface ChangeAttributionProjection {
+  schemaVersion: typeof CHANGE_ATTRIBUTION_SCHEMA_VERSION;
+  projectId: string;
+  revision: number;
+  version: { id: string; name: string } | null;
+  rules: string[];
+  counts: ChangeAttributionCounts;
+  commits: ChangeAttributionCommit[];
+  /** 只含 assigned 的 record_change 草案，顺序与 commits 一致。 */
+  commands: ChangeAttributionCommand[];
+}
+
+export interface BuildChangeAttributionOptions {
+  /** 只在该版本子树里匹配事项；缺省匹配全项目。 */
+  versionId?: string | null;
+}
+
+function outcomeOf(itemIds: readonly string[]): ChangeAttributionOutcome {
+  if (itemIds.length === 0) return 'unassigned';
+  return itemIds.length === 1 ? 'assigned' : 'ambiguous';
+}
+
+function summaryOf(commit: string, title: string | undefined): string {
+  const trimmed = title?.trim() ?? '';
+  const fallback = `改动 ${commit.slice(0, 12)}`;
+  const summary = trimmed.length === 0 ? fallback : trimmed;
+  return summary.length > CHANGE_SUMMARY_LIMIT
+    ? summary.slice(0, CHANGE_SUMMARY_LIMIT)
+    : summary;
+}
+
+function totalsOf(input: ChangeAttributionInputCommit): ChangeTotals | undefined {
+  const stats = input.stats;
+  if (stats === undefined) return undefined;
+  const totals: ChangeTotals = {};
+  if (stats.files !== undefined) totals.files = stats.files;
+  if (typeof stats.additions === 'number') totals.additions = stats.additions;
+  if (typeof stats.deletions === 'number') totals.deletions = stats.deletions;
+  return Object.keys(totals).length === 0 ? undefined : totals;
+}
+
+/**
+ * 把一批 git 提交按路径声明归属到事项（change-attribution/v1）。
+ *
+ * 纯函数、只读：不写 state、不产生事件、不改变任何门禁。
+ * commit 的输入已经由 CLI 本地 git 采集；core 只做确定性的路径匹配与草案生成。
+ * versionId 不存在或已删除直接 Fail Fast，不猜范围。
+ */
+export function buildChangeAttribution(
+  state: ProjectState,
+  commits: readonly ChangeAttributionInputCommit[],
+  options: BuildChangeAttributionOptions = {},
+): ChangeAttributionProjection {
+  const versionId = options.versionId ?? null;
+  const version = versionId === null ? null : state.versions[versionId];
+  if (
+    versionId !== null &&
+    (version === undefined || version === null || version.deletedAt !== null)
+  ) {
+    throw new DomainError('INVALID_ARGUMENT', `版本不存在或已删除：${versionId}`, { versionId });
+  }
+
+  const items = scopedItems(state, versionId);
+  const declarations = latestPathsDeclarations(state);
+  const owned = items
+    .map((item) => ({
+      item,
+      paths: declarations.get(item.id)?.paths ?? [],
+    }))
+    .filter((entry) => entry.paths.length > 0);
+  const nameById = new Map(items.map((item) => [item.id, item.name]));
+
+  const results: ChangeAttributionCommit[] = [];
+  const commands: ChangeAttributionCommand[] = [];
+  const counts: ChangeAttributionCounts = {
+    commits: 0,
+    assigned: 0,
+    ambiguous: 0,
+    unassigned: 0,
+    files: 0,
+    assignedFiles: 0,
+    ambiguousFiles: 0,
+    unassignedFiles: 0,
+  };
+
+  for (const input of commits) {
+    const totals = totalsOf(input);
+    const normalized = normalizeRecordedChange({
+      commit: input.commit,
+      summary: summaryOf(input.commit, input.title),
+      files: input.files,
+      ...(totals === undefined ? {} : { totals }),
+    });
+
+    const files: ChangeAttributionFile[] = normalized.files.map((file) => {
+      const itemIds = owned
+        .filter((entry) => pathCoveredBy(entry.paths, file.path))
+        .map((entry) => entry.item.id)
+        .sort(compareText);
+      return { path: file.path, itemIds, outcome: outcomeOf(itemIds) };
+    });
+
+    const itemIds = [...new Set(files.flatMap((file) => file.itemIds))].sort(compareText);
+    const outcome = outcomeOf(itemIds);
+    const candidates = itemIds.map((id) => ({ id, name: nameById.get(id) ?? id }));
+
+    let command: ChangeAttributionCommand | null = null;
+    if (outcome === 'assigned') {
+      const itemId = itemIds[0]!;
+      command = {
+        type: 'record_change',
+        itemId,
+        commit: normalized.commit,
+        summary: normalized.summary,
+        files: normalized.files.map((file) => ({
+          path: file.path,
+          status: file.status ?? 'modified',
+          additions: file.additions,
+          deletions: file.deletions,
+        })),
+        totals: {
+          files: normalized.stats.files ?? normalized.files.length,
+          ...(normalized.stats.additions === null
+            ? {}
+            : { additions: normalized.stats.additions }),
+          ...(normalized.stats.deletions === null
+            ? {}
+            : { deletions: normalized.stats.deletions }),
+        },
+      };
+      commands.push(command);
+    }
+
+    counts.commits += 1;
+    counts[outcome] += 1;
+    for (const file of files) {
+      counts.files += 1;
+      if (file.outcome === 'assigned') counts.assignedFiles += 1;
+      else if (file.outcome === 'ambiguous') counts.ambiguousFiles += 1;
+      else counts.unassignedFiles += 1;
+    }
+
+    results.push({
+      commit: normalized.commit,
+      title: input.title?.trim() ?? '',
+      outcome,
+      itemIds,
+      candidates,
+      files,
+      filesTruncated: normalized.filesTruncated,
+      command,
+    });
+  }
+
+  return {
+    schemaVersion: CHANGE_ATTRIBUTION_SCHEMA_VERSION,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    version:
+      version === null || version === undefined
+        ? null
+        : { id: version.id, name: version.name },
+    rules: [...CHANGE_ATTRIBUTION_RULES],
+    counts,
+    commits: results,
+    commands,
   };
 }

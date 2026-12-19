@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CHANGE_ATTRIBUTION_SCHEMA_VERSION,
   DECLARED_PATHS_LIMIT,
   PATHS_DECLARED_EVENT_TYPE,
   REALITY_DRIFT_CODES,
   REALITY_DRIFT_SEVERITIES,
   REALITY_REASON_MAX_LENGTH,
   REALITY_SCHEMA_VERSION,
+  buildChangeAttribution,
   buildReality,
+  checkPlan,
+  createSystemContext,
   normalizeDeclaredPaths,
+  type ChangeAttributionInputCommit,
   type ProjectService,
 } from '../src/index.js';
 import { addNode, catchDomainError, completeLeaf, makeService } from './helpers.js';
@@ -288,5 +293,141 @@ describe('工程现实对账 reality/v1', () => {
     expect(normalizeDeclaredPaths(['./b//c.ts', 'a.ts'])).toEqual(['a.ts', 'b/c.ts']);
     expect(() => normalizeDeclaredPaths(['/abs'])).toThrowError(/相对路径/);
     expect(() => normalizeDeclaredPaths(['a.ts', 'a.ts'])).toThrowError(/重复/);
+  });
+});
+
+function commitInput(
+  commit: string,
+  files: string[],
+  title = `提交 ${commit.slice(0, 6)}`,
+): ChangeAttributionInputCommit {
+  return { commit, title, files: files.map((path) => ({ path })) };
+}
+
+describe('改动归属 change-attribution/v1', () => {
+  it('唯一命中 assigned：生成 record_change 草案；规则写明目录前缀匹配', () => {
+    const svc = makeService();
+    const version = addNode(svc, svc.state.project.rootId, 'V1', { type: 'version' });
+    const itemA = addNode(svc, version, '事项 A');
+    const itemB = addNode(svc, version, '事项 B');
+    declare(svc, itemA, ['packages/core/src/login.ts', 'packages/core/test']);
+    declare(svc, itemB, ['docs']);
+
+    const attribution = buildChangeAttribution(
+      svc.state,
+      [
+        {
+          commit: COMMIT_A,
+          title: '登录修复',
+          files: [
+            { path: 'packages/core/src/login.ts', status: 'modified', additions: 2, deletions: 1 },
+            { path: 'packages/core/test/login.test.ts', status: 'added', additions: 10, deletions: 0 },
+            { path: 'README.md', status: 'modified' },
+          ],
+          stats: { files: 3, additions: 12, deletions: 1 },
+        },
+      ],
+      { versionId: version },
+    );
+
+    expect(attribution.schemaVersion).toBe(CHANGE_ATTRIBUTION_SCHEMA_VERSION);
+    expect(attribution.version).toEqual({ id: version, name: 'V1' });
+    expect(attribution.rules.join('\n')).toContain('目录前缀');
+    expect(attribution.counts).toMatchObject({
+      commits: 1,
+      assigned: 1,
+      ambiguous: 0,
+      unassigned: 0,
+      files: 3,
+      assignedFiles: 2,
+      unassignedFiles: 1,
+    });
+    const commit = attribution.commits[0]!;
+    expect(commit).toMatchObject({ outcome: 'assigned', itemIds: [itemA], filesTruncated: false });
+    expect(commit.files).toEqual([
+      { path: 'README.md', itemIds: [], outcome: 'unassigned' },
+      { path: 'packages/core/src/login.ts', itemIds: [itemA], outcome: 'assigned' },
+      { path: 'packages/core/test/login.test.ts', itemIds: [itemA], outcome: 'assigned' },
+    ]);
+    expect(commit.command).toMatchObject({
+      type: 'record_change',
+      itemId: itemA,
+      commit: COMMIT_A,
+      summary: '登录修复',
+      totals: { files: 3, additions: 12, deletions: 1 },
+    });
+    expect(attribution.commands).toEqual([commit.command]);
+
+    // 生成的草案必须能过 plan check（没有 blocking finding）。
+    const findings = checkPlan(
+      svc.state,
+      attribution.commands,
+      createSystemContext({ actor: { id: 'attribution-test', type: 'agent' } }),
+    );
+    expect(findings.filter((finding) => finding.severity === 'blocking')).toEqual([]);
+  });
+
+  it('跨两个事项 ambiguous 并列出候选，不生成草案；无命中 unassigned', () => {
+    const svc = makeService();
+    const itemA = addNode(svc, svc.state.project.rootId, '事项 A');
+    const itemB = addNode(svc, svc.state.project.rootId, '事项 B');
+    declare(svc, itemA, ['src/a.ts']);
+    declare(svc, itemB, ['docs']);
+
+    const attribution = buildChangeAttribution(svc.state, [
+      commitInput(COMMIT_B, ['src/a.ts', 'docs/b.md'], '跨事项'),
+      commitInput(COMMIT_C, ['other/c.txt'], '无关改动'),
+    ]);
+
+    const [ambiguous, unassigned] = attribution.commits;
+    expect(ambiguous!.outcome).toBe('ambiguous');
+    expect(ambiguous!.itemIds).toEqual([itemA, itemB].sort());
+    expect(ambiguous!.candidates).toEqual(
+      [itemA, itemB]
+        .sort()
+        .map((id) => ({ id, name: svc.state.items[id]!.name })),
+    );
+    expect(ambiguous!.command).toBeNull();
+    expect(unassigned!.outcome).toBe('unassigned');
+    expect(unassigned!.itemIds).toEqual([]);
+    expect(unassigned!.command).toBeNull();
+    expect(attribution.commands).toEqual([]);
+    expect(attribution.counts).toMatchObject({ commits: 2, ambiguous: 1, unassigned: 1 });
+  });
+
+  it('只匹配版本子树内的声明；未声明事项不参与；重复构建一致且不改 state', () => {
+    const svc = makeService();
+    const version = addNode(svc, svc.state.project.rootId, 'V1', { type: 'version' });
+    const inner = addNode(svc, version, '版本内事项');
+    const outer = addNode(svc, svc.state.project.rootId, '版本外事项');
+    const undeclared = addNode(svc, version, '未声明事项');
+    declare(svc, inner, ['src/inner.ts']);
+    declare(svc, outer, ['src/outer.ts', 'src/inner.ts']);
+
+    const input = [commitInput(COMMIT_D, ['src/inner.ts', 'src/outer.ts'])];
+    const before = JSON.stringify(svc.state);
+    const first = buildChangeAttribution(svc.state, input, { versionId: version });
+    const second = buildChangeAttribution(svc.state, input, { versionId: version });
+
+    // 版本外事项的声明不参与，所以只命中 inner。
+    expect(first.commits[0]!.itemIds).toEqual([inner]);
+    expect(first.commits[0]!.outcome).toBe('assigned');
+    expect(first.commands[0]!.itemId).toBe(inner);
+    expect(first).toEqual(second);
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(undeclared).not.toBe(inner);
+  });
+
+  it('非法 commit、空文件与未知版本都 Fail Fast', () => {
+    const svc = makeService();
+    expect(() =>
+      buildChangeAttribution(svc.state, [{ commit: 'xyz', files: [{ path: 'a.ts' }] }]),
+    ).toThrowError(/commit/);
+    expect(() =>
+      buildChangeAttribution(svc.state, [{ commit: COMMIT_A, files: [] }]),
+    ).toThrowError(/文件清单/);
+    expect(() =>
+      buildChangeAttribution(svc.state, [], { versionId: 'missing-version' }),
+    ).toThrowError(/版本不存在/);
   });
 });
