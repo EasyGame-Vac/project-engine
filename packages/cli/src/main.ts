@@ -154,6 +154,7 @@ import {
   projectProposals,
   projectRiskDispositions,
   projectWitnesses,
+  projectWorkLeases,
   riskDispositionStatus,
   simulatePlan,
   versionDraftClauseCoverage,
@@ -242,6 +243,7 @@ import {
   type WorkAssignment,
   type WorkContract,
   type WorkEpisode,
+  type WorkLeaseProjection,
   type WorkReconcile,
   type WorkReconcileCode,
   type WorkThread,
@@ -438,6 +440,14 @@ const HELP = `研发中台 CLI（rdhub）
   work ack <事项> --code <code> --entity <id> --reason <原因> [--json]
                                        确认一条当前契约偏差：只追加 work.deviation_acknowledged，
                                        不改事项 / 条件 / 证据 / 状态；旧确认在新契约下不再适用
+  work claim <事项> [--ttl <分钟>] [--session <标签>] --reason <原因> [--json]
+                                       认领事项租约：只追加 work.claimed；TTL 默认 60 分钟（5–1440），
+                                       已有有效租约时返回 WORK_LEASED 并列出持有人
+  work release <事项> [--force] --reason <原因> [--json]
+                                       交还租约：只追加 work.lease_released；Agent 只能交还自己的，
+                                       人可以 --force 强制交还
+  work leases [--item <事项>] [--json]
+                                       租约台账 work-lease/v1：状态、持有人、会话、过期时间与基线（只读）
   work assign <事项> [--limit N] [--json]
                                        作业单 assignment/v1：brief / work / verify / capture 定长切片 +
                                        submission/v1 合同（白名单操作、上限、模板、后续步骤）；只读
@@ -1182,6 +1192,39 @@ function renderWorkContract(contract: WorkContract): string[] {
     lines.push(
       `    - revision ${change.revision} · ${change.commit.slice(0, 7)} · ${change.summary}`,
     );
+  }
+  return lines;
+}
+
+/** 租约台账分节：固定状态排序与计数；只读，不把租约当成门禁。 */
+function renderWorkLeases(leases: WorkLeaseProjection, state: ProjectState): string[] {
+  const lines: string[] = [];
+  lines.push(
+    `租约台账（${leases.schemaVersion}）· revision ${leases.revision} · now ${leases.now}`,
+  );
+  const counts = leases.counts;
+  lines.push(
+    `  合计 ${counts.total} 条：active ${counts.active} / expired ${counts.expired} / released ${counts.released} / superseded ${counts.superseded} / item_closed ${counts.item_closed}`,
+  );
+  if (leases.truncated) lines.push(`  已截断：只显示前 ${leases.limit} 条`);
+  if (leases.leases.length === 0) {
+    lines.push('  （无租约）');
+    return lines;
+  }
+  for (const lease of leases.leases) {
+    const name = state.items[lease.nodeId]?.name ?? '（事项不存在）';
+    lines.push(`  - [${lease.status}] ${lease.leaseId} · ${name}（${lease.nodeId}）`);
+    lines.push(`      持有人：${lease.actorId}（${lease.actorType}） · 会话：${lease.session}`);
+    lines.push(
+      `      过期：${lease.expiresAt} · 基线：revision ${lease.baseRevision} · 认领于 revision ${lease.projectRevision}（${lease.claimedAt}）`,
+    );
+    if (lease.fromLeaseId !== null) lines.push(`      接替：${lease.fromLeaseId}`);
+    if (lease.reason !== null) lines.push(`      原因：${lease.reason}`);
+    if (lease.release !== null) {
+      lines.push(
+        `      交还：${lease.release.reason}${lease.release.forced ? '（强制）' : ''} · ${lease.release.actorId}（${lease.release.actorType}） · revision ${lease.release.projectRevision}（${lease.release.releasedAt}）`,
+      );
+    }
   }
   return lines;
 }
@@ -9344,6 +9387,145 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 认领租约：只追加 work.claimed，不改事项字段或状态。
+   * 已有有效租约时由命令层返回 WORK_LEASED，并列出持有人 / 会话 / 过期时间。
+   */
+  async 'work claim'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub work claim <事项> [--ttl <分钟>] [--session <标签>] --reason <原因> [--json]',
+      );
+    }
+    const rawTtl = flagString(args.flags, 'ttl');
+    let ttlMinutes: number | undefined;
+    if (rawTtl !== undefined) {
+      const parsed = Number(rawTtl);
+      if (!Number.isInteger(parsed)) fail('--ttl 必须是 5–1440 分钟的整数');
+      ttlMinutes = parsed;
+    }
+    const session = flagString(args.flags, 'session');
+    const reason = flagString(args.flags, 'reason');
+    if (reason === undefined || reason.trim().length === 0) fail('必须给出 --reason <原因>');
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`work claim 只支持事项：${target.name}`);
+
+    const command: Command = {
+      type: 'claim_work',
+      nodeId: target.id,
+      ...(ttlMinutes === undefined ? {} : { ttlMinutes }),
+      ...(session === undefined ? {} : { session }),
+      reason,
+    };
+    const result = await sendCommand(ctx, project.id, command);
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'work.claimed');
+    const payload = event?.payload ?? {};
+    const leaseId = typeof payload['leaseId'] === 'string' ? payload['leaseId'] : null;
+    const storedSession =
+      typeof payload['session'] === 'string' ? payload['session'] : (session ?? null);
+    const expiresAt =
+      typeof payload['expiresAt'] === 'string' ? payload['expiresAt'] : null;
+    const baseRevision =
+      typeof payload['baseRevision'] === 'number' ? payload['baseRevision'] : null;
+
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        revision: result.revision,
+        leaseId,
+        nodeId: target.id,
+        session: storedSession,
+        expiresAt,
+        baseRevision,
+      });
+      return;
+    }
+    process.stdout.write(
+      `已认领租约：${target.name}（${target.id}） · revision ${result.revision}\n` +
+        `租约：${leaseId ?? '（未知）'} · 会话：${storedSession ?? '（未知）'} · 过期：${expiresAt ?? '（未知）'} · 基线：revision ${baseRevision ?? '未知'}\n` +
+        `提示：租约只是事实，不阻断流程；用 rdhub work leases 读回。\n`,
+    );
+  },
+
+  /**
+   * 交还租约：只追加 work.lease_released，不改事项或任何实体字段。
+   * Agent 只能交还自己的租约；人可以 --force 强制交还。
+   */
+  async 'work release'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail('用法：rdhub work release <事项> [--force] --reason <原因> [--json]');
+    }
+    const reason = flagString(args.flags, 'reason');
+    if (reason === undefined || reason.trim().length === 0) fail('必须给出 --reason <原因>');
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`work release 只支持事项：${target.name}`);
+
+    const command: Command = {
+      type: 'release_work',
+      nodeId: target.id,
+      ...(flagBool(args.flags, 'force') ? { force: true } : {}),
+      reason,
+    };
+    const result = await sendCommand(ctx, project.id, command);
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'work.lease_released');
+    const payload = event?.payload ?? {};
+    const leaseId = typeof payload['leaseId'] === 'string' ? payload['leaseId'] : null;
+    const forced = payload['forced'] === true;
+
+    if (flagBool(args.flags, 'json')) {
+      print({ ok: true, revision: result.revision, leaseId, nodeId: target.id, forced });
+      return;
+    }
+    process.stdout.write(
+      `已交还租约：${target.name}（${target.id}） · revision ${result.revision}\n` +
+        `租约：${leaseId ?? '（未知）'}${forced ? '（人强制交还）' : ''}\n` +
+        `提示：交还只追加事实；用 rdhub work leases 读回。\n`,
+    );
+  },
+
+  /**
+   * 租约台账：只读投影 work-lease/v1，按注入的当前时间判断过期。
+   * 不清理、不续租、不阻断任何命令。
+   */
+  async 'work leases'(ctx, args) {
+    const itemRef = flagString(args.flags, 'item');
+    const { state, model } = await loadModel(ctx, args);
+    let itemId: string | undefined;
+    if (itemRef !== undefined) {
+      const target = resolveNode(model, itemRef);
+      if (state.items[target.id] === undefined) {
+        fail(`work leases --item 只支持事项：${target.name}`);
+      }
+      itemId = target.id;
+    }
+
+    let projection: WorkLeaseProjection;
+    try {
+      projection = projectWorkLeases(
+        state,
+        new Date().toISOString(),
+        itemId === undefined ? {} : { itemId },
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(projection);
+      return;
+    }
+    process.stdout.write(`${renderWorkLeases(projection, state).join('\n')}\n`);
+  },
+
+  /**
    * 作业单：只读投影 assignment/v1，复用 brief / work / verify / capture。
    * generatedAt 注入 project.updatedAt，同一 revision 输出稳定；不产生事件。
    */
@@ -13171,6 +13353,13 @@ async function main(): Promise<void> {
   }
   // work assign / work submit 同样是子命令；单独判断，保持既有分支不变。
   if (first === 'work' && (second === 'assign' || second === 'submit')) {
+    key = `work ${second}`;
+  }
+  // work claim / release / leases 是租约子命令；默认 work <事项> 保持不变。
+  if (
+    first === 'work' &&
+    (second === 'claim' || second === 'release' || second === 'leases')
+  ) {
     key = `work ${second}`;
   }
   // capture 默认是单段只读命令（capture <事项>）；只有 capture propose 才是写入子命令。

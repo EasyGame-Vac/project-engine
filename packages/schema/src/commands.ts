@@ -23,6 +23,10 @@ import {
   WITNESS_EXPECTED_EXIT_MIN,
   WITNESS_TIMEOUT_MAX_MS,
   WITNESS_TIMEOUT_MIN_MS,
+  WORK_LEASE_REASON_MAX_LENGTH,
+  WORK_LEASE_SESSION_MAX_LENGTH,
+  WORK_LEASE_TTL_MAX_MINUTES,
+  WORK_LEASE_TTL_MIN_MINUTES,
   WORK_RECONCILE_CODES,
   type Command,
 } from '@project-engine/core';
@@ -540,6 +544,29 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     entityId: z.string().trim().min(1),
     // 与 core 同口径：去空白后 1–2000 字。
     reason: z.string().trim().min(1).max(2000),
+  }),
+  z.object({
+    type: z.literal('claim_work'),
+    nodeId: z.string().min(1),
+    // 与 core 同口径：5–1440 分钟；缺省由命令层取默认 60。
+    ttlMinutes: z
+      .number()
+      .int()
+      .min(WORK_LEASE_TTL_MIN_MINUTES)
+      .max(WORK_LEASE_TTL_MAX_MINUTES)
+      .optional(),
+    // 与 core 同口径：去空白后 1–64 字；缺省取操作者 id。
+    session: z.string().trim().min(1).max(WORK_LEASE_SESSION_MAX_LENGTH).optional(),
+    // 与 core 同口径：去空白后 1–500 字。
+    reason: z.string().trim().min(1).max(WORK_LEASE_REASON_MAX_LENGTH),
+  }),
+  z.object({
+    type: z.literal('release_work'),
+    nodeId: z.string().min(1),
+    // 归属 / 强制规则由命令层按操作者身份校验。
+    force: z.boolean().optional(),
+    // 与 core 同口径：去空白后 1–500 字。
+    reason: z.string().trim().min(1).max(WORK_LEASE_REASON_MAX_LENGTH),
   }),
   z.object({
     type: z.literal('record_experience'),

@@ -102,6 +102,16 @@ import {
   unacknowledgedBlockingDeviations,
   type WorkReconcileCode,
 } from './contract.js';
+import {
+  WORK_LEASE_LIST_MAX_LIMIT,
+  WORK_LEASE_REASON_MAX_LENGTH,
+  WORK_LEASE_SESSION_MAX_LENGTH,
+  WORK_LEASE_TTL_DEFAULT_MINUTES,
+  WORK_LEASE_TTL_MAX_MINUTES,
+  WORK_LEASE_TTL_MIN_MINUTES,
+  activeWorkLease,
+  projectWorkLeases,
+} from './work-lease.js';
 import { findExpectation, requireGoal, requireVersion } from './evolution.js';
 import { DomainError } from './errors.js';
 import {
@@ -562,6 +572,26 @@ export type Command =
       /** 与 code 一起定位当前偏差的来源实体 id。 */
       entityId: string;
       /** 去空白后 1–2000 字。 */
+      reason: string;
+    }
+  | {
+      type: 'claim_work';
+      /** 必须是存在、未删除、未完成 / 取消的事项。 */
+      nodeId: string;
+      /** 租约时长（分钟）：5–1440，默认 60。 */
+      ttlMinutes?: number;
+      /** 会话标签：去空白后 1–64 字，默认取操作者 id。 */
+      session?: string;
+      /** 去空白后 1–500 字。 */
+      reason: string;
+    }
+  | {
+      type: 'release_work';
+      /** 必须存在、未删除，并有当前有效租约。 */
+      nodeId: string;
+      /** 人可强制交还非自己的有效租约；Agent 不能用它绕过归属。 */
+      force?: boolean;
+      /** 去空白后 1–500 字。 */
       reason: string;
     }
   | {
@@ -3893,6 +3923,200 @@ export function execute(
               code,
               entityId,
               reason,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'claim_work': {
+      // 认领是租约事实：只追加一条 work.claimed，不改事项字段、状态、进度或验收。
+      const item = state.items[command.nodeId];
+      if (item === undefined || item.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${command.nodeId}`, {
+          nodeId: command.nodeId,
+        });
+      }
+      if (item.status === 'completed') {
+        throw new DomainError('INVALID_ARGUMENT', `已完成事项不能认领：${item.name}`, {
+          nodeId: item.id,
+          status: item.status,
+        });
+      }
+      if (item.status === 'cancelled') {
+        throw new DomainError('INVALID_ARGUMENT', `已取消事项不能认领：${item.name}`, {
+          nodeId: item.id,
+          status: item.status,
+        });
+      }
+
+      const ttlMinutes = command.ttlMinutes ?? WORK_LEASE_TTL_DEFAULT_MINUTES;
+      if (
+        !Number.isInteger(ttlMinutes) ||
+        ttlMinutes < WORK_LEASE_TTL_MIN_MINUTES ||
+        ttlMinutes > WORK_LEASE_TTL_MAX_MINUTES
+      ) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `租约时长必须是 ${WORK_LEASE_TTL_MIN_MINUTES}–${WORK_LEASE_TTL_MAX_MINUTES} 分钟的整数：${String(
+            command.ttlMinutes,
+          )}`,
+          {
+            ttlMinutes: command.ttlMinutes ?? null,
+            min: WORK_LEASE_TTL_MIN_MINUTES,
+            max: WORK_LEASE_TTL_MAX_MINUTES,
+          },
+        );
+      }
+
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > WORK_LEASE_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `认领原因去空白后必须是 1–${WORK_LEASE_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: WORK_LEASE_REASON_MAX_LENGTH },
+        );
+      }
+
+      const rawSession = command.session ?? ctx.actor.id;
+      const session = typeof rawSession === 'string' ? rawSession.trim() : '';
+      if (session.length === 0 || session.length > WORK_LEASE_SESSION_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `会话标签去空白后必须是 1–${WORK_LEASE_SESSION_MAX_LENGTH} 字：${session.length}`,
+          { length: session.length, limit: WORK_LEASE_SESSION_MAX_LENGTH },
+        );
+      }
+
+      const current = activeWorkLease(state, item.id, now);
+      if (current !== null) {
+        throw new DomainError(
+          'WORK_LEASED',
+          `事项已有有效租约：${item.name}（${current.leaseId}）由 ${current.actorId} 持有，` +
+            `会话 ${current.session}，过期 ${current.expiresAt}`,
+          {
+            nodeId: item.id,
+            leaseId: current.leaseId,
+            holder: current.actorId,
+            holderType: current.actorType,
+            session: current.session,
+            expiresAt: current.expiresAt,
+            baseRevision: current.baseRevision,
+          },
+        );
+      }
+
+      const nowMs = Date.parse(now);
+      if (!Number.isFinite(nowMs)) {
+        throw new DomainError('INVALID_ARGUMENT', `时钟时间不合法：${String(now)}`, { now });
+      }
+      // 只有紧邻的上一条租约已过期时才作为本次认领的来源；
+      // 已交还 / 更早的历史租约不再被接替。
+      const previousLeases = projectWorkLeases(state, now, {
+        itemId: item.id,
+        limit: WORK_LEASE_LIST_MAX_LIMIT,
+      }).leases;
+      let latestLease = previousLeases[0] ?? null;
+      for (const lease of previousLeases) {
+        if (latestLease === null || lease.projectRevision > latestLease.projectRevision) {
+          latestLease = lease;
+        }
+      }
+      const fromLeaseId = latestLease?.status === 'expired' ? latestLease.leaseId : null;
+
+      return commit(
+        state,
+        [
+          draftEvent(
+            'work.claimed',
+            item.id,
+            {
+              leaseId: ctx.ids.next('lease'),
+              nodeId: item.id,
+              session,
+              baseRevision: state.project.revision,
+              expiresAt: new Date(nowMs + ttlMinutes * 60_000).toISOString(),
+              fromLeaseId,
+            },
+            reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'release_work': {
+      // 交还是租约事实：只追加一条 work.lease_released，不改事项或任何实体字段。
+      const item = state.items[command.nodeId];
+      if (item === undefined || item.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${command.nodeId}`, {
+          nodeId: command.nodeId,
+        });
+      }
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > WORK_LEASE_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `交还原因去空白后必须是 1–${WORK_LEASE_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: WORK_LEASE_REASON_MAX_LENGTH },
+        );
+      }
+
+      const lease = activeWorkLease(state, item.id, now);
+      if (lease === null) {
+        const latest =
+          projectWorkLeases(state, now, {
+            itemId: item.id,
+            limit: WORK_LEASE_LIST_MAX_LIMIT,
+          }).leases[0] ?? null;
+        throw new DomainError(
+          'WORK_LEASE_NOT_FOUND',
+          latest === null
+            ? `事项没有租约：${item.name}`
+            : `事项没有有效租约（最新 ${latest.leaseId} 状态 ${latest.status}）：${item.name}`,
+          {
+            nodeId: item.id,
+            latestLeaseId: latest?.leaseId ?? null,
+            latestStatus: latest?.status ?? null,
+          },
+        );
+      }
+
+      const owned = lease.actorId === ctx.actor.id;
+      const requestedForce = command.force === true;
+      if (!owned && (ctx.actor.type !== 'user' || !requestedForce)) {
+        throw new DomainError(
+          'WORK_LEASE_NOT_OWNER',
+          `租约不属于当前操作者：持有人 ${lease.actorId}（${lease.actorType}），` +
+            `当前 ${ctx.actor.id}（${ctx.actor.type}）` +
+            (ctx.actor.type === 'user'
+              ? '；人可以加 --force 强制交还'
+              : '；Agent 只能交还自己的租约'),
+          {
+            nodeId: item.id,
+            leaseId: lease.leaseId,
+            holder: lease.actorId,
+            holderType: lease.actorType,
+            actorId: ctx.actor.id,
+            actorType: ctx.actor.type,
+          },
+        );
+      }
+
+      return commit(
+        state,
+        [
+          draftEvent(
+            'work.lease_released',
+            item.id,
+            {
+              leaseId: lease.leaseId,
+              nodeId: item.id,
+              reason,
+              // 只有非持有人由人强制交还才算 forced；持有人自己交还只是普通释放。
+              forced: !owned,
             },
             reason,
           ),

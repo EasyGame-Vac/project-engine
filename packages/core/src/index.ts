@@ -22,6 +22,7 @@ export * from './transaction.js';
 export * from './project.js';
 export * from './commands.js';
 export * from './contract.js';
+export * from './work-lease.js';
 export * from './evolution.js';
 export * from './export.js';
 export * from './report.js';

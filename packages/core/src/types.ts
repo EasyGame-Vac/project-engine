@@ -308,6 +308,8 @@ export type DomainEventType =
   | 'scope.changed'
   | 'work.contract_recorded'
   | 'work.deviation_acknowledged'
+  | 'work.claimed'
+  | 'work.lease_released'
   | 'experience.recorded'
   | 'requirement.recorded'
   | 'decision.recorded'
@@ -595,6 +597,36 @@ export interface WorkDeviationAcknowledgedPayload {
   code: WorkReconcileCode;
   entityId: string;
   reason: string;
+}
+
+/**
+ * work.claimed 事件 payload。
+ *
+ * 租约只活在事件流：认领只追加事实，不改事项字段、状态、进度或验收。
+ * fromLeaseId 指向被本次认领接替的旧租约（通常是已过期租约）；没有时为 null。
+ */
+export interface WorkClaimedPayload {
+  leaseId: string;
+  nodeId: string;
+  /** 会话标签，去空白后 1–64 字；默认取认领者 id。 */
+  session: string;
+  /** 认领时的项目 revision；读回时作为基线。 */
+  baseRevision: number;
+  /** 过期时间（ISO 8601）；由注入时钟 + TTL 计算。 */
+  expiresAt: string;
+  fromLeaseId: string | null;
+}
+
+/**
+ * work.lease_released 事件 payload。
+ *
+ * 交还只追加事实：不删除认领事件，也不改事项。forced 表示非持有人由人强制交还。
+ */
+export interface WorkLeaseReleasedPayload {
+  leaseId: string;
+  nodeId: string;
+  reason: string;
+  forced: boolean;
 }
 
 /**
