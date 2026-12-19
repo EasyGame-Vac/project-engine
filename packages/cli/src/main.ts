@@ -61,6 +61,7 @@ import {
   buildConverge,
   buildConvergeDraft,
   buildDecisions,
+  buildDelegationPolicy,
   buildDecisionContext,
   buildDeliveryReview,
   buildDeliveryJudgment,
@@ -120,6 +121,7 @@ import {
   listGoals,
   listProgressRecords,
   estimateGoalProgress,
+  evaluateDelegation,
   evaluateVersion,
   findExpectation,
   findInquiry,
@@ -135,6 +137,7 @@ import {
   nextAdvances,
   normalizeChangeCommit,
   normalizeCompletionRequirements,
+  normalizeDelegationGrants,
   normalizeDeclaredPaths,
   normalizeRecordedChange,
   parseDecisionDraft,
@@ -165,6 +168,8 @@ import {
   type Command,
   type CompletionPolicyProjection,
   type DecisionProjection,
+  type DelegationEvaluation,
+  type DelegationPolicyProjection,
   type CaptureContext,
   type DraftContext,
   type ExperienceContext,
@@ -564,6 +569,12 @@ const HELP = `研发中台 CLI（rdhub）
   policy record <版本> --require <code> --reason <原因> [--dry-run] [--json]
                                         记录完成策略：只追加 completion.policy_recorded（人执行）；
                                         --dry-run 先看会影响多少必要条件，不落库
+  authority [--json]                    委派授权 delegation-policy/v1：当前授权码 / 白名单 / 预算 / 原因（只读）
+  authority record --grant <code>... --max-commands <n> --max-approvals <n> --reason <原因>
+                [--revoke] [--dry-run] [--json]
+                                        记录委派授权：只追加 delegation.policy_recorded（人执行）；
+                                        --revoke 记录空授权（撤销）；--dry-run 不落库
+  authority check <提案> [--json]       只读评估提案能否代批：命中授权码 / 逐条原因 / 预算
   note <节点> <内容>                        追加一条旧式推进笔记（metadata.progressNotes）
   record <节点> <内容> [--kind implementation|exploration]   结构化推进记录
          [--outcome <结果>] [--cognition <认知>] [--decision <决策>] [--delta <目标>=<0-100>]
@@ -4708,6 +4719,41 @@ function renderCompletionPolicy(policy: CompletionPolicyProjection): string {
     `结论：${policy.satisfied ? '已满足' : `未满足（${policy.unmetTotal} 条必要条件）`}`,
   );
   return lines.join('\n');
+}
+
+/** 委派授权读回的人读输出；--json 时才输出完整协议。 */
+function renderDelegationPolicy(policy: DelegationPolicyProjection): string {
+  const lines: string[] = [];
+  lines.push(`委派授权：${policy.summary}  (${policy.schemaVersion})`);
+  lines.push(`  revision：${policy.revision}`);
+  if (policy.policy === null) {
+    lines.push('  策略：（未记录）');
+  } else {
+    lines.push(
+      `  策略：${policy.policy.policyId} · r${policy.policy.projectRevision} · ${policy.policy.recordedAt}`,
+    );
+    lines.push(`  记录者：${policy.policy.actorId}（${policy.policy.actorType}）`);
+    lines.push(
+      `  授权：${policy.policy.grants.length === 0 ? '（已撤销）' : policy.policy.grants.join('、')}`,
+    );
+    lines.push(
+      `  上限：每份提案 ${policy.policy.maxCommands} 条命令 · 累计 ${policy.policy.maxApprovals} 次批准`,
+    );
+    lines.push(`  预算：${policy.budget?.used ?? 0}/${policy.policy.maxApprovals} 次批准已用`);
+    lines.push(`  原因：${policy.policy.reason}`);
+  }
+  lines.push('  授权码：');
+  for (const entry of policy.grantViews) {
+    lines.push(
+      `    ${entry.granted ? '*' : '-'} ${entry.code}：${entry.commands.join(' / ')}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** 提案委派评估的人读输出：文本只给结论，逐条原因在 --json 里。 */
+function renderDelegationEvaluation(evaluation: DelegationEvaluation): string {
+  return evaluation.summary;
 }
 
 /** 学习上下文的人读分节；--json 时才输出完整协议。 */
@@ -11649,6 +11695,161 @@ const handlers: Record<string, Handler> = {
     );
   },
 
+  /**
+   * 委派授权读回：项目级策略只来自 delegation.policy_recorded 事件。
+   * 只读：不写事件、不改 revision。
+   */
+  async authority(ctx, args) {
+    const { state } = await loadModel(ctx, args);
+    const policy = buildDelegationPolicy(state);
+    if (flagBool(args.flags, 'json')) {
+      print(policy);
+      return;
+    }
+    process.stdout.write(`${renderDelegationPolicy(policy)}\n`);
+  },
+
+  /**
+   * 记录委派授权：只追加 delegation.policy_recorded（人执行）。
+   * --revoke 记录空授权；--dry-run 在本地走同一命令层预演，不落库。
+   */
+  async 'authority record'(ctx, args) {
+    const revoke = flagBool(args.flags, 'revoke');
+    const rawGrants = flagList(args.lists, 'grant')
+      .flatMap((value) => value.split(','))
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    let grants: ReturnType<typeof normalizeDelegationGrants>;
+    try {
+      grants = normalizeDelegationGrants(revoke ? [] : rawGrants);
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (!revoke && grants.length === 0) {
+      fail('至少给出一个 --grant <code>（或用 --revoke 撤销）');
+    }
+    const maxCommandsFlag = flagNumber(args.flags, 'max-commands');
+    const maxApprovalsFlag = flagNumber(args.flags, 'max-approvals');
+    if (
+      !revoke &&
+      (maxCommandsFlag === undefined || maxApprovalsFlag === undefined)
+    ) {
+      fail('必须给出 --max-commands <n> 与 --max-approvals <n>');
+    }
+    // 撤销时预算不再生效，缺省 1/1 只是为了满足事件 payload 的固定形状。
+    const maxCommands = maxCommandsFlag ?? 1;
+    const maxApprovals = maxApprovalsFlag ?? 1;
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason) fail('必须给出 --reason <原因>');
+    const command: Command = {
+      type: 'record_delegation_policy',
+      grants,
+      maxCommands,
+      maxApprovals,
+      reason,
+    };
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    if (dryRun) {
+      const planId = `delegation-policy:${project.id}`;
+      let simulation: ReturnType<typeof simulatePlan>;
+      try {
+        simulation = simulatePlan(
+          state,
+          [command],
+          createSystemContext({
+            actor: { id: 'authority-record', type: 'user' },
+            plan: { id: planId, reason },
+          }),
+        );
+      } catch (error) {
+        return failDomain(error);
+      }
+      if (!simulation.ok) {
+        const failure = simulation.failure!;
+        return failDomain(
+          new DomainError(
+            failure.code,
+            `委派授权预演失败：第 ${failure.index + 1} 条 ${failure.type}（${failure.code}）${failure.message}`,
+            { ...failure.details, index: failure.index, commandType: failure.type },
+          ),
+        );
+      }
+      const impact = buildDelegationPolicy(simulation.state);
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: true,
+          dryRun: true,
+          grants,
+          maxCommands,
+          maxApprovals,
+          reason,
+          revoke,
+          revision: simulation.finalRevision,
+          impact,
+        });
+        return;
+      }
+      const lines = [
+        `委派授权预演通过（不落库）：${revoke ? '撤销' : grants.join('、')}`,
+        `  上限：每份提案 ${maxCommands} 条命令 · 累计 ${maxApprovals} 次批准`,
+        `  原因：${reason}`,
+        `  基准 revision：${state.project.revision} → 预演 revision ${simulation.finalRevision}`,
+        `  预演读回：${impact.summary}`,
+        '  去掉 --dry-run 即写入。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+    const result = await sendCommand(ctx, project.id, command);
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        grants,
+        maxCommands,
+        maxApprovals,
+        reason,
+        revoke,
+        revision: result.revision,
+      });
+      return;
+    }
+    process.stdout.write(
+      `${revoke ? '已撤销委派授权（记录空授权）' : `已记录委派授权：${grants.join('、')}`}\n` +
+        `  上限：每份提案 ${maxCommands} 条命令 · 累计 ${maxApprovals} 次批准\n` +
+        `  原因：${reason}\n` +
+        `  读回：rdhub authority\n` +
+        `  revision：${result.revision}\n`,
+    );
+  },
+
+  /**
+   * 只读评估现有提案能否代批：命中授权码、逐条命令原因与预算。
+   * 不批准、不应用、不写任何状态。
+   */
+  async 'authority check'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub authority check <提案> [--json]');
+    const { state } = await loadModel(ctx, args);
+    const proposal = requireProposal(state, ref);
+    let evaluation: DelegationEvaluation;
+    try {
+      evaluation = evaluateDelegation(state, proposal);
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ...evaluation,
+        proposalId: proposal.proposalId,
+        planId: proposal.planId,
+        proposalStatus: proposal.status,
+      });
+      return;
+    }
+    process.stdout.write(`${renderDelegationEvaluation(evaluation)}\n`);
+  },
+
   async complete(ctx, args) {
     const ref = args.positionals[0];
     if (!ref) fail('用法：rdhub complete <节点> [--reason <原因>]');
@@ -12550,6 +12751,10 @@ async function main(): Promise<void> {
   if (first === 'requirement' && second === 'propose') key = 'requirement propose';
   // policy 默认是单段只读命令（policy <版本|事项>）；只有 policy record 才是写入子命令。
   if (first === 'policy' && second === 'record') key = 'policy record';
+  // authority 默认是单段只读命令（authority [--json]）；record / check 才是子命令。
+  if (first === 'authority' && (second === 'record' || second === 'check')) {
+    key = `authority ${second}`;
+  }
   // challenge 默认是单段只读命令（challenge <事项>）；challenge record / context / propose 才是子命令。
   if (
     first === 'challenge' &&

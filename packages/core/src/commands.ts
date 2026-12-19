@@ -71,6 +71,7 @@ import {
   evaluateCompletionPolicy,
   normalizeCompletionRequirements,
 } from './completion-policy.js';
+import { normalizeDelegationPolicyInput } from './delegation.js';
 import {
   assertDeliveryShipCurrent,
   DELIVERY_REASON_MAX_LENGTH,
@@ -183,6 +184,7 @@ import type {
   CriterionStatus,
   DecisionOptionInput,
   DeliveryDecision,
+  DelegationGrantCode,
   EvaluationConfig,
   ExperienceOutcome,
   ExperienceRecordedPayload,
@@ -614,6 +616,17 @@ export type Command =
       /** 要求码：固定集合，1–8 条，必须合法且不重复；保存时按固定顺序。 */
       requirements: CompletionRequirementCode[];
       /** 去空白后 1–2000 字；人声明这条策略的原因。 */
+      reason: string;
+    }
+  | {
+      type: 'record_delegation_policy';
+      /** 固定授权码：0–3 条；空数组表示撤销；重复按固定顺序去重。 */
+      grants: DelegationGrantCode[];
+      /** 单份提案最多可代批的命令数：1–20。 */
+      maxCommands: number;
+      /** 累计最多可代批的批准次数：1–100。 */
+      maxApprovals: number;
+      /** 去空白后 1–2000 字；人声明这条授权的原因。 */
       reason: string;
     }
   | {
@@ -4185,6 +4198,43 @@ export function execute(
             version.id,
             { versionId: version.id, requirements, reason },
             reason,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'record_delegation_policy': {
+      // 授权是人的治理声明：只追加 delegation.policy_recorded，不改实体字段或状态。
+      // 与 resolve_decision 同口径：Agent actor 一律拒绝，不给任何绕过路径。
+      if (ctx.actor.type === 'agent') {
+        throw new DomainError(
+          'APPROVAL_REQUIRED',
+          'Agent 不能记录委派策略：record_delegation_policy 只能由人执行',
+          { actorType: ctx.actor.type, hint: '请由人记录；Agent 可以把建议写成提案' },
+        );
+      }
+      // 项目级事实：必须有存在的项目；事件由 commit 落到同一个 projectId。
+      const projectId =
+        typeof state.project?.id === 'string' ? state.project.id.trim() : '';
+      if (projectId.length === 0) {
+        throw new DomainError('NODE_NOT_FOUND', '项目不存在：无法记录委派策略', {});
+      }
+      const normalized = normalizeDelegationPolicyInput({
+        grants: command.grants,
+        maxCommands: command.maxCommands,
+        maxApprovals: command.maxApprovals,
+        reason: command.reason,
+      });
+      const policyId = ctx.ids.next('delegation-policy');
+      return commit(
+        state,
+        [
+          draftEvent(
+            'delegation.policy_recorded',
+            null,
+            { policyId, ...normalized },
+            normalized.reason,
           ),
         ],
         ctx,

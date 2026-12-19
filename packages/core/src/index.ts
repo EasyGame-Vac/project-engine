@@ -7,6 +7,7 @@ export * from './dependencies.js';
 export * from './derived.js';
 export * from './checks.js';
 export * from './completion-policy.js';
+export * from './delegation.js';
 export * from './review.js';
 export * from './acceptance.js';
 export * from './audit.js';

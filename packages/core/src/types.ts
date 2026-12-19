@@ -295,7 +295,8 @@ export type DomainEventType =
   | 'decision.resolved'
   | 'challenge.recorded'
   | 'verification.recorded'
-  | 'completion.policy_recorded';
+  | 'completion.policy_recorded'
+  | 'delegation.policy_recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -705,6 +706,36 @@ export type CompletionRequirementCode =
 export interface CompletionPolicyRecordedPayload {
   versionId: string;
   requirements: CompletionRequirementCode[];
+  reason: string;
+}
+
+// ---------------------------------------------------------------------------
+// 委派授权：delegation.policy_recorded 事件的 payload
+// ---------------------------------------------------------------------------
+
+/**
+ * 固定委派授权码。一旦发布就向后兼容，只能追加：
+ * - delegate_memory：记忆整理（显式结论 / 撤回 / 假设审查）；
+ * - delegate_inquiry：问询（提问 / 回答）；
+ * - delegate_capture：收工捕获（进度 / 推进记录 / 改动）。
+ */
+export type DelegationGrantCode =
+  | 'delegate_memory'
+  | 'delegate_inquiry'
+  | 'delegate_capture';
+
+/**
+ * delegation.policy_recorded 事件 payload。
+ *
+ * 项目级有界授权：grants 已去重并按固定顺序保存；空数组表示撤销。
+ * 最新一条策略事件即当前有效策略，完全替换旧策略。
+ * maxCommands 是单份提案的命令上限，maxApprovals 是累计批准次数上限。
+ */
+export interface DelegationPolicyRecordedPayload {
+  policyId: string;
+  grants: DelegationGrantCode[];
+  maxCommands: number;
+  maxApprovals: number;
   reason: string;
 }
 

@@ -8,6 +8,11 @@ import {
   COMPLETION_POLICY_REASON_MAX_LENGTH,
   COMPLETION_POLICY_REQUIREMENT_LIMIT,
   COMPLETION_REQUIREMENT_CODES,
+  DELEGATION_GRANT_CODES,
+  DELEGATION_GRANT_LIMIT,
+  DELEGATION_MAX_APPROVALS_LIMIT,
+  DELEGATION_MAX_COMMANDS_LIMIT,
+  DELEGATION_POLICY_REASON_MAX_LENGTH,
   VERIFICATION_ATTEMPT_MAX_LENGTH,
   VERIFICATION_EVIDENCE_LIMIT,
   VERIFICATION_METHODS,
@@ -594,6 +599,16 @@ const baseCommandSchema = z.discriminatedUnion('type', [
       .max(COMPLETION_POLICY_REQUIREMENT_LIMIT),
     // 与 core 同口径：去空白后 1–2000 字。
     reason: z.string().trim().min(1).max(COMPLETION_POLICY_REASON_MAX_LENGTH),
+  }),
+  z.object({
+    type: z.literal('record_delegation_policy'),
+    // 与 core 同口径：固定授权码，0–3 条；空数组表示撤销，重复由命令层去重。
+    grants: z.array(z.enum(DELEGATION_GRANT_CODES)).max(DELEGATION_GRANT_LIMIT),
+    // 与 core 同口径：1–20 条命令 / 1–100 次批准。
+    maxCommands: z.number().int().min(1).max(DELEGATION_MAX_COMMANDS_LIMIT),
+    maxApprovals: z.number().int().min(1).max(DELEGATION_MAX_APPROVALS_LIMIT),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(DELEGATION_POLICY_REASON_MAX_LENGTH),
   }),
 ]);
 

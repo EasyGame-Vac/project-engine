@@ -1,0 +1,453 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildDelegationPolicy,
+  createSequentialIds,
+  createSteppingClock,
+  createSystemContext,
+  DELEGATION_GRANT_CODES,
+  DELEGATION_GRANT_COMMANDS,
+  delegationApprovalBudget,
+  delegationPolicyRecordOfEvent,
+  evaluateDelegation,
+  findProposal,
+  latestDelegationPolicy,
+  normalizeDelegationGrants,
+  normalizeDelegationPolicyInput,
+  simulatePlan,
+  type Command,
+  type DelegationGrantCode,
+  type ProjectService,
+  type ProposalRecord,
+} from '../src/index.js';
+import { catchDomainError, makeService } from './helpers.js';
+
+const REASON = '记忆整理可代批';
+
+function recordPolicy(
+  svc: ProjectService,
+  grants: DelegationGrantCode[] = ['delegate_memory'],
+  maxCommands = 5,
+  maxApprovals = 20,
+  reason = REASON,
+) {
+  return svc.dispatch({
+    type: 'record_delegation_policy',
+    grants,
+    maxCommands,
+    maxApprovals,
+    reason,
+  });
+}
+
+function recordProposal(
+  svc: ProjectService,
+  commands: Command[],
+  proposalId = 'proposal-1',
+): string {
+  svc.dispatch({
+    type: 'record_proposal',
+    proposalId,
+    planId: proposalId,
+    baselineRevision: svc.state.project.revision,
+    reason: '测试提案',
+    commands,
+    check: { blocking: 0, warning: 0, findings: [] },
+    diff: { added: 0, updated: 0, removed: 0 },
+  });
+  return proposalId;
+}
+
+function proposalOf(svc: ProjectService, proposalId: string): ProposalRecord {
+  return findProposal(svc.state, proposalId);
+}
+
+function conclusionCommand(text = '记录一条记忆'): Command {
+  return { type: 'record_conclusion', kind: 'note', text, scope: 'project' };
+}
+
+function inquiryCommand(question = '选哪个？'): Command {
+  return {
+    type: 'record_inquiry',
+    scope: 'project',
+    question,
+    options: [{ label: '甲' }, { label: '乙' }],
+    blocking: false,
+  };
+}
+
+function completeCommand(): Command {
+  return { type: 'complete_node', nodeId: 'missing-node' };
+}
+
+function snapshot<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+describe('record_delegation_policy', () => {
+  it('只追加一条 delegation.policy_recorded：授权码去重并按固定顺序，实体与预算不变', () => {
+    const svc = makeService();
+    const entitiesBefore = snapshot({
+      items: svc.state.items,
+      systems: svc.state.systems,
+      versions: svc.state.versions,
+      goals: svc.state.goals,
+      itemParents: svc.state.itemParents,
+    });
+    const revisionBefore = svc.state.project.revision;
+
+    const events = recordPolicy(
+      svc,
+      ['delegate_capture', 'delegate_memory', 'delegate_memory'],
+      5,
+      20,
+    );
+
+    expect(events).toHaveLength(1);
+    const event = events[0]!;
+    expect(event.type).toBe('delegation.policy_recorded');
+    expect(event.nodeId).toBeNull();
+    expect(event.actorType).toBe('user');
+    expect(event.reason).toBe(REASON);
+    expect(typeof event.payload['policyId']).toBe('string');
+    expect((event.payload['policyId'] as string).length).toBeGreaterThan(0);
+    expect(event.payload['grants']).toEqual(['delegate_memory', 'delegate_capture']);
+    expect(event.payload['maxCommands']).toBe(5);
+    expect(event.payload['maxApprovals']).toBe(20);
+    expect(event.payload['reason']).toBe(REASON);
+
+    // 只活在事件流：实体一张表都没变，revision 只 +1。
+    expect(
+      snapshot({
+        items: svc.state.items,
+        systems: svc.state.systems,
+        versions: svc.state.versions,
+        goals: svc.state.goals,
+        itemParents: svc.state.itemParents,
+      }),
+    ).toEqual(entitiesBefore);
+    expect(svc.state.project.revision).toBe(revisionBefore + 1);
+
+    const policy = latestDelegationPolicy(svc.state);
+    expect(policy).not.toBeNull();
+    expect(policy!.grants).toEqual(['delegate_memory', 'delegate_capture']);
+    expect(policy!.projectId).toBe(svc.state.project.id);
+  });
+
+  it('空授权是撤销：仍然落一条事件，投影标记 revoked', () => {
+    const svc = makeService();
+    recordPolicy(svc);
+    recordPolicy(svc, []);
+
+    const projection = buildDelegationPolicy(svc.state);
+    expect(projection.revoked).toBe(true);
+    expect(projection.grants).toEqual([]);
+    expect(projection.summary).toBe('无授权：策略已撤销');
+  });
+
+  it('授权码必须是固定集合：未知码 fail fast，不静默丢弃', () => {
+    const svc = makeService();
+    const error = catchDomainError(() =>
+      recordPolicy(svc, ['delegate_unknown' as DelegationGrantCode]),
+    );
+    expect(error.code).toBe('INVALID_ARGUMENT');
+    expect(error.message).toContain('delegate_unknown');
+    expect(svc.state.events.filter((event) => event.type === 'delegation.policy_recorded')).toHaveLength(0);
+  });
+
+  it('授权码超过 3 条、预算越界、原因缺失都直接拒绝', () => {
+    const svc = makeService();
+    expect(
+      catchDomainError(() =>
+        recordPolicy(svc, [
+          'delegate_memory',
+          'delegate_inquiry',
+          'delegate_capture',
+          'delegate_memory',
+        ]),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(catchDomainError(() => recordPolicy(svc, ['delegate_memory'], 0)).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(catchDomainError(() => recordPolicy(svc, ['delegate_memory'], 21)).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(catchDomainError(() => recordPolicy(svc, ['delegate_memory'], 5, 0)).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(catchDomainError(() => recordPolicy(svc, ['delegate_memory'], 5, 101)).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(catchDomainError(() => recordPolicy(svc, ['delegate_memory'], 5, 20, '  ')).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(svc.state.events.filter((event) => event.type === 'delegation.policy_recorded')).toHaveLength(0);
+  });
+
+  it('Agent actor 直接拒绝（与 resolve_decision 同口径），不产生事件', () => {
+    const svc = makeService();
+    svc.withActor({ id: 'agent-1', type: 'agent' });
+    const error = catchDomainError(() => recordPolicy(svc));
+    expect(error.code).toBe('APPROVAL_REQUIRED');
+    expect(error.message).toContain('Agent 不能记录委派策略');
+    expect(svc.state.events.filter((event) => event.type === 'delegation.policy_recorded')).toHaveLength(0);
+  });
+
+  it('--dry-run 口径：simulatePlan 预演成功且不改原 state', () => {
+    const svc = makeService();
+    const before = snapshot(svc.state);
+    const simulation = simulatePlan(
+      svc.state,
+      [
+        {
+          type: 'record_delegation_policy',
+          grants: ['delegate_memory'],
+          maxCommands: 5,
+          maxApprovals: 20,
+          reason: REASON,
+        },
+      ],
+      createSystemContext({
+        ids: createSequentialIds(),
+        clock: createSteppingClock('2026-11-24T09:00:00.000Z'),
+        actor: { id: 'authority-record', type: 'user' },
+        plan: { id: 'delegation-policy:dry', reason: REASON },
+      }),
+    );
+    expect(simulation.ok).toBe(true);
+    expect(buildDelegationPolicy(simulation.state).summary).toBe(
+      '授权：delegate_memory，预算 0/20',
+    );
+    expect(snapshot(svc.state)).toEqual(before);
+  });
+});
+
+describe('delegation-policy/v1 投影', () => {
+  it('没有策略时明确返回「无授权」', () => {
+    const svc = makeService();
+    const projection = buildDelegationPolicy(svc.state);
+    expect(projection.schemaVersion).toBe('delegation-policy/v1');
+    expect(projection.policy).toBeNull();
+    expect(projection.revoked).toBe(false);
+    expect(projection.grants).toEqual([]);
+    expect(projection.budget).toBeNull();
+    expect(projection.summary).toBe('无授权');
+  });
+
+  it('最新策略完全替换旧策略，不合并授权码', () => {
+    const svc = makeService();
+    recordPolicy(svc, ['delegate_memory']);
+    recordPolicy(svc, ['delegate_inquiry']);
+
+    const projection = buildDelegationPolicy(svc.state);
+    expect(projection.grants).toEqual(['delegate_inquiry']);
+    expect(projection.summary).toBe('授权：delegate_inquiry，预算 0/20');
+  });
+
+  it('固定授权码顺序与白名单：一旦发布只能追加，且不包含状态流转 / 委派自身', () => {
+    expect(DELEGATION_GRANT_CODES).toEqual([
+      'delegate_memory',
+      'delegate_inquiry',
+      'delegate_capture',
+    ]);
+    for (const code of DELEGATION_GRANT_CODES) {
+      const commands = DELEGATION_GRANT_COMMANDS[code];
+      expect(commands.length).toBeGreaterThan(0);
+      expect(commands).not.toContain('record_delegation_policy');
+      expect(commands).not.toContain('complete_node');
+      expect(commands).not.toContain('cancel_node');
+      expect(commands).not.toContain('delete_node');
+      expect(commands).not.toContain('resolve_proposal');
+      expect(commands).not.toContain('resolve_decision');
+    }
+    expect(DELEGATION_GRANT_COMMANDS.delegate_memory).toContain('record_conclusion');
+    expect(DELEGATION_GRANT_COMMANDS.delegate_inquiry).toContain('record_inquiry');
+    expect(DELEGATION_GRANT_COMMANDS.delegate_capture).toContain('record_change');
+  });
+
+  it('坏事件 payload fail fast（INVARIANT_VIOLATION），不静默跳过', () => {
+    const svc = makeService();
+    recordPolicy(svc);
+    const tampered = {
+      ...svc.state,
+      events: svc.state.events.map((event) =>
+        event.type === 'delegation.policy_recorded'
+          ? { ...event, payload: { ...event.payload, maxCommands: 0 } }
+          : event,
+      ),
+    };
+    const error = catchDomainError(() => latestDelegationPolicy(tampered));
+    expect(error.code).toBe('INVARIANT_VIOLATION');
+    expect(error.message).toContain('maxCommands');
+  });
+
+  it('delegationPolicyRecordOfEvent 只认委派策略事件', () => {
+    const svc = makeService();
+    const [conclusionEvent] = svc.dispatch(conclusionCommand());
+    expect(delegationPolicyRecordOfEvent(conclusionEvent!)).toBeNull();
+    const [policyEvent] = recordPolicy(svc);
+    expect(delegationPolicyRecordOfEvent(policyEvent!)?.grants).toEqual(['delegate_memory']);
+  });
+});
+
+describe('evaluateDelegation', () => {
+  it('没有策略时不可代批，结论是「无授权」', () => {
+    const svc = makeService();
+    const evaluation = evaluateDelegation(svc.state, [conclusionCommand()]);
+    expect(evaluation.canDelegate).toBe(false);
+    expect(evaluation.authorized).toBe(false);
+    expect(evaluation.summary).toBe('无授权');
+    expect(evaluation.grants).toEqual([]);
+    expect(evaluation.commands[0]!.reason).toBe('无授权：没有可用的委派策略');
+  });
+
+  it('只含 record_conclusion 的提案：可代批，1/5 条命令，预算 0/20', () => {
+    const svc = makeService();
+    recordPolicy(svc, ['delegate_memory'], 5, 20);
+    const proposal = proposalOf(svc, recordProposal(svc, [conclusionCommand()]));
+
+    const evaluation = evaluateDelegation(svc.state, proposal);
+    expect(evaluation.canDelegate).toBe(true);
+    expect(evaluation.grants).toEqual(['delegate_memory']);
+    expect(evaluation.summary).toBe('可代批：delegate_memory，1/5 条命令，预算 0/20');
+    expect(evaluation.commands).toHaveLength(1);
+    expect(evaluation.commands[0]).toMatchObject({
+      index: 0,
+      type: 'record_conclusion',
+      granted: true,
+      grants: ['delegate_memory'],
+    });
+    expect(evaluation.commandBudget).toEqual({ used: 1, max: 5, exceeded: false });
+    expect(evaluation.approvalBudget).toMatchObject({ used: 0, max: 20, exhausted: false });
+  });
+
+  it('含 complete_node 的提案：不可代批，命令不在授权集合内', () => {
+    const svc = makeService();
+    recordPolicy(svc, ['delegate_memory'], 5, 20);
+    const proposal = proposalOf(svc, recordProposal(svc, [completeCommand()]));
+
+    const evaluation = evaluateDelegation(svc.state, proposal);
+    expect(evaluation.canDelegate).toBe(false);
+    expect(evaluation.summary).toBe('不可代批：命令不在授权集合内');
+    expect(evaluation.commands[0]).toMatchObject({
+      type: 'complete_node',
+      granted: false,
+      grants: [],
+      reason: '不可代批：命令不在授权集合内',
+    });
+  });
+
+  it('命中多个授权码时按固定顺序输出', () => {
+    const svc = makeService();
+    recordPolicy(svc, ['delegate_capture', 'delegate_inquiry', 'delegate_memory'], 5, 20);
+    const proposal = proposalOf(
+      svc,
+      recordProposal(svc, [conclusionCommand(), inquiryCommand()]),
+    );
+
+    const evaluation = evaluateDelegation(svc.state, proposal);
+    expect(evaluation.canDelegate).toBe(true);
+    expect(evaluation.grants).toEqual(['delegate_memory', 'delegate_inquiry']);
+    expect(evaluation.summary).toBe(
+      '可代批：delegate_memory、delegate_inquiry，2/5 条命令，预算 0/20',
+    );
+  });
+
+  it('命令数超出 maxCommands 时不可代批', () => {
+    const svc = makeService();
+    recordPolicy(svc, ['delegate_memory'], 2, 20);
+    const proposal = proposalOf(
+      svc,
+      recordProposal(svc, [
+        conclusionCommand('一'),
+        conclusionCommand('二'),
+        conclusionCommand('三'),
+      ]),
+    );
+
+    const evaluation = evaluateDelegation(svc.state, proposal);
+    expect(evaluation.canDelegate).toBe(false);
+    expect(evaluation.summary).toBe('不可代批：命令数超出预算（3/2）');
+    expect(evaluation.commandBudget).toEqual({ used: 3, max: 2, exceeded: true });
+    // 逐条命令仍可被授权覆盖，失败只来自预算。
+    expect(evaluation.commands.every((command) => command.granted)).toBe(true);
+  });
+
+  it('批准预算用尽后不可代批', () => {
+    const svc = makeService();
+    recordPolicy(svc, ['delegate_memory'], 5, 1);
+    const approved = recordProposal(svc, [conclusionCommand()], 'proposal-approved');
+    svc.dispatch({
+      type: 'resolve_proposal',
+      proposalId: approved,
+      decision: 'approve',
+      reason: '人批准',
+    });
+    const next = proposalOf(svc, recordProposal(svc, [conclusionCommand()], 'proposal-next'));
+
+    expect(delegationApprovalBudget(svc.state, latestDelegationPolicy(svc.state))).toMatchObject({
+      used: 1,
+      max: 1,
+      remaining: 0,
+      exhausted: true,
+    });
+    const evaluation = evaluateDelegation(svc.state, next);
+    expect(evaluation.canDelegate).toBe(false);
+    expect(evaluation.summary).toBe('不可代批：批准预算已用尽（1/1）');
+  });
+
+  it('撤销后不可代批', () => {
+    const svc = makeService();
+    recordPolicy(svc);
+    recordPolicy(svc, []);
+    const evaluation = evaluateDelegation(svc.state, [conclusionCommand()]);
+    expect(evaluation.canDelegate).toBe(false);
+    expect(evaluation.revoked).toBe(true);
+    expect(evaluation.summary).toBe('无授权：策略已撤销');
+  });
+
+  it('只读：评估前后 state 完全一致', () => {
+    const svc = makeService();
+    recordPolicy(svc);
+    const proposal = proposalOf(svc, recordProposal(svc, [conclusionCommand()]));
+    const before = snapshot(svc.state);
+    evaluateDelegation(svc.state, proposal);
+    buildDelegationPolicy(svc.state);
+    expect(snapshot(svc.state)).toEqual(before);
+  });
+});
+
+describe('授权码规范化', () => {
+  it('去空白、去重并按固定顺序返回', () => {
+    expect(
+      normalizeDelegationGrants(['delegate_capture', 'delegate_memory', 'delegate_capture']),
+    ).toEqual(['delegate_memory', 'delegate_capture']);
+    expect(normalizeDelegationGrants([])).toEqual([]);
+  });
+
+  it('策略字段一次性归一：整数、范围与原因', () => {
+    expect(
+      normalizeDelegationPolicyInput({
+        grants: ['delegate_inquiry'],
+        maxCommands: 20,
+        maxApprovals: 100,
+        reason: `  ${REASON}  `,
+      }),
+    ).toEqual({
+      grants: ['delegate_inquiry'],
+      maxCommands: 20,
+      maxApprovals: 100,
+      reason: REASON,
+    });
+    expect(
+      catchDomainError(() =>
+        normalizeDelegationPolicyInput({
+          grants: [],
+          maxCommands: 1.5,
+          maxApprovals: 20,
+          reason: REASON,
+        }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+  });
+});
