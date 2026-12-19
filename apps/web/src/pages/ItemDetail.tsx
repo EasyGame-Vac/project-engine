@@ -162,6 +162,24 @@ import {
   submissionTextPreview,
   type SubmissionPreview,
 } from './assignment';
+import {
+  WITNESS_FORM_LIMITS_TEXT,
+  witnessBindCommand,
+  witnessBindingText,
+  witnessClearCommand,
+  witnessCriterionViews,
+  witnessEmptyText,
+  witnessErrorText,
+  witnessFormError,
+  witnessFormFromView,
+  witnessLatestText,
+  witnessRunCommand,
+  witnessStatus,
+  witnessStatusLabel,
+  witnessStatusTone,
+  type WitnessCriterionView,
+  type WitnessForm,
+} from './witness';
 
 function flatten(node: ItemReadModel): ItemReadModel[] {
   return [node, ...node.children.flatMap(flatten)];
@@ -751,6 +769,138 @@ function VerificationRecordForm({
   );
 }
 
+/**
+ * 见证绑定表单：绑定 / 清除都只构造 set_criterion_witness，经 onRunCommands 写入。
+ * 非法输入在本地报错，不构造请求；Web 不执行任何命令，运行只给可复制的 CLI。
+ */
+function WitnessBindingForm({
+  nodeId,
+  entry,
+  onSubmit,
+}: {
+  nodeId: string;
+  entry: WitnessCriterionView;
+  onSubmit: (commands: readonly Command[]) => Promise<void>;
+}) {
+  const [form, setForm] = useState<WitnessForm>(() => witnessFormFromView(entry));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const patch = (next: Partial<WitnessForm>) => {
+    setForm((current) => ({ ...current, ...next }));
+    setError(null);
+    setNotice(null);
+  };
+
+  const run = (commands: readonly Command[], success: string) => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    void (async () => {
+      try {
+        await onSubmit(commands);
+        setNotice(success);
+      } catch (caught) {
+        setError(
+          caught instanceof DomainError
+            ? `${caught.code}：${caught.message}`
+            : witnessErrorText(caught),
+        );
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  const bind = (event: { preventDefault(): void }) => {
+    event.preventDefault();
+    if (busy) return;
+    const invalid = witnessFormError(form);
+    if (invalid !== null) {
+      setError(invalid);
+      setNotice(null);
+      return;
+    }
+    let command: Command;
+    try {
+      command = witnessBindCommand(nodeId, entry.criterionId, form);
+    } catch (caught) {
+      setError(witnessErrorText(caught));
+      setNotice(null);
+      return;
+    }
+    run([command], '已绑定见证；最近结果以刷新后的服务端投影为准。');
+  };
+
+  const clear = () => {
+    if (busy || entry.command === null) return;
+    let command: Command;
+    try {
+      command = witnessClearCommand(nodeId, entry.criterionId);
+    } catch (caught) {
+      setError(witnessErrorText(caught));
+      setNotice(null);
+      return;
+    }
+    run([command], '已清除见证绑定；历史检查仍保留。');
+  };
+
+  return (
+    <form className="evo-form finding-form witness-form" onSubmit={bind}>
+      <label>
+        见证命令<em className="required">必填</em>
+        <textarea
+          rows={2}
+          value={form.command}
+          disabled={busy}
+          placeholder="例如 pnpm test（只在本地执行，Web 不运行）"
+          onChange={(event) => patch({ command: event.target.value })}
+        />
+      </label>
+      <div className="form-row">
+        <label>
+          期望退出码
+          <input
+            inputMode="numeric"
+            value={form.expectedExitCode}
+            disabled={busy}
+            placeholder="0（默认）"
+            onChange={(event) => patch({ expectedExitCode: event.target.value })}
+          />
+        </label>
+        <label>
+          超时（毫秒）
+          <input
+            inputMode="numeric"
+            value={form.timeoutMs}
+            disabled={busy}
+            placeholder="120000（默认）"
+            onChange={(event) => patch({ timeoutMs: event.target.value })}
+          />
+        </label>
+      </div>
+      <p className="muted small">{WITNESS_FORM_LIMITS_TEXT}</p>
+      <div className="form-row">
+        <button type="submit" disabled={busy}>
+          {busy ? '提交中…' : '绑定见证'}
+        </button>
+        <button
+          type="button"
+          className="ghost"
+          disabled={busy || entry.command === null}
+          onClick={clear}
+        >
+          清除见证
+        </button>
+      </div>
+      {error === null ? null : <p className="notice notice-warn">{error}</p>}
+      {notice === null ? null : <p className="notice notice-ok">{notice}</p>}
+    </form>
+  );
+}
+
 /** 事项详情：事项概览 / 挂载目标 / 推进记录三个页签。 */
 export function ItemDetailPage({
   workspace,
@@ -790,6 +940,14 @@ export function ItemDetailPage({
   // 改动事实来自 core 的事件投影（与 CLI `rdhub changes --item` 同一函数），不在页面重算。
   const changes = useMemo(
     () => (selectedNodeId ? changesForItem(state, selectedNodeId) : []),
+    [state, selectedNodeId],
+  );
+  // 见证来自 core checks.ts 的 projectWitnesses：绑定、最近同命令检查与过期原因都在 core 判定。
+  const witnessViews = useMemo(
+    () =>
+      selectedNodeId && state.items[selectedNodeId] !== undefined
+        ? witnessCriterionViews(state, selectedNodeId)
+        : [],
     [state, selectedNodeId],
   );
   // 审查历史来自 core 的 review/v1 投影；目标与独立性只读展示，不在页面重算。
@@ -2192,6 +2350,88 @@ export function ItemDetailPage({
         )}
       </div>
     );
+
+  /**
+   * 见证分节：绑定、最近同命令结果与过期原因全部来自 core 的 witness 投影。
+   * Web 不执行命令（服务端不能运行本地命令）：只展示并复制 witness run。
+   */
+  const witnessEmpty = witnessEmptyText(witnessViews);
+  const witnessPanel = (
+    <div className="panel">
+      <div className="between">
+        <h2>见证 ({witnessViews.filter((entry) => entry.command !== null).length})</h2>
+        <span className="muted small">witness · revision {state.project.revision}</span>
+      </div>
+      <p className="muted small">
+        见证把验收条件绑定到一条可复核的命令。这里只读展示绑定与最近同命令结果，
+        不执行命令：Web / 服务端不能运行本地命令，请复制 CLI 命令在本地执行。
+      </p>
+      {witnessViews.length === 0 ? (
+        <p className="muted small">该事项没有验收条件。</p>
+      ) : witnessEmpty === null ? null : (
+        <p className="muted small">{witnessEmpty}</p>
+      )}
+      {witnessViews.length === 0 ? null : (
+        <ul className="finding-list">
+          {witnessViews.map((entry) => {
+            const status = witnessStatus(entry);
+            const runCommand = witnessRunCommand(node.id, entry.criterionId);
+            return (
+              <li key={entry.criterionId} className={`witness-row witness-row-${status}`}>
+                <div className="finding-head">
+                  <Tag tone={witnessStatusTone(status)}>{witnessStatusLabel(status)}</Tag>
+                  <strong>{entry.description ?? `未知条件（${entry.criterionId}）`}</strong>
+                  <code className="finding-id">{entry.criterionId}</code>
+                </div>
+                {entry.command === null ? (
+                  <p className="muted small">没有见证绑定。</p>
+                ) : (
+                  <>
+                    <p className="muted small witness-command">
+                      <code>{entry.command}</code>
+                    </p>
+                    <p className="muted small">{witnessBindingText(entry)}</p>
+                    <p className="muted small witness-latest">
+                      {witnessLatestText(entry)}
+                      {entry.occurredAt === null ? '' : ` · ${stamp(entry.occurredAt)}`}
+                    </p>
+                    {entry.staleText === null ? null : (
+                      <p className="notice notice-warn">
+                        已过期：{entry.staleText}；重新运行见证后再判断。
+                      </p>
+                    )}
+                    <div className="witness-actions">
+                      <code>{runCommand}</code>
+                      <button
+                        type="button"
+                        className="ghost"
+                        onClick={() => copyText(runCommand)}
+                      >
+                        复制 witness run
+                      </button>
+                    </div>
+                  </>
+                )}
+                {writable ? (
+                  <details className="witness-bind">
+                    <summary>{entry.command === null ? '绑定见证' : '重新绑定 / 清除'}</summary>
+                    <WitnessBindingForm
+                      key={`${entry.criterionId}:${entry.command ?? ''}:${entry.expectedExitCode ?? ''}:${entry.timeoutMs ?? ''}`}
+                      nodeId={node.id}
+                      entry={entry}
+                      onSubmit={onRunCommands}
+                    />
+                  </details>
+                ) : (
+                  <p className="muted small">只读成员可以查看见证，不能绑定或清除。</p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
 
   const judgmentPanel =
     judgment === null ? null : (
@@ -3722,6 +3962,7 @@ export function ItemDetailPage({
         {tab === 'all' || tab === 'reviews' ? auditPanel : null}
         {tab === 'all' || tab === 'reviews' ? challengePanel : null}
         {tab === 'all' || tab === 'reviews' ? verificationPanel : null}
+        {tab === 'all' || tab === 'reviews' ? witnessPanel : null}
         {tab === 'all' ? assignmentPanel : null}
         {tab === 'all' ? capturePanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewFindingsPanel : null}
