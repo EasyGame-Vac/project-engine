@@ -1,0 +1,1198 @@
+/**
+ * 作业单与结果回收：assignment/v1 + submission/v1。
+ *
+ * 薄切片，只做两件事：
+ * - 作业单是只读投影：直接复用 brief / work / verify / capture 的既有投影，
+ *   每节固定上限，避免变成第二个开工包；
+ * - 提交只编译白名单里的既有命令，再统一交给 buildRecordProposalCommand
+ *   的提案门禁（checkPlan + simulatePlan），不新增写入通道。
+ *
+ * 不修改 state、不产生事件；批准与应用仍由人通过 plan approve / plan apply 完成。
+ */
+import {
+  buildCaptureContext,
+  type CaptureContextHint,
+} from './capture.js';
+import type {
+  BriefContextRecord,
+  BriefCriterion,
+  BriefDependencies,
+  BriefEvidence,
+  BriefGap,
+  BriefInquiries,
+  BriefNext,
+  BriefVersionQa,
+} from './brief.js';
+import { CHECK_OUTPUT_LIMIT, type CriterionCheck } from './checks.js';
+import type { Command } from './commands.js';
+import type { DerivedOptions } from './derived.js';
+import { DomainError } from './errors.js';
+import { resolvePlanTarget, type PlanCheckFinding } from './plan.js';
+import {
+  PROPOSAL_COMMAND_LIMIT,
+  buildRecordProposalCommand,
+} from './proposal.js';
+import type { ReviewIndependence } from './review.js';
+import type { CommandContext } from './runtime.js';
+import type {
+  AcceptanceResult,
+  LifecycleStatus,
+  ProgressKind,
+  ProjectState,
+  ProposalDiffSummary,
+} from './types.js';
+import {
+  VERIFICATION_ATTEMPT_MAX_LENGTH,
+  VERIFICATION_EVIDENCE_LIMIT,
+  VERIFICATION_REASON_MAX_LENGTH,
+  buildVerificationContext,
+  isVerificationMethod,
+  isVerificationOutcome,
+  verificationContextFacts,
+  type VerificationContextFact,
+  type VerificationContextHint,
+  type VerificationHintCode,
+  type VerificationMethod,
+  type VerificationOutcome,
+  type VerificationOutcomeCounts,
+  type VerificationStatus,
+} from './verification.js';
+import {
+  buildWorkEpisode,
+  type WorkOpenQuestion,
+  type WorkReviewWarning,
+  type WorkVerdictId,
+} from './work.js';
+
+/** 作业单协议版本；字段一旦发布就向后兼容，只能新增。 */
+export const ASSIGNMENT_SCHEMA_VERSION = 'assignment/v1' as const;
+
+/** 提交协议版本。 */
+export const SUBMISSION_SCHEMA_VERSION = 'submission/v1' as const;
+
+/** 每节默认条数上限：作业单是摘要，不是又一个长列表。 */
+export const ASSIGNMENT_SECTION_LIMIT = 5;
+
+/** 单次提交最多多少条操作：与 record_proposal 内嵌命令上限一致。 */
+export const SUBMISSION_OPERATION_LIMIT = PROPOSAL_COMMAND_LIMIT;
+
+/** 单段文本默认上限；与命令层的 1–2000 字口径一致。 */
+export const SUBMISSION_TEXT_LIMIT = 2000;
+
+/** 提案 reason 上限；与 record_proposal 的 reason 校验一致。 */
+export const SUBMISSION_PROPOSAL_REASON_LIMIT = 500;
+
+/** 提案 intent 上限；与 record_proposal 的 intent 校验一致。 */
+export const SUBMISSION_INTENT_LIMIT = 2000;
+
+/**
+ * 提交允许的操作类型：固定顺序即文档顺序。
+ *
+ * 每一种都只映射到既有命令；不包含完成、取消、删除、状态流转或目标修改。
+ */
+export const SUBMISSION_OPERATION_TYPES = [
+  'set_progress',
+  'add_progress_record',
+  'submit_evidence',
+  'record_check',
+  'record_verification',
+] as const;
+
+export type SubmissionOperationType = (typeof SUBMISSION_OPERATION_TYPES)[number];
+
+/** 白名单操作 → 底层既有命令。 */
+export const SUBMISSION_OPERATION_COMMANDS: Readonly<
+  Record<SubmissionOperationType, Command['type']>
+> = {
+  set_progress: 'set_progress',
+  add_progress_record: 'add_progress_record',
+  submit_evidence: 'submit_evidence',
+  record_check: 'record_check',
+  record_verification: 'record_verification',
+};
+
+function invalid(message: string, details: Record<string, unknown> = {}): DomainError {
+  return new DomainError('INVALID_ARGUMENT', message, details);
+}
+
+// ---------------------------------------------------------------------------
+// assignment/v1：固定分节的只读投影
+// ---------------------------------------------------------------------------
+
+/** 一节固定上限的列表；total 是截断前的数量。 */
+export interface AssignmentSection<T> {
+  entries: T[];
+  total: number;
+  truncated: boolean;
+}
+
+function sectionOf<T>(entries: readonly T[], limit: number): AssignmentSection<T> {
+  return {
+    entries: entries.slice(0, limit),
+    total: entries.length,
+    truncated: entries.length > limit,
+  };
+}
+
+/** 作业单的目标：身份、状态与派生进度。 */
+export interface AssignmentTarget {
+  id: string;
+  name: string;
+  type: string;
+  status: LifecycleStatus;
+  goal: string;
+  /** 派生进度；未知保持 null。 */
+  progress: number | null;
+  /** 所属版本；不在版本下为 null。 */
+  versionId: string | null;
+}
+
+/** 验证分节里的一条条件：只搬运上下文事实，不重新判定。 */
+export interface AssignmentVerificationCriterion {
+  criterionId: string;
+  description: string | null;
+  required: boolean | null;
+  status: VerificationStatus;
+  latest: {
+    verificationId: string;
+    method: VerificationMethod;
+    outcome: VerificationOutcome;
+    independence: ReviewIndependence;
+    stale: boolean;
+    recordedAt: string;
+  } | null;
+  counts: VerificationOutcomeCounts;
+  hints: VerificationHintCode[];
+}
+
+/** 一种提交操作的字段合同。 */
+export interface AssignmentOperationContract {
+  type: SubmissionOperationType;
+  /** 编译后的既有命令类型。 */
+  command: Command['type'];
+  required: readonly string[];
+  optional: readonly string[];
+}
+
+/** 提交的固定上限；与命令层共用同一口径。 */
+export interface AssignmentSubmissionLimits {
+  operations: number;
+  text: number;
+  evidence: number;
+  proposalReason: number;
+  intent: number;
+}
+
+/** 作业单里的提交合同：可填写模板、白名单与后续步骤。 */
+export interface AssignmentSubmissionContract {
+  schemaVersion: typeof SUBMISSION_SCHEMA_VERSION;
+  item: string;
+  baseRevision: number;
+  operations: AssignmentOperationContract[];
+  limits: AssignmentSubmissionLimits;
+  /** 可直接复制成 result.json 的骨架；operations 留空，由提交者填写。 */
+  template: WorkSubmission;
+  /** 固定顺序的下一步；只描述流程，不自动执行。 */
+  steps: string[];
+}
+
+/** 作业单：brief / work / verify / capture 的定长切片 + 提交合同。 */
+export interface WorkAssignment {
+  schemaVersion: typeof ASSIGNMENT_SCHEMA_VERSION;
+  /** 由调用方注入；同一 revision 输出稳定。 */
+  generatedAt: string;
+  projectId: string;
+  revision: number;
+  target: AssignmentTarget;
+  /** brief/v1 切片：验收、条件、缺口、依赖与下一步。 */
+  brief: {
+    acceptance: AcceptanceResult;
+    criteria: AssignmentSection<BriefCriterion>;
+    gaps: AssignmentSection<BriefGap>;
+    dependencies: BriefDependencies;
+    next: BriefNext;
+  };
+  /** work/v1 切片：裁决、审查、检查、待决问题与区间记录 / 证据。 */
+  work: {
+    verdict: WorkVerdictId;
+    verdictReason: string;
+    reviewWarnings: WorkReviewWarning[];
+    readyToComplete: boolean;
+    blockingReasons: AssignmentSection<string>;
+    checks: AssignmentSection<CriterionCheck>;
+    openQuestions: AssignmentSection<WorkOpenQuestion>;
+    records: AssignmentSection<BriefContextRecord>;
+    evidence: AssignmentSection<BriefEvidence>;
+  };
+  /** verification/v1 切片：条件状态、提示与可引用事实。 */
+  verification: {
+    criteria: AssignmentSection<AssignmentVerificationCriterion>;
+    hints: AssignmentSection<VerificationContextHint>;
+    facts: AssignmentSection<VerificationContextFact>;
+  };
+  /** capture/v1 切片：启发式提示与未答问询。 */
+  capture: {
+    hints: AssignmentSection<CaptureContextHint>;
+    inquiries: AssignmentSection<BriefInquiries['entries'][number]>;
+  };
+  submission: AssignmentSubmissionContract;
+}
+
+export interface BuildWorkAssignmentOptions {
+  /** 必须显式注入，保证纯函数不读系统时钟、同 revision 可复现。 */
+  generatedAt: string;
+  /** 与 ProjectCalculator 相同的派生策略。 */
+  derived?: DerivedOptions;
+  /** 调用方读取并注入的版本 Q&A；只影响上下文，不改变门禁。 */
+  versionQa?: readonly BriefVersionQa[];
+  /** 每节条数上限；必须是正整数，默认 ASSIGNMENT_SECTION_LIMIT。 */
+  limit?: number;
+}
+
+function acceptanceOf(acceptance: AcceptanceResult): AcceptanceResult {
+  return {
+    ...acceptance,
+    reasons: [...acceptance.reasons],
+    unmetRequiredCriteria: [...acceptance.unmetRequiredCriteria],
+    incompleteChildren: [...acceptance.incompleteChildren],
+  };
+}
+
+function dependenciesOf(dependencies: BriefDependencies, limit: number): BriefDependencies {
+  return {
+    blocked: dependencies.blocked,
+    prerequisites: dependencies.prerequisites.slice(0, limit).map((entry) => ({ ...entry })),
+    dependents: dependencies.dependents.slice(0, limit).map((entry) => ({ ...entry })),
+    rootCauses: dependencies.rootCauses.slice(0, limit).map((entry) => ({ ...entry })),
+  };
+}
+
+function nextOf(next: BriefNext, limit: number): BriefNext {
+  return {
+    primary: next.primary,
+    allowed: next.allowed.slice(0, limit).map((action) => ({ ...action })),
+    forbidden: next.forbidden.slice(0, limit).map((action) => ({ ...action })),
+  };
+}
+
+function verificationCriterionOf(
+  criterion: ReturnType<typeof buildVerificationContext>['criteria'][number],
+): AssignmentVerificationCriterion {
+  const latest = criterion.latest;
+  return {
+    criterionId: criterion.criterionId,
+    description: criterion.description,
+    required: criterion.required,
+    status: criterion.status,
+    latest:
+      latest === null
+        ? null
+        : {
+            verificationId: latest.verificationId,
+            method: latest.method,
+            outcome: latest.outcome,
+            independence: latest.independence,
+            stale: latest.stale,
+            recordedAt: latest.recordedAt,
+          },
+    counts: { ...criterion.counts },
+    hints: [...criterion.hints],
+  };
+}
+
+const SUBMISSION_OPERATION_FIELDS: Readonly<
+  Record<SubmissionOperationType, { required: readonly string[]; optional: readonly string[] }>
+> = {
+  set_progress: { required: ['type', 'value'], optional: ['reason'] },
+  add_progress_record: {
+    required: ['type', 'kind', 'content'],
+    optional: ['outcome', 'cognition', 'decisions'],
+  },
+  submit_evidence: { required: ['type', 'uri'], optional: ['description', 'criterionIds'] },
+  record_check: {
+    required: ['type', 'criterionId', 'command', 'exitCode'],
+    optional: ['output', 'timedOut', 'durationMs'],
+  },
+  record_verification: {
+    required: ['type', 'criterionId', 'method', 'outcome', 'attempt', 'reason'],
+    optional: ['evidenceIds'],
+  },
+};
+
+function submissionContractOf(
+  state: ProjectState,
+  itemId: string,
+): AssignmentSubmissionContract {
+  return {
+    schemaVersion: SUBMISSION_SCHEMA_VERSION,
+    item: itemId,
+    baseRevision: state.project.revision,
+    operations: SUBMISSION_OPERATION_TYPES.map((type) => ({
+      type,
+      command: SUBMISSION_OPERATION_COMMANDS[type],
+      required: SUBMISSION_OPERATION_FIELDS[type].required,
+      optional: SUBMISSION_OPERATION_FIELDS[type].optional,
+    })),
+    limits: {
+      operations: SUBMISSION_OPERATION_LIMIT,
+      text: SUBMISSION_TEXT_LIMIT,
+      evidence: VERIFICATION_EVIDENCE_LIMIT,
+      proposalReason: SUBMISSION_PROPOSAL_REASON_LIMIT,
+      intent: SUBMISSION_INTENT_LIMIT,
+    },
+    template: {
+      schemaVersion: SUBMISSION_SCHEMA_VERSION,
+      item: itemId,
+      reason: '待填写：本次提交解决了什么',
+      baseRevision: state.project.revision,
+      operations: [],
+    },
+    steps: [
+      'rdhub work assign <事项> --json > assignment.json',
+      '按 submission.template 填写 result.json：operations 至少 1 条',
+      'rdhub work submit <事项> --from result.json --dry-run',
+      'rdhub work submit <事项> --from result.json',
+      'rdhub plan approve <提案 id>',
+      'rdhub plan apply <提案 id>',
+      'rdhub work <事项> 读回进度 / 证据 / 检查',
+    ],
+  };
+}
+
+/**
+ * 生成作业单。
+ *
+ * 纯函数、只读：
+ * - 事项解析与 work/v1 契约直接复用 buildWorkEpisode（内含 brief/v1）；
+ * - 验证分节复用 verification-context/v1，捕获分节复用 capture-context/v1；
+ * - 每节固定排序并截断到 limit，不写回 state、不产生事件；
+ * - generatedAt 由调用方注入，同一 revision 输出稳定。
+ */
+export function buildWorkAssignment(
+  state: ProjectState,
+  targetRef: string,
+  options: BuildWorkAssignmentOptions,
+): WorkAssignment {
+  const limit = options.limit ?? ASSIGNMENT_SECTION_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw invalid(`limit 必须是正整数：${limit}`, { limit });
+  }
+
+  const episode = buildWorkEpisode(state, targetRef, {
+    generatedAt: options.generatedAt,
+    ...(options.derived === undefined ? {} : { derived: options.derived }),
+    ...(options.versionQa === undefined ? {} : { versionQa: options.versionQa }),
+    limit,
+  });
+  const itemId = episode.target.id;
+
+  const verification = buildVerificationContext(state, itemId, {
+    generatedAt: options.generatedAt,
+    limit,
+  });
+  const capture = buildCaptureContext(state, itemId, {
+    generatedAt: options.generatedAt,
+    limit,
+    memoryLimit: limit,
+  });
+
+  return {
+    schemaVersion: ASSIGNMENT_SCHEMA_VERSION,
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    target: {
+      id: itemId,
+      name: episode.target.name,
+      type: episode.target.type,
+      status: episode.target.status,
+      goal: episode.contract.target.goal,
+      progress: episode.outcome.progress,
+      versionId: episode.outcome.versionId,
+    },
+    brief: {
+      acceptance: acceptanceOf(episode.outcome.acceptance),
+      criteria: sectionOf(
+        episode.contract.criteria.map((criterion) => ({
+          ...criterion,
+          evidenceIds: [...criterion.evidenceIds],
+          evidence: criterion.evidence.map((evidence) => ({
+            ...evidence,
+            criterionIds: [...evidence.criterionIds],
+          })),
+        })),
+        limit,
+      ),
+      gaps: sectionOf(
+        episode.contract.gaps.map((gap) => ({ ...gap })),
+        limit,
+      ),
+      dependencies: dependenciesOf(episode.contract.dependencies, limit),
+      next: nextOf(episode.contract.next, limit),
+    },
+    work: {
+      verdict: episode.verdict.id,
+      verdictReason: episode.verdict.reason,
+      reviewWarnings: episode.verdict.reviewWarnings.map((warning) => ({ ...warning })),
+      readyToComplete: episode.outcome.review.readyToComplete,
+      blockingReasons: sectionOf(episode.outcome.review.blockingReasons, limit),
+      checks: sectionOf(
+        episode.outcome.review.checks.map((check) => ({ ...check })),
+        limit,
+      ),
+      openQuestions: sectionOf(
+        episode.openQuestions.map((question) => ({ ...question })),
+        limit,
+      ),
+      records: sectionOf(
+        episode.records.map((record) => ({ ...record })),
+        limit,
+      ),
+      evidence: sectionOf(
+        episode.evidence.map((evidence) => ({
+          ...evidence,
+          criterionIds: [...evidence.criterionIds],
+        })),
+        limit,
+      ),
+    },
+    verification: {
+      criteria: sectionOf(verification.criteria.map(verificationCriterionOf), limit),
+      hints: sectionOf(
+        verification.hints.map((hint) => ({ ...hint })),
+        limit,
+      ),
+      facts: sectionOf(
+        verification.facts.map((fact) => ({ ...fact, criterionIds: [...fact.criterionIds] })),
+        limit,
+      ),
+    },
+    capture: {
+      hints: sectionOf(
+        capture.hints.map((hint) => ({ ...hint, refs: [...hint.refs] })),
+        limit,
+      ),
+      inquiries: sectionOf(
+        capture.inquiries.entries.map((entry) => ({ ...entry })),
+        limit,
+      ),
+    },
+    submission: submissionContractOf(state, itemId),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// submission/v1：结构校验
+// ---------------------------------------------------------------------------
+
+/** 一条提交操作：字段与底层命令一致，只是去掉 nodeId / itemId。 */
+export type WorkSubmissionOperation =
+  | {
+      type: 'set_progress';
+      /** 0~1；null 表示清除人工进度。 */
+      value: number | null;
+      reason?: string;
+    }
+  | {
+      type: 'add_progress_record';
+      kind: ProgressKind;
+      content: string;
+      outcome?: string;
+      cognition?: string;
+      decisions?: string;
+    }
+  | {
+      type: 'submit_evidence';
+      uri: string;
+      description?: string;
+      /** 必须是该事项的验收条件。 */
+      criterionIds?: string[];
+    }
+  | {
+      type: 'record_check';
+      criterionId: string;
+      command: string;
+      exitCode: number;
+      output?: string;
+      timedOut?: boolean;
+      durationMs?: number;
+    }
+  | {
+      type: 'record_verification';
+      criterionId: string;
+      method: VerificationMethod;
+      outcome: VerificationOutcome;
+      attempt: string;
+      reason: string;
+      /** 必须是该事项当前证据 id。 */
+      evidenceIds?: string[];
+    };
+
+/** 提交信封 + 操作列表；只描述提交什么，不描述领域规则。 */
+export interface WorkSubmission {
+  schemaVersion: typeof SUBMISSION_SCHEMA_VERSION;
+  /** 事项 id 或唯一名称；与调用方目标同时存在时必须一致。 */
+  item?: string;
+  /** 提案原因，去空白后 1–500 字。 */
+  reason: string;
+  /** 可选提案意图，去空白后 1–2000 字。 */
+  intent?: string;
+  baseRevision?: number;
+  proposalId?: string;
+  planId?: string;
+  operations: WorkSubmissionOperation[];
+}
+
+const SUBMISSION_FIELDS = [
+  'schemaVersion',
+  'item',
+  'reason',
+  'intent',
+  'baseRevision',
+  'proposalId',
+  'planId',
+  'operations',
+] as const;
+
+const SUBMISSION_ID_LIMIT = 128;
+const SUBMISSION_EVIDENCE_LIMIT = VERIFICATION_EVIDENCE_LIMIT;
+const SUBMISSION_PROGRESS_REASON_LIMIT = 500;
+const SUBMISSION_CHECK_COMMAND_LIMIT = 2000;
+
+function submissionRecord(value: unknown, field: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalid(`${field} 必须是对象`, { field });
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertSubmissionFields(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  field: string,
+): void {
+  const known = new Set(allowed);
+  for (const key of Object.keys(record)) {
+    if (!known.has(key)) {
+      throw invalid(`${field} 含未知字段：${key}（可用：${allowed.join(' / ')}）`, {
+        field,
+        key,
+      });
+    }
+  }
+}
+
+function requiredSubmissionText(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  limit?: number,
+): string {
+  const value = record[key];
+  if (typeof value !== 'string') {
+    throw invalid(`${field} 必须是字符串`, { field });
+  }
+  const text = value.trim();
+  if (text.length === 0) {
+    throw invalid(`${field} 不能为空`, { field });
+  }
+  if (limit !== undefined && text.length > limit) {
+    throw invalid(`${field} 不能超过 ${limit} 字：${text.length}`, {
+      field,
+      length: text.length,
+      limit,
+    });
+  }
+  return text;
+}
+
+function optionalSubmissionText(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  limit?: number,
+): string | undefined {
+  if (record[key] === undefined) return undefined;
+  return requiredSubmissionText(record, key, field, limit);
+}
+
+function optionalSubmissionRevision(record: Record<string, unknown>): number | undefined {
+  const value = record['baseRevision'];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw invalid('baseRevision 必须是非负整数', { field: 'baseRevision', value });
+  }
+  return value;
+}
+
+function optionalSubmissionBoolean(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+): boolean | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'boolean') {
+    throw invalid(`${field} 必须是布尔值`, { field });
+  }
+  return value;
+}
+
+function optionalSubmissionInteger(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  min: number,
+): number | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min) {
+    throw invalid(`${field} 必须是 >= ${min} 的整数`, { field, value });
+  }
+  return value;
+}
+
+function submissionStringArray(
+  value: unknown,
+  field: string,
+  limit: number,
+): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw invalid(`${field} 必须是数组`, { field });
+  }
+  if (value.length > limit) {
+    throw invalid(`${field} 不能超过 ${limit} 项：${value.length}`, {
+      field,
+      count: value.length,
+      limit,
+    });
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of value) {
+    if (typeof raw !== 'string') {
+      throw invalid(`${field} 只能包含字符串`, { field });
+    }
+    const id = raw.trim();
+    if (id.length === 0) {
+      throw invalid(`${field} 不能包含空 id`, { field });
+    }
+    if (seen.has(id)) {
+      throw new DomainError('DUPLICATE', `${field} 重复引用：${id}`, { field, id });
+    }
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function parseSubmissionOperation(value: unknown, index: number): WorkSubmissionOperation {
+  const field = `operations[${index}]`;
+  const record = submissionRecord(value, field);
+  const rawType = record['type'];
+  if (
+    typeof rawType !== 'string' ||
+    !(SUBMISSION_OPERATION_TYPES as readonly string[]).includes(rawType)
+  ) {
+    throw invalid(
+      `${field}.type 非法：${String(rawType)}（只支持 ${SUBMISSION_OPERATION_TYPES.join(' / ')}）`,
+      { field, type: rawType },
+    );
+  }
+  const type = rawType as SubmissionOperationType;
+  const contract = SUBMISSION_OPERATION_FIELDS[type];
+  assertSubmissionFields(record, ['type', ...contract.required.slice(1), ...contract.optional], field);
+
+  switch (type) {
+    case 'set_progress': {
+      const rawValue = record['value'];
+      if (rawValue === undefined) {
+        throw invalid(`${field}.value 必填：0~1 的数字或 null`, { field });
+      }
+      if (
+        rawValue !== null &&
+        (typeof rawValue !== 'number' ||
+          !Number.isFinite(rawValue) ||
+          rawValue < 0 ||
+          rawValue > 1)
+      ) {
+        throw invalid(`${field}.value 必须是 0~1 的数字或 null`, { field, value: rawValue });
+      }
+      const reason = optionalSubmissionText(
+        record,
+        'reason',
+        `${field}.reason`,
+        SUBMISSION_PROGRESS_REASON_LIMIT,
+      );
+      return {
+        type,
+        value: rawValue,
+        ...(reason === undefined ? {} : { reason }),
+      };
+    }
+    case 'add_progress_record': {
+      const kind = record['kind'];
+      if (kind !== 'implementation' && kind !== 'exploration') {
+        throw invalid(`${field}.kind 非法：${String(kind)}（可选 implementation / exploration）`, {
+          field,
+          kind,
+        });
+      }
+      const content = requiredSubmissionText(
+        record,
+        'content',
+        `${field}.content`,
+        SUBMISSION_TEXT_LIMIT,
+      );
+      const outcome = optionalSubmissionText(
+        record,
+        'outcome',
+        `${field}.outcome`,
+        SUBMISSION_TEXT_LIMIT,
+      );
+      const cognition = optionalSubmissionText(
+        record,
+        'cognition',
+        `${field}.cognition`,
+        SUBMISSION_TEXT_LIMIT,
+      );
+      const decisions = optionalSubmissionText(
+        record,
+        'decisions',
+        `${field}.decisions`,
+        SUBMISSION_TEXT_LIMIT,
+      );
+      return {
+        type,
+        kind,
+        content,
+        ...(outcome === undefined ? {} : { outcome }),
+        ...(cognition === undefined ? {} : { cognition }),
+        ...(decisions === undefined ? {} : { decisions }),
+      };
+    }
+    case 'submit_evidence': {
+      const uri = requiredSubmissionText(record, 'uri', `${field}.uri`, SUBMISSION_TEXT_LIMIT);
+      const description = optionalSubmissionText(
+        record,
+        'description',
+        `${field}.description`,
+        SUBMISSION_TEXT_LIMIT,
+      );
+      const criterionIds = submissionStringArray(
+        record['criterionIds'],
+        `${field}.criterionIds`,
+        PROPOSAL_COMMAND_LIMIT,
+      );
+      return {
+        type,
+        uri,
+        ...(description === undefined ? {} : { description }),
+        ...(criterionIds === undefined ? {} : { criterionIds }),
+      };
+    }
+    case 'record_check': {
+      const criterionId = requiredSubmissionText(
+        record,
+        'criterionId',
+        `${field}.criterionId`,
+      );
+      const command = requiredSubmissionText(
+        record,
+        'command',
+        `${field}.command`,
+        SUBMISSION_CHECK_COMMAND_LIMIT,
+      );
+      const exitCode = record['exitCode'];
+      if (typeof exitCode !== 'number' || !Number.isInteger(exitCode)) {
+        throw invalid(`${field}.exitCode 必须是整数`, { field, exitCode });
+      }
+      const output = optionalSubmissionText(
+        record,
+        'output',
+        `${field}.output`,
+        CHECK_OUTPUT_LIMIT,
+      );
+      const timedOut = optionalSubmissionBoolean(record, 'timedOut', `${field}.timedOut`);
+      const durationMs = optionalSubmissionInteger(
+        record,
+        'durationMs',
+        `${field}.durationMs`,
+        0,
+      );
+      return {
+        type,
+        criterionId,
+        command,
+        exitCode,
+        ...(output === undefined ? {} : { output }),
+        ...(timedOut === undefined ? {} : { timedOut }),
+        ...(durationMs === undefined ? {} : { durationMs }),
+      };
+    }
+    case 'record_verification': {
+      const criterionId = requiredSubmissionText(
+        record,
+        'criterionId',
+        `${field}.criterionId`,
+      );
+      const method = record['method'];
+      if (!isVerificationMethod(method)) {
+        throw invalid(`${field}.method 非法：${String(method)}`, { field, method });
+      }
+      const outcome = record['outcome'];
+      if (!isVerificationOutcome(outcome)) {
+        throw invalid(`${field}.outcome 非法：${String(outcome)}`, { field, outcome });
+      }
+      const attempt = requiredSubmissionText(
+        record,
+        'attempt',
+        `${field}.attempt`,
+        VERIFICATION_ATTEMPT_MAX_LENGTH,
+      );
+      const reason = requiredSubmissionText(
+        record,
+        'reason',
+        `${field}.reason`,
+        VERIFICATION_REASON_MAX_LENGTH,
+      );
+      const evidenceIds = submissionStringArray(
+        record['evidenceIds'],
+        `${field}.evidenceIds`,
+        SUBMISSION_EVIDENCE_LIMIT,
+      );
+      return {
+        type,
+        criterionId,
+        method,
+        outcome,
+        attempt,
+        reason,
+        ...(evidenceIds === undefined ? {} : { evidenceIds }),
+      };
+    }
+  }
+}
+
+/**
+ * 解析 submission/v1 的结构。
+ *
+ * 只做形状 / 类型 / 长度 / 上限校验；事项、条件与证据归属需要 state，
+ * 见 assertSubmissionReferences；其余领域语义交给命令层提案门禁。
+ */
+export function parseWorkSubmission(value: unknown): WorkSubmission {
+  const record = submissionRecord(value, '提交');
+  assertSubmissionFields(record, SUBMISSION_FIELDS, '提交');
+  const schemaVersion = record['schemaVersion'];
+  if (schemaVersion !== SUBMISSION_SCHEMA_VERSION) {
+    throw invalid(
+      `schemaVersion 必须是 ${SUBMISSION_SCHEMA_VERSION}：${String(schemaVersion)}`,
+      { field: 'schemaVersion' },
+    );
+  }
+  const item = optionalSubmissionText(record, 'item', 'item', SUBMISSION_ID_LIMIT);
+  const reason = requiredSubmissionText(
+    record,
+    'reason',
+    'reason',
+    SUBMISSION_PROPOSAL_REASON_LIMIT,
+  );
+  const intent = optionalSubmissionText(record, 'intent', 'intent', SUBMISSION_INTENT_LIMIT);
+  const baseRevision = optionalSubmissionRevision(record);
+  const proposalId = optionalSubmissionText(
+    record,
+    'proposalId',
+    'proposalId',
+    SUBMISSION_ID_LIMIT,
+  );
+  const planId = optionalSubmissionText(record, 'planId', 'planId', SUBMISSION_ID_LIMIT);
+
+  const rawOperations = record['operations'];
+  if (!Array.isArray(rawOperations)) {
+    throw invalid('operations 必须是数组', { field: 'operations' });
+  }
+  if (rawOperations.length === 0) {
+    throw invalid('operations 不能为空：至少 1 条操作', { field: 'operations' });
+  }
+  if (rawOperations.length > SUBMISSION_OPERATION_LIMIT) {
+    throw invalid(
+      `operations 不能超过 ${SUBMISSION_OPERATION_LIMIT} 条：${rawOperations.length}`,
+      { field: 'operations', count: rawOperations.length, limit: SUBMISSION_OPERATION_LIMIT },
+    );
+  }
+
+  return {
+    schemaVersion: SUBMISSION_SCHEMA_VERSION,
+    ...(item === undefined ? {} : { item }),
+    reason,
+    ...(intent === undefined ? {} : { intent }),
+    ...(baseRevision === undefined ? {} : { baseRevision }),
+    ...(proposalId === undefined ? {} : { proposalId }),
+    ...(planId === undefined ? {} : { planId }),
+    operations: rawOperations.map(parseSubmissionOperation),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// submission/v1 → 既有命令
+// ---------------------------------------------------------------------------
+
+/** 提交 → 命令：只做字段搬运与 nodeId / itemId 补全，不执行、不判领域规则。 */
+export function submissionCommands(itemId: string, submission: WorkSubmission): Command[] {
+  return submission.operations.map((operation): Command => {
+    switch (operation.type) {
+      case 'set_progress':
+        return {
+          type: 'set_progress',
+          nodeId: itemId,
+          value: operation.value,
+          ...(operation.reason === undefined ? {} : { reason: operation.reason }),
+        };
+      case 'add_progress_record':
+        return {
+          type: 'add_progress_record',
+          nodeId: itemId,
+          kind: operation.kind,
+          content: operation.content,
+          ...(operation.outcome === undefined ? {} : { outcome: operation.outcome }),
+          ...(operation.cognition === undefined ? {} : { cognition: operation.cognition }),
+          ...(operation.decisions === undefined ? {} : { decisions: operation.decisions }),
+        };
+      case 'submit_evidence':
+        return {
+          type: 'submit_evidence',
+          nodeId: itemId,
+          uri: operation.uri,
+          ...(operation.description === undefined ? {} : { description: operation.description }),
+          ...(operation.criterionIds === undefined
+            ? {}
+            : { criterionIds: [...operation.criterionIds] }),
+        };
+      case 'record_check':
+        return {
+          type: 'record_check',
+          nodeId: itemId,
+          criterionId: operation.criterionId,
+          command: operation.command,
+          exitCode: operation.exitCode,
+          ...(operation.output === undefined ? {} : { output: operation.output }),
+          ...(operation.timedOut === undefined ? {} : { timedOut: operation.timedOut }),
+          ...(operation.durationMs === undefined ? {} : { durationMs: operation.durationMs }),
+        };
+      case 'record_verification':
+        return {
+          type: 'record_verification',
+          itemId,
+          criterionId: operation.criterionId,
+          method: operation.method,
+          outcome: operation.outcome,
+          attempt: operation.attempt,
+          reason: operation.reason,
+          ...(operation.evidenceIds === undefined
+            ? {}
+            : { evidenceIds: [...operation.evidenceIds] }),
+        };
+    }
+  });
+}
+
+/**
+ * 校验提交里需要 state 的引用：
+ * - 事项必须存在且未删除；
+ * - submit_evidence 的 criterionIds、record_check / record_verification 的 criterionId
+ *   必须属于该事项；
+ * - record_verification 的 evidenceIds 必须是该事项当前证据。
+ *
+ * 只检查归属，不判断条件语义；不修改 state。
+ */
+export function assertSubmissionReferences(
+  state: ProjectState,
+  itemId: string,
+  submission: WorkSubmission,
+): void {
+  const item = state.items[itemId];
+  if (item === undefined || item.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${itemId}`, { itemId });
+  }
+  const criterionIds = new Set(item.criteria.map((criterion) => criterion.id));
+  const evidenceIds = new Set(verificationContextFacts(state, item).map((fact) => fact.ref));
+
+  submission.operations.forEach((operation, index) => {
+    const field = `operations[${index}]`;
+    if (operation.type === 'submit_evidence') {
+      for (const criterionId of operation.criterionIds ?? []) {
+        if (!criterionIds.has(criterionId)) {
+          throw new DomainError(
+            'NODE_NOT_FOUND',
+            `验收条件不属于该事项：${criterionId}（事项 ${itemId}）`,
+            { itemId, criterionId, field },
+          );
+        }
+      }
+    }
+    if (operation.type === 'record_check' || operation.type === 'record_verification') {
+      if (!criterionIds.has(operation.criterionId)) {
+        throw new DomainError(
+          'NODE_NOT_FOUND',
+          `验收条件不属于该事项：${operation.criterionId}（事项 ${itemId}）`,
+          { itemId, criterionId: operation.criterionId, field },
+        );
+      }
+    }
+    if (operation.type === 'record_verification') {
+      for (const evidenceId of operation.evidenceIds ?? []) {
+        if (!evidenceIds.has(evidenceId)) {
+          throw new DomainError(
+            'NODE_NOT_FOUND',
+            `证据不属于该事项：${evidenceId}（事项 ${itemId}）`,
+            { itemId, evidenceId, field },
+          );
+        }
+      }
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 提案：复用 buildRecordProposalCommand
+// ---------------------------------------------------------------------------
+
+export interface CompileWorkSubmissionInput {
+  /** submission/v1 JSON；结构见 WorkSubmission。 */
+  submission: unknown;
+  /** 调用方目标（CLI 事项）；与 submission.item 同时存在时必须解析为同一事项。 */
+  item?: string;
+  /** submission 没有 proposalId 时使用；两者都没有则拒绝。 */
+  proposalId?: string;
+}
+
+export interface WorkSubmissionSummary {
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  blocking: number;
+  warning: number;
+  findings: PlanCheckFinding[];
+}
+
+export type CompileWorkSubmissionResult =
+  | (WorkSubmissionSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** command 内嵌的命令，按提交顺序。 */
+      commands: Command[];
+      submission: WorkSubmission;
+      diff: ProposalDiffSummary;
+    })
+  | (WorkSubmissionSummary & {
+      ok: false;
+      commands: Command[];
+      submission: WorkSubmission;
+    });
+
+/**
+ * 把 submission/v1 编译成一条 record_proposal。
+ *
+ * 分工：
+ * - 结构由 parseWorkSubmission 校验；
+ * - 事项按 id / 唯一名称解析，CLI 目标与草案 item 不一致时拒绝；
+ * - 条件 / 证据归属由 assertSubmissionReferences 校验；
+ * - 操作只映射白名单既有命令（submissionCommands）；
+ * - 领域规则由 buildRecordProposalCommand 的 checkPlan + simulatePlan 复用；
+ * - baselineRevision 过期时抛 VERSION_CONFLICT（与其它提案一致）。
+ *
+ * 纯函数：不修改 state、不写事件；批准与应用仍由人完成。
+ */
+export function compileWorkSubmission(
+  state: ProjectState,
+  input: CompileWorkSubmissionInput,
+  context: CommandContext,
+): CompileWorkSubmissionResult {
+  const submission = parseWorkSubmission(input.submission);
+
+  const ref = (input.item ?? submission.item ?? '').trim();
+  if (ref.length === 0) {
+    throw invalid('缺少事项：调用方 item 或提交 item');
+  }
+  const target = resolvePlanTarget(state, ref);
+  if (target.kind !== 'item') {
+    throw new DomainError('NODE_NOT_FOUND', `不是事项：${target.id}`, {
+      item: ref,
+      kind: target.kind,
+    });
+  }
+  if (submission.item !== undefined) {
+    const fromSubmission = resolvePlanTarget(state, submission.item);
+    if (fromSubmission.id !== target.id) {
+      throw invalid(
+        `提交 item 与调用方事项不一致：${submission.item}（${fromSubmission.id}）≠ ${ref}（${target.id}）`,
+        { item: submission.item, target: ref, submissionItemId: fromSubmission.id },
+      );
+    }
+  }
+
+  assertSubmissionReferences(state, target.id, submission);
+  const commands = submissionCommands(target.id, submission);
+  if (commands.length === 0) {
+    throw invalid('提交没有可编译的操作', { itemId: target.id });
+  }
+
+  const proposalId = (submission.proposalId ?? input.proposalId ?? '').trim();
+  if (proposalId.length === 0) {
+    throw invalid('缺少提案 id：提交 proposalId 或调用方生成的 proposalId');
+  }
+  const planId = submission.planId ?? proposalId;
+  const baselineRevision = submission.baseRevision ?? state.project.revision;
+
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason: submission.reason,
+      ...(submission.intent === undefined ? {} : { intent: submission.intent }),
+      commands,
+      expectedRevision: baselineRevision,
+    },
+    context,
+  );
+
+  if (!built.ok) {
+    const stale = built.findings.find((finding) => finding.code === 'baseline_stale');
+    if (stale !== undefined) {
+      throw new DomainError('VERSION_CONFLICT', stale.message, {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        currentRevision: state.project.revision,
+      });
+    }
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      blocking: built.blocking,
+      warning: built.warning,
+      findings: built.findings,
+      commands,
+      submission,
+    };
+  }
+
+  return {
+    ok: true,
+    command: built.command,
+    commands,
+    submission,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    blocking: built.blocking,
+    warning: built.warning,
+    findings: built.findings,
+    diff: built.diff,
+  };
+}

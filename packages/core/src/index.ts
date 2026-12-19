@@ -32,6 +32,7 @@ export * from './capture.js';
 export * from './proposal.js';
 export * from './brief.js';
 export * from './work.js';
+export * from './assignment.js';
 export * from './thread.js';
 export * from './mission.js';
 export * from './delivery-review.js';

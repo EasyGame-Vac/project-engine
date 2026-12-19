@@ -96,12 +96,14 @@ import {
   buildScope,
   buildVersionRetro,
   buildWorkContract,
+  buildWorkAssignment,
   buildWorkEpisode,
   buildWorkThread,
   changesForItem,
   checkPlan,
   checkVersionDraft,
   compileConvergeDraft,
+  compileWorkSubmission,
   compileVersionDraftIncremental,
   compileVersionDraftStructure,
   compileVersionDraftWiring,
@@ -223,6 +225,7 @@ import {
   type VersionBrief,
   type VersionRetro,
   type WorkBrief,
+  type WorkAssignment,
   type WorkContract,
   type WorkEpisode,
   type WorkReconcile,
@@ -421,6 +424,12 @@ const HELP = `研发中台 CLI（rdhub）
   work ack <事项> --code <code> --entity <id> --reason <原因> [--json]
                                        确认一条当前契约偏差：只追加 work.deviation_acknowledged，
                                        不改事项 / 条件 / 证据 / 状态；旧确认在新契约下不再适用
+  work assign <事项> [--limit N] [--json]
+                                       作业单 assignment/v1：brief / work / verify / capture 定长切片 +
+                                       submission/v1 合同（白名单操作、上限、模板、后续步骤）；只读
+  work submit <事项> --from <文件> [--dry-run] [--json]
+                                       把 submission/v1 结果编译成一条 record_proposal（内嵌既有命令）；
+                                       --dry-run 只校验与预演，不落库；批准与应用仍由 plan 完成
   challenge <事项> [--json]            反证投影 challenge/v1：每条验收条件的覆盖状态、计数与固定排序
                                        （只读；unknown 不算通过，本轮不作为门禁）
   challenge context <事项> [--limit N] [--json]
@@ -1333,6 +1342,135 @@ function renderWorkEpisode(episode: WorkEpisode, workContract: WorkContract): st
   }
   lines.push('');
   lines.push(`revision：${episode.revision}（生成于 ${episode.generatedAt}）`);
+  return lines.join('\n');
+}
+
+/**
+ * 作业单的人读分节：只做摘要与合同提示；--json 时才输出完整 assignment/v1。
+ * 不在这里重判验收或验证状态，全部来自核心投影。
+ */
+function renderWorkAssignment(assignment: WorkAssignment): string {
+  const lines: string[] = [];
+  lines.push(`作业单：${assignment.target.name}  (id=${assignment.target.id})`);
+  lines.push(
+    `  类型：${assignment.target.type}  状态：${assignment.target.status}  进度：${formatPercent(
+      assignment.target.progress,
+    )}  所属版本：${assignment.target.versionId ?? '（无）'}`,
+  );
+  if (assignment.target.goal) lines.push(`  目标说明：${assignment.target.goal}`);
+  lines.push('');
+
+  const brief = assignment.brief;
+  lines.push(`验收：${brief.acceptance.accepted ? '通过' : '未通过'}`);
+  for (const reason of brief.acceptance.reasons) lines.push(`  - ${reason}`);
+  lines.push(
+    `  条件：${brief.criteria.entries.length}/${brief.criteria.total}${
+      brief.criteria.truncated ? '（已截断）' : ''
+    }`,
+  );
+  for (const criterion of brief.criteria.entries) {
+    const mark = criterion.status === 'met' ? '✓' : criterion.status === 'unmet' ? '✗' : '?';
+    lines.push(
+      `    ${mark} ${criterion.description}${criterion.required ? '（必要）' : '（可选）'}  id=${criterion.id}`,
+    );
+  }
+  lines.push(
+    `  缺口：${brief.gaps.entries.length}/${brief.gaps.total}${
+      brief.gaps.truncated ? '（已截断）' : ''
+    }`,
+  );
+  for (const gap of brief.gaps.entries) {
+    lines.push(`    - [${gap.severity}] ${gap.code}：${gap.message}`);
+  }
+  lines.push(
+    `  依赖阻塞：${brief.dependencies.blocked ? '是' : '否'}  下一步：${brief.next.primary ?? '（无）'}`,
+  );
+  lines.push('');
+
+  const work = assignment.work;
+  lines.push(`裁决：${work.verdict} · ${work.verdictReason}`);
+  lines.push(`  现在可完成：${work.readyToComplete ? '是' : '否'}`);
+  for (const reason of work.blockingReasons.entries) lines.push(`    阻断：${reason}`);
+  for (const warning of work.reviewWarnings) {
+    lines.push(`    提醒 [${warning.code}]：${warning.message}`);
+  }
+  const checks = work.checks.entries.filter((check) => check.outcome !== 'none');
+  if (checks.length > 0) {
+    lines.push('  检查：');
+    for (const check of checks) {
+      lines.push(
+        `    - ${check.criterionId}：${check.outcome}${
+          check.exitCode === null ? '' : `（退出码 ${check.exitCode}）`
+        }`,
+      );
+    }
+  }
+  lines.push(`  待决问题：${work.openQuestions.entries.length}/${work.openQuestions.total}`);
+  for (const question of work.openQuestions.entries) {
+    lines.push(`    ? [${question.source}] ${question.question}`);
+  }
+  lines.push(
+    `  推进记录：${work.records.entries.length}/${work.records.total}  证据：${work.evidence.entries.length}/${work.evidence.total}`,
+  );
+  lines.push('');
+
+  const verification = assignment.verification;
+  lines.push(
+    `验证台账：${verification.criteria.entries.length}/${verification.criteria.total}${
+      verification.criteria.truncated ? '（已截断）' : ''
+    }`,
+  );
+  if (verification.criteria.entries.length === 0) lines.push('  （无验收条件）');
+  for (const criterion of verification.criteria.entries) {
+    lines.push(
+      `  - ${criterion.description ?? criterion.criterionId}（${criterion.criterionId}）：${criterion.status}`,
+    );
+    if (criterion.latest !== null) {
+      lines.push(
+        `      最新：${criterion.latest.method}/${criterion.latest.outcome}${
+          criterion.latest.stale ? '（已过期）' : ''
+        } · ${criterion.latest.recordedAt}`,
+      );
+    }
+  }
+  if (verification.hints.entries.length > 0) {
+    lines.push('  提示：');
+    for (const hint of verification.hints.entries) {
+      lines.push(`    - ${hint.code}：${hint.message}`);
+    }
+  }
+  lines.push('');
+
+  if (assignment.capture.hints.entries.length > 0) {
+    lines.push('收工提示：');
+    for (const hint of assignment.capture.hints.entries) {
+      lines.push(`  - [${hint.severity}] ${hint.code}：${hint.message}`);
+    }
+    lines.push('');
+  }
+
+  const submission = assignment.submission;
+  lines.push(
+    `提交合同 ${submission.schemaVersion}（事项 ${submission.item}，基线 revision ${submission.baseRevision}）：`,
+  );
+  lines.push(
+    `  上限：操作 ${submission.limits.operations} 条  文本 ${submission.limits.text} 字  证据 ${submission.limits.evidence} 条`,
+  );
+  for (const operation of submission.operations) {
+    lines.push(
+      `  - ${operation.type} → ${operation.command}  必填：${operation.required.join(
+        ', ',
+      )}${operation.optional.length === 0 ? '' : `  可选：${operation.optional.join(', ')}`}`,
+    );
+  }
+  lines.push('  模板（result.json）：');
+  for (const line of JSON.stringify(submission.template, null, 2).split('\n')) {
+    lines.push(`    ${line}`);
+  }
+  lines.push('  步骤：');
+  submission.steps.forEach((step, index) => lines.push(`    ${index + 1}. ${step}`));
+  lines.push('');
+  lines.push(`revision：${assignment.revision}（生成于 ${assignment.generatedAt}）`);
   return lines.join('\n');
 }
 
@@ -8978,6 +9116,141 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 作业单：只读投影 assignment/v1，复用 brief / work / verify / capture。
+   * generatedAt 注入 project.updatedAt，同一 revision 输出稳定；不产生事件。
+   */
+  async 'work assign'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub work assign <事项> [--limit N] [--json]');
+    const rawLimit = flagString(args.flags, 'limit');
+    let limit: number | undefined;
+    if (rawLimit !== undefined) {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1) fail('--limit 必须是正整数');
+      limit = parsed;
+    }
+    const { state } = await loadModel(ctx, args);
+    let assignment: WorkAssignment;
+    try {
+      assignment = buildWorkAssignment(state, ref, {
+        generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(assignment);
+      return;
+    }
+    process.stdout.write(`${renderWorkAssignment(assignment)}\n`);
+  },
+
+  /**
+   * 提交作业结果：submission/v1 → 一条 record_proposal（内嵌既有命令）。
+   * 先结构 / 引用校验，再由 buildRecordProposalCommand 逐条预演；
+   * --dry-run 不落库，绝不批准或应用。
+   */
+  async 'work submit'(ctx, args) {
+    const ref = args.positionals[0];
+    const file = flagString(args.flags, 'from');
+    if (!ref || file === undefined) {
+      fail('用法：rdhub work submit <事项> --from <文件> [--dry-run] [--json]');
+    }
+    let submission: unknown;
+    try {
+      submission = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取提交文件：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let compiled: ReturnType<typeof compileWorkSubmission>;
+    try {
+      compiled = compileWorkSubmission(
+        state,
+        { submission, item: ref, proposalId: `proposal:${randomUUID()}` },
+        createSystemContext({ actor: { id: 'work-submit', type: 'agent' } }),
+      );
+    } catch (error) {
+      failDomain(error);
+    }
+
+    if (!compiled.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: compiled.proposalId,
+          planId: compiled.planId,
+          baselineRevision: compiled.baselineRevision,
+          blocking: compiled.blocking,
+          warning: compiled.warning,
+          findings: compiled.findings,
+        });
+      } else {
+        const lines = [
+          `提交未记录：${compiled.blocking} 个 blocking / ${compiled.warning} 个 warning`,
+        ];
+        for (const finding of compiled.findings) {
+          const where =
+            finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 work submit；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: compiled.proposalId,
+      planId: compiled.planId,
+      baselineRevision: compiled.baselineRevision,
+      commands: compiled.commands.length,
+      check: { blocking: compiled.blocking, warning: compiled.warning },
+      diff: compiled.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '提交可落成提案（未写入）：',
+        `  提案：${compiled.proposalId}（变更集 ${compiled.planId}）`,
+        `  基线 revision：${compiled.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${compiled.commands.length} 条  blocking ${compiled.blocking} / warning ${compiled.warning}`,
+        `  diff：+${compiled.diff.added} ~${compiled.diff.updated} -${compiled.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [compiled.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${compiled.proposalId}`,
+      `  变更集：${compiled.planId}`,
+      `  基线 revision：${compiled.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${compiled.commands.length} 条  blocking ${compiled.blocking} / warning ${compiled.warning}`,
+      `  diff：+${compiled.diff.added} ~${compiled.diff.updated} -${compiled.diff.removed}`,
+      `  批准：rdhub plan approve ${compiled.proposalId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
    * 工作线程：一个事项的全部回合 + 当前未决，复用核心 thread/v1。
    * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
    */
@@ -12079,6 +12352,10 @@ async function main(): Promise<void> {
   }
   // work 默认是单段命令（work <事项>）；只有 work close / work contract / work ack 才是子命令。
   if (first === 'work' && (second === 'close' || second === 'contract' || second === 'ack')) {
+    key = `work ${second}`;
+  }
+  // work assign / work submit 同样是子命令；单独判断，保持既有分支不变。
+  if (first === 'work' && (second === 'assign' || second === 'submit')) {
     key = `work ${second}`;
   }
   // capture 默认是单段只读命令（capture <事项>）；只有 capture propose 才是写入子命令。
