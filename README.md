@@ -109,6 +109,9 @@ node packages/cli/bin/rdhub.mjs status <节点> in_progress
 node packages/cli/bin/rdhub.mjs progress <叶节点> 60
 node packages/cli/bin/rdhub.mjs evidence <节点> --uri <链接> --description "说明"
 node packages/cli/bin/rdhub.mjs check <节点> --criterion <条件 id> -- pnpm test
+node packages/cli/bin/rdhub.mjs witness <节点>
+node packages/cli/bin/rdhub.mjs witness bind <节点> --criterion <条件 id> -- pnpm test
+node packages/cli/bin/rdhub.mjs witness run <节点> --criterion <条件 id>
 node packages/cli/bin/rdhub.mjs status <节点> review
 node packages/cli/bin/rdhub.mjs complete <节点> --reason "验收通过"
 ```
@@ -154,6 +157,28 @@ node packages/cli/bin/rdhub.mjs plan apply demo-proposal
 节点可以用 **id / 唯一名称 / 路径** 引用；重名会返回 `AMBIGUOUS_NODE` 和候选路径。完整命令见 `pnpm rdhub --help` 或 `packages/cli`。
 
 `check` 在本地执行 `--` 后的命令，记录退出码与输出尾部（默认最多 2000 字符，`--no-output` 可关闭）；检查失败也会记录。它是检查事实，不是服务端的执行证明。
+
+### 见证：可执行主张，不是正确性证明
+
+```bash
+# 绑定见证：只追加 criterion.witness_set，不执行命令；清除 = command 为 null 的同一命令（Web 表单提供清除）
+node packages/cli/bin/rdhub.mjs witness bind <事项> --criterion <条件 id> -- pnpm test
+# 读回：每条件的最新绑定与最近一条同命令检查（只读）
+node packages/cli/bin/rdhub.mjs witness <事项>
+# 显式执行：在本地依次运行已绑定命令，并经 record_check 记录退出码 / 输出尾部 / 耗时
+node packages/cli/bin/rdhub.mjs witness run <事项> --criterion <条件 id>
+```
+
+必要验收条件**显式绑定**见证后，完成门禁追加一条约束：最近一条与绑定命令相同的检查必须存在、未过期，且退出码等于期望退出码。边界必须说清：
+
+- **见证是可执行主张，不是正确性证明**：它只说明「这条命令在本地跑过、得到某个退出码」，不判断代码是否正确，也不证明条件语义真的被覆盖。
+- **通过不等于条件 met**：见证不写 `met`、不替代证据，也不替代独立审查或交付裁决；完成仍要过原有验收门禁（版本还要 ship 裁决）。
+- **命令只在本地 CLI 执行，不是沙箱**：服务端与 Web 不执行命令，只接收 `record_check` 事实；没有隔离、签名或服务端复核，信任不超过提交者的权限与诚实度。
+- **绑定可清除、可审计**：每次绑定 / 清除都追加带 `from` 的事件，历史保留；清除后门禁约束随之消失。
+- **改动后过期是保守提示**：检查之后同一事项又有改动、重开或条件重置时，旧结论标为过期并按「未运行」处理；它只按事件先后判断，不判断改动是否真的影响该条件，也不保证没有事件就等于代码没变。
+- **没有绑定就没有行为变化**：未绑定条件的检查口径与完成门禁完全不变。
+
+协议口径见 [实现决策](docs/实现决策.md) §57。
 
 ### 版本草案：先拉上下文，再检查，最后落地
 
