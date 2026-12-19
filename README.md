@@ -92,6 +92,11 @@ node packages/cli/bin/rdhub.mjs inquiry ask "登录用 Cookie 还是 Token？" -
 node packages/cli/bin/rdhub.mjs inquiry answer <问询 id> --option 1 --reason "与现有鉴权保持一致"
 node packages/cli/bin/rdhub.mjs risk dispose <风险> mitigate --reason "准备降级方案" --review-at 2026-12-31
 node packages/cli/bin/rdhub.mjs risk dispositions --risk <风险>
+node packages/cli/bin/rdhub.mjs reality <版本>
+node packages/cli/bin/rdhub.mjs reality declare <事项> --path packages/core/src --reason "核心代码"
+node packages/cli/bin/rdhub.mjs reality git <版本> --from <rev> --out changes.json
+node packages/cli/bin/rdhub.mjs reality context <版本> --limit 5
+node packages/cli/bin/rdhub.mjs reality propose --from reality-draft.json
 node packages/cli/bin/rdhub.mjs show <节点>
 node packages/cli/bin/rdhub.mjs status <节点> in_progress
 node packages/cli/bin/rdhub.mjs progress <叶节点> 60
@@ -392,6 +397,60 @@ node packages/cli/bin/rdhub.mjs change record <事项> --from-git HEAD --summary
 它不替代验收、依赖、ready 或交付裁决，也不是代码审查或知识库，不改变事项状态或字段。
 git 采集只在 CLI 本地执行；核心与 Web 不运行 git。协议口径见
 [实现决策](docs/实现决策.md) §33。
+
+### 工程现实：路径声明是意图，漂移是启发式提示
+
+```bash
+# 1. 声明事项拥有的路径：只追加 item.paths_declared；0–20 条相对路径，
+#    拒绝绝对路径与 ..；--dry-run 只预演，不改事项状态 / 进度 / 验收 / 证据
+node packages/cli/bin/rdhub.mjs reality declare <事项> \
+  --path packages/core/src/login.ts --path packages/core/src/auth \
+  --reason "登录模块"
+node packages/cli/bin/rdhub.mjs reality declare <事项> --reason "暂无路径" --dry-run
+
+# 2. 读工程现实对账（只读）：每事项最新声明、最新改动 / 证据 / 检查 / 审查 / 完成
+#    revision、覆盖计数与固定 code 顺序的启发式漂移
+node packages/cli/bin/rdhub.mjs reality <版本>
+node packages/cli/bin/rdhub.mjs reality <版本> --json
+
+# 3. 从本机 git 归属改动（只读项目；--out 只写本地文件）：
+#    唯一命中生成 record_change 草案，多命中 ambiguous 只列候选，无命中 unassigned
+node packages/cli/bin/rdhub.mjs reality git <版本> --from <rev> --out changes.json
+#    草案是 { commands } 提案形状：先审查，再走提案路径
+node packages/cli/bin/rdhub.mjs plan check changes.json
+
+# 4. 读上下文与草案合同（只读）：版本承诺 / 子句、事项路径与漂移、
+#    最近改动 / 证据 / 检查 / 审查、命令白名单、上限与截断
+node packages/cli/bin/rdhub.mjs reality context <版本> --limit 5
+
+# 5. 成案：reality-draft/v1 → 一条 record_proposal；批准并应用后才追加内嵌事件
+cat > reality-draft.json <<'JSON'
+{
+  "schemaVersion": "reality-draft/v1",
+  "version": "<版本>",
+  "reason": "收敛工程现实",
+  "operations": [
+    {
+      "type": "declare_item_paths",
+      "item": "<事项>",
+      "paths": ["packages/core/src"],
+      "reason": "核心代码"
+    }
+  ]
+}
+JSON
+node packages/cli/bin/rdhub.mjs reality propose --from reality-draft.json --dry-run
+node packages/cli/bin/rdhub.mjs reality propose --from reality-draft.json
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+```
+
+**漂移是启发式提示，不是门禁；路径声明是意图，不是覆盖证明；改动事实不是审查或验收。**
+`reality` 只读，不写 state、不产生事件；提示固定 `heuristic: true`，同一 code 每事项最多一条，
+不阻断命令，也不改变 `ready / complete / ship`。路径声明只追加 `item.paths_declared`，
+不改变事项状态、验收条件、证据或进度；覆盖按「相等或目录前缀」判断，未声明的改动不在对账范围内。
+`reality git` 只在 CLI 本地运行 git，归属是确定性的路径匹配草案，不自动写入项目；
+`reality propose` 只记录提案，批准与应用仍由人完成。协议口径见 [实现决策](docs/实现决策.md) §52。
 
 ### 问询：待回答的事实，不是门禁
 
@@ -916,6 +975,8 @@ node packages/cli/bin/rdhub.mjs mcp --project <项目 id 或名称>
 | 提案 | `propose_plan` | `commands`、`reason`、`proposalId`、`planId?`、`intent?`、`expectedRevision?` | 先 `checkPlan`，再只记录提案；不批准、不应用 |
 | 只读 | `memory_review` | `version?`、`since?`、`limit?` | 记忆复核 `memory-review/v1`：窗口、结论、假设、计数与截断；不写库 |
 | 提案 | `propose_memory` | `draft` | 记忆草案 `memory-draft/v1` 只落一条提案；不批准、不应用 |
+| 只读 | `reality_context` | `version`、`limit?` | 工程现实上下文 `reality-context/v1`：承诺 / 子句、路径与漂移、最近事实、命令白名单、上限与截断；不运行 git、不写库 |
+| 提案 | `propose_reality` | `draft`、`dryRun?` | 工程现实草案 `reality-draft/v1` 只落一条提案；不批准、不应用、不暴露裁决入口 |
 
 - **边界**：MCP 只是传输与工具发现，不新增门禁；Agent 仍受现有提案门禁与验收门禁约束。
   工具清单不包含 `complete_node` / `cancel_node` / `delete_node` / 批准或应用提案等不可逆入口；
