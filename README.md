@@ -555,6 +555,51 @@ node packages/cli/bin/rdhub.mjs work ack <事项> --code challenge_refuted --ent
 记录反证不改变事项状态、验收条件、证据或进度，也不替代验收门禁、独立审查或交付裁决。
 协议口径见 [实现决策](docs/实现决策.md) §51。
 
+### 验证：尝试记录，不是验收通过
+
+```bash
+# 1. 读验证台账（只读）：每个条件的主张基线（最新证据 / 检查 / 改动 / 审查）、
+#    历次尝试（独立性 / 陈旧）、状态、固定 hints、计数与截断
+node packages/cli/bin/rdhub.mjs verify <事项>
+node packages/cli/bin/rdhub.mjs verify <事项> --json
+
+# 2. 读上下文与草案合同（只读）：主张基线、条件与已有尝试、可引用事实 ref、上限与 hints
+node packages/cli/bin/rdhub.mjs verify context <事项> --limit 5
+
+# 3. 直接记录一次验证尝试：只追加 verification.recorded，不改事项 / 条件 / 证据 / 进度；
+#    事项必须处于 review；--evidence 可重复，--dry-run 只预演不落库
+node packages/cli/bin/rdhub.mjs verify record <事项> \
+  --criterion <条件 id> --method test --outcome survived \
+  --attempt "补跑回归用例，全部通过" --reason "复核上次反例" \
+  --evidence <证据 id>
+node packages/cli/bin/rdhub.mjs verify record <事项> \
+  --criterion <条件 id> --method test --outcome survived \
+  --attempt "补跑回归用例，全部通过" --reason "复核上次反例" --dry-run
+
+# 4. 或先成案：导出骨架 → 填写 → 一条 record_proposal，人批准并应用后才落 verification.recorded
+node packages/cli/bin/rdhub.mjs verify draft <事项> --out verification-draft.json
+node packages/cli/bin/rdhub.mjs verify propose --from verification-draft.json --dry-run
+node packages/cli/bin/rdhub.mjs verify propose --from verification-draft.json
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意记录"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+
+# 5. 未解决的 refuted 进入回合对账（blocking），确认要留理由；新的 survived 才让它消失
+node packages/cli/bin/rdhub.mjs work <事项>
+node packages/cli/bin/rdhub.mjs work ack <事项> --code verification_refuted --entity <条件 id> --reason "已复核，接受该反驳"
+```
+
+`method` 固定为 `counterexample | test | inspection | question`，`outcome` 固定为
+`refuted | survived | unknown`；`unknown` 不能当作通过。提示码
+`no_attempt / refuted_outcome / unknown_outcome / self_attempt / unknown_actor / stale_attempt / refuted_unresolved`
+只是启发式注意力。`verify draft` 为每个当前条件导出一条占位操作（默认 `outcome=unknown`）；
+空事项得到空 `operations`，需先补条件才能成案。MCP 对应 `verification_context`（只读）与
+`propose_verification`（只写提案，不批准、不应用）。
+
+**验证是尝试记录，不是验收通过；独立性是 actor 快照，不是证明；`refuted` 进入契约对账但可被 ack，不是自动否决。**
+记录验证不改变事项状态、验收条件、证据或进度，也不替代验收门禁、独立审查或交付裁决。
+`self` 不会因为多记一条就变成 `independent`，`unknown` 也不算通过。
+协议口径见 [实现决策](docs/实现决策.md) §53。
+
 ### 收工归档：整理本回合事实，不是验收、完成或审查结论
 
 ```bash
