@@ -1,13 +1,22 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  DELEGATION_GRANT_CODES,
+  DELEGATION_MAX_APPROVALS_LIMIT,
+  DELEGATION_MAX_APPROVALS_MIN,
+  DELEGATION_MAX_COMMANDS_LIMIT,
+  DELEGATION_MAX_COMMANDS_MIN,
   INTAKE_ENTITY_KINDS,
   PROPOSAL_COMMAND_LIMIT,
+  buildDelegationLedger,
   buildIntakeContext,
   checkPlan,
   createSystemContext,
+  previewDelegation,
   projectProposals,
   simulatePlan,
   type Command,
+  type DelegationGrantCode,
+  type DelegationPreview,
   type IntakeContext,
   type IntakeEntityKind,
   type IntakeEntityMatch,
@@ -25,13 +34,26 @@ import {
 } from '@project-engine/core';
 import { commandBatchRequestSchema } from '@project-engine/schema';
 import { PageHeader } from '../components/PageHeader';
-import { ProposalDetail, intentSummary } from './Inbox';
+import { Tag } from '../components/Pills';
+import { ProposalDetail, PROPOSAL_STATUS_LABEL, inboxErrorText, intentSummary } from './Inbox';
 import {
   api,
   ApiError,
   type CommandBatchResult,
   type VersionQa,
 } from '../lib/api';
+import { formatDateTime } from '../lib/format';
+import {
+  delegationBudgetText,
+  delegationGrantLabel,
+  delegationGrantText,
+  delegationGrantTypeText,
+  delegationPolicyCommand,
+  normalizeDelegationPolicyForm,
+  normalizeDelegationPreviewForm,
+  proposalDelegationBadge,
+  revokeDelegationPolicyForm,
+} from './proposal';
 import { canWrite, type PageProps } from './shared';
 
 // ---------------------------------------------------------------------------
@@ -521,7 +543,346 @@ function StepList({ result }: { result: CommandBatchResult }) {
   );
 }
 
-export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: PageProps) {
+// ---------------------------------------------------------------------------
+// 授权与监督：独立分节，所有写入都经 onRunCommands
+// ---------------------------------------------------------------------------
+
+function DelegationPanel({
+  state,
+  proposals,
+  writable,
+  onRunCommands,
+}: {
+  state: ProjectState;
+  proposals: readonly ProposalRecord[];
+  writable: boolean;
+  onRunCommands: PageProps['onRunCommands'];
+}) {
+  const ledger = useMemo(
+    () => buildDelegationLedger(state, proposals),
+    [state, proposals],
+  );
+  const currentPolicy = ledger.policy;
+
+  const [grants, setGrants] = useState<DelegationGrantCode[]>([]);
+  const [maxCommands, setMaxCommands] = useState('5');
+  const [maxApprovals, setMaxApprovals] = useState('10');
+  const [reason, setReason] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const preview: DelegationPreview | null = useMemo(() => {
+    const parsed = normalizeDelegationPreviewForm({ grants, maxCommands, maxApprovals });
+    if (!parsed.ok) return null;
+    try {
+      return previewDelegation(state, parsed.value, proposals);
+    } catch {
+      // 预览是只读提示：失败就不显示，不改变表单与提案。
+      return null;
+    }
+  }, [state, proposals, grants, maxCommands, maxApprovals]);
+
+  const toggleGrant = (code: DelegationGrantCode) => {
+    setGrants((previous) =>
+      DELEGATION_GRANT_CODES.filter((candidate) =>
+        candidate === code ? !previous.includes(candidate) : previous.includes(candidate),
+      ),
+    );
+    setNotice(null);
+  };
+
+  const run = (revoke: boolean) => {
+    if (busy || !writable) return;
+    const result = revoke
+      ? revokeDelegationPolicyForm(reason, currentPolicy)
+      : normalizeDelegationPolicyForm({ grants, maxCommands, maxApprovals, reason });
+    if (!result.ok) {
+      // 非法输入在本地失败：不构造请求，也不调用 onRunCommands。
+      setError(result.message);
+      setNotice(null);
+      return;
+    }
+    const command = delegationPolicyCommand(result.value);
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    void (async () => {
+      try {
+        await onRunCommands([command]);
+        setNotice(
+          revoke
+            ? '已撤销授权（记录空授权）'
+            : `已记录授权：${delegationGrantText(result.value.grants)}`,
+        );
+        setReason('');
+        if (revoke) setGrants([]);
+      } catch (caught) {
+        setError(inboxErrorText(caught));
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  return (
+    <section className="panel plan-delegation">
+      <div className="panel-head">
+        <h2>授权与监督</h2>
+        <span className="muted small">
+          授权只来自 delegation.policy_recorded；最新一条即当前策略，空授权表示撤销
+        </span>
+      </div>
+
+      <div className="delegation-summary">
+        <section className="delegation-block">
+          <h3>当前授权</h3>
+          {currentPolicy === null ? (
+            <p className="muted small">
+              还没有授权记录。记录后 Agent 的提案才可能在授权范围内被代批。
+            </p>
+          ) : (
+            <>
+              <p>
+                <Tag tone={ledger.revoked ? 'warn' : 'ok'}>
+                  {ledger.revoked ? '已撤销' : '生效中'}
+                </Tag>{' '}
+                <strong>{delegationGrantText(ledger.grants)}</strong>
+              </p>
+              <p className="muted small">
+                策略 <code>{currentPolicy.policyId}</code> · r{currentPolicy.projectRevision} ·{' '}
+                {formatDateTime(currentPolicy.recordedAt)} · {currentPolicy.actorId}
+              </p>
+              <p className="muted small">原因：{currentPolicy.reason}</p>
+            </>
+          )}
+        </section>
+
+        <section className="delegation-block">
+          <h3>预算</h3>
+          {ledger.budget === null ? (
+            <p className="muted small">（无策略）</p>
+          ) : (
+            <>
+              <p>批准预算：{delegationBudgetText(ledger.budget)}</p>
+              <p className="muted small">
+                每份提案最多 {ledger.budget.maxCommands} 条命令
+                {ledger.budget.active ? '' : '（授权已撤销，预算不再生效）'}
+              </p>
+            </>
+          )}
+        </section>
+      </div>
+
+      <section className="delegation-block">
+        <h3>策略历史</h3>
+        {ledger.policyHistory.length === 0 ? (
+          <p className="muted small">还没有策略历史。</p>
+        ) : (
+          <ul className="delegation-history">
+            {ledger.policyHistory.map((entry) => (
+              <li key={entry.eventId} className={entry.current ? 'is-current' : undefined}>
+                <div className="delegation-history-head">
+                  <Tag tone={entry.revoked ? 'warn' : 'muted'}>
+                    {entry.revoked ? '撤销' : '授权'}
+                  </Tag>
+                  {entry.current ? <Tag tone="ok">当前</Tag> : null}
+                  <code>{entry.policyId}</code>
+                  <span className="muted small">
+                    r{entry.projectRevision} · {formatDateTime(entry.recordedAt)} ·{' '}
+                    {entry.actorId}
+                  </span>
+                </div>
+                <p>
+                  {delegationGrantText(entry.grants)} · 每份提案最多 {entry.maxCommands} 条命令
+                  · 累计 {entry.maxApprovals} 次批准
+                </p>
+                <p className="muted small">原因：{entry.reason}</p>
+              </li>
+            ))}
+          </ul>
+        )}
+        {ledger.policyHistoryTruncated ? (
+          <p className="muted small">
+            … 另有 {ledger.policyHistoryTotal - ledger.policyHistory.length} 条未显示（截断）
+          </p>
+        ) : null}
+      </section>
+
+      <section className="delegation-block">
+        <h3>代批历史</h3>
+        {ledger.approvals.length === 0 ? (
+          <p className="muted small">还没有代批记录。</p>
+        ) : (
+          <ul className="delegation-history">
+            {ledger.approvals.map((entry) => (
+              <li key={`${entry.proposalId}-${entry.approvalEventId}`}>
+                <div className="delegation-history-head">
+                  <Tag tone="accent">代批</Tag>
+                  <code>{entry.proposalId}</code>
+                  <span className="muted small">
+                    {PROPOSAL_STATUS_LABEL[entry.status]} · 批准 r{entry.approvalRevision} ·
+                    应用 {entry.appliedRevision === null ? '未应用' : `r${entry.appliedRevision}`}
+                  </span>
+                </div>
+                <p className="muted small">
+                  来源策略 <code>{entry.policyId}</code>（{delegationGrantText(entry.grantCodes)}）
+                  · 命令 {entry.commandCount}：{entry.commandSummary || '（无）'}
+                </p>
+              </li>
+            ))}
+          </ul>
+        )}
+        {ledger.approvalsTruncated ? (
+          <p className="muted small">
+            … 另有 {ledger.approvalsTotal - ledger.approvals.length} 次未显示（截断）
+          </p>
+        ) : null}
+      </section>
+
+      <form
+        className="delegation-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          run(false);
+        }}
+      >
+        <fieldset className="delegation-grants" disabled={busy || !writable}>
+          <legend>授权码（0–3 条；全不选并用「撤销授权」记录空授权）</legend>
+          {DELEGATION_GRANT_CODES.map((code) => (
+            <label key={code} className="delegation-grant">
+              <input
+                type="checkbox"
+                checked={grants.includes(code)}
+                onChange={() => toggleGrant(code)}
+              />
+              <span>
+                <strong>{delegationGrantLabel(code)}</strong> <code>{code}</code>
+              </span>
+              <span className="muted small">覆盖：{delegationGrantTypeText(code)}</span>
+            </label>
+          ))}
+        </fieldset>
+
+        <div className="delegation-budget-row">
+          <label className="field">
+            <span>
+              每份提案最多命令数（{DELEGATION_MAX_COMMANDS_MIN}–{DELEGATION_MAX_COMMANDS_LIMIT}）
+            </span>
+            <input
+              type="number"
+              min={DELEGATION_MAX_COMMANDS_MIN}
+              max={DELEGATION_MAX_COMMANDS_LIMIT}
+              value={maxCommands}
+              onChange={(event) => {
+                setMaxCommands(event.target.value);
+                setNotice(null);
+              }}
+              disabled={busy || !writable}
+            />
+          </label>
+          <label className="field">
+            <span>
+              累计最多批准次数（{DELEGATION_MAX_APPROVALS_MIN}–{DELEGATION_MAX_APPROVALS_LIMIT}）
+            </span>
+            <input
+              type="number"
+              min={DELEGATION_MAX_APPROVALS_MIN}
+              max={DELEGATION_MAX_APPROVALS_LIMIT}
+              value={maxApprovals}
+              onChange={(event) => {
+                setMaxApprovals(event.target.value);
+                setNotice(null);
+              }}
+              disabled={busy || !writable}
+            />
+          </label>
+        </div>
+
+        <label className="field">
+          <span>原因（必填，1–2000 字）</span>
+          <input
+            type="text"
+            value={reason}
+            onChange={(event) => {
+              setReason(event.target.value);
+              setNotice(null);
+            }}
+            placeholder="为什么授权 / 撤销；会随策略事件保存"
+            disabled={busy || !writable}
+          />
+        </label>
+
+        {error ? <p className="notice notice-warn">{error}</p> : null}
+        {notice ? <p className="notice notice-ok">{notice}</p> : null}
+        {writable ? null : (
+          <p className="muted small">只读成员可以查看授权与历史，但不能记录或撤销。</p>
+        )}
+
+        <div className="delegation-actions">
+          <button type="submit" className="primary" disabled={busy || !writable}>
+            {busy ? '提交中…' : '记录授权'}
+          </button>
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => run(true)}
+            disabled={busy || !writable}
+          >
+            撤销授权
+          </button>
+        </div>
+      </form>
+
+      <section className="delegation-block">
+        <h3>影响预览（只读）</h3>
+        {preview === null ? (
+          <p className="muted small">填写合法的授权码与预算后显示：不落库、不改提案。</p>
+        ) : proposals.length === 0 ? (
+          <p className="muted small">还没有提案可预览。</p>
+        ) : (
+          <>
+            <p>{preview.summary}</p>
+            <p className="muted small">
+              重放预算：已用 {preview.budget.used}/{preview.budget.max} · 剩余{' '}
+              {preview.budget.remaining}
+              {preview.budget.exhausted ? '（已用尽）' : ''}
+            </p>
+            {preview.matches.length === 0 ? (
+              <p className="muted small">没有提案会被代批。</p>
+            ) : (
+              <ul className="delegation-history">
+                {preview.matches.map((match) => (
+                  <li key={match.proposalId}>
+                    <div className="delegation-history-head">
+                      <code>{match.proposalId}</code>
+                      <span className="muted small">
+                        变更集 {match.planId} · 命令 {match.commandCount} ·{' '}
+                        {PROPOSAL_STATUS_LABEL[match.status]}
+                      </span>
+                    </div>
+                    <p className="muted small">
+                      {delegationGrantText(match.grantCodes)} · 代批后剩余预算{' '}
+                      {match.remainingAfter}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {preview.matchesTruncated ? (
+              <p className="muted small">
+                … 另有 {preview.matched - preview.matches.length} 份未显示（截断；全量{' '}
+                {preview.matched} 份）
+              </p>
+            ) : null}
+          </>
+        )}
+      </section>
+    </section>
+  );
+}
+
+export function PlanReviewPage({ workspace, me, onReload, onRunCommands, selectedNodeId }: PageProps) {
   const state = workspace.service.state;
   const projectId = state.project.id;
   const currentRevision = state.project.revision;
@@ -1025,14 +1386,37 @@ export function PlanReviewPage({ workspace, me, onReload, selectedNodeId }: Page
             <p className="muted small">还没有提案。粘贴或上传计划后点击「存为提案」。</p>
           ) : (
             <ul className="plan-proposal-list">
-              {proposals.map((proposal) => (
-                <li key={proposal.proposalId} className="plan-proposal-item">
-                  <ProposalDetail proposal={proposal} currentRevision={currentRevision} />
-                </li>
-              ))}
+              {proposals.map((proposal) => {
+                const badge = proposalDelegationBadge(state, proposal);
+                return (
+                  <li key={proposal.proposalId} className="plan-proposal-item">
+                    {badge ? (
+                      <p className="plan-proposal-delegation">
+                        <Tag
+                          tone={badge.kind === 'delegated' ? 'accent' : 'muted'}
+                          title={badge.title}
+                        >
+                          {badge.label}
+                        </Tag>
+                        <span className="muted small">
+                          策略 <code>{badge.policyId}</code> · {badge.grantText}
+                        </span>
+                      </p>
+                    ) : null}
+                    <ProposalDetail proposal={proposal} currentRevision={currentRevision} />
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>
+
+        <DelegationPanel
+          state={state}
+          proposals={proposals}
+          writable={writable}
+          onRunCommands={onRunCommands}
+        />
 
         {applyResult ? (
           <section className="panel plan-result">

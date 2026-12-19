@@ -1,5 +1,8 @@
 import {
   DomainError,
+  delegationGrantCommandsOf,
+  evaluateDelegation,
+  normalizeDelegationPolicyInput,
   projectChanges,
   projectProposals,
   projectReviews,
@@ -7,6 +10,9 @@ import {
   type Command,
   type CommandContext,
   type CriterionStatus,
+  type DelegationApprovalBudget,
+  type DelegationGrantCode,
+  type DelegationPolicyRecord,
   type PlanDiff,
   type PlanFailure,
   type ProjectState,
@@ -404,4 +410,205 @@ export function reviewsAppliedSince(
         };
       }),
     }));
+}
+
+// ---------------------------------------------------------------------------
+// 授权与代批：只读展示、徽标与既有命令构造
+// ---------------------------------------------------------------------------
+
+/**
+ * 固定授权码的人读名称；键与 core 的固定集合一致，
+ * 将来新增授权码时类型检查会强制在这里补齐。
+ */
+export const DELEGATION_GRANT_LABEL: Record<DelegationGrantCode, string> = {
+  delegate_memory: '记忆整理',
+  delegate_inquiry: '问询',
+  delegate_capture: '收工捕获',
+};
+
+export function delegationGrantLabel(code: DelegationGrantCode): string {
+  return DELEGATION_GRANT_LABEL[code];
+}
+
+/** 某个授权码覆盖的命令类型（展示用）；白名单仍只有 core 一份。 */
+export function delegationGrantTypeText(code: DelegationGrantCode): string {
+  return delegationGrantCommandsOf(code).join('、');
+}
+
+/**
+ * 授权码摘要：空数组表示撤销，显式写「无授权（撤销）」，
+ * 不显示成「0 条」这种会被误读为仍有策略的计数。
+ */
+export function delegationGrantText(codes: readonly DelegationGrantCode[]): string {
+  return codes.length === 0
+    ? '无授权（撤销）'
+    : codes.map((code) => delegationGrantLabel(code)).join('、');
+}
+
+/** 批准预算摘要：没有策略时显式「无策略」，不伪造 0/0。 */
+export function delegationBudgetText(
+  budget: Pick<DelegationApprovalBudget, 'used' | 'max' | 'remaining' | 'exhausted'> | null,
+): string {
+  if (budget === null) return '（无策略）';
+  return `${budget.used}/${budget.max}（剩余 ${budget.remaining}${
+    budget.exhausted ? '，已用尽' : ''
+  }）`;
+}
+
+export interface ProposalDelegationBadge {
+  /** delegated：已有裁决来源；delegatable：当前策略会代批这份待批提案。 */
+  kind: 'delegated' | 'delegatable';
+  label: string;
+  policyId: string;
+  grantCodes: DelegationGrantCode[];
+  grantText: string;
+  title: string;
+}
+
+/**
+ * 提案的「代批」来源徽标。
+ *
+ * - 已有裁决时只展示事实：delegatedBy（人工批准或旧事件为 null，不伪造）；
+ * - 待批提案只在当前策略确实可代批时提示「可代批」，撤销后自然消失；
+ * - 评估失败不阻断列表：徽标只是提示，不改变提案本身。
+ */
+export function proposalDelegationBadge(
+  state: ProjectState,
+  proposal: ProposalRecord,
+): ProposalDelegationBadge | null {
+  const source = proposal.resolution?.delegatedBy ?? null;
+  if (source !== null) {
+    const grantCodes = [...source.grantCodes];
+    const grantText = delegationGrantText(grantCodes);
+    return {
+      kind: 'delegated',
+      label: '代批',
+      policyId: source.policyId,
+      grantCodes,
+      grantText,
+      title: `代批来源：策略 ${source.policyId}（${grantText}）`,
+    };
+  }
+  if (proposal.status !== 'proposed') return null;
+  try {
+    const evaluation = evaluateDelegation(state, proposal);
+    if (!evaluation.canDelegate || evaluation.policy === null) return null;
+    const grantCodes = [...evaluation.grants];
+    const grantText = delegationGrantText(grantCodes);
+    return {
+      kind: 'delegatable',
+      label: '可代批',
+      policyId: evaluation.policy.policyId,
+      grantCodes,
+      grantText,
+      title: `当前策略可代批：策略 ${evaluation.policy.policyId}（${grantText}）`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface DelegationPolicyForm {
+  grants: readonly DelegationGrantCode[];
+  /** 保留输入原文：范围与整数校验仍走 core 的同一归一。 */
+  maxCommands: string;
+  maxApprovals: string;
+  reason: string;
+}
+
+export interface DelegationPolicyFormValue {
+  grants: DelegationGrantCode[];
+  maxCommands: number;
+  maxApprovals: number;
+  reason: string;
+}
+
+export type DelegationPolicyFormResult =
+  | { ok: true; value: DelegationPolicyFormValue }
+  | { ok: false; message: string };
+
+function budgetInteger(raw: string, field: string): number {
+  const text = raw.trim();
+  if (!/^\d+$/.test(text)) {
+    throw new Error(`${field} 必须是整数：${text.length === 0 ? '（未填写）' : text}`);
+  }
+  return Number(text);
+}
+
+export type DelegationPreviewFormResult =
+  | { ok: true; value: Pick<DelegationPolicyFormValue, 'grants' | 'maxCommands' | 'maxApprovals'> }
+  | { ok: false; message: string };
+
+/**
+ * 影响预览只需要授权码与预算：原因不参与预览，也不在这里假装校验。
+ * 仍复用 core 的同一归一，非法预算在本地就失败、不发请求。
+ */
+export function normalizeDelegationPreviewForm(form: {
+  grants: readonly DelegationGrantCode[];
+  maxCommands: string;
+  maxApprovals: string;
+}): DelegationPreviewFormResult {
+  try {
+    const normalized = normalizeDelegationPolicyInput({
+      grants: [...form.grants],
+      maxCommands: budgetInteger(form.maxCommands, 'maxCommands'),
+      maxApprovals: budgetInteger(form.maxApprovals, 'maxApprovals'),
+      reason: '预览',
+    });
+    return {
+      ok: true,
+      value: {
+        grants: normalized.grants,
+        maxCommands: normalized.maxCommands,
+        maxApprovals: normalized.maxApprovals,
+      },
+    };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** 表单 → 归一值：授权码、预算范围与原因长度全部复用 core，本地失败就不发请求。 */
+export function normalizeDelegationPolicyForm(
+  form: DelegationPolicyForm,
+): DelegationPolicyFormResult {
+  const preview = normalizeDelegationPreviewForm(form);
+  if (!preview.ok) return preview;
+  try {
+    const normalized = normalizeDelegationPolicyInput({
+      ...preview.value,
+      reason: form.reason,
+    });
+    return { ok: true, value: normalized };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** 记录授权：唯一写入仍是既有的 record_delegation_policy。 */
+export function delegationPolicyCommand(value: DelegationPolicyFormValue): Command {
+  return {
+    type: 'record_delegation_policy',
+    grants: [...value.grants],
+    maxCommands: value.maxCommands,
+    maxApprovals: value.maxApprovals,
+    reason: value.reason,
+  };
+}
+
+/**
+ * 撤销授权：记录空授权（最新一条策略完全替换旧策略）。
+ * 撤销后预算不再生效，预算字段沿用当前策略（没有时 1/1）只为满足事件固定形状；
+ * 原因仍然必填。
+ */
+export function revokeDelegationPolicyForm(
+  reason: string,
+  current: Pick<DelegationPolicyRecord, 'maxCommands' | 'maxApprovals'> | null = null,
+): DelegationPolicyFormResult {
+  return normalizeDelegationPolicyForm({
+    grants: [],
+    maxCommands: String(current?.maxCommands ?? 1),
+    maxApprovals: String(current?.maxApprovals ?? 1),
+    reason,
+  });
 }

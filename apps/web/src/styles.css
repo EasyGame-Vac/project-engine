@@ -9471,6 +9471,130 @@ input[type='range'] {
   background: var(--panel);
 }
 
+.plan-proposal-delegation {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 0 0 8px;
+}
+
+/* 授权与监督：独立分节，只复用现有面板 / 卡片 / 错误样式 */
+.plan-delegation {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.delegation-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.delegation-block {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+
+.delegation-block h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.delegation-block p {
+  margin: 4px 0;
+}
+
+.delegation-history {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.delegation-history li {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.delegation-history li.is-current {
+  border-left: 3px solid var(--ok);
+}
+
+.delegation-history p {
+  margin: 4px 0 0;
+}
+
+.delegation-history-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.delegation-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.delegation-grants {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.delegation-grants legend {
+  padding: 0 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.delegation-grant {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.delegation-grant input {
+  margin: 0;
+}
+
+.delegation-budget-row {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.delegation-budget-row .field {
+  flex: 1 1 180px;
+}
+
+.delegation-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* 反证台账：refuted / survived / unknown 视觉区分，复用审查表单 */
 .challenge-row {
   border-left: 3px solid var(--line-strong);
