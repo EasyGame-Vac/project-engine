@@ -32,6 +32,7 @@ AI 的天然倾向是「能跑就继续跑」——沿着自己找到的方向�
 - **验收检查**：`check` 在本地执行命令并把命令、退出码与输出尾部记为事实；必要条件的检查失败或过期会阻断完成，没有检查时保持原行为；
 - **作业单与结果回收**：`assignment/v1` 组合开工 / 工作 / 验证 / 收工投影并给出提交合同；`submission/v1` 只把结果编译成一条提案，批准与应用仍由人完成；
 - **完成契约**：人把完成前必须满足的标准记在版本上，完成时在验收之后检查（版本还要先有 ship 裁决）；策略满足不是验收通过，未知不算满足；
+- **授权与代批**：人记录项目级有界授权（固定授权码、单提案命令上限、累计批准上限）；Agent 的提案只在授权白名单内自动批准，台账可见预算与历史，撤销记录空授权；
 - **提案审批**：计划先记录为提案事实，批准只授权这份具体命令集、不执行；应用按 `planId` 一次性落库，Agent 的不可逆命令必须引用已批准提案；
 - **事件流**：每次写入记录 actor、原因与时间，可审计、可复盘；
 - **版本 / 目标 / 事项 / 系统**：版本管理目标，事项可关联多个系统；
@@ -1043,6 +1044,57 @@ node packages/cli/bin/rdhub.mjs complete <节点> --reason "验收与策略都�
 关闭提示只是下一条命令，不会自动执行。Agent 不能记录策略（`APPROVAL_REQUIRED`），只能只读消费，
 把未满足项当作待办。协议口径见 [实现决策](docs/实现决策.md) §55。
 
+### 授权与代批：策略是人的预先授权，代批只覆盖可逆白名单
+
+```bash
+# 1. 记录授权（人执行；Agent 会被命令层拒绝）：固定授权码 1–3 条，
+#    单份提案最多 1–20 条命令，累计最多 1–100 次批准
+node packages/cli/bin/rdhub.mjs authority record \
+  --grant delegate_memory --grant delegate_inquiry \
+  --max-commands 5 --max-approvals 20 \
+  --reason "记忆与问询整理可代批"
+
+# 2. 读回监督台账（只读）：当前授权 / 预算 / 策略与代批历史 / 启发式提示
+node packages/cli/bin/rdhub.mjs authority
+node packages/cli/bin/rdhub.mjs authority --json
+
+# 3. 只读评估一份提案能否代批：逐条覆盖、禁止命令、预算
+node packages/cli/bin/rdhub.mjs authority check <提案 id>
+
+# 4. 影响预览：假设采用某策略，历史提案中多少份会被代批（不落库）
+node packages/cli/bin/rdhub.mjs authority preview \
+  --grant delegate_memory --max-commands 5 --max-approvals 20
+
+# 5. 撤销：记录空授权；历史保留，已批准 / 已应用批次不追溯
+node packages/cli/bin/rdhub.mjs authority record --revoke --reason "停止代批"
+```
+
+固定授权码与可代批命令：
+
+| 授权码 | 覆盖命令 |
+| --- | --- |
+| `delegate_memory` | `record_conclusion`、`retract_conclusion`、`record_assumption_review` |
+| `delegate_inquiry` | `record_inquiry`、`answer_inquiry` |
+| `delegate_capture` | `set_progress`、`add_progress_record`、`record_change` |
+
+**代批条件**：Agent 记录提案时，若当前策略未撤销、每条命令都被已授权码覆盖、没有禁止代批的命令、
+提案检查没有 blocking、命令数不超过上限且批准预算未用尽，则同一命令内自动追加 `plan.approved`；
+否则退化为普通提案，等人工批准。代批只写批准，不应用提案。
+
+**边界**：
+
+- 策略是人的预先授权，不是 AI 自批：Agent 不能记录、替换或撤销策略；`record_delegation_policy` 是人专属命令。
+- 代批只覆盖可逆白名单：不包含状态流转、完成、取消、删除、审查、交付裁决、风险处置或提案生命周期。
+- 不替代验收、审查或交付裁决：验收门禁、独立审查、ship / hold 与 `complete_node` 的校验都不变。
+- 预算是信任上限，不是安全证明：`maxApprovals` 的已用数按全部批准计（含人工），是保守上界；
+  它不证明批准来自委派，也不证明提案正确。
+- 撤销不追溯已应用批次：空授权只从新策略事件起生效；之前的批准、`delegatedBy` 与已应用命令保持不变。
+- 代批事件可追溯到策略：`plan.approved` 带 `delegatedBy: { policyId, grantCodes, policyEventId }`，
+  台账按策略聚合代批历史。
+
+Web 在计划审查页提供「授权与监督」分节；MCP `delegation_context` 只读同一台账。
+协议口径见 [实现决策](docs/实现决策.md) §56。
+
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
 MCP 是新的对外接口，但只是**传输与工具发现**：它不新增门禁，也不提供绕过门禁的捷径；
@@ -1107,6 +1159,7 @@ node packages/cli/bin/rdhub.mjs mcp --project <项目 id 或名称>
 | 提案 | `propose_reality` | `draft`、`dryRun?` | 工程现实草案 `reality-draft/v1` 只落一条提案；不批准、不应用、不暴露裁决入口 |
 | 只读 | `work_assignment` | `item`、`limit?` | 作业单 `assignment/v1`：brief / work / verification / capture 定长切片 + 提交合同；不写库 |
 | 提案 | `propose_submission` | `item`、`submission`、`dryRun?` | 作业提交 `submission/v1` 只落一条提案；不批准、不应用、不执行内嵌命令 |
+| 只读 | `delegation_context` | 无 | 委派授权上下文 `delegation/v1`：当前授权 / 上限 / 预算 / 代批历史 / 不可代批命令；不记录或撤销授权 |
 
 - **边界**：MCP 只是传输与工具发现，不新增门禁；Agent 仍受现有提案门禁与验收门禁约束。
   工具清单不包含 `complete_node` / `cancel_node` / `delete_node` / 批准或应用提案等不可逆入口；
