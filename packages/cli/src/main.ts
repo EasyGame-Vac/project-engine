@@ -78,6 +78,8 @@ import {
   buildPromiseProposalCommand,
   buildPromiseReview,
   buildReality,
+  buildRealityContext,
+  buildRealityProposalCommand,
   buildChangeAttribution,
   buildReviewPacket,
   buildReviewProposalCommand,
@@ -187,6 +189,7 @@ import {
   type PromiseProof,
   type PromiseReview,
   type RealityProjection,
+  type RealityContext,
   type ChangeAttributionProjection,
   type MissionBoard,
   type MissionFinding,
@@ -349,6 +352,14 @@ const HELP = `研发中台 CLI（rdhub）
                                         多命中记为 ambiguous 只列候选，无命中记为 unassigned；
                                         匹配规则为「文件等于声明路径或以声明路径为目录前缀」；
                                         --out 只写本地文件，不写项目；git 只在本地执行
+  reality context <版本> [--limit N] [--json]
+                                        工程现实上下文 reality-context/v1：版本承诺与子句、事项路径与漂移、
+                                        最近改动 / 证据 / 检查 / 审查、命令白名单、草案合同与截断（只读）
+  reality propose --from <文件> [--dry-run] [--json]
+                                        把 reality-draft/v1 草案落成一条 record_proposal（内嵌
+                                        record_change / declare_item_paths / add_progress_record /
+                                        record_inquiry / reopen_node）；校验引用并逐条预演，
+                                        不批准、不应用；reopen_node 不可逆且永不推荐
   retro <版本> [--json]                版本复盘：承诺（预期/修订数）、事实（交付/目标/事项/风险/检查）、
                                        未清债务（固定 code 顺序，每条带关闭提示；只读）
   inbox [--version <版本>] [--limit N] [--json]
@@ -1986,6 +1997,97 @@ function renderReality(reality: RealityProjection): string[] {
   );
   lines.push(`  ${reality.boundary.hints}`);
   return lines;
+}
+
+/** 工程现实上下文的人读摘要；--json 时才输出完整协议。 */
+function renderRealityContext(context: RealityContext): string {
+  const lines: string[] = [];
+  lines.push(
+    `工程现实上下文：${context.version.name}（${context.version.id}）  (${context.schemaVersion})`,
+  );
+  lines.push(`  revision：${context.revision}  生成：${context.generatedAt}`);
+  lines.push(
+    `  承诺：${context.version.promise.length === 0 ? '（交付为空）' : context.version.promise}`,
+  );
+  lines.push(`  预期：${context.version.expectation ?? '（未定义）'}`);
+
+  lines.push(`  子句：${context.clauses.length} 条`);
+  for (const clause of context.clauses) {
+    const status = clause.covered
+      ? 'covered'
+      : clause.explained
+        ? 'explained'
+        : 'uncovered';
+    lines.push(
+      `    - ${clause.key} [${clause.source}] ${clause.text} · ${status}${clause.decision === null ? '' : ` · 决定 ${clause.decision}`}`,
+    );
+  }
+
+  const itemsTruncation = context.truncation.items;
+  lines.push(
+    `  事项：${itemsTruncation.kept}/${itemsTruncation.total}${itemsTruncation.truncated ? '（已截断）' : ''}`,
+  );
+  for (const item of context.items) {
+    lines.push(
+      `    - ${item.itemName}（${item.itemId}） · ${item.status} · 声明 ${item.declaredPaths.length} 条 · revision ${revisionText(item.declaredRevision)}`,
+    );
+    for (const drift of item.drifts) {
+      const refs = drift.refs.length === 0 ? '' : `  refs=${drift.refs.join('、')}`;
+      lines.push(
+        `        漂移：${drift.code} ×${drift.count}（${drift.severity}）heuristic true${refs}`,
+      );
+    }
+  }
+
+  const sections: Array<[string, RealityContext['recent']['changes'], number, number]> = [
+    ['改动', context.recent.changes, context.truncation.changes.kept, context.truncation.changes.total],
+    ['证据', context.recent.evidence, context.truncation.evidence.kept, context.truncation.evidence.total],
+    ['检查', context.recent.checks, context.truncation.checks.kept, context.truncation.checks.total],
+    ['审查', context.recent.reviews, context.truncation.reviews.kept, context.truncation.reviews.total],
+  ];
+  for (const [label, facts, kept, total] of sections) {
+    lines.push(`  最近${label}：${kept}/${total}`);
+    for (const fact of facts) {
+      lines.push(
+        `    - r${fact.revision} ${fact.itemName}（${fact.itemId}） ${fact.summary}`,
+      );
+    }
+  }
+
+  lines.push(`  提示：${context.hints.length} 条（全部 heuristic: true，不阻断命令）`);
+  for (const hint of context.hints) {
+    lines.push(
+      `    [${hint.severity}] ${hint.code} ×${hint.count}  ${hint.itemName}（${hint.itemId}）  ${hint.message}`,
+    );
+  }
+
+  lines.push('  可用命令（草案白名单）：');
+  for (const command of context.commands) {
+    const marks = [
+      command.irreversible ? '不可逆' : '',
+      command.recommended ? '可推荐' : '不推荐',
+    ].filter(Boolean);
+    lines.push(`    - ${command.type}（${marks.join(' / ')}）  ${command.purpose}`);
+  }
+
+  lines.push(`  草案合同：${context.draft.schemaVersion}`);
+  lines.push(
+    `    操作上限 ${context.draft.limits.operations} · 改动文件 ${context.draft.limits.changes} · 路径 ${context.draft.limits.paths} · reason ${context.draft.limits.reason} · 提案 reason ${context.draft.limits.proposalReason} · intent ${context.draft.limits.intent}`,
+  );
+  lines.push(`    引用来源：${context.draft.referenceSource}`);
+  lines.push(`    校验：${context.draft.check}`);
+  lines.push(`    提案：${context.draft.propose}`);
+  lines.push(`    批准：${context.draft.approve}`);
+  lines.push(`    应用：${context.draft.apply}`);
+  lines.push(`    读回：${context.draft.readBack}`);
+
+  lines.push('');
+  lines.push(`边界：只读（writes ${context.boundary.writes.length}）`);
+  lines.push(`  ${context.boundary.facts}`);
+  lines.push(`  ${context.boundary.hints}`);
+  lines.push(`  ${context.boundary.draft}`);
+  lines.push(`  ${context.boundary.apply}`);
+  return lines.join('\n');
 }
 
 /** 改动归属的人读摘要；匹配规则与逐条结论都在这里说明。 */
@@ -5935,6 +6037,147 @@ const handlers: Record<string, Handler> = {
       lines.push('', '草案（可直接保存为文件）：');
       lines.push(JSON.stringify({ commands: attribution.commands }, null, 2));
     }
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 工程现实上下文：只读 reality-context/v1，不产生事件。
+   * generatedAt 注入 project.updatedAt，同一 revision 输出稳定。
+   */
+  async 'reality context'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub reality context <版本> [--limit N] [--json]');
+    const rawLimit = flagString(args.flags, 'limit');
+    let limit: number | undefined;
+    if (rawLimit !== undefined) {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1) fail('--limit 必须是正整数');
+      limit = parsed;
+    }
+    const { state } = await loadModel(ctx, args);
+    let context: RealityContext;
+    try {
+      context = buildRealityContext(state, ref, {
+        generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderRealityContext(context)}\n`);
+  },
+
+  /**
+   * 工程现实提案：reality-draft/v1 → 一条 record_proposal（内嵌白名单命令）。
+   * 结构 / 引用由 core 校验；领域规则复用命令层逐条预演；--dry-run 不落库。
+   */
+  async 'reality propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub reality propose --from <文件> [--dry-run] [--json]');
+    }
+    let draft: unknown;
+    try {
+      draft = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取工程现实草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof buildRealityProposalCommand>;
+    try {
+      built = buildRealityProposalCommand(
+        state,
+        { draft, proposalId: `proposal:${randomUUID()}` },
+        createSystemContext({ actor: { id: 'reality-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          versionId: built.versionId,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 reality propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: built.versionId,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '工程现实草案可落成提案（未写入）：',
+        `  版本：${built.versionId ?? '（未声明）'}`,
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      for (const [index, command] of built.commands.entries()) {
+        lines.push(`    ${index + 1}. ${command.type}`);
+      }
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  版本：${built.versionId ?? '（未声明）'}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+      `  读回：rdhub reality context <版本>`,
+    ];
     process.stdout.write(`${lines.join('\n')}\n`);
   },
 
@@ -11193,9 +11436,12 @@ async function main(): Promise<void> {
   ) {
     key = `challenge ${second}`;
   }
-  // reality 默认是单段只读命令（reality <版本>）；declare 写入，git 归属是本地只读子命令。
+  // reality 默认是单段只读命令（reality <版本>）；declare 写入，git 归属是本地只读子命令，
+  // context 只读，propose 只记录提案。
   if (first === 'reality' && second === 'declare') key = 'reality declare';
   if (first === 'reality' && second === 'git') key = 'reality git';
+  if (first === 'reality' && second === 'context') key = 'reality context';
+  if (first === 'reality' && second === 'propose') key = 'reality propose';
   // learn 默认是单段只读命令（learn [<版本>]）；只有 learn propose 才是写入子命令。
   if (first === 'learn' && second === 'propose') key = 'learn propose';
   // memory 默认是单段只读命令；memory add / memory retract / review / propose 才是写入 / 子命令。

@@ -1,4 +1,7 @@
+import { effectiveScope } from './alignment.js';
 import {
+  CHANGE_FILE_LIMIT,
+  CHANGE_FILE_STATUSES,
   CHANGE_SUMMARY_LIMIT,
   normalizeChangePath,
   normalizeRecordedChange,
@@ -8,9 +11,31 @@ import {
   type ChangeRecord,
   type ChangeTotals,
 } from './changes.js';
+import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
-import { childItemIds, versionItemIds } from './graph.js';
-import type { Actor, DomainEvent, ItemRecord, LifecycleStatus, ProjectState } from './types.js';
+import { childItemIds, descendantItemIds, versionItemIds } from './graph.js';
+import {
+  INQUIRY_OPTION_LABEL_MAX_LENGTH,
+  INQUIRY_OPTION_LIMIT,
+  INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
+  INQUIRY_QUESTION_MAX_LENGTH,
+  INQUIRY_SCOPES,
+} from './inquiry.js';
+import type { PlanCheckFinding } from './plan.js';
+import { buildRecordProposalCommand } from './proposal.js';
+import type { CommandContext } from './runtime.js';
+import type {
+  Actor,
+  DomainEvent,
+  InquiryOptionInput,
+  InquiryScope,
+  ItemRecord,
+  LifecycleStatus,
+  ProgressKind,
+  ProjectState,
+  ProposalDiffSummary,
+  VersionRecord,
+} from './types.js';
 
 /**
  * 工程现实对账 reality/v1：把事项的路径声明与既有事实投影对在一起。
@@ -794,5 +819,1316 @@ export function buildChangeAttribution(
     counts,
     commits: results,
     commands,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* AI 成案：reality-context/v1、reality-draft/v1 与提案                  */
+/* ------------------------------------------------------------------ */
+
+/** 工程现实上下文的协议版本。 */
+export const REALITY_CONTEXT_SCHEMA_VERSION = 'reality-context/v1' as const;
+
+/** 工程现实草案的协议版本。 */
+export const REALITY_DRAFT_SCHEMA_VERSION = 'reality-draft/v1' as const;
+
+/**
+ * 一份草案最多多少个操作：与 record_proposal 的提案命令上限
+ * （PROPOSAL_COMMAND_LIMIT = 49）一致；reality.test.ts 断言两者相等。
+ *
+ * 这里不 import proposal 的常量：commands.ts 依赖 reality.ts，
+ * 模块求值期读取会形成求值环。
+ */
+export const REALITY_DRAFT_OPERATION_LIMIT = 49;
+
+/** 上下文每类最近事实的默认条数。 */
+export const REALITY_CONTEXT_RECENT_LIMIT = 10;
+
+/** 上下文事项条目的默认上限。 */
+export const REALITY_CONTEXT_ITEM_LIMIT = 50;
+
+/** 提案 reason 上限；与 record_proposal 的 reason 校验一致。 */
+export const REALITY_PROPOSAL_REASON_LIMIT = 500;
+
+/** 提案 intent 上限；与 record_proposal 的 intent 校验一致。 */
+export const REALITY_DRAFT_INTENT_LIMIT = 2000;
+
+/** 草案允许的操作类型；顺序即展示顺序。 */
+export const REALITY_DRAFT_OPERATION_TYPES = [
+  'record_change',
+  'declare_item_paths',
+  'add_progress_record',
+  'record_inquiry',
+  'reopen_node',
+] as const;
+
+export type RealityDraftOperationType = (typeof REALITY_DRAFT_OPERATION_TYPES)[number];
+
+/** 不可逆操作：永不进入推荐，应用前必须由人批准。 */
+export const REALITY_DRAFT_IRREVERSIBLE_OPERATIONS = ['reopen_node'] as const;
+
+/** 可推荐操作：不包含任何不可逆操作。 */
+export const REALITY_DRAFT_RECOMMENDED_OPERATIONS = [
+  'record_change',
+  'declare_item_paths',
+  'add_progress_record',
+  'record_inquiry',
+] as const;
+
+/** type 是否是白名单操作；命令层与解析器共用同一口径。 */
+export function isRealityDraftOperation(value: unknown): value is RealityDraftOperationType {
+  return (
+    typeof value === 'string' &&
+    (REALITY_DRAFT_OPERATION_TYPES as readonly string[]).includes(value)
+  );
+}
+
+/** 一条白名单命令的固定元信息；irreversible 的操作永不 recommended。 */
+export interface RealityDraftOperationSpec {
+  type: RealityDraftOperationType;
+  irreversible: boolean;
+  recommended: boolean;
+  purpose: string;
+}
+
+const REALITY_OPERATION_PURPOSES: Readonly<Record<RealityDraftOperationType, string>> = {
+  record_change: '记录一次已有 commit 的改动事实：只追加 change.recorded，不改事项字段。',
+  declare_item_paths: '声明事项拥有的路径：只追加 item.paths_declared。',
+  add_progress_record: '追加一条推进记录，可选带目标进度增量。',
+  record_inquiry: '记录一条待回答问询：不回答、不改任何实体。',
+  reopen_node: '重新打开已完成事项：不可逆，改变事项状态并增加返工次数；永不作为推荐。',
+};
+
+/** 固定顺序的白名单命令；reopen_node 标为不可逆且不推荐。 */
+export function realityOperationSpecs(): RealityDraftOperationSpec[] {
+  return REALITY_DRAFT_OPERATION_TYPES.map((type) => ({
+    type,
+    irreversible: (REALITY_DRAFT_IRREVERSIBLE_OPERATIONS as readonly string[]).includes(type),
+    recommended: (REALITY_DRAFT_RECOMMENDED_OPERATIONS as readonly string[]).includes(type),
+    purpose: REALITY_OPERATION_PURPOSES[type],
+  }));
+}
+
+/** 版本焦点：承诺与预期。 */
+export interface RealityContextVersion {
+  id: string;
+  name: string;
+  status: LifecycleStatus;
+  /** 版本交付一句话（promise）。 */
+  promise: string;
+  expectation: string | null;
+}
+
+/** 一条对账子句；没有对账时是唯一一条 delivery 伪子句。 */
+export interface RealityContextClause {
+  key: string;
+  text: string;
+  source: 'alignment' | 'delivery';
+  goalIds: string[];
+  covered: boolean;
+  explained: boolean;
+  /** 有效范围决定的结论；没有时为 null。 */
+  decision: string | null;
+}
+
+/** 一个事项的路径声明与启发式漂移摘要。 */
+export interface RealityContextItem {
+  itemId: string;
+  itemName: string;
+  status: LifecycleStatus;
+  declaredPaths: string[];
+  declaredRevision: number | null;
+  drifts: Array<{
+    code: RealityDriftCode;
+    severity: RealityDriftSeverity;
+    heuristic: true;
+    count: number;
+    latestRevision: number | null;
+    refs: string[];
+  }>;
+}
+
+/** 最近事实的种类：改动 / 证据 / 检查 / 审查。 */
+export type RealityContextFactKind = 'change' | 'evidence' | 'check' | 'review';
+
+/** 一条最近事实：只读摘要 + 可引用标识。 */
+export interface RealityContextFact {
+  kind: RealityContextFactKind;
+  revision: number;
+  occurredAt: string;
+  itemId: string;
+  itemName: string;
+  summary: string;
+  refs: string[];
+}
+
+/** 各节上限；--limit 同时覆盖全部节。 */
+export interface RealityContextLimits {
+  items: number;
+  changes: number;
+  evidence: number;
+  checks: number;
+  reviews: number;
+}
+
+/** 单节截断信息：total 是全量，kept 是保留数。 */
+export interface RealityContextTruncation {
+  total: number;
+  kept: number;
+  limit: number;
+  truncated: boolean;
+}
+
+export type RealityContextTruncations = Record<
+  'items' | 'changes' | 'evidence' | 'checks' | 'reviews',
+  RealityContextTruncation
+>;
+
+/** 最近事实按种类分组，最新在前。 */
+export interface RealityContextRecent {
+  changes: RealityContextFact[];
+  evidence: RealityContextFact[];
+  checks: RealityContextFact[];
+  reviews: RealityContextFact[];
+}
+
+/** 草案输出合同：给 Agent 的固定协议说明与命令顺序。 */
+export interface RealityDraftContract {
+  schemaVersion: typeof REALITY_DRAFT_SCHEMA_VERSION;
+  operations: readonly RealityDraftOperationType[];
+  irreversible: readonly RealityDraftOperationType[];
+  recommended: readonly RealityDraftOperationType[];
+  limits: {
+    operations: number;
+    changes: number;
+    paths: number;
+    reason: number;
+    proposalReason: number;
+    intent: number;
+  };
+  /** 引用来源：草案里的 id 必须来自当前项目状态。 */
+  referenceSource: 'state';
+  version: string;
+  operation: string;
+  check: string;
+  propose: string;
+  approve: string;
+  apply: string;
+  readBack: string;
+}
+
+/** 边界声明：上下文只读，草案只做结构与引用校验。 */
+export interface RealityContextBoundary {
+  readOnly: true;
+  writes: readonly [];
+  clock: string;
+  facts: string;
+  hints: string;
+  draft: string;
+  apply: string;
+}
+
+/** reality-context/v1 固定输出。 */
+export interface RealityContext {
+  schemaVersion: typeof REALITY_CONTEXT_SCHEMA_VERSION;
+  generatedAt: string;
+  projectId: string;
+  revision: number;
+  version: RealityContextVersion;
+  /** 对账子句；没有对账时是唯一一条 delivery 伪子句。 */
+  clauses: RealityContextClause[];
+  /** 版本子树内的事项：路径声明与漂移摘要。 */
+  items: RealityContextItem[];
+  /** 最近改动 / 证据 / 检查 / 审查，最新在前。 */
+  recent: RealityContextRecent;
+  /** 可用命令白名单：reopen_node 不可逆且不推荐。 */
+  commands: RealityDraftOperationSpec[];
+  /** 固定 code 顺序的启发式提示，每条 heuristic: true。 */
+  hints: RealityHint[];
+  limits: RealityContextLimits;
+  truncation: RealityContextTruncations;
+  draft: RealityDraftContract;
+  boundary: RealityContextBoundary;
+}
+
+export interface BuildRealityContextOptions {
+  /** 必须显式注入，保证纯函数不读系统时钟、同 revision 可复现。 */
+  generatedAt: string;
+  /** 每节上限覆盖；必须是正整数。缺省用各节默认值。 */
+  limit?: number;
+}
+
+function realityContextLimits(limit: number | undefined): RealityContextLimits {
+  if (
+    limit !== undefined &&
+    (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1)
+  ) {
+    throw new DomainError('INVALID_ARGUMENT', 'limit 必须是正整数', { limit });
+  }
+  return {
+    items: limit ?? REALITY_CONTEXT_ITEM_LIMIT,
+    changes: limit ?? REALITY_CONTEXT_RECENT_LIMIT,
+    evidence: limit ?? REALITY_CONTEXT_RECENT_LIMIT,
+    checks: limit ?? REALITY_CONTEXT_RECENT_LIMIT,
+    reviews: limit ?? REALITY_CONTEXT_RECENT_LIMIT,
+  };
+}
+
+function realityTruncationOf(total: number, kept: number, limit: number): RealityContextTruncation {
+  return { total, kept, limit, truncated: kept < total };
+}
+
+/** 按版本 id 或唯一名称解析；不存在 / 已删除 / 重名都 Fail Fast。 */
+export function resolveRealityVersion(state: ProjectState, ref: string): VersionRecord {
+  const target = ref.trim();
+  if (target.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '版本引用不能为空', { ref });
+  }
+  const byId = state.versions[target];
+  if (byId !== undefined) {
+    if (byId.deletedAt === null) return byId;
+    throw new DomainError('NODE_NOT_FOUND', `版本已删除：${target}`, {
+      target,
+      deleted: true,
+    });
+  }
+  const matches = Object.values(state.versions)
+    .filter((version) => version.deletedAt === null && version.name === target)
+    .sort((left, right) => compareText(left.id, right.id));
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    throw new DomainError('DUPLICATE', `有 ${matches.length} 个版本叫「${target}」，请用 id 指定`, {
+      target,
+      candidates: matches.map((version) => ({ id: version.id, name: version.name })),
+    });
+  }
+  throw new DomainError('NODE_NOT_FOUND', `版本不存在：${target}`, { target });
+}
+
+/** 按事项 id 或唯一名称解析；不存在 / 已删除 / 重名都 Fail Fast。 */
+export function resolveRealityItem(state: ProjectState, ref: string): ItemRecord {
+  const target = ref.trim();
+  if (target.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '事项引用不能为空', { ref });
+  }
+  const byId = state.items[target];
+  if (byId !== undefined) {
+    if (byId.deletedAt === null) return byId;
+    throw new DomainError('NODE_NOT_FOUND', `事项已删除：${target}`, {
+      target,
+      deleted: true,
+    });
+  }
+  const matches = Object.values(state.items)
+    .filter((item) => item.deletedAt === null && item.name === target)
+    .sort((left, right) => compareText(left.id, right.id));
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    throw new DomainError('DUPLICATE', `有 ${matches.length} 个事项叫「${target}」，请用 id 指定`, {
+      target,
+      candidates: matches.map((item) => ({ id: item.id, name: item.name })),
+    });
+  }
+  throw new DomainError('NODE_NOT_FOUND', `事项不存在：${target}`, { target });
+}
+
+function realityFactKindOf(type: DomainEvent['type']): RealityContextFactKind | null {
+  switch (type) {
+    case 'change.recorded':
+      return 'change';
+    case 'evidence.submitted':
+      return 'evidence';
+    case 'criterion.checked':
+      return 'check';
+    case 'review.recorded':
+      return 'review';
+    default:
+      return null;
+  }
+}
+
+function realityFactOfEvent(
+  state: ProjectState,
+  event: DomainEvent,
+  kind: RealityContextFactKind,
+): RealityContextFact | null {
+  const itemId = event.nodeId;
+  if (itemId === null) return null;
+  const item = state.items[itemId];
+  if (item === undefined || item.deletedAt !== null) return null;
+  const payload = event.payload ?? {};
+  const refs: string[] = [];
+  let summary = '';
+  if (kind === 'change') {
+    const commit = typeof payload['commit'] === 'string' ? payload['commit'] : '';
+    const text = typeof payload['summary'] === 'string' ? payload['summary'] : '';
+    summary = `${commit.slice(0, 12)} ${text}`.trim();
+    if (commit.length > 0) refs.push(commit);
+  } else if (kind === 'evidence') {
+    const uri = typeof payload['uri'] === 'string' ? payload['uri'] : '';
+    const evidenceId = typeof payload['evidenceId'] === 'string' ? payload['evidenceId'] : '';
+    summary = uri;
+    if (evidenceId.length > 0) refs.push(evidenceId);
+    if (uri.length > 0) refs.push(uri);
+  } else if (kind === 'check') {
+    const criterionId =
+      typeof payload['criterionId'] === 'string' ? payload['criterionId'] : '';
+    const passed = payload['passed'] === true;
+    const exitCode = typeof payload['exitCode'] === 'number' ? payload['exitCode'] : null;
+    summary = `${criterionId} → ${passed ? 'passed' : 'failed'}${
+      exitCode === null ? '' : ` (exit ${exitCode})`
+    }`;
+    if (criterionId.length > 0) refs.push(criterionId);
+  } else {
+    const verdict = typeof payload['verdict'] === 'string' ? payload['verdict'] : '';
+    const reviewId = typeof payload['reviewId'] === 'string' ? payload['reviewId'] : '';
+    summary = `review ${verdict}`.trim();
+    if (reviewId.length > 0) refs.push(reviewId);
+  }
+  return {
+    kind,
+    revision: event.projectRevision,
+    occurredAt: event.occurredAt,
+    itemId,
+    itemName: item.name,
+    summary,
+    refs,
+  };
+}
+
+function realityDraftContractOf(): RealityDraftContract {
+  return {
+    schemaVersion: REALITY_DRAFT_SCHEMA_VERSION,
+    operations: [...REALITY_DRAFT_OPERATION_TYPES],
+    irreversible: [...REALITY_DRAFT_IRREVERSIBLE_OPERATIONS],
+    recommended: [...REALITY_DRAFT_RECOMMENDED_OPERATIONS],
+    limits: {
+      operations: REALITY_DRAFT_OPERATION_LIMIT,
+      changes: CHANGE_FILE_LIMIT,
+      paths: DECLARED_PATHS_LIMIT,
+      reason: REALITY_REASON_MAX_LENGTH,
+      proposalReason: REALITY_PROPOSAL_REASON_LIMIT,
+      intent: REALITY_DRAFT_INTENT_LIMIT,
+    },
+    referenceSource: 'state',
+    version: 'version：可选；提供时所有事项引用必须属于该版本子树（按 id 或唯一名称）。',
+    operation:
+      'operations：record_change / declare_item_paths / add_progress_record / record_inquiry / reopen_node；item 支持事项 id 或唯一名称，scopeId / goalId 必须是当前项目里的实体 id。',
+    check: 'rdhub reality propose --from <文件> --dry-run：解析草案、校验引用并逐条预演；不落库。',
+    propose: 'rdhub reality propose --from <文件>：只记录一条 record_proposal（plan.proposed）。',
+    approve: 'rdhub plan approve <提案 id>：只写 plan.approved，不执行草案命令；Agent 不能批准。',
+    apply: 'rdhub plan apply <提案 id>：整批原子应用草案命令，之后才追加内嵌事件；Agent 不能应用。',
+    readBack: 'rdhub reality context <版本> 或 rdhub reality <版本>：应用后读回路径与漂移。',
+  };
+}
+
+function realityContextBoundaryOf(): RealityContextBoundary {
+  return {
+    readOnly: true,
+    writes: [],
+    clock: 'generatedAt 由调用方注入；不读系统时钟、不发网络请求。',
+    facts:
+      '版本承诺 / 子句 / 范围决定来自 alignment/v1；事项路径与漂移来自 reality/v1；最近改动 / 证据 / 检查 / 审查原样取自事件流。',
+    hints: '提示全部 heuristic: true；不是审查结论、不进入门禁。',
+    draft: '草案只校验结构、类型白名单与引用归属；领域语义由命令层 execute / simulatePlan 逐条校验。',
+    apply:
+      'reality propose 只写提案；批准与应用是独立步骤，应用前不追加任何内嵌事件；reopen_node 仍走原状态机与权限校验。',
+  };
+}
+
+/**
+ * 构建 reality-context/v1。
+ *
+ * 纯函数、只读：同一 state / generatedAt / limit 输出完全一致。
+ * 版本解析失败（不存在、已删除、重名）直接抛 DomainError，不猜版本。
+ */
+export function buildRealityContext(
+  state: ProjectState,
+  versionRef: string,
+  options: BuildRealityContextOptions,
+): RealityContext {
+  const limits = realityContextLimits(options.limit);
+  const version = resolveRealityVersion(state, versionRef);
+  const scope = effectiveScope(state, version.id, { generatedAt: options.generatedAt });
+  const reality = buildReality(state, { versionId: version.id });
+
+  const clauseEntries: RealityContextClause[] =
+    scope.latest === null
+      ? [
+          {
+            key: 'delivery',
+            text: version.description,
+            source: 'delivery',
+            goalIds: [],
+            covered: false,
+            explained: false,
+            decision: null,
+          },
+        ]
+      : scope.clauses.map((clause) => ({
+          key: clause.key,
+          text: clause.text,
+          source: 'alignment' as const,
+          goalIds: [...clause.goalIds],
+          covered: clause.covered,
+          explained: clause.explained,
+          decision: clause.decision?.resolution ?? null,
+        }));
+
+  const itemEntries: RealityContextItem[] = reality.entries.map((entry) => ({
+    itemId: entry.itemId,
+    itemName: entry.itemName,
+    status: entry.status,
+    declaredPaths: [...entry.declaredPaths],
+    declaredRevision: entry.declaredRevision,
+    drifts: entry.drifts.map((drift) => ({
+      code: drift.code,
+      severity: drift.severity,
+      heuristic: true as const,
+      count: drift.count,
+      latestRevision: drift.latestRevision,
+      refs: [...drift.refs],
+    })),
+  }));
+  const items = itemEntries.slice(0, limits.items);
+
+  const itemIds = new Set(reality.entries.map((entry) => entry.itemId));
+  const factsByKind: Record<RealityContextFactKind, RealityContextFact[]> = {
+    change: [],
+    evidence: [],
+    check: [],
+    review: [],
+  };
+  const indexed = state.events
+    .map((event, index) => ({ event, index }))
+    .filter(({ event }) => event !== null && typeof event === 'object')
+    .sort(
+      (left, right) =>
+        left.event.projectRevision - right.event.projectRevision || left.index - right.index,
+    );
+  for (const { event } of indexed) {
+    if (event.projectId !== state.project.id) continue;
+    const kind = realityFactKindOf(event.type);
+    if (kind === null) continue;
+    const fact = realityFactOfEvent(state, event, kind);
+    if (fact === null || !itemIds.has(fact.itemId)) continue;
+    factsByKind[kind].push(fact);
+  }
+  for (const kind of ['change', 'evidence', 'check', 'review'] as const) {
+    factsByKind[kind].reverse();
+  }
+
+  const recent: RealityContextRecent = {
+    changes: factsByKind.change.slice(0, limits.changes),
+    evidence: factsByKind.evidence.slice(0, limits.evidence),
+    checks: factsByKind.check.slice(0, limits.checks),
+    reviews: factsByKind.review.slice(0, limits.reviews),
+  };
+
+  return {
+    schemaVersion: REALITY_CONTEXT_SCHEMA_VERSION,
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    version: {
+      id: version.id,
+      name: version.name,
+      status: version.status,
+      promise: scope.version.delivery,
+      expectation: scope.version.expectation,
+    },
+    clauses: clauseEntries,
+    items,
+    recent,
+    commands: realityOperationSpecs(),
+    hints: reality.hints,
+    limits,
+    truncation: {
+      items: realityTruncationOf(itemEntries.length, items.length, limits.items),
+      changes: realityTruncationOf(factsByKind.change.length, recent.changes.length, limits.changes),
+      evidence: realityTruncationOf(
+        factsByKind.evidence.length,
+        recent.evidence.length,
+        limits.evidence,
+      ),
+      checks: realityTruncationOf(factsByKind.check.length, recent.checks.length, limits.checks),
+      reviews: realityTruncationOf(factsByKind.review.length, recent.reviews.length, limits.reviews),
+    },
+    draft: realityDraftContractOf(),
+    boundary: realityContextBoundaryOf(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// reality-draft/v1：结构校验 + 引用校验 + 命令映射
+// ---------------------------------------------------------------------------
+
+/** 草案里的一条目标进度增量；before 省略时用目标当前进度。 */
+export interface RealityDraftGoalDelta {
+  goalId: string;
+  before?: number | null;
+  after: number | null;
+}
+
+/** 草案里的一条操作；字段与对应命令同名同义。 */
+export type RealityDraftOperation =
+  | {
+      type: 'record_change';
+      item: string;
+      commit: string;
+      summary: string;
+      files: ChangeFileInput[];
+      totals?: ChangeTotals;
+    }
+  | { type: 'declare_item_paths'; item: string; paths: string[]; reason: string }
+  | {
+      type: 'add_progress_record';
+      item: string;
+      kind: ProgressKind;
+      content: string;
+      outcome?: string;
+      cognition?: string;
+      decisions?: string;
+      goalDeltas?: RealityDraftGoalDelta[];
+    }
+  | {
+      type: 'record_inquiry';
+      scope: InquiryScope;
+      scopeId?: string;
+      question: string;
+      options: InquiryOptionInput[];
+      recommendationIndex?: number;
+      blocking: boolean;
+    }
+  | { type: 'reopen_node'; item: string; reason?: string };
+
+/** 草案信封 + 操作列表；只描述要提交什么，不描述领域规则。 */
+export interface RealityDraft {
+  schemaVersion: typeof REALITY_DRAFT_SCHEMA_VERSION;
+  version?: string;
+  reason: string;
+  intent?: string;
+  baselineRevision?: number;
+  proposalId?: string;
+  planId?: string;
+  operations: RealityDraftOperation[];
+}
+
+const REALITY_DRAFT_FIELDS = [
+  'schemaVersion',
+  'version',
+  'reason',
+  'intent',
+  'baselineRevision',
+  'proposalId',
+  'planId',
+  'operations',
+] as const;
+
+function realityInvalid(message: string, details: Record<string, unknown> = {}): DomainError {
+  return new DomainError('INVALID_ARGUMENT', message, details);
+}
+
+function realityDraftRecord(value: unknown, field: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw realityInvalid(`${field} 必须是对象`, { field });
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertRealityDraftFields(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  field: string,
+): void {
+  const known = new Set(allowed);
+  for (const key of Object.keys(record)) {
+    if (!known.has(key)) {
+      throw realityInvalid(`${field} 含未知字段：${key}（可用：${allowed.join(' / ')}）`, {
+        field,
+        key,
+      });
+    }
+  }
+}
+
+function requiredRealityText(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  limit?: number,
+): string {
+  const value = record[key];
+  if (typeof value !== 'string') {
+    throw realityInvalid(`${field} 必须是字符串`, { field });
+  }
+  const text = value.trim();
+  if (text.length === 0) {
+    throw realityInvalid(`${field} 不能为空`, { field });
+  }
+  if (limit !== undefined && text.length > limit) {
+    throw realityInvalid(`${field} 不能超过 ${limit} 字：${text.length}`, {
+      field,
+      length: text.length,
+      limit,
+    });
+  }
+  return text;
+}
+
+function optionalRealityText(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  limit?: number,
+): string | undefined {
+  if (record[key] === undefined) return undefined;
+  return requiredRealityText(record, key, field, limit);
+}
+
+function optionalRealityRevision(record: Record<string, unknown>): number | undefined {
+  const value = record['baselineRevision'];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw realityInvalid('baselineRevision 必须是非负整数', {
+      field: 'baselineRevision',
+      value,
+    });
+  }
+  return value;
+}
+
+/** 非负整数或 null；缺省返回 undefined。 */
+function optionalRealityCount(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+): number | null | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw realityInvalid(`${field} 必须是非负整数或 null`, { field, value });
+  }
+  return value;
+}
+
+function realityProgressValue(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw realityInvalid(`${field} 必须是 0–1 的数字`, { field, value });
+  }
+  return value;
+}
+
+function realityChangeFiles(value: unknown, field: string): ChangeFileInput[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw realityInvalid(`${field} 必须是至少 1 条的数组`, { field });
+  }
+  if (value.length > CHANGE_FILE_LIMIT) {
+    throw realityInvalid(`${field} 不能超过 ${CHANGE_FILE_LIMIT} 条：${value.length}`, {
+      field,
+      count: value.length,
+      limit: CHANGE_FILE_LIMIT,
+    });
+  }
+  return value.map((raw, index) => {
+    const at = `${field}[${index}]`;
+    const record = realityDraftRecord(raw, at);
+    assertRealityDraftFields(record, ['path', 'status', 'additions', 'deletions'], at);
+    const path = requiredRealityText(record, 'path', `${at}.path`);
+    let status: ChangeFileStatus | undefined;
+    if (record['status'] !== undefined) {
+      const rawStatus = record['status'];
+      if (
+        typeof rawStatus !== 'string' ||
+        !(CHANGE_FILE_STATUSES as readonly string[]).includes(rawStatus)
+      ) {
+        throw realityInvalid(
+          `${at}.status 非法：${String(rawStatus)}（可选 ${CHANGE_FILE_STATUSES.join(' / ')}）`,
+          { field: at, status: rawStatus },
+        );
+      }
+      status = rawStatus as ChangeFileStatus;
+    }
+    const additions = optionalRealityCount(record, 'additions', `${at}.additions`);
+    const deletions = optionalRealityCount(record, 'deletions', `${at}.deletions`);
+    return {
+      path,
+      ...(status === undefined ? {} : { status }),
+      ...(additions === undefined ? {} : { additions }),
+      ...(deletions === undefined ? {} : { deletions }),
+    };
+  });
+}
+
+function realityChangeTotals(value: unknown, field: string): ChangeTotals | undefined {
+  if (value === undefined) return undefined;
+  const record = realityDraftRecord(value, field);
+  assertRealityDraftFields(record, ['files', 'additions', 'deletions'], field);
+  const totals: ChangeTotals = {};
+  for (const key of ['files', 'additions', 'deletions'] as const) {
+    if (record[key] === undefined) continue;
+    const parsed = record[key];
+    if (typeof parsed !== 'number' || !Number.isInteger(parsed) || parsed < 0) {
+      throw realityInvalid(`${field}.${key} 必须是非负整数`, {
+        field: `${field}.${key}`,
+        value: parsed,
+      });
+    }
+    totals[key] = parsed;
+  }
+  return Object.keys(totals).length === 0 ? undefined : totals;
+}
+
+function realityGoalDeltas(
+  value: unknown,
+  field: string,
+): RealityDraftGoalDelta[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw realityInvalid(`${field} 必须是数组`, { field });
+  }
+  return value.map((raw, index) => {
+    const at = `${field}[${index}]`;
+    const record = realityDraftRecord(raw, at);
+    assertRealityDraftFields(record, ['goalId', 'before', 'after'], at);
+    const goalId = requiredRealityText(record, 'goalId', `${at}.goalId`);
+    const before =
+      record['before'] === undefined
+        ? undefined
+        : record['before'] === null
+          ? null
+          : realityProgressValue(record['before'], `${at}.before`);
+    if (record['after'] === undefined) {
+      throw realityInvalid(`${at}.after 必填（可为 null）`, { field: `${at}.after` });
+    }
+    const after =
+      record['after'] === null
+        ? null
+        : realityProgressValue(record['after'], `${at}.after`);
+    return { goalId, ...(before === undefined ? {} : { before }), after };
+  });
+}
+
+function realityInquiryOptions(value: unknown, field: string): InquiryOptionInput[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw realityInvalid(`${field} 必须是 1–${INQUIRY_OPTION_LIMIT} 条的数组`, { field });
+  }
+  if (value.length > INQUIRY_OPTION_LIMIT) {
+    throw realityInvalid(`${field} 不能超过 ${INQUIRY_OPTION_LIMIT} 条：${value.length}`, {
+      field,
+      count: value.length,
+      limit: INQUIRY_OPTION_LIMIT,
+    });
+  }
+  return value.map((raw, index) => {
+    const at = `${field}[${index}]`;
+    const record = realityDraftRecord(raw, at);
+    assertRealityDraftFields(record, ['label', 'tradeoff'], at);
+    const label = requiredRealityText(
+      record,
+      'label',
+      `${at}.label`,
+      INQUIRY_OPTION_LABEL_MAX_LENGTH,
+    );
+    if (record['tradeoff'] === undefined) return { label };
+    const tradeoff = requiredRealityText(
+      record,
+      'tradeoff',
+      `${at}.tradeoff`,
+      INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
+    );
+    return { label, tradeoff };
+  });
+}
+
+function parseRealityOperation(value: unknown, index: number): RealityDraftOperation {
+  const field = `operations[${index}]`;
+  const record = realityDraftRecord(value, field);
+  const type = record['type'];
+  if (!isRealityDraftOperation(type)) {
+    throw realityInvalid(
+      `${field}.type 非法：${String(type)}（只支持 ${REALITY_DRAFT_OPERATION_TYPES.join(' / ')}）`,
+      { field, type },
+    );
+  }
+
+  if (type === 'record_change') {
+    assertRealityDraftFields(
+      record,
+      ['type', 'item', 'commit', 'summary', 'files', 'totals'],
+      field,
+    );
+    const item = requiredRealityText(record, 'item', `${field}.item`);
+    const commit = requiredRealityText(record, 'commit', `${field}.commit`);
+    const summary = requiredRealityText(
+      record,
+      'summary',
+      `${field}.summary`,
+      CHANGE_SUMMARY_LIMIT,
+    );
+    const files = realityChangeFiles(record['files'], `${field}.files`);
+    const totals = realityChangeTotals(record['totals'], `${field}.totals`);
+    return { type, item, commit, summary, files, ...(totals === undefined ? {} : { totals }) };
+  }
+
+  if (type === 'declare_item_paths') {
+    assertRealityDraftFields(record, ['type', 'item', 'paths', 'reason'], field);
+    const item = requiredRealityText(record, 'item', `${field}.item`);
+    if (!Array.isArray(record['paths'])) {
+      throw realityInvalid(`${field}.paths 必须是数组`, { field: `${field}.paths` });
+    }
+    const paths = normalizeDeclaredPaths(
+      record['paths'].map((entry, pathIndex) => {
+        if (typeof entry !== 'string') {
+          throw realityInvalid(`${field}.paths[${pathIndex}] 必须是字符串`, {
+            field: `${field}.paths[${pathIndex}]`,
+          });
+        }
+        return entry;
+      }),
+    );
+    const reason = requiredRealityText(
+      record,
+      'reason',
+      `${field}.reason`,
+      REALITY_REASON_MAX_LENGTH,
+    );
+    return { type, item, paths, reason };
+  }
+
+  if (type === 'add_progress_record') {
+    assertRealityDraftFields(
+      record,
+      ['type', 'item', 'kind', 'content', 'outcome', 'cognition', 'decisions', 'goalDeltas'],
+      field,
+    );
+    const item = requiredRealityText(record, 'item', `${field}.item`);
+    const kind = record['kind'];
+    if (kind !== 'implementation' && kind !== 'exploration') {
+      throw realityInvalid(`${field}.kind 非法：${String(kind)}（可选 implementation / exploration）`, {
+        field,
+        kind,
+      });
+    }
+    const content = requiredRealityText(record, 'content', `${field}.content`);
+    const outcome = optionalRealityText(record, 'outcome', `${field}.outcome`);
+    const cognition = optionalRealityText(record, 'cognition', `${field}.cognition`);
+    const decisions = optionalRealityText(record, 'decisions', `${field}.decisions`);
+    const goalDeltas = realityGoalDeltas(record['goalDeltas'], `${field}.goalDeltas`);
+    return {
+      type,
+      item,
+      kind,
+      content,
+      ...(outcome === undefined ? {} : { outcome }),
+      ...(cognition === undefined ? {} : { cognition }),
+      ...(decisions === undefined ? {} : { decisions }),
+      ...(goalDeltas === undefined ? {} : { goalDeltas }),
+    };
+  }
+
+  if (type === 'record_inquiry') {
+    assertRealityDraftFields(
+      record,
+      ['type', 'scope', 'scopeId', 'question', 'options', 'recommendationIndex', 'blocking'],
+      field,
+    );
+    const rawScope = record['scope'];
+    if (
+      typeof rawScope !== 'string' ||
+      !(INQUIRY_SCOPES as readonly string[]).includes(rawScope)
+    ) {
+      throw realityInvalid(
+        `${field}.scope 非法：${String(rawScope)}（可选 ${INQUIRY_SCOPES.join(' / ')}）`,
+        { field, scope: rawScope },
+      );
+    }
+    const scope = rawScope as InquiryScope;
+    const scopeId = optionalRealityText(record, 'scopeId', `${field}.scopeId`);
+    if (scope === 'project' && scopeId !== undefined) {
+      throw realityInvalid(`${field}.scopeId：project 范围不接受 scopeId`, {
+        field: `${field}.scopeId`,
+      });
+    }
+    if (scope !== 'project' && scopeId === undefined) {
+      throw realityInvalid(`${field}.scopeId：${scope} 范围必须指定 scopeId`, {
+        field: `${field}.scopeId`,
+        scope,
+      });
+    }
+    const question = requiredRealityText(
+      record,
+      'question',
+      `${field}.question`,
+      INQUIRY_QUESTION_MAX_LENGTH,
+    );
+    const options = realityInquiryOptions(record['options'], `${field}.options`);
+    let recommendationIndex: number | undefined;
+    if (record['recommendationIndex'] !== undefined) {
+      const raw = record['recommendationIndex'];
+      if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) {
+        throw realityInvalid(`${field}.recommendationIndex 必须是非负整数`, {
+          field: `${field}.recommendationIndex`,
+          value: raw,
+        });
+      }
+      recommendationIndex = raw;
+    }
+    const blocking = record['blocking'];
+    if (typeof blocking !== 'boolean') {
+      throw realityInvalid(`${field}.blocking 必须是布尔值`, {
+        field: `${field}.blocking`,
+      });
+    }
+    return {
+      type,
+      scope,
+      ...(scopeId === undefined ? {} : { scopeId }),
+      question,
+      options,
+      ...(recommendationIndex === undefined ? {} : { recommendationIndex }),
+      blocking,
+    };
+  }
+
+  assertRealityDraftFields(record, ['type', 'item', 'reason'], field);
+  const item = requiredRealityText(record, 'item', `${field}.item`);
+  const reason = optionalRealityText(
+    record,
+    'reason',
+    `${field}.reason`,
+    REALITY_REASON_MAX_LENGTH,
+  );
+  return { type, item, ...(reason === undefined ? {} : { reason }) };
+}
+
+/**
+ * 解析 reality-draft/v1 的结构。
+ *
+ * 只做形状 / 类型 / 长度 / 数组上限与操作白名单校验；引用归属需要 state，
+ * 见 assertRealityDraftReferences；领域语义交给命令层。
+ */
+export function parseRealityDraft(value: unknown): RealityDraft {
+  const record = realityDraftRecord(value, '草案');
+  assertRealityDraftFields(record, REALITY_DRAFT_FIELDS, '草案');
+  const schemaVersion = record['schemaVersion'];
+  if (schemaVersion !== REALITY_DRAFT_SCHEMA_VERSION) {
+    throw realityInvalid(
+      `schemaVersion 必须是 ${REALITY_DRAFT_SCHEMA_VERSION}：${String(schemaVersion)}`,
+      { field: 'schemaVersion' },
+    );
+  }
+  const version = optionalRealityText(record, 'version', 'version');
+  const reason = requiredRealityText(
+    record,
+    'reason',
+    'reason',
+    REALITY_PROPOSAL_REASON_LIMIT,
+  );
+  const intent = optionalRealityText(
+    record,
+    'intent',
+    'intent',
+    REALITY_DRAFT_INTENT_LIMIT,
+  );
+  const baselineRevision = optionalRealityRevision(record);
+  const proposalId = optionalRealityText(record, 'proposalId', 'proposalId');
+  const planId = optionalRealityText(record, 'planId', 'planId');
+
+  const rawOperations = record['operations'];
+  if (!Array.isArray(rawOperations)) {
+    throw realityInvalid('operations 必须是数组', { field: 'operations' });
+  }
+  if (rawOperations.length === 0) {
+    throw realityInvalid('operations 不能为空：至少 1 个操作', { field: 'operations' });
+  }
+  if (rawOperations.length > REALITY_DRAFT_OPERATION_LIMIT) {
+    throw realityInvalid(
+      `operations 不能超过 ${REALITY_DRAFT_OPERATION_LIMIT} 个：${rawOperations.length}`,
+      {
+        field: 'operations',
+        count: rawOperations.length,
+        limit: REALITY_DRAFT_OPERATION_LIMIT,
+      },
+    );
+  }
+
+  return {
+    schemaVersion: REALITY_DRAFT_SCHEMA_VERSION,
+    ...(version === undefined ? {} : { version }),
+    reason,
+    ...(intent === undefined ? {} : { intent }),
+    ...(baselineRevision === undefined ? {} : { baselineRevision }),
+    ...(proposalId === undefined ? {} : { proposalId }),
+    ...(planId === undefined ? {} : { planId }),
+    operations: rawOperations.map(parseRealityOperation),
+  };
+}
+
+/**
+ * 校验草案的引用：事项必须存在且未删除；提供 version 时必须在版本子树内。
+ * record_inquiry 的范围实体、add_progress_record 的目标增量也必须存在。
+ * 只检查归属，不判断状态机或权限；不修改 state。
+ */
+export function assertRealityDraftReferences(
+  state: ProjectState,
+  draft: RealityDraft,
+): void {
+  const version =
+    draft.version === undefined ? null : resolveRealityVersion(state, draft.version);
+  const inVersion = (itemId: string): boolean =>
+    version === null || descendantItemIds(state, version.id).includes(itemId);
+
+  const assertItem = (ref: string, operationIndex: number): ItemRecord => {
+    const item = resolveRealityItem(state, ref);
+    if (!inVersion(item.id)) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `事项不属于该版本：${item.name}（${item.id}）不在 ${version!.name}（${version!.id}）子树`,
+        { itemId: item.id, versionId: version!.id, operationIndex },
+      );
+    }
+    return item;
+  };
+
+  draft.operations.forEach((operation, index) => {
+    if (operation.type === 'record_inquiry') {
+      if (operation.scope === 'project') return;
+      const scopeId = operation.scopeId!;
+      if (operation.scope === 'version') {
+        const target = state.versions[scopeId];
+        if (target === undefined || target.deletedAt !== null) {
+          throw new DomainError('NODE_NOT_FOUND', `版本不存在或已删除：${scopeId}`, {
+            versionId: scopeId,
+            operationIndex: index,
+          });
+        }
+      } else if (operation.scope === 'goal') {
+        if (state.goals[scopeId] === undefined) {
+          throw new DomainError('NODE_NOT_FOUND', `目标不存在：${scopeId}`, {
+            goalId: scopeId,
+            operationIndex: index,
+          });
+        }
+      } else if (operation.scope === 'item') {
+        const target = state.items[scopeId];
+        if (target === undefined || target.deletedAt !== null) {
+          throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${scopeId}`, {
+            itemId: scopeId,
+            operationIndex: index,
+          });
+        }
+        if (!inVersion(target.id)) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `事项不属于该版本：${target.name}（${target.id}）不在 ${version!.name}（${version!.id}）子树`,
+            { itemId: target.id, versionId: version!.id, operationIndex: index },
+          );
+        }
+      } else {
+        const target = state.systems[scopeId];
+        if (target === undefined || target.deletedAt !== null) {
+          throw new DomainError('NODE_NOT_FOUND', `系统不存在或已删除：${scopeId}`, {
+            systemId: scopeId,
+            operationIndex: index,
+          });
+        }
+      }
+      return;
+    }
+
+    assertItem(operation.item, index);
+    if (operation.type === 'add_progress_record') {
+      for (const delta of operation.goalDeltas ?? []) {
+        if (state.goals[delta.goalId] === undefined) {
+          throw new DomainError('NODE_NOT_FOUND', `目标不存在：${delta.goalId}`, {
+            goalId: delta.goalId,
+            operationIndex: index,
+          });
+        }
+      }
+    }
+  });
+}
+
+/** 草案 → 命令；解析事项引用并补齐命令需要的字段，不执行命令。 */
+export function realityDraftCommands(state: ProjectState, draft: RealityDraft): Command[] {
+  return draft.operations.map((operation): Command => {
+    if (operation.type === 'record_inquiry') {
+      return {
+        type: 'record_inquiry',
+        scope: operation.scope,
+        ...(operation.scopeId === undefined ? {} : { scopeId: operation.scopeId }),
+        question: operation.question,
+        options: operation.options.map((option) => ({
+          label: option.label,
+          ...(option.tradeoff === undefined ? {} : { tradeoff: option.tradeoff }),
+        })),
+        ...(operation.recommendationIndex === undefined
+          ? {}
+          : { recommendationIndex: operation.recommendationIndex }),
+        blocking: operation.blocking,
+      };
+    }
+
+    const item = resolveRealityItem(state, operation.item);
+    if (operation.type === 'record_change') {
+      return {
+        type: 'record_change',
+        itemId: item.id,
+        commit: operation.commit,
+        summary: operation.summary,
+        files: operation.files,
+        ...(operation.totals === undefined ? {} : { totals: operation.totals }),
+      };
+    }
+    if (operation.type === 'declare_item_paths') {
+      return {
+        type: 'declare_item_paths',
+        itemId: item.id,
+        paths: operation.paths,
+        reason: operation.reason,
+      };
+    }
+    if (operation.type === 'add_progress_record') {
+      const goalDeltas = operation.goalDeltas?.map((delta) => {
+        const goal = state.goals[delta.goalId]!;
+        return {
+          goalId: goal.id,
+          goalName: goal.name,
+          goalContent: goal.content,
+          before: delta.before === undefined ? goal.progress : delta.before,
+          after: delta.after,
+        };
+      });
+      return {
+        type: 'add_progress_record',
+        nodeId: item.id,
+        kind: operation.kind,
+        content: operation.content,
+        ...(operation.outcome === undefined ? {} : { outcome: operation.outcome }),
+        ...(operation.cognition === undefined ? {} : { cognition: operation.cognition }),
+        ...(operation.decisions === undefined ? {} : { decisions: operation.decisions }),
+        ...(goalDeltas === undefined ? {} : { goalDeltas }),
+      };
+    }
+    return {
+      type: 'reopen_node',
+      nodeId: item.id,
+      ...(operation.reason === undefined ? {} : { reason: operation.reason }),
+    };
+  });
+}
+
+export interface BuildRealityProposalInput {
+  /** 草案 JSON；结构见 RealityDraft。 */
+  draft: unknown;
+  /** 草案没有 proposalId 时使用；两者都没有则拒绝。 */
+  proposalId?: string;
+}
+
+export interface RealityProposalSummary {
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  /** 草案声明的版本；未声明时为 null。 */
+  versionId: string | null;
+  blocking: number;
+  warning: number;
+  findings: PlanCheckFinding[];
+}
+
+export type BuildRealityProposalResult =
+  | (RealityProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** command 内嵌的草案命令，顺序与 operations 一致。 */
+      commands: Command[];
+      diff: ProposalDiffSummary;
+    })
+  | (RealityProposalSummary & { ok: false });
+
+/**
+ * 把 reality-draft/v1 落成一条 record_proposal。
+ *
+ * 分工：
+ * - 结构与操作白名单由 parseRealityDraft 校验；
+ * - 事项 / 版本 / 问询范围 / 目标引用由 assertRealityDraftReferences 校验；
+ * - 领域语义（状态机、权限、重复 commit…）由 buildRecordProposalCommand 里的
+ *   checkPlan + simulatePlan 逐条复用命令层校验；
+ * - baselineRevision 过期时抛 VERSION_CONFLICT（与其它提案一致）。
+ *
+ * 纯函数：不修改 state、不写事件；最终落库仍由 record_proposal 命令层把关。
+ */
+export function buildRealityProposalCommand(
+  state: ProjectState,
+  input: BuildRealityProposalInput,
+  context: CommandContext,
+): BuildRealityProposalResult {
+  const draft = parseRealityDraft(input.draft);
+  const version =
+    draft.version === undefined ? null : resolveRealityVersion(state, draft.version);
+  assertRealityDraftReferences(state, draft);
+  const commands = realityDraftCommands(state, draft);
+
+  const proposalId = (draft.proposalId ?? input.proposalId ?? '').trim();
+  if (proposalId.length === 0) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      '缺少提案 id：草案 proposalId 或调用方生成的 proposalId',
+    );
+  }
+  const planId = draft.planId ?? proposalId;
+  const baselineRevision = draft.baselineRevision ?? state.project.revision;
+
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason: draft.reason,
+      ...(draft.intent === undefined ? {} : { intent: draft.intent }),
+      commands,
+      expectedRevision: baselineRevision,
+    },
+    context,
+  );
+
+  if (!built.ok) {
+    const stale = built.findings.find((finding) => finding.code === 'baseline_stale');
+    if (stale !== undefined) {
+      throw new DomainError('VERSION_CONFLICT', stale.message, {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        currentRevision: state.project.revision,
+      });
+    }
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: version?.id ?? null,
+      blocking: built.blocking,
+      warning: built.warning,
+      findings: built.findings,
+    };
+  }
+
+  return {
+    ok: true,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    versionId: version?.id ?? null,
+    blocking: built.blocking,
+    warning: built.warning,
+    findings: built.findings,
+    command: built.command,
+    commands,
+    diff: built.diff,
   };
 }

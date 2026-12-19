@@ -3,15 +3,28 @@ import {
   CHANGE_ATTRIBUTION_SCHEMA_VERSION,
   DECLARED_PATHS_LIMIT,
   PATHS_DECLARED_EVENT_TYPE,
+  PROPOSAL_COMMAND_LIMIT,
+  REALITY_CONTEXT_SCHEMA_VERSION,
   REALITY_DRIFT_CODES,
   REALITY_DRIFT_SEVERITIES,
+  REALITY_DRAFT_IRREVERSIBLE_OPERATIONS,
+  REALITY_DRAFT_OPERATION_LIMIT,
+  REALITY_DRAFT_OPERATION_TYPES,
+  REALITY_DRAFT_RECOMMENDED_OPERATIONS,
+  REALITY_DRAFT_SCHEMA_VERSION,
   REALITY_REASON_MAX_LENGTH,
   REALITY_SCHEMA_VERSION,
+  assertRealityDraftReferences,
   buildChangeAttribution,
   buildReality,
+  buildRealityContext,
+  buildRealityProposalCommand,
   checkPlan,
   createSystemContext,
   normalizeDeclaredPaths,
+  parseRealityDraft,
+  projectProposals,
+  realityDraftCommands,
   type ChangeAttributionInputCommit,
   type ProjectService,
 } from '../src/index.js';
@@ -429,5 +442,496 @@ describe('改动归属 change-attribution/v1', () => {
     expect(() =>
       buildChangeAttribution(svc.state, [], { versionId: 'missing-version' }),
     ).toThrowError(/版本不存在/);
+  });
+});
+
+function realityContextFixture() {
+  const svc = makeService();
+  const version = addNode(svc, svc.state.project.rootId, 'V1', { type: 'version' });
+  const item = addNode(svc, version, '事项 A');
+  svc.dispatch({
+    type: 'set_version_expectation',
+    versionId: version,
+    expectation: '上线可用',
+  });
+  svc.dispatch({
+    type: 'record_alignment',
+    versionId: version,
+    promise: svc.state.versions[version]!.description,
+    clauses: [{ key: 'c1', text: '登录可用', goalIds: [] }],
+    supportGoals: [],
+    reason: '核对版本交付',
+  });
+  svc.dispatch({
+    type: 'add_criterion',
+    nodeId: item,
+    description: '可登录',
+    required: true,
+  });
+  const criterionId = svc.state.items[item]!.criteria[0]!.id;
+  declare(svc, item, ['packages/core/src']);
+  recordChange(svc, item, COMMIT_A, ['packages/core/src/login.ts']);
+  recordChange(svc, item, COMMIT_B, ['docs/readme.md']);
+  svc.dispatch({
+    type: 'submit_evidence',
+    nodeId: item,
+    uri: 'repo://e1',
+    criterionIds: [criterionId],
+  });
+  svc.dispatch({
+    type: 'record_check',
+    nodeId: item,
+    criterionId,
+    command: 'pnpm test',
+    exitCode: 0,
+  });
+  svc.dispatch({
+    type: 'record_review',
+    itemId: item,
+    verdict: 'approve',
+    reason: '独立审查通过',
+  });
+  return { svc, version, item, criterionId };
+}
+
+describe('工程现实上下文 reality-context/v1', () => {
+  it('只读给出承诺 / 子句 / 事项路径与漂移 / 最近四类事实 / 命令白名单 / 合同 / 截断', () => {
+    const { svc, version, item } = realityContextFixture();
+    const before = JSON.stringify(svc.state);
+    const options = { generatedAt: svc.state.project.updatedAt };
+    const context = buildRealityContext(svc.state, version, options);
+
+    expect(context.schemaVersion).toBe(REALITY_CONTEXT_SCHEMA_VERSION);
+    expect(context.version).toMatchObject({
+      id: version,
+      name: 'V1',
+      promise: svc.state.versions[version]!.description,
+      expectation: '上线可用',
+    });
+    expect(context.clauses).toEqual([
+      {
+        key: 'c1',
+        text: '登录可用',
+        source: 'alignment',
+        goalIds: [],
+        covered: false,
+        explained: false,
+        decision: null,
+      },
+    ]);
+    const entry = context.items.find((candidate) => candidate.itemId === item)!;
+    expect(entry.declaredPaths).toEqual(['packages/core/src']);
+    expect(entry.drifts.map((drift) => drift.code)).toEqual(['change_outside_paths']);
+    expect(entry.drifts[0]).toMatchObject({ heuristic: true, count: 1, refs: ['docs/readme.md'] });
+
+    expect(context.recent.changes.map((fact) => fact.revision)).toEqual(
+      [...context.recent.changes.map((fact) => fact.revision)].sort((a, b) => b - a),
+    );
+    expect(context.recent.changes).toHaveLength(2);
+    expect(context.recent.evidence).toHaveLength(1);
+    expect(context.recent.checks).toHaveLength(1);
+    expect(context.recent.reviews).toHaveLength(1);
+    expect(context.recent.reviews[0]).toMatchObject({ kind: 'review', itemId: item });
+
+    expect(context.commands.map((command) => command.type)).toEqual([
+      ...REALITY_DRAFT_OPERATION_TYPES,
+    ]);
+    const reopen = context.commands.find((command) => command.type === 'reopen_node')!;
+    expect(reopen).toMatchObject({ irreversible: true, recommended: false });
+    expect(
+      context.commands
+        .filter((command) => command.type !== 'reopen_node')
+        .every((command) => command.recommended && !command.irreversible),
+    ).toBe(true);
+
+    expect(context.draft.schemaVersion).toBe(REALITY_DRAFT_SCHEMA_VERSION);
+    expect(context.draft.operations).toEqual([...REALITY_DRAFT_OPERATION_TYPES]);
+    expect(context.draft.irreversible).toEqual(['reopen_node']);
+    expect(context.draft.recommended).not.toContain('reopen_node');
+
+    expect(context.hints.length).toBeGreaterThan(0);
+    expect(context.hints.every((hint) => hint.heuristic === true)).toBe(true);
+    expect(context.truncation.changes).toEqual({
+      total: 2,
+      kept: 2,
+      limit: 10,
+      truncated: false,
+    });
+
+    // 只读：不修改 state，重复构建完全一致。
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(buildRealityContext(svc.state, 'V1', options)).toEqual(context);
+  });
+
+  it('--limit 同时截断各节并保留全量计数；没有对账时给 delivery 伪子句', () => {
+    const { svc, version } = realityContextFixture();
+    const limited = buildRealityContext(svc.state, version, {
+      generatedAt: svc.state.project.updatedAt,
+      limit: 1,
+    });
+    expect(limited.truncation.changes).toEqual({
+      total: 2,
+      kept: 1,
+      limit: 1,
+      truncated: true,
+    });
+    expect(limited.recent.changes).toHaveLength(1);
+    expect(limited.recent.evidence).toHaveLength(1);
+
+    const other = addNode(svc, svc.state.project.rootId, 'V2', { type: 'version' });
+    const empty = buildRealityContext(svc.state, other, {
+      generatedAt: svc.state.project.updatedAt,
+    });
+    expect(empty.clauses).toEqual([
+      {
+        key: 'delivery',
+        text: svc.state.versions[other]!.description,
+        source: 'delivery',
+        goalIds: [],
+        covered: false,
+        explained: false,
+        decision: null,
+      },
+    ]);
+    expect(empty.version.expectation).toBeNull();
+  });
+
+  it('版本不存在 / 已删除 / 重名与非法 limit 都 Fail Fast', () => {
+    const svc = makeService();
+    const missing = catchDomainError(() =>
+      buildRealityContext(svc.state, '不存在', { generatedAt: svc.state.project.updatedAt }),
+    );
+    expect(missing.code).toBe('NODE_NOT_FOUND');
+
+    const first = addNode(svc, svc.state.project.rootId, '同名', { type: 'version' });
+    addNode(svc, svc.state.project.rootId, '同名', { type: 'version' });
+    const duplicate = catchDomainError(() =>
+      buildRealityContext(svc.state, '同名', { generatedAt: svc.state.project.updatedAt }),
+    );
+    expect(duplicate.code).toBe('DUPLICATE');
+
+    svc.dispatch({ type: 'delete_node', nodeId: first });
+    const deleted = catchDomainError(() =>
+      buildRealityContext(svc.state, first, { generatedAt: svc.state.project.updatedAt }),
+    );
+    expect(deleted.code).toBe('NODE_NOT_FOUND');
+
+    const invalidLimit = catchDomainError(() =>
+      buildRealityContext(svc.state, svc.state.project.rootId, {
+        generatedAt: svc.state.project.updatedAt,
+        limit: 0,
+      }),
+    );
+    expect(invalidLimit.code).toBe('INVALID_ARGUMENT');
+  });
+});
+
+describe('工程现实草案 reality-draft/v1', () => {
+  it('白名单与上限固定：reopen_node 不可逆、永不推荐；上限与提案命令上限一致', () => {
+    expect(REALITY_DRAFT_OPERATION_TYPES).toEqual([
+      'record_change',
+      'declare_item_paths',
+      'add_progress_record',
+      'record_inquiry',
+      'reopen_node',
+    ]);
+    expect(REALITY_DRAFT_IRREVERSIBLE_OPERATIONS).toEqual(['reopen_node']);
+    expect(REALITY_DRAFT_RECOMMENDED_OPERATIONS).not.toContain('reopen_node');
+    expect(REALITY_DRAFT_OPERATION_LIMIT).toBe(PROPOSAL_COMMAND_LIMIT);
+  });
+
+  it('解析五类操作：字段去空白、路径规范化、上限与未知字段 fail fast', () => {
+    const svc = makeService();
+    const version = addNode(svc, svc.state.project.rootId, 'V1', { type: 'version' });
+    const item = addNode(svc, version, '事项 A');
+    const goal = svc.dispatch({
+      type: 'create_goal',
+      name: '目标 A',
+      content: '内容 A',
+      scope: 'version',
+      versionId: version,
+    });
+    const goalId = goal[0]!.nodeId!;
+
+    const draft = parseRealityDraft({
+      schemaVersion: REALITY_DRAFT_SCHEMA_VERSION,
+      version: ` ${version} `,
+      reason: '  补路径与改动  ',
+      intent: ' 收敛现实 ',
+      baselineRevision: 3,
+      proposalId: ' proposal:r1 ',
+      planId: ' plan:r1 ',
+      operations: [
+        {
+          type: 'record_change',
+          item: ` ${item} `,
+          commit: COMMIT_A,
+          summary: ' 登录修复 ',
+          files: [{ path: ' src/a.ts ', status: 'modified', additions: 1 }],
+        },
+        { type: 'declare_item_paths', item, paths: ['./src//a.ts'], reason: '拥有路径' },
+        {
+          type: 'add_progress_record',
+          item,
+          kind: 'implementation',
+          content: ' 完成登录 ',
+          goalDeltas: [{ goalId, before: null, after: 0.5 }],
+        },
+        {
+          type: 'record_inquiry',
+          scope: 'item',
+          scopeId: item,
+          question: '会话多久过期？',
+          options: [{ label: '24h', tradeoff: '短' }],
+          recommendationIndex: 0,
+          blocking: true,
+        },
+        { type: 'reopen_node', item, reason: '返工' },
+      ],
+    });
+    expect(draft).toMatchObject({
+      schemaVersion: REALITY_DRAFT_SCHEMA_VERSION,
+      version,
+      reason: '补路径与改动',
+      intent: '收敛现实',
+      baselineRevision: 3,
+      proposalId: 'proposal:r1',
+      planId: 'plan:r1',
+    });
+    expect(draft.operations).toHaveLength(5);
+    expect(draft.operations[0]).toMatchObject({ type: 'record_change', item, summary: '登录修复' });
+    expect(draft.operations[1]).toMatchObject({
+      type: 'declare_item_paths',
+      paths: ['src/a.ts'],
+    });
+    expect(draft.operations[4]).toEqual({ type: 'reopen_node', item, reason: '返工' });
+
+    const operation = {
+      type: 'record_change',
+      item,
+      commit: COMMIT_A,
+      summary: '说明',
+      files: [{ path: 'a.ts' }],
+    };
+    const base = {
+      schemaVersion: REALITY_DRAFT_SCHEMA_VERSION,
+      reason: '原因',
+      operations: [operation],
+    };
+    expect(() => parseRealityDraft({ ...base, schemaVersion: 'reality-draft/v2' })).toThrowError(
+      /schemaVersion/,
+    );
+    expect(() =>
+      parseRealityDraft({ ...base, operations: [{ ...operation, type: 'delete_node' }] }),
+    ).toThrowError(/type 非法/);
+    expect(() =>
+      parseRealityDraft({ ...base, operations: [{ ...operation, extra: 1 }] }),
+    ).toThrowError(/未知字段/);
+    expect(() =>
+      parseRealityDraft({
+        ...base,
+        operations: Array.from({ length: REALITY_DRAFT_OPERATION_LIMIT + 1 }, () => operation),
+      }),
+    ).toThrowError(/不能超过 49/);
+    expect(() =>
+      parseRealityDraft({
+        ...base,
+        operations: [
+          {
+            type: 'record_inquiry',
+            scope: 'project',
+            scopeId: item,
+            question: '问题',
+            options: [{ label: 'a' }],
+            blocking: true,
+          },
+        ],
+      }),
+    ).toThrowError(/不接受 scopeId/);
+    expect(() =>
+      parseRealityDraft({
+        ...base,
+        operations: [
+          {
+            type: 'record_inquiry',
+            scope: 'item',
+            question: '问题',
+            options: [{ label: 'a' }],
+            blocking: true,
+          },
+        ],
+      }),
+    ).toThrowError(/必须指定 scopeId/);
+  });
+
+  it('引用必须存在且归属：事项 / 版本子树 / 问询范围 / 目标增量', () => {
+    const svc = makeService();
+    const version = addNode(svc, svc.state.project.rootId, 'V1', { type: 'version' });
+    const inner = addNode(svc, version, '版本内');
+    const outer = addNode(svc, svc.state.project.rootId, '版本外');
+    const goal = svc.dispatch({
+      type: 'create_goal',
+      name: '目标 A',
+      content: '内容 A',
+      scope: 'version',
+      versionId: version,
+    });
+    const goalId = goal[0]!.nodeId!;
+
+    const draftOf = (operations: unknown[]) =>
+      parseRealityDraft({
+        schemaVersion: REALITY_DRAFT_SCHEMA_VERSION,
+        version,
+        reason: '校验引用',
+        operations,
+      });
+
+    expect(() =>
+      assertRealityDraftReferences(
+        svc.state,
+        draftOf([{ type: 'declare_item_paths', item: outer, paths: [], reason: 'x' }]),
+      ),
+    ).toThrowError(/不属于该版本/);
+    expect(() =>
+      assertRealityDraftReferences(
+        svc.state,
+        draftOf([{ type: 'declare_item_paths', item: 'missing', paths: [], reason: 'x' }]),
+      ),
+    ).toThrowError(/事项不存在/);
+    expect(() =>
+      assertRealityDraftReferences(
+        svc.state,
+        draftOf([
+          {
+            type: 'record_inquiry',
+            scope: 'item',
+            scopeId: 'missing',
+            question: '问题',
+            options: [{ label: 'a' }],
+            blocking: false,
+          },
+        ]),
+      ),
+    ).toThrowError(/事项不存在/);
+    expect(() =>
+      assertRealityDraftReferences(
+        svc.state,
+        draftOf([
+          {
+            type: 'add_progress_record',
+            item: inner,
+            kind: 'implementation',
+            content: '推进',
+            goalDeltas: [{ goalId: 'missing-goal', after: 0.5 }],
+          },
+        ]),
+      ),
+    ).toThrowError(/目标不存在/);
+
+    const commands = realityDraftCommands(
+      svc.state,
+      draftOf([
+        {
+          type: 'add_progress_record',
+          item: inner,
+          kind: 'implementation',
+          content: '推进',
+          goalDeltas: [{ goalId, after: 0.5 }],
+        },
+        { type: 'reopen_node', item: inner, reason: '返工' },
+      ]),
+    );
+    expect(commands[0]).toMatchObject({
+      type: 'add_progress_record',
+      nodeId: inner,
+      goalDeltas: [
+        {
+          goalId,
+          goalName: '目标 A',
+          goalContent: '内容 A',
+          before: svc.state.goals[goalId]!.progress,
+          after: 0.5,
+        },
+      ],
+    });
+    expect(commands[1]).toEqual({ type: 'reopen_node', nodeId: inner, reason: '返工' });
+  });
+
+  it('reality propose：只记录一条 record_proposal；应用前不出现内嵌事件', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项');
+    const context = createSystemContext({ actor: { id: 'reality-test', type: 'agent' } });
+    const draft = {
+      schemaVersion: REALITY_DRAFT_SCHEMA_VERSION,
+      reason: '声明路径',
+      operations: [
+        { type: 'declare_item_paths', item, paths: ['src'], reason: '拥有路径' },
+        {
+          type: 'record_inquiry',
+          scope: 'item',
+          scopeId: item,
+          question: '先做哪个？',
+          options: [{ label: 'A' }, { label: 'B' }],
+          blocking: false,
+        },
+      ],
+    };
+    const before = svc.revision;
+    const built = buildRealityProposalCommand(
+      svc.state,
+      { draft, proposalId: 'proposal:r1' },
+      context,
+    );
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.command.type).toBe('record_proposal');
+    expect(built.command.commands.map((command) => command.type)).toEqual([
+      'declare_item_paths',
+      'record_inquiry',
+    ]);
+    expect(built.versionId).toBeNull();
+
+    const events = svc.dispatch(built.command);
+    expect(events.map((event) => event.type)).toEqual(['plan.proposed']);
+    expect(svc.revision).toBe(before + 1);
+    expect(svc.state.events.some((event) => event.type === 'item.paths_declared')).toBe(false);
+    expect(svc.state.events.some((event) => event.type === 'inquiry.recorded')).toBe(false);
+    expect(projectProposals(svc.state).map((proposal) => proposal.proposalId)).toEqual([
+      'proposal:r1',
+    ]);
+  });
+
+  it('基线过期给 VERSION_CONFLICT；reopen 非完成事项由命令层状态机拒绝', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项');
+    const context = createSystemContext({ actor: { id: 'reality-test', type: 'agent' } });
+    const draft = {
+      schemaVersion: REALITY_DRAFT_SCHEMA_VERSION,
+      reason: '声明路径',
+      operations: [
+        { type: 'declare_item_paths', item, paths: ['src'], reason: '拥有路径' },
+      ],
+    };
+
+    const stale = catchDomainError(() =>
+      buildRealityProposalCommand(
+        svc.state,
+        { draft: { ...draft, baselineRevision: 0 }, proposalId: 'proposal:stale' },
+        context,
+      ),
+    );
+    expect(stale.code).toBe('VERSION_CONFLICT');
+
+    const reopen = buildRealityProposalCommand(
+      svc.state,
+      {
+        draft: { ...draft, operations: [{ type: 'reopen_node', item }] },
+        proposalId: 'proposal:reopen',
+      },
+      context,
+    );
+    expect(reopen.ok).toBe(false);
+    if (reopen.ok) return;
+    expect(reopen.findings.map((finding) => finding.code)).toContain('simulation_failed');
   });
 });
