@@ -1,5 +1,15 @@
 import { buildWorkBrief, containingVersionId, type WorkBrief } from './brief.js';
 import {
+  CHALLENGE_DRAFT_OPERATION_LIMIT,
+  CHALLENGE_DRAFT_SCHEMA_VERSION,
+  assertChallengeDraftReferences,
+  buildChallengeContext,
+  challengeDraftCommands,
+  parseChallengeDraft,
+  resolveChallengeItem,
+  type ChallengeContext,
+} from './challenge.js';
+import {
   CHANGE_FILE_LIMIT,
   CHANGE_FILE_STATUSES,
   CHANGE_SUMMARY_LIMIT,
@@ -38,7 +48,7 @@ import {
 } from './memory-review.js';
 import { checkPlan, type PlanCheckFinding } from './plan.js';
 import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand } from './proposal.js';
-import { createSystemContext } from './runtime.js';
+import { createSystemContext, type CommandContext } from './runtime.js';
 import type {
   ItemRecord,
   LifecycleStatus,
@@ -169,6 +179,19 @@ export interface ProposeMemoryOutput {
   eventIds: string[];
 }
 
+export interface ProposeChallengeOutput {
+  revision: number | null;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  itemId: string;
+  blocking: number;
+  warning: number;
+  commands: number;
+  diff: ProposalDiffSummary;
+  eventIds: string[];
+}
+
 const GET_PROJECT_CONTEXT_NAME = 'get_project_context';
 const NEXT_WORK_NAME = 'next_work';
 const ITEM_BRIEF_NAME = 'item_brief';
@@ -181,6 +204,8 @@ const CHECK_PLAN_NAME = 'check_plan';
 const PROPOSE_PLAN_NAME = 'propose_plan';
 const MEMORY_REVIEW_NAME = 'memory_review';
 const PROPOSE_MEMORY_NAME = 'propose_memory';
+const CHALLENGE_CONTEXT_NAME = 'challenge_context';
+const PROPOSE_CHALLENGE_NAME = 'propose_challenge';
 
 const NEXT_WORK_DEFAULT_LIMIT = 10;
 const NEXT_WORK_MAX_LIMIT = 50;
@@ -626,6 +651,48 @@ export function listAgentTools(): AgentToolDefinition[] {
             type: 'object',
             description:
               '记忆草案对象（memory-draft/v1：{ schemaVersion, reason, operations, proposalId?, planId?, baselineRevision?, intent? }）。',
+          },
+        },
+        required: ['draft'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: CHALLENGE_CONTEXT_NAME,
+      description:
+        '读取反证上下文 challenge-context/v1：按事项 id 或唯一名称解析，返回验收条件、现有覆盖状态、最近挑战、固定 hints 与 challenge-draft/v1 草案合同。只读，不写库、不产生事件，也不作为门禁。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          item: {
+            type: 'string',
+            minLength: 1,
+            description: '事项 id 或唯一名称。',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            description: '最近挑战条数上限（正整数）；省略时默认 10。',
+          },
+        },
+        required: ['item'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: PROPOSE_CHALLENGE_NAME,
+      description:
+        '把反证草案落成提案：复用 challenge-draft/v1 的结构、条件与证据归属校验及命令层逐条预演，只构造并写入一条 record_proposal（内嵌 record_challenge）。不批准、不应用，也不暴露任何裁决入口；批准与应用仍由人完成。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          draft: {
+            type: 'object',
+            description: `反证草案对象（${CHALLENGE_DRAFT_SCHEMA_VERSION}：{ schemaVersion, item, reason, operations, proposalId?, planId?, baselineRevision?, intent? }，operations 最多 ${CHALLENGE_DRAFT_OPERATION_LIMIT} 条）。`,
+          },
+          dryRun: {
+            type: 'boolean',
+            description: '为 true 时只校验并返回摘要，不写入提案。',
           },
         },
         required: ['draft'],
@@ -1698,6 +1765,211 @@ async function proposeMemory(
   };
 }
 
+/** 反证上下文：只读复用 challenge-context/v1，不写库、不产生事件。 */
+async function challengeContextTool(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ChallengeContext> {
+  const tool = CHALLENGE_CONTEXT_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['item', 'limit'], tool);
+
+  const itemRef = requireNonEmptyString(args['item'], 'item', tool);
+  const limit = optionalPositiveInteger(args['limit'], 'limit', tool);
+
+  const state = await backend.getState();
+  return buildChallengeContext(state, itemRef, {
+    generatedAt: backend.now(),
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+export interface BuildChallengeProposalInput {
+  /** 草案 JSON；结构见 ChallengeDraft。 */
+  draft: unknown;
+  /** 草案没有 proposalId 时使用；两者都没有则拒绝。 */
+  proposalId?: string;
+}
+
+export interface ChallengeProposalSummary {
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  /** 草案解析出的目标事项。 */
+  itemId: string;
+  blocking: number;
+  warning: number;
+  findings: PlanCheckFinding[];
+}
+
+export type BuildChallengeProposalResult =
+  | (ChallengeProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** command 内嵌的草案命令，顺序与 operations 一致。 */
+      commands: Command[];
+      diff: ProposalDiffSummary;
+    })
+  | (ChallengeProposalSummary & { ok: false });
+
+/**
+ * 把 challenge-draft/v1 落成一条 record_proposal。
+ *
+ * 分工：
+ * - 结构由 parseChallengeDraft 校验；
+ * - 条件与证据归属由 assertChallengeDraftReferences 校验；
+ * - 领域语义（事项 / 条件是否仍存在、基线是否过期…）由
+ *   buildRecordProposalCommand 里的 checkPlan + simulatePlan 复用命令层校验；
+ * - baselineRevision 过期时抛 VERSION_CONFLICT（与其它提案一致）。
+ *
+ * 纯函数：不修改 state、不写事件；最终落库仍由 record_proposal 命令层把关。
+ */
+export function buildChallengeProposalCommand(
+  state: ProjectState,
+  input: BuildChallengeProposalInput,
+  context: CommandContext,
+): BuildChallengeProposalResult {
+  const draft = parseChallengeDraft(input.draft);
+  const item = resolveChallengeItem(state, draft.item);
+  assertChallengeDraftReferences(state, item.id, draft);
+  const commands = challengeDraftCommands(item.id, draft);
+
+  const proposalId = (draft.proposalId ?? input.proposalId ?? '').trim();
+  if (proposalId.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '缺少提案 id：草案 proposalId 或调用方生成的 proposalId');
+  }
+  const planId = draft.planId ?? proposalId;
+  const baselineRevision = draft.baselineRevision ?? state.project.revision;
+
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason: draft.reason,
+      ...(draft.intent === undefined ? {} : { intent: draft.intent }),
+      commands,
+      expectedRevision: baselineRevision,
+    },
+    context,
+  );
+
+  if (!built.ok) {
+    const stale = built.findings.find((finding) => finding.code === 'baseline_stale');
+    if (stale !== undefined) {
+      throw new DomainError('VERSION_CONFLICT', stale.message, {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        currentRevision: state.project.revision,
+      });
+    }
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      itemId: item.id,
+      blocking: built.blocking,
+      warning: built.warning,
+      findings: built.findings,
+    };
+  }
+
+  return {
+    ok: true,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    itemId: item.id,
+    blocking: built.blocking,
+    warning: built.warning,
+    findings: built.findings,
+    command: built.command,
+    commands,
+    diff: built.diff,
+  };
+}
+
+/**
+ * 反证提案：复用 challenge-draft/v1 的结构 / 引用校验与命令层逐条预演，
+ * 只构造并 dispatch 一条 record_proposal；不批准、不应用。
+ */
+async function proposeChallenge(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeChallengeOutput> {
+  const tool = PROPOSE_CHALLENGE_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['draft', 'dryRun'], tool);
+  if (args['draft'] === undefined) {
+    throw new DomainError('INVALID_ARGUMENT', 'draft 必填', { tool, field: 'draft' });
+  }
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', {
+      tool,
+      field: 'dryRun',
+    });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = agentSystemContext(backend);
+  const built = buildChallengeProposalCommand(
+    state,
+    { draft: args['draft'], proposalId: context.ids.next('proposal') },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  if (dryRun) {
+    return {
+      revision: null,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      itemId: built.itemId,
+      blocking: built.blocking,
+      warning: built.warning,
+      commands: built.commands.length,
+      diff: built.diff,
+      eventIds: [],
+    };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    revision: result.revision,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    itemId: built.itemId,
+    blocking: built.blocking,
+    warning: built.warning,
+    commands: built.commands.length,
+    diff: built.diff,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 /**
  * 调用 Agent 工具：领域拒绝以 DomainError 抛出，由协议层转成工具错误内容。
  */
@@ -1731,6 +2003,10 @@ export async function callAgentTool(
       return memoryReviewTool(backend, input);
     case PROPOSE_MEMORY_NAME:
       return proposeMemory(backend, input);
+    case CHALLENGE_CONTEXT_NAME:
+      return challengeContextTool(backend, input);
+    case PROPOSE_CHALLENGE_NAME:
+      return proposeChallenge(backend, input);
     default:
       throw new DomainError('INVALID_ARGUMENT', `未知工具：${name}`, { tool: name });
   }

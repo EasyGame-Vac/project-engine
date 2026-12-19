@@ -9,8 +9,9 @@
  * - 本轮不把任何挑战当门禁，后续只对 refuted 追责；
  * - 坏 payload 跳过，不伪造默认值。
  */
+import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
-import type { ActorType, DomainEvent, ProjectState } from './types.js';
+import type { ActorType, DomainEvent, LifecycleStatus, ProjectState } from './types.js';
 
 /** 反证投影的协议版本；字段一旦发布就向后兼容，只能新增。 */
 export const CHALLENGE_SCHEMA_VERSION = 'challenge/v1' as const;
@@ -425,4 +426,572 @@ export function buildChallenge(state: ProjectState, itemId: string): ChallengePr
       unrecorded: criteria.filter((entry) => entry.status === 'unrecorded').length,
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// challenge-context/v1：Agent 只读上下文
+// ---------------------------------------------------------------------------
+
+/** 反证上下文协议版本；字段一旦发布就向后兼容，只能新增。 */
+export const CHALLENGE_CONTEXT_SCHEMA_VERSION = 'challenge-context/v1' as const;
+
+/** 反证草案协议版本。 */
+export const CHALLENGE_DRAFT_SCHEMA_VERSION = 'challenge-draft/v1' as const;
+
+/**
+ * 一份草案最多多少个操作：与 record_proposal 的提案命令上限
+ *（PROPOSAL_COMMAND_LIMIT = 49）一致；challenge.test.ts 断言两者相等。
+ *
+ * 这里不 import proposal.ts：commands.ts 依赖 challenge.ts，而 proposal.ts
+ * 经 plan.ts 依赖 commands.ts，运行期 import 会形成求值环。
+ */
+export const CHALLENGE_DRAFT_OPERATION_LIMIT = 49;
+
+/** 上下文默认返回的最近挑战条数。 */
+export const CHALLENGE_CONTEXT_RECENT_LIMIT = 10;
+
+/** 提案 reason 上限；与 record_proposal 的 reason 校验一致。 */
+export const CHALLENGE_PROPOSAL_REASON_LIMIT = 500;
+
+/** 提案 intent 上限；与 record_proposal 的 intent 校验一致。 */
+export const CHALLENGE_DRAFT_INTENT_LIMIT = 2000;
+
+/** 一条扁平提示：条件、固定 code 与启发式说明。 */
+export interface ChallengeContextHint {
+  criterionId: string;
+  code: ChallengeHintCode;
+  heuristic: true;
+  message: string;
+}
+
+/** 草案输出合同：给 Agent 的固定协议说明与命令顺序。 */
+export interface ChallengeDraftContract {
+  schemaVersion: typeof CHALLENGE_DRAFT_SCHEMA_VERSION;
+  operations: readonly ['record_challenge'];
+  limits: {
+    operations: number;
+    attempt: number;
+    reason: number;
+    evidence: number;
+    proposalReason: number;
+    intent: number;
+  };
+  item: string;
+  operation: string;
+  check: string;
+  propose: string;
+  approve: string;
+  apply: string;
+  readBack: string;
+}
+
+/** 边界声明：上下文只读，草案只做结构与引用校验。 */
+export interface ChallengeContextBoundary {
+  readOnly: true;
+  /** 上下文本身不写任何东西。 */
+  writes: readonly [];
+  clock: string;
+  facts: string;
+  hints: string;
+  draft: string;
+  apply: string;
+}
+
+/** challenge-context/v1 固定输出。 */
+export interface ChallengeContext {
+  schemaVersion: typeof CHALLENGE_CONTEXT_SCHEMA_VERSION;
+  generatedAt: string;
+  projectId: string;
+  revision: number;
+  item: {
+    id: string;
+    name: string;
+    type: string;
+    status: LifecycleStatus;
+  };
+  /** 按事项当前条件顺序：覆盖状态、计数与固定提示。 */
+  criteria: ChallengeCriterionSummary[];
+  /** 最近挑战，最新在前；只用于阅读，不参与任何判定。 */
+  recent: ChallengeRecord[];
+  /** 扁平提示，按条件顺序与固定 code 顺序。 */
+  hints: ChallengeContextHint[];
+  draft: ChallengeDraftContract;
+  boundary: ChallengeContextBoundary;
+}
+
+export interface BuildChallengeContextOptions {
+  /** 必须显式注入，保证纯函数不读系统时钟、同 revision 可复现。 */
+  generatedAt: string;
+  /** 最近挑战条数上限；必须是正整数。 */
+  limit?: number;
+}
+
+const CHALLENGE_HINT_MESSAGES: Record<ChallengeHintCode, string> = {
+  no_challenge: '该验收条件还没有任何反证尝试',
+  challenge_refuted: '最新一次反证为 refuted：条件可能不成立',
+  challenge_unknown: '最新一次反证为 unknown：未知不算通过',
+  challenge_stale: '最新反证之后又有改动或审查：结论可能已过期',
+};
+
+function challengeDraftContractOf(): ChallengeDraftContract {
+  return {
+    schemaVersion: CHALLENGE_DRAFT_SCHEMA_VERSION,
+    operations: ['record_challenge'],
+    limits: {
+      operations: CHALLENGE_DRAFT_OPERATION_LIMIT,
+      attempt: CHALLENGE_ATTEMPT_MAX_LENGTH,
+      reason: CHALLENGE_REASON_MAX_LENGTH,
+      evidence: CHALLENGE_EVIDENCE_LIMIT,
+      proposalReason: CHALLENGE_PROPOSAL_REASON_LIMIT,
+      intent: CHALLENGE_DRAFT_INTENT_LIMIT,
+    },
+    item: 'item：事项 id 或唯一名称；所有操作都作用在该事项的验收条件上。',
+    operation:
+      'record_challenge：criterionId / method / outcome / attempt / reason 必填，evidenceIds 可选（最多 20 条且必须属于该事项）。',
+    check: 'rdhub challenge propose --from <文件> --dry-run：解析草案、校验引用并逐条预演；不落库。',
+    propose: 'rdhub challenge propose --from <文件>：只记录一条 record_proposal（plan.proposed）。',
+    approve: 'rdhub plan approve <提案 id>：只写 plan.approved，不执行草案命令。',
+    apply: 'rdhub plan apply <提案 id>：整批原子应用草案命令，之后才追加 challenge.recorded。',
+    readBack: 'rdhub challenge <事项>：应用后读回覆盖状态与挑战历史。',
+  };
+}
+
+function challengeContextBoundaryOf(): ChallengeContextBoundary {
+  return {
+    readOnly: true,
+    writes: [],
+    clock: 'generatedAt 由调用方注入；不读系统时钟、不发网络请求。',
+    facts: '条件与覆盖状态来自 challenge/v1；最近挑战原样取自 challenge.recorded 事件。',
+    hints:
+      '提示来自 challenge/v1 的固定 code 与最近改动 / 审查 revision，只标注 heuristic: true；不是审查结论、不进入门禁。',
+    draft: '草案只校验结构、条件归属与证据归属；领域语义由命令层 execute / simulatePlan 校验。',
+    apply: 'challenge propose 只写提案；批准与应用是独立步骤，应用前不追加任何 challenge.recorded。',
+  };
+}
+
+/** 按事项 id 或唯一名称解析；不存在 / 已删除 / 重名都 Fail Fast。 */
+export function resolveChallengeItem(state: ProjectState, ref: string) {
+  const target = ref.trim();
+  const byId = state.items[target];
+  if (byId !== undefined) {
+    if (byId.deletedAt === null) return byId;
+    throw new DomainError('NODE_NOT_FOUND', `事项已删除：${target}`, {
+      target,
+      deleted: true,
+    });
+  }
+
+  const matches = Object.values(state.items)
+    .filter((item) => item.deletedAt === null && item.name === target)
+    .sort((left, right) => left.id.localeCompare(right.id));
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    throw new DomainError('DUPLICATE', `有 ${matches.length} 个事项叫「${target}」，请用 id 指定`, {
+      target,
+      candidates: matches.map((item) => ({ id: item.id, name: item.name })),
+    });
+  }
+  throw new DomainError('NODE_NOT_FOUND', `事项不存在：${target}`, { target });
+}
+
+/** 该事项最近一条指定类型事件的 revision；没有时为 null。 */
+function latestEventRevisionForItem(
+  state: ProjectState,
+  itemId: string,
+  type: DomainEvent['type'],
+): number | null {
+  let latest: number | null = null;
+  for (const event of Array.isArray(state.events) ? state.events : []) {
+    if (event === null || typeof event !== 'object') continue;
+    if (event.projectId !== state.project.id) continue;
+    if (event.type !== type) continue;
+    const payload = event.payload ?? {};
+    const payloadItemId =
+      typeof payload['itemId'] === 'string' ? payload['itemId'].trim() : '';
+    if (payloadItemId !== itemId && event.nodeId !== itemId) continue;
+    if (latest === null || event.projectRevision > latest) latest = event.projectRevision;
+  }
+  return latest;
+}
+
+/**
+ * 构建 challenge-context/v1。
+ *
+ * 纯函数、只读：同一 state / options 输出完全一致。
+ * 条件解析失败由 buildChallenge 直接抛 DomainError，不猜目标。
+ */
+export function buildChallengeContext(
+  state: ProjectState,
+  target: string,
+  options: BuildChallengeContextOptions,
+): ChallengeContext {
+  if (
+    options.limit !== undefined &&
+    (typeof options.limit !== 'number' ||
+      !Number.isInteger(options.limit) ||
+      options.limit < 1)
+  ) {
+    throw new DomainError('INVALID_ARGUMENT', 'limit 必须是正整数', {
+      limit: options.limit,
+    });
+  }
+  const item = resolveChallengeItem(state, target);
+  const projection = buildChallenge(state, item.id);
+  const latestChangeRevision = latestEventRevisionForItem(state, item.id, 'change.recorded');
+  const latestReviewRevision = latestEventRevisionForItem(state, item.id, 'review.recorded');
+
+  const criteria = projection.criteria.map((coverage) =>
+    challengeSummaryOf({ coverage, latestChangeRevision, latestReviewRevision }),
+  );
+  const hints: ChallengeContextHint[] = [];
+  for (const summary of criteria) {
+    for (const code of summary.hints) {
+      hints.push({
+        criterionId: summary.criterionId,
+        code,
+        heuristic: true,
+        message: CHALLENGE_HINT_MESSAGES[code],
+      });
+    }
+  }
+
+  const limit = options.limit ?? CHALLENGE_CONTEXT_RECENT_LIMIT;
+  const recent = [...projection.entries].reverse().slice(0, limit);
+
+  return {
+    schemaVersion: CHALLENGE_CONTEXT_SCHEMA_VERSION,
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    item: {
+      id: item.id,
+      name: item.name,
+      type: item.type,
+      status: item.status,
+    },
+    criteria,
+    recent,
+    hints,
+    draft: challengeDraftContractOf(),
+    boundary: challengeContextBoundaryOf(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// challenge-draft/v1：结构校验 + 引用校验 + 命令映射
+// ---------------------------------------------------------------------------
+
+export interface ChallengeDraftOperation {
+  type: 'record_challenge';
+  criterionId: string;
+  method: ChallengeMethod;
+  outcome: ChallengeOutcome;
+  attempt: string;
+  reason: string;
+  evidenceIds?: string[];
+}
+
+/** 草案信封 + 操作列表；只描述要提交什么，不描述领域规则。 */
+export interface ChallengeDraft {
+  schemaVersion: typeof CHALLENGE_DRAFT_SCHEMA_VERSION;
+  item: string;
+  reason: string;
+  intent?: string;
+  baselineRevision?: number;
+  proposalId?: string;
+  planId?: string;
+  operations: ChallengeDraftOperation[];
+}
+
+const CHALLENGE_DRAFT_FIELDS = [
+  'schemaVersion',
+  'item',
+  'reason',
+  'intent',
+  'baselineRevision',
+  'proposalId',
+  'planId',
+  'operations',
+] as const;
+
+const CHALLENGE_OPERATION_FIELDS = [
+  'type',
+  'criterionId',
+  'method',
+  'outcome',
+  'attempt',
+  'reason',
+  'evidenceIds',
+] as const;
+
+function challengeInvalid(message: string, details: Record<string, unknown> = {}): DomainError {
+  return new DomainError('INVALID_ARGUMENT', message, details);
+}
+
+function challengeDraftRecord(value: unknown, field: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw challengeInvalid(`${field} 必须是对象`, { field });
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertChallengeDraftFields(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  field: string,
+): void {
+  const known = new Set(allowed);
+  for (const key of Object.keys(record)) {
+    if (!known.has(key)) {
+      throw challengeInvalid(`${field} 含未知字段：${key}（可用：${allowed.join(' / ')}）`, {
+        field,
+        key,
+      });
+    }
+  }
+}
+
+function requiredChallengeText(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  limit?: number,
+): string {
+  const value = record[key];
+  if (typeof value !== 'string') {
+    throw challengeInvalid(`${field} 必须是字符串`, { field });
+  }
+  const text = value.trim();
+  if (text.length === 0) {
+    throw challengeInvalid(`${field} 不能为空`, { field });
+  }
+  if (limit !== undefined && text.length > limit) {
+    throw challengeInvalid(`${field} 不能超过 ${limit} 字：${text.length}`, {
+      field,
+      length: text.length,
+      limit,
+    });
+  }
+  return text;
+}
+
+function optionalChallengeText(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  limit?: number,
+): string | undefined {
+  if (record[key] === undefined) return undefined;
+  return requiredChallengeText(record, key, field, limit);
+}
+
+function optionalChallengeRevision(record: Record<string, unknown>): number | undefined {
+  const value = record['baselineRevision'];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw challengeInvalid('baselineRevision 必须是非负整数', {
+      field: 'baselineRevision',
+      value,
+    });
+  }
+  return value;
+}
+
+function challengeEvidenceIds(value: unknown, field: string): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw challengeInvalid(`${field} 必须是数组`, { field });
+  }
+  if (value.length > CHALLENGE_EVIDENCE_LIMIT) {
+    throw challengeInvalid(`${field} 不能超过 ${CHALLENGE_EVIDENCE_LIMIT} 项：${value.length}`, {
+      field,
+      count: value.length,
+      limit: CHALLENGE_EVIDENCE_LIMIT,
+    });
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of value) {
+    if (typeof raw !== 'string') {
+      throw challengeInvalid(`${field} 只能包含字符串`, { field });
+    }
+    const id = raw.trim();
+    if (id.length === 0) {
+      throw challengeInvalid(`${field} 不能包含空 id`, { field });
+    }
+    if (seen.has(id)) {
+      throw new DomainError('DUPLICATE', `${field} 重复引用：${id}`, { field, id });
+    }
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function parseChallengeOperation(value: unknown, index: number): ChallengeDraftOperation {
+  const field = `operations[${index}]`;
+  const record = challengeDraftRecord(value, field);
+  const type = record['type'];
+  if (type !== 'record_challenge') {
+    throw challengeInvalid(`${field}.type 非法：${String(type)}（只支持 record_challenge）`, {
+      field,
+      type,
+    });
+  }
+  assertChallengeDraftFields(record, CHALLENGE_OPERATION_FIELDS, field);
+
+  const criterionId = requiredChallengeText(record, 'criterionId', `${field}.criterionId`);
+  const method = record['method'];
+  if (!isChallengeMethod(method)) {
+    throw challengeInvalid(
+      `${field}.method 非法：${String(method)}（可选 ${CHALLENGE_METHODS.join(' / ')}）`,
+      { field, method },
+    );
+  }
+  const outcome = record['outcome'];
+  if (!isChallengeOutcome(outcome)) {
+    throw challengeInvalid(
+      `${field}.outcome 非法：${String(outcome)}（可选 ${CHALLENGE_OUTCOMES.join(' / ')}）`,
+      { field, outcome },
+    );
+  }
+  const attempt = requiredChallengeText(
+    record,
+    'attempt',
+    `${field}.attempt`,
+    CHALLENGE_ATTEMPT_MAX_LENGTH,
+  );
+  const reason = requiredChallengeText(
+    record,
+    'reason',
+    `${field}.reason`,
+    CHALLENGE_REASON_MAX_LENGTH,
+  );
+  const evidenceIds = challengeEvidenceIds(record['evidenceIds'], `${field}.evidenceIds`);
+
+  return {
+    type,
+    criterionId,
+    method,
+    outcome,
+    attempt,
+    reason,
+    ...(evidenceIds === undefined ? {} : { evidenceIds }),
+  };
+}
+
+/**
+ * 解析 challenge-draft/v1 的结构。
+ *
+ * 只做形状 / 类型 / 长度 / 数组上限校验；条件与证据归属需要 state，
+ * 见 assertChallengeDraftReferences；其余领域语义交给命令层。
+ */
+export function parseChallengeDraft(value: unknown): ChallengeDraft {
+  const record = challengeDraftRecord(value, '草案');
+  assertChallengeDraftFields(record, CHALLENGE_DRAFT_FIELDS, '草案');
+  const schemaVersion = record['schemaVersion'];
+  if (schemaVersion !== CHALLENGE_DRAFT_SCHEMA_VERSION) {
+    throw challengeInvalid(
+      `schemaVersion 必须是 ${CHALLENGE_DRAFT_SCHEMA_VERSION}：${String(schemaVersion)}`,
+      { field: 'schemaVersion' },
+    );
+  }
+  const item = requiredChallengeText(record, 'item', 'item');
+  const reason = requiredChallengeText(
+    record,
+    'reason',
+    'reason',
+    CHALLENGE_PROPOSAL_REASON_LIMIT,
+  );
+  const intent = optionalChallengeText(
+    record,
+    'intent',
+    'intent',
+    CHALLENGE_DRAFT_INTENT_LIMIT,
+  );
+  const baselineRevision = optionalChallengeRevision(record);
+  const proposalId = optionalChallengeText(record, 'proposalId', 'proposalId');
+  const planId = optionalChallengeText(record, 'planId', 'planId');
+
+  const rawOperations = record['operations'];
+  if (!Array.isArray(rawOperations)) {
+    throw challengeInvalid('operations 必须是数组', { field: 'operations' });
+  }
+  if (rawOperations.length === 0) {
+    throw challengeInvalid('operations 不能为空：至少 1 个操作', { field: 'operations' });
+  }
+  if (rawOperations.length > CHALLENGE_DRAFT_OPERATION_LIMIT) {
+    throw challengeInvalid(
+      `operations 不能超过 ${CHALLENGE_DRAFT_OPERATION_LIMIT} 个：${rawOperations.length}`,
+      {
+        field: 'operations',
+        count: rawOperations.length,
+        limit: CHALLENGE_DRAFT_OPERATION_LIMIT,
+      },
+    );
+  }
+
+  return {
+    schemaVersion: CHALLENGE_DRAFT_SCHEMA_VERSION,
+    item,
+    reason,
+    ...(intent === undefined ? {} : { intent }),
+    ...(baselineRevision === undefined ? {} : { baselineRevision }),
+    ...(proposalId === undefined ? {} : { proposalId }),
+    ...(planId === undefined ? {} : { planId }),
+    operations: rawOperations.map(parseChallengeOperation),
+  };
+}
+
+/**
+ * 校验草案的条件与证据引用：必须属于目标事项。
+ *
+ * 只检查归属，不判断条件状态或尝试内容；不修改 state。
+ */
+export function assertChallengeDraftReferences(
+  state: ProjectState,
+  itemId: string,
+  draft: ChallengeDraft,
+): void {
+  const item = state.items[itemId];
+  if (item === undefined || item.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${itemId}`, { itemId });
+  }
+  const criterionIds = new Set(item.criteria.map((criterion) => criterion.id));
+  const evidenceIds = new Set(item.evidence.map((evidence) => evidence.id));
+  draft.operations.forEach((operation, index) => {
+    if (!criterionIds.has(operation.criterionId)) {
+      throw new DomainError(
+        'NODE_NOT_FOUND',
+        `验收条件不属于该事项：${operation.criterionId}（事项 ${itemId}）`,
+        { itemId, criterionId: operation.criterionId, operationIndex: index },
+      );
+    }
+    for (const evidenceId of operation.evidenceIds ?? []) {
+      if (!evidenceIds.has(evidenceId)) {
+        throw new DomainError(
+          'NODE_NOT_FOUND',
+          `证据不属于该事项：${evidenceId}（事项 ${itemId}）`,
+          { itemId, evidenceId, operationIndex: index },
+        );
+      }
+    }
+  });
+}
+
+/** 草案 → 命令；只做字段搬运，不执行命令，也不检查归属。 */
+export function challengeDraftCommands(
+  itemId: string,
+  draft: ChallengeDraft,
+): Command[] {
+  return draft.operations.map((operation) => ({
+    type: 'record_challenge',
+    itemId,
+    criterionId: operation.criterionId,
+    method: operation.method,
+    outcome: operation.outcome,
+    attempt: operation.attempt,
+    reason: operation.reason,
+    ...(operation.evidenceIds === undefined ? {} : { evidenceIds: operation.evidenceIds }),
+  }));
 }

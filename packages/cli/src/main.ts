@@ -46,6 +46,8 @@ import {
   buildCaptureContext,
   buildCaptureProposalCommand,
   buildChallenge,
+  buildChallengeContext,
+  buildChallengeProposalCommand,
   buildConverge,
   buildConvergeDraft,
   buildDecisions,
@@ -160,6 +162,7 @@ import {
   type BriefMemory,
   type BriefVersionQa,
   type ChallengeProjection,
+  type ChallengeContext,
   type ConvergePlan,
   type DeliveryReview,
   type Handoff,
@@ -373,6 +376,12 @@ const HELP = `研发中台 CLI（rdhub）
                                        不改事项 / 条件 / 证据 / 状态；旧确认在新契约下不再适用
   challenge <事项> [--json]            反证投影 challenge/v1：每条验收条件的覆盖状态、计数与固定排序
                                        （只读；unknown 不算通过，本轮不作为门禁）
+  challenge context <事项> [--limit N] [--json]
+                                       反证上下文 challenge-context/v1：条件与现有覆盖、最近挑战、
+                                       hints 与 challenge-draft/v1 草案合同（只读，不产生事件）
+  challenge propose --from <文件> [--dry-run] [--json]
+                                       把 challenge-draft/v1 草案落成一条 record_proposal（内嵌
+                                       record_challenge）；校验结构与引用并逐条预演，不批准、不应用
   challenge record <事项> --criterion <条件> --method <方法> --outcome <结论>
          --attempt "..." --reason "..." [--evidence <证据>]... [--dry-run] [--json]
                                        记录反证尝试：只追加 challenge.recorded，不改事项 / 条件 / 证据 / 进度；
@@ -3589,6 +3598,62 @@ function renderChallenge(projection: ChallengeProjection, itemName?: string): st
   lines.push(
     '  说明：挑战只记录反证尝试，不是门禁；unknown 不算通过，本轮不据挑战阻断或推进事项。',
   );
+  return lines.join('\n');
+}
+
+/** 反证上下文的人读输出：条件 / 覆盖 / 最近挑战 / hints / 草案合同。 */
+function renderChallengeContext(context: ChallengeContext): string {
+  const lines: string[] = [];
+  lines.push(
+    `反证上下文：${context.item.name}（${context.item.id}）  (${context.schemaVersion})`,
+  );
+  lines.push(
+    `  revision：${context.revision}  状态：${context.item.status}  条件：${context.criteria.length} 条  最近挑战：${context.recent.length} 条`,
+  );
+  lines.push('条件与现有覆盖：');
+  if (context.criteria.length === 0) lines.push('  （无验收条件）');
+  for (const summary of context.criteria) {
+    const description = summary.description ?? '（条件已不存在）';
+    lines.push(
+      `  [${summary.status}] ${summary.criterionId}  ${description}（refuted ${summary.counts.refuted} / survived ${summary.counts.survived} / unknown ${summary.counts.unknown}）`,
+    );
+    if (summary.hints.length > 0) lines.push(`      hints：${summary.hints.join(', ')}`);
+  }
+  lines.push('最近挑战（最新在前）：');
+  if (context.recent.length === 0) lines.push('  （无）');
+  for (const entry of context.recent) {
+    lines.push(
+      `  ${entry.challengeId} · ${entry.criterionId} · ${entry.method} → ${entry.outcome} · r${entry.projectRevision}`,
+    );
+    lines.push(`    尝试：${entry.attempt}`);
+  }
+  lines.push(`hints（${context.hints.length}，启发式、不是结论、不阻断提案）：`);
+  if (context.hints.length === 0) lines.push('  （无）');
+  for (const hint of context.hints) {
+    lines.push(`  - [${hint.code}] ${hint.criterionId}：${hint.message}`);
+  }
+  lines.push('草案合同：');
+  lines.push(
+    `  协议：${context.draft.schemaVersion} · 操作：${context.draft.operations.join(' / ')}`,
+  );
+  lines.push(
+    `  上限：operations ${context.draft.limits.operations} / attempt ${context.draft.limits.attempt} / reason ${context.draft.limits.reason} / evidence ${context.draft.limits.evidence} / 提案 reason ${context.draft.limits.proposalReason} / intent ${context.draft.limits.intent}`,
+  );
+  lines.push(`  事项：${context.draft.item}`);
+  lines.push(`  操作：${context.draft.operation}`);
+  lines.push(`  校验：${context.draft.check}`);
+  lines.push(`  提案：${context.draft.propose}`);
+  lines.push(`  批准：${context.draft.approve}`);
+  lines.push(`  应用：${context.draft.apply}`);
+  lines.push(`  读回：${context.draft.readBack}`);
+  lines.push('边界：');
+  lines.push(
+    `  只读：${context.boundary.readOnly ? '是' : '否'} · 写入：${context.boundary.writes.length === 0 ? '无' : context.boundary.writes.join(', ')}`,
+  );
+  lines.push(`  事实：${context.boundary.facts}`);
+  lines.push(`  提示：${context.boundary.hints}`);
+  lines.push(`  草案：${context.boundary.draft}`);
+  lines.push(`  应用：${context.boundary.apply}`);
   return lines.join('\n');
 }
 
@@ -7271,6 +7336,144 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 反证上下文：只读 challenge-context/v1，不产生事件。
+   * generatedAt 注入 project.updatedAt，同一 revision 输出稳定。
+   */
+  async 'challenge context'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub challenge context <事项> [--limit N] [--json]');
+    const rawLimit = flagString(args.flags, 'limit');
+    let limit: number | undefined;
+    if (rawLimit !== undefined) {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1) fail('--limit 必须是正整数');
+      limit = parsed;
+    }
+    const { state } = await loadModel(ctx, args);
+    let context: ChallengeContext;
+    try {
+      context = buildChallengeContext(state, ref, {
+        generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderChallengeContext(context)}\n`);
+  },
+
+  /**
+   * 反证提案：challenge-draft/v1 → 一条 record_proposal（内嵌 record_challenge）。
+   * 结构 / 引用由 core 校验；领域规则复用命令层逐条预演；--dry-run 不落库。
+   */
+  async 'challenge propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub challenge propose --from <文件> [--dry-run] [--json]');
+    }
+    let draft: unknown;
+    try {
+      draft = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取反证草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof buildChallengeProposalCommand>;
+    try {
+      built = buildChallengeProposalCommand(
+        state,
+        { draft, proposalId: `proposal:${randomUUID()}` },
+        createSystemContext({ actor: { id: 'challenge-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          itemId: built.itemId,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 challenge propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      itemId: built.itemId,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '反证草案可落成提案（未写入）：',
+        `  事项：${built.itemId}`,
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  事项：${built.itemId}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+      `  读回：rdhub challenge ${built.itemId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
    * 反证投影：只读 challenge/v1，不产生事件。
    * 条件覆盖状态、计数与固定排序由 core 保证。
    */
@@ -10721,8 +10924,13 @@ async function main(): Promise<void> {
   if (first === 'experience' && second === 'propose') key = 'experience propose';
   // requirement 默认是单段只读命令（requirement <版本>）；只有 requirement propose 才是写入子命令。
   if (first === 'requirement' && second === 'propose') key = 'requirement propose';
-  // challenge 默认是单段只读命令（challenge <事项>）；只有 challenge record 才是写入子命令。
-  if (first === 'challenge' && second === 'record') key = 'challenge record';
+  // challenge 默认是单段只读命令（challenge <事项>）；challenge record / context / propose 才是子命令。
+  if (
+    first === 'challenge' &&
+    (second === 'record' || second === 'context' || second === 'propose')
+  ) {
+    key = `challenge ${second}`;
+  }
   // learn 默认是单段只读命令（learn [<版本>]）；只有 learn propose 才是写入子命令。
   if (first === 'learn' && second === 'propose') key = 'learn propose';
   // memory 默认是单段只读命令；memory add / memory retract / review / propose 才是写入 / 子命令。

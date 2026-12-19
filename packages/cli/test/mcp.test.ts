@@ -4,6 +4,9 @@ import {
   ANSWER_DRAFT_SCHEMA_VERSION,
   ASK_FACT_SECTION_IDS,
   CAPTURE_DRAFT_SCHEMA_VERSION,
+  CHALLENGE_CONTEXT_SCHEMA_VERSION,
+  CHALLENGE_DRAFT_OPERATION_LIMIT,
+  CHALLENGE_DRAFT_SCHEMA_VERSION,
   CONVERGE_DRAFT_COMMAND_TYPES,
   CONVERGE_DRAFT_FORBIDDEN_COMMAND_TYPES,
   CONVERGE_DRAFT_SCHEMA_VERSION,
@@ -319,7 +322,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定三十三个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定三十五个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -343,6 +346,8 @@ describe('MCP stdio 协议帧', () => {
       'propose_plan',
       'memory_review',
       'propose_memory',
+      'challenge_context',
+      'propose_challenge',
       'get_scope_context',
       'record_scope_decision',
       'review_draft',
@@ -394,6 +399,17 @@ describe('MCP stdio 协议帧', () => {
     const proposeRequirement = tools.find((tool) => tool['name'] === 'propose_requirement')!;
     expect(proposeRequirement['description']).toContain('不批准');
     expect(proposeRequirement['description']).toContain('不应用');
+    const challengeContext = tools.find((tool) => tool['name'] === 'challenge_context')!;
+    expect(challengeContext['description']).toContain('只读');
+    expect(challengeContext['description']).toContain('不写库');
+    expect(challengeContext['description']).toContain('不作为门禁');
+    const proposeChallenge = tools.find((tool) => tool['name'] === 'propose_challenge')!;
+    expect(proposeChallenge['description']).toContain('不批准');
+    expect(proposeChallenge['description']).toContain('不应用');
+    expect(proposeChallenge['description']).toContain('裁决');
+    expect(
+      tools.map((tool) => String(tool['name'])).filter((name) => name.includes('challenge')),
+    ).toEqual(['challenge_context', 'propose_challenge']);
   });
 
   it('judge_item 与 core buildJudgment 同源：非 review 明确 null，review 给出请求且只读', async () => {
@@ -3314,6 +3330,248 @@ describe('MCP 论证工具', () => {
           ]),
           dryRun: 'yes',
         },
+      },
+    });
+    expect(badDryRun).toMatchObject({
+      id: 11,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+  });
+});
+
+describe('MCP 反证工具', () => {
+  function makeChallengeProject() {
+    const project = makeProject();
+    const { svc, itemId } = project;
+    svc.dispatch({ type: 'add_criterion', nodeId: itemId, description: '登录失败有提示' });
+    const criterionA = svc.state.items[itemId]!.criteria.at(-1)!.id;
+    svc.dispatch({ type: 'add_criterion', nodeId: itemId, description: '登录成功跳转' });
+    const criterionB = svc.state.items[itemId]!.criteria.at(-1)!.id;
+    return { ...project, criterionA, criterionB };
+  }
+
+  function challengeDraft(
+    item: string,
+    operations: unknown[],
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      schemaVersion: CHALLENGE_DRAFT_SCHEMA_VERSION,
+      item,
+      reason: '补充反证',
+      operations,
+      ...overrides,
+    };
+  }
+
+  function challengeOperation(
+    criterionId: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      type: 'record_challenge',
+      criterionId,
+      method: 'counterexample',
+      outcome: 'refuted',
+      attempt: '复现失败路径',
+      reason: '存在反例',
+      ...overrides,
+    };
+  }
+
+  it('challenge_context 只读：返回条件覆盖、最近挑战、hints 与草案合同，不产生事件', async () => {
+    const { svc, itemId, criterionA, backend } = makeChallengeProject();
+    const session = createMcpSession(backend);
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId,
+      criterionId: criterionA,
+      method: 'test',
+      outcome: 'survived',
+      attempt: '回归通过',
+      reason: '未复现反例',
+    });
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'challenge_context', { item: itemId, limit: 1 }),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      schemaVersion: CHALLENGE_CONTEXT_SCHEMA_VERSION,
+      generatedAt: FIXED_NOW,
+      revision,
+      item: { id: itemId, name: '实现登录' },
+      draft: {
+        schemaVersion: CHALLENGE_DRAFT_SCHEMA_VERSION,
+        operations: ['record_challenge'],
+        limits: { operations: CHALLENGE_DRAFT_OPERATION_LIMIT },
+      },
+      boundary: { readOnly: true, writes: [] },
+    });
+    expect(payload.parsed['recent']).toHaveLength(1);
+    expect(payload.parsed['criteria']).toHaveLength(2);
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+
+    const unknown = toolPayload(
+      await callToolFrame(session, 'challenge_context', { item: '不存在' }, 2),
+    );
+    expect(unknown.isError).toBe(true);
+    expect(unknown.parsed['code']).toBe('NODE_NOT_FOUND');
+    expect(typeof unknown.parsed['message']).toBe('string');
+    expect(unknown.parsed['details']).toBeTruthy();
+
+    const badLimit = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'challenge_context', arguments: { item: itemId, limit: 0 } },
+    });
+    expect(badLimit).toMatchObject({ id: 3, error: { code: JSON_RPC_ERROR_CODES.invalidParams } });
+  });
+
+  it('propose_challenge dryRun 只校验；写入只落一条 record_proposal（内嵌 record_challenge），不批准不应用', async () => {
+    const { svc, itemId, criterionA, criterionB, backend, dispatch } = makeChallengeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const draft = challengeDraft(
+      itemId,
+      [
+        challengeOperation(criterionA, { attempt: '反例 A', reason: 'A 不成立' }),
+        challengeOperation(criterionB, {
+          method: 'test',
+          outcome: 'survived',
+          attempt: '回归 B',
+          reason: 'B 通过',
+        }),
+      ],
+      { baselineRevision: revision },
+    );
+
+    const dry = toolPayload(
+      await callToolFrame(session, 'propose_challenge', { draft, dryRun: true }),
+    );
+    expect(dry.isError).toBe(false);
+    expect(dry.parsed).toMatchObject({
+      revision: null,
+      baselineRevision: revision,
+      itemId,
+      blocking: 0,
+      commands: 2,
+      eventIds: [],
+    });
+    expect(String(dry.parsed['proposalId'])).toMatch(/^proposal_/);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const written = toolPayload(await callToolFrame(session, 'propose_challenge', { draft }, 2));
+    expect(written.isError).toBe(false);
+    expect(written.parsed).toMatchObject({
+      revision: revision + 1,
+      baselineRevision: revision,
+      itemId,
+      blocking: 0,
+      commands: 2,
+    });
+    expect(written.parsed['eventIds']).toHaveLength(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.map((command) => command.type)).toEqual([
+      'record_challenge',
+      'record_challenge',
+    ]);
+    expect(dispatch.mock.calls[0]![1]).toBe(revision);
+
+    // 只记录提案：内嵌命令未执行，也没有批准 / 应用事件。
+    expect(svc.state.events.filter((event) => event.type === 'challenge.recorded')).toHaveLength(0);
+    expect(
+      svc.state.events.filter(
+        (event) => event.type === 'plan.approved' || event.type === 'plan.rejected',
+      ),
+    ).toHaveLength(0);
+    expect(projectProposals(svc.state)).toMatchObject([{ status: 'proposed' }]);
+  });
+
+  it('propose_challenge 业务拒绝以 isError:true 的 { code, message, details } 返回且不写库', async () => {
+    const { svc, itemId, criterionA, backend, dispatch } = makeChallengeProject();
+    const session = createMcpSession(backend);
+    const otherId = svc.dispatch({
+      type: 'create_node',
+      parentId: svc.rootId,
+      input: { name: '其它事项' },
+    }).find((event) => event.type === 'item.created')!.nodeId!;
+    svc.dispatch({ type: 'add_criterion', nodeId: otherId, description: '其它条件' });
+    const foreignCriterion = svc.state.items[otherId]!.criteria.at(-1)!.id;
+    const revision = svc.revision;
+
+    const cases: Array<{ label: string; draft: Record<string, unknown>; code: string }> = [
+      {
+        label: '协议版本',
+        draft: challengeDraft(itemId, [challengeOperation(criterionA)], {
+          schemaVersion: 'challenge-draft/v2',
+        }),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '超过操作上限',
+        draft: challengeDraft(
+          itemId,
+          Array.from({ length: CHALLENGE_DRAFT_OPERATION_LIMIT + 1 }, () =>
+            challengeOperation(criterionA),
+          ),
+        ),
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '条件不属于该事项',
+        draft: challengeDraft(itemId, [challengeOperation(foreignCriterion)]),
+        code: 'NODE_NOT_FOUND',
+      },
+      {
+        label: '基线过期',
+        draft: challengeDraft(itemId, [challengeOperation(criterionA)], {
+          baselineRevision: revision - 1,
+        }),
+        code: 'VERSION_CONFLICT',
+      },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'propose_challenge', { draft: entry.draft }, index + 1),
+      );
+      expect(payload.isError, entry.label).toBe(true);
+      expect(payload.parsed['code'], entry.label).toBe(entry.code);
+      expect(typeof payload.parsed['message'], entry.label).toBe('string');
+      expect(payload.parsed['details'], entry.label).toBeTruthy();
+      expect(svc.revision, entry.label).toBe(revision);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const missingDraft = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'propose_challenge', arguments: {} },
+    });
+    expect(missingDraft).toMatchObject({
+      id: 10,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+
+    const badDryRun = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: {
+        name: 'propose_challenge',
+        arguments: { draft: challengeDraft(itemId, [challengeOperation(criterionA)]), dryRun: 'yes' },
       },
     });
     expect(badDryRun).toMatchObject({
