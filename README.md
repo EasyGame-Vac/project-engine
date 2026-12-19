@@ -445,6 +445,57 @@ node packages/cli/bin/rdhub.mjs work close <事项> --verdict redirect --goal "�
 （`WORK_CONTRACT_DEVIATION`）；`rework` / `redirect` 不受阻，且确认后仍须通过原有审查与验收门禁。
 契约意图、停止条件与假设是否真的被遵守仍由人与审查判断。协议口径见 [实现决策](docs/实现决策.md) §39。
 
+### 反证：尝试记录，不是验收通过
+
+```bash
+# 1. 读反证投影（只读）：每条验收条件的覆盖状态、最新结论、历史计数与固定提示
+node packages/cli/bin/rdhub.mjs challenge <事项>
+node packages/cli/bin/rdhub.mjs challenge <事项> --json
+
+# 2. 读上下文与草案合同（只读）：条件覆盖、最近挑战、hints、challenge-draft/v1 合同
+node packages/cli/bin/rdhub.mjs challenge context <事项> --limit 5
+
+# 3. 直接记录一次反证尝试：只追加 challenge.recorded，不改事项 / 条件 / 证据 / 进度
+node packages/cli/bin/rdhub.mjs challenge record <事项> \
+  --criterion <条件 id> --method counterexample --outcome refuted \
+  --attempt "输入错误密码没有错误提示" --reason "复现反例"
+
+# 4. 或先成案：草案 → 一条 record_proposal，人批准并应用后才落 challenge.recorded
+cat > challenge-draft.json <<'JSON'
+{
+  "schemaVersion": "challenge-draft/v1",
+  "item": "<事项>",
+  "reason": "本轮反证",
+  "operations": [
+    {
+      "type": "record_challenge",
+      "criterionId": "<条件 id>",
+      "method": "test",
+      "outcome": "survived",
+      "attempt": "补跑回归用例，未复现",
+      "reason": "上次反例不再出现"
+    }
+  ]
+}
+JSON
+node packages/cli/bin/rdhub.mjs challenge propose --from challenge-draft.json --dry-run
+node packages/cli/bin/rdhub.mjs challenge propose --from challenge-draft.json
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意记录"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+
+# 5. 未解决的 refuted 进入回合对账（blocking），确认要留理由；新的 survived 才让它消失
+node packages/cli/bin/rdhub.mjs work <事项>
+node packages/cli/bin/rdhub.mjs work ack <事项> --code challenge_refuted --entity <条件 id> --reason "已复核，接受该反证"
+```
+
+`method` 固定为 `counterexample | test | inspection | question`，`outcome` 固定为
+`refuted | survived | unknown`；`unknown` 不能当作通过。提示码
+`no_challenge / challenge_refuted / challenge_unknown / challenge_stale` 只是启发式注意力。
+
+**挑战是尝试记录，不是验收通过；`survived` 是幸存，不是证明；`refuted` 进入契约对账但可被 ack，不是自动否决。**
+记录反证不改变事项状态、验收条件、证据或进度，也不替代验收门禁、独立审查或交付裁决。
+协议口径见 [实现决策](docs/实现决策.md) §51。
+
 ### 收工归档：整理本回合事实，不是验收、完成或审查结论
 
 ```bash
