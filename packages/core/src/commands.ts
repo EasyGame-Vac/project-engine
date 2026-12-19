@@ -80,6 +80,7 @@ import {
   itemParentId,
   tryGetItem,
 } from './graph.js';
+import { assertDecisionDraft, assertDecisionResolution } from './decision.js';
 import { assertProposalDraft, assertProposalResolution } from './proposal.js';
 import { projectMemoryEntries } from './memory.js';
 import {
@@ -143,6 +144,7 @@ import type {
   ConclusionKind,
   ConclusionScope,
   CriterionStatus,
+  DecisionOptionInput,
   DeliveryDecision,
   EvaluationConfig,
   ExperienceOutcome,
@@ -523,6 +525,37 @@ export type Command =
       supersedes?: string[];
       /** 去空白后 1–2000 字。 */
       reason?: string;
+    }
+  | {
+      type: 'record_decision';
+      /** 省略时由命令层生成；提供时必须去空白后 1–128 位字母、数字、点、下划线、冒号或连字符。 */
+      decisionId?: string;
+      /** title 与 question 至少提供一个。 */
+      title?: string | null;
+      question?: string | null;
+      /** 省略时取当前项目 revision；提供时必须是非负整数。 */
+      baseRevision?: number;
+      /** 去空白后 1–500 字。 */
+      reason: string;
+      /** 1–5 条；key / label 各自唯一；每个选项内嵌 0–20 条可逆命令，整份最多 49 条。 */
+      options: DecisionOptionInput[];
+      /** 提供时必须命中选项 key。 */
+      recommendation?: string | null;
+      /** 来源引用，最多 20 条，去空白后 1–200 字且唯一。 */
+      refs?: string[];
+      /** 被取代的已有决策 id，最多 10 条且唯一。 */
+      supersedes?: string[];
+      /** 可选回访条件，去空白后 1–500 字。 */
+      revisitWhen?: string | null;
+    }
+  | {
+      type: 'resolve_decision';
+      /** 必须命中仍为 open 的决策；Agent 不能执行。 */
+      decisionId: string;
+      /** 必须命中该决策的选项 key。 */
+      optionKey: string;
+      /** 去空白后 1–500 字。 */
+      reason: string;
     };
 
 function assertPatchKeys(patch: NodePatch): void {
@@ -3722,6 +3755,31 @@ export function execute(
       return commit(
         state,
         [draftEvent('requirement.recorded', version.id, { ...payload }, payload.reason)],
+        ctx,
+      );
+    }
+
+    case 'record_decision': {
+      // 决策是事实：只追加 decision.recorded，不改实体字段 / 状态 / 进度。
+      const decisionId =
+        command.decisionId === undefined ? ctx.ids.next('decision') : command.decisionId;
+      const payload = assertDecisionDraft(command, state.events, {
+        decisionId,
+        baseRevision: state.project.revision,
+      });
+      return commit(
+        state,
+        [draftEvent('decision.recorded', null, { ...payload }, payload.reason)],
+        ctx,
+      );
+    }
+
+    case 'resolve_decision': {
+      // 只记录裁决事实；选项命令由调用方以同一批次紧随其后提交并由 simulatePlan 原子预演。
+      const resolved = assertDecisionResolution(state, command, ctx.actor.type);
+      return commit(
+        state,
+        [draftEvent('decision.resolved', null, { ...resolved.payload }, resolved.payload.reason)],
         ctx,
       );
     }

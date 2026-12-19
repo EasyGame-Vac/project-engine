@@ -52,3 +52,4 @@ export * from './promise-proof.js';
 export * from './converge.js';
 export * from './requirement.js';
 export * from './learn.js';
+export * from './decision.js';

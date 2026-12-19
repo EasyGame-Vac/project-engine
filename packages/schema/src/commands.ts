@@ -576,11 +576,79 @@ const resolveProposalSchema = z.object({
   reason: z.string().max(500).optional(),
 });
 
+const decisionIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9._:-]+$/, '决策 id 只能包含字母、数字、点、下划线、冒号和连字符');
+
+const decisionOptionKeySchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[A-Za-z0-9._-]+$/, '选项 key 只能包含字母、数字、点、下划线和连字符');
+
+/**
+ * 选项内嵌命令复用同一套基础命令协议；通过 z.lazy 延迟引用 baseCommandSchema，
+ * 不把 record_decision / resolve_decision 放进基础集合，避免递归放大事件。
+ * 每个选项最多 20 条、整份最多 49 条的校验在 superRefine 与 core 命令层同口径收口。
+ */
+const decisionOptionSchema = z.object({
+  key: decisionOptionKeySchema,
+  label: z.string().trim().min(1).max(200),
+  tradeoff: z.string().trim().min(1).max(500).optional(),
+  commands: z.array(z.lazy(() => baseCommandSchema)).max(20).optional(),
+});
+
+const recordDecisionSchema = z.object({
+  type: z.literal('record_decision'),
+  decisionId: decisionIdSchema.optional(),
+  title: z.string().trim().min(1).max(200).optional(),
+  question: z.string().trim().min(1).max(2000).optional(),
+  baseRevision: z.number().int().min(0).optional(),
+  reason: z.string().trim().min(1).max(500),
+  options: z.array(decisionOptionSchema).min(1).max(5),
+  recommendation: decisionOptionKeySchema.optional(),
+  refs: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
+  supersedes: z.array(z.string().trim().min(1).max(200)).max(10).optional(),
+  revisitWhen: z.string().trim().min(1).max(500).optional(),
+});
+
+const resolveDecisionSchema = z.object({
+  type: z.literal('resolve_decision'),
+  decisionId: decisionIdSchema,
+  optionKey: decisionOptionKeySchema,
+  reason: z.string().trim().min(1).max(500),
+});
+
+function addDuplicateIssues(
+  values: readonly string[] | undefined,
+  path: string,
+  ctx: z.RefinementCtx,
+): void {
+  if (values === undefined) return;
+  const seen = new Set<string>();
+  values.forEach((value, index) => {
+    if (seen.has(value)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [path, index],
+        message: `${path} 重复：${value}`,
+      });
+    }
+    seen.add(value);
+  });
+}
+
 export const commandSchema = z
   .discriminatedUnion('type', [
     ...baseCommandSchema.options,
     proposalCommandSchema,
     resolveProposalSchema,
+    recordDecisionSchema,
+    resolveDecisionSchema,
   ])
   .superRefine((value, ctx) => {
     if (
@@ -642,6 +710,53 @@ export const commandSchema = z
         path: ['optionIndex'],
         message: 'optionIndex 与 text 至少提供一个',
       });
+    }
+    if (value.type === 'record_decision') {
+      if (value.title === undefined && value.question === undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['title'],
+          message: 'title 与 question 至少提供一个',
+        });
+      }
+      const keys = new Set<string>();
+      const labels = new Set<string>();
+      let commandCount = 0;
+      value.options.forEach((option, index) => {
+        if (keys.has(option.key)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['options', index, 'key'],
+            message: `选项 key 重复：${option.key}`,
+          });
+        }
+        keys.add(option.key);
+        if (labels.has(option.label)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['options', index, 'label'],
+            message: `选项 label 重复：${option.label}`,
+          });
+        }
+        labels.add(option.label);
+        commandCount += option.commands?.length ?? 0;
+      });
+      if (commandCount > 49) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['options'],
+          message: `选项命令总数不能超过 49 条：${commandCount}`,
+        });
+      }
+      if (value.recommendation !== undefined && !keys.has(value.recommendation)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['recommendation'],
+          message: `recommendation 必须命中选项 key：${value.recommendation}`,
+        });
+      }
+      addDuplicateIssues(value.refs, 'refs', ctx);
+      addDuplicateIssues(value.supersedes, 'supersedes', ctx);
     }
   });
 

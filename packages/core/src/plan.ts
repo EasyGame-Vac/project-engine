@@ -525,6 +525,7 @@ const IRREVERSIBLE_COMMANDS: ReadonlySet<Command['type']> = new Set([
   'complete_node',
   'cancel_node',
   'delete_node',
+  'resolve_decision',
 ]);
 
 const DETAIL_ENTITY_KEYS = [

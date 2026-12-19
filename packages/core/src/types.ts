@@ -282,7 +282,9 @@ export type DomainEventType =
   | 'work.contract_recorded'
   | 'work.deviation_acknowledged'
   | 'experience.recorded'
-  | 'requirement.recorded';
+  | 'requirement.recorded'
+  | 'decision.recorded'
+  | 'decision.resolved';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -664,6 +666,53 @@ export interface RiskDispositionRecord {
   recordedAt: string;
   actorId: string;
   actorType: ActorType;
+}
+
+// ---------------------------------------------------------------------------
+// 决策：decision.recorded / decision.resolved 事件的 payload 与只读投影
+// ---------------------------------------------------------------------------
+
+/** 决策选项：key 稳定定位选项，label 供人阅读，commands 为裁决后同批执行的可逆命令。 */
+export interface DecisionOptionInput {
+  key: string;
+  label: string;
+  tradeoff?: string | null;
+  commands?: Command[];
+}
+
+/** 写入事件后的选项：所有可选字段归一为 null / 空数组。 */
+export interface DecisionOptionRecord {
+  key: string;
+  label: string;
+  tradeoff: string | null;
+  commands: Command[];
+}
+
+/**
+ * decision.recorded 事件 payload。
+ * 记录时保存完整选项与内嵌命令；选项命令上限由命令层 / 草案校验收口。
+ */
+export interface DecisionRecordedPayload {
+  decisionId: string;
+  title: string | null;
+  question: string | null;
+  baseRevision: number;
+  reason: string;
+  options: DecisionOptionRecord[];
+  recommendation: string | null;
+  refs: string[];
+  supersedes: string[];
+  revisitWhen: string | null;
+}
+
+/** decision.resolved 事件 payload：只记录选择与原因，不复制选项命令。 */
+export interface DecisionResolvedPayload {
+  decisionId: string;
+  optionKey: string;
+  optionLabel: string;
+  reason: string;
+  /** 所选选项声明的命令数；实际执行命令数由投影按同一 planId 核验。 */
+  optionCommandCount: number;
 }
 
 // ---------------------------------------------------------------------------

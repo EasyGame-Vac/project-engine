@@ -29,6 +29,7 @@ import {
   SCOPE_TARGET_KINDS,
   WORK_RECONCILE_CODES,
   ProjectCalculator,
+  assertDecisionResolution,
   assertProposalApplicable,
   buildAcceptanceContext,
   buildAcceptanceProposalCommand,
@@ -44,6 +45,7 @@ import {
   buildCaptureProposalCommand,
   buildConverge,
   buildConvergeDraft,
+  buildDecisions,
   buildDeliveryReview,
   buildDeliveryJudgment,
   buildDeliveryProposalCommand,
@@ -106,6 +108,7 @@ import {
   nextAdvances,
   normalizeChangeCommit,
   normalizeRecordedChange,
+  parseDecisionDraft,
   parsePromiseDraft,
   parseRequirementDraft,
   parseVersionDraft,
@@ -131,6 +134,7 @@ import {
   type Scope,
   type ScopeChangeFile,
   type Command,
+  type DecisionProjection,
   type CaptureContext,
   type DraftContext,
   type ExperienceContext,
@@ -242,6 +246,12 @@ const HELP = `研发中台 CLI（rdhub）
                                        每个目标的最新决定、失效决定与影响计数（只读）
   scope record <版本> --from <文件> [--dry-run] [--json]
                                        记录范围决定：只追加 scope.changed；--dry-run 只预演不落库
+  decide [--json]                       决策投影 decision/v1：最近决策、选项、推荐、裁决与实际 revision（只读）
+  decide record --from <文件> [--dry-run] [--json]
+                                       记录决策（decision.recorded）：选项内嵌可逆命令；--dry-run 只预演不落库
+  decide resolve <决策> --option <key> --reason <原因> [--dry-run] [--json]
+                                       裁决并同批执行所选选项的可逆命令（整批原子）；
+                                       含不可逆命令的选项只能转提案；--dry-run 先展示将执行的命令
   risk dispose <风险> accept|mitigate|watch --reason <原因> [--review-at YYYY-MM-DD] [--json]
                                        记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
   risk dispositions [--risk <风险>] [--json]
@@ -594,6 +604,90 @@ function parseSinceRevision(state: ProjectState, args: ParsedArgs): number | und
 
 function print(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** 决策命令的可读摘要：始终保留完整类型与参数，便于 --dry-run 先看到将执行的命令。 */
+function decisionCommandLabel(command: Command): string {
+  return `${command.type} ${JSON.stringify(command)}`;
+}
+
+/** 决策变更集 id：常规情况下稳定可读；超长时退回随机 id，避免超过 planId 协议上限。 */
+function decisionPlanId(kind: 'record' | 'resolve', decisionId: string): string {
+  const candidate = `decide:${decisionId}:${kind}`;
+  return candidate.length <= 128 ? candidate : `decide:${kind}:${randomUUID()}`;
+}
+
+/** 决策投影的人读输出：状态 / 选项 / 裁决者 / 实际 revision 与执行计数都来自 core。 */
+function renderDecisionProjection(projection: DecisionProjection): string {
+  const lines: string[] = [
+    `决策：${projection.counts.total} 条（open ${projection.counts.open} / resolved ${projection.counts.resolved} / superseded ${projection.counts.superseded}）  ${projection.schemaVersion} · revision ${projection.revision}`,
+  ];
+  if (projection.decisions.length === 0) {
+    lines.push('  （无决策；可用 rdhub decide record --from <文件> 记录）');
+    return lines.join('\n');
+  }
+  for (const decision of projection.decisions) {
+    const heading = decision.title ?? decision.question ?? decision.decisionId;
+    lines.push(`- [${decision.status}] ${heading}  (id=${decision.decisionId})`);
+    if (decision.title !== null && decision.question !== null) {
+      lines.push(`  问题：${decision.question}`);
+    }
+    lines.push(
+      `  记录：r${decision.projectRevision} · ${decision.actorId}（${decision.actorType}）· ${decision.recordedAt} · 基准 r${decision.baseRevision}`,
+    );
+    lines.push(`  原因：${decision.reason}`);
+    lines.push('  选项：');
+    for (const option of decision.options) {
+      const recommended = decision.recommendation === option.key ? '（推荐）' : '';
+      const tradeoff = option.tradeoff === null ? '' : ` · 权衡：${option.tradeoff}`;
+      lines.push(
+        `    - ${option.key}: ${option.label}${recommended}${tradeoff} · 命令 ${option.commands.length} 条`,
+      );
+    }
+    if (decision.recommendation !== null) {
+      lines.push(`  推荐：${decision.recommendation}`);
+    }
+    if (decision.refs.length > 0) lines.push(`  引用：${decision.refs.join('、')}`);
+    if (decision.supersedes.length > 0) {
+      lines.push(`  取代：${decision.supersedes.join('、')}`);
+    }
+    if (decision.revisitWhen !== null) lines.push(`  回访条件：${decision.revisitWhen}`);
+
+    const resolution = decision.resolution;
+    if (resolution !== null) {
+      lines.push(
+        `  裁决：${resolution.optionKey}（${resolution.optionLabel}）· 理由：${resolution.reason}`,
+      );
+      lines.push(
+        `  裁决者：${resolution.actorId}（${resolution.actorType}）· r${resolution.projectRevision} · ${resolution.resolvedAt}`,
+      );
+      lines.push(
+        `  实际 revision：${resolution.projectRevision}${resolution.planId === null ? '' : ` · 变更集 ${resolution.planId}`}`,
+      );
+      const match =
+        resolution.commandCountMatches === null
+          ? '未知（无 planId）'
+          : resolution.commandCountMatches
+            ? '匹配'
+            : '不一致';
+      lines.push(
+        `  执行命令：实际 ${resolution.executedCommandCount ?? '未知'} 条 / 声明 ${resolution.commandCount} 条（${match}）`,
+      );
+      const selected = decision.options.find((option) => option.key === resolution.optionKey);
+      if (selected !== undefined && selected.commands.length > 0) {
+        lines.push('  选项命令：');
+        selected.commands.forEach((command, index) => {
+          lines.push(`    ${index + 1}. ${decisionCommandLabel(command)}`);
+        });
+      } else {
+        lines.push('  选项命令：无（仅记录裁决）');
+      }
+    }
+    if (decision.supersededBy !== null) {
+      lines.push(`  被取代：${decision.supersededBy}`);
+    }
+  }
+  return lines.join('\n');
 }
 
 /** 开工包的人读分节；--json 时才输出完整协议。 */
@@ -4456,6 +4550,279 @@ const handlers: Record<string, Handler> = {
         '提示：骨架不是业务决策；含 TODO: 的命令需由人补全，再运行 rdhub apply --dry-run <文件> 预演。',
       );
     }
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 决策投影：只读 decision/v1；任何选项 / 裁决 / 实际 revision 都由 core 投影计算。
+   */
+  async decide(ctx, args) {
+    void args;
+    const { state } = await loadModel(ctx, args);
+    let projection: DecisionProjection;
+    try {
+      projection = buildDecisions(state, { generatedAt: state.project.updatedAt });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(projection);
+      return;
+    }
+    process.stdout.write(`${renderDecisionProjection(projection)}\n`);
+  },
+
+  /**
+   * 记录决策：decision-draft/v1 -> 一条 record_decision（只追加 decision.recorded）。
+   * --dry-run 在本地走同一命令层预演并展示将执行的命令，不落库。
+   */
+  async 'decide record'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub decide record --from <文件> [--dry-run] [--json]');
+    }
+    let draftValue: unknown;
+    try {
+      draftValue = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取决策草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    let draft: ReturnType<typeof parseDecisionDraft>;
+    try {
+      draft = parseDecisionDraft(draftValue);
+    } catch (error) {
+      return failDomain(error);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const decisionId = draft.decisionId ?? `decision:${randomUUID()}`;
+    const options = draft.options.map((option) => ({
+      key: option.key,
+      label: option.label,
+      ...(option.tradeoff === null ? {} : { tradeoff: option.tradeoff }),
+      commands: option.commands,
+    }));
+    const command: Command = {
+      type: 'record_decision',
+      decisionId,
+      ...(draft.title === undefined ? {} : { title: draft.title }),
+      ...(draft.question === undefined ? {} : { question: draft.question }),
+      baseRevision: draft.baseRevision ?? state.project.revision,
+      reason: draft.reason,
+      options,
+      ...(draft.recommendation === undefined ? {} : { recommendation: draft.recommendation }),
+      ...(draft.refs === undefined ? {} : { refs: draft.refs }),
+      ...(draft.supersedes === undefined ? {} : { supersedes: draft.supersedes }),
+      ...(draft.revisitWhen === undefined ? {} : { revisitWhen: draft.revisitWhen }),
+    };
+    const planId = decisionPlanId('record', decisionId);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const commandCount = draft.options.reduce((total, option) => total + option.commands.length, 0);
+    let simulation: ReturnType<typeof simulatePlan>;
+    try {
+      simulation = simulatePlan(
+        state,
+        [command],
+        createSystemContext({
+          actor: { id: 'decide-record', type: 'user' },
+          plan: { id: planId, reason: draft.reason },
+        }),
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (!simulation.ok) {
+      const failure = simulation.failure!;
+      return failDomain(
+        new DomainError(
+          failure.code,
+          `决策记录预演失败：第 ${failure.index + 1} 条 ${failure.type}（${failure.code}）${failure.message}`,
+          { ...failure.details, index: failure.index, commandType: failure.type },
+        ),
+      );
+    }
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: true,
+          dryRun: true,
+          decisionId,
+          planId,
+          baseRevision: command.baseRevision,
+          revision: simulation.finalRevision,
+          plannedCommands: [command],
+          steps: simulation.steps,
+        });
+        return;
+      }
+      const lines = [
+        `决策记录预演通过（不落库）：${decisionId}`,
+        `  选项：${options.length} 条 · 内嵌命令：${commandCount} 条 · 推荐：${
+          draft.recommendation ?? '无'
+        }`,
+        `  基准 revision：${command.baseRevision}（当前 ${state.project.revision}）→ 预演 revision ${simulation.finalRevision}`,
+        '  将执行的命令：',
+        `    1. ${decisionCommandLabel(command)}`,
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+    const request = {
+      commands: [command],
+      expectedRevision: state.project.revision,
+      planId,
+      reason: draft.reason,
+    };
+    const result = await ctx.client.commandBatch(project.id, request);
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        dryRun: false,
+        decisionId,
+        planId,
+        baseRevision: command.baseRevision,
+        startRevision: result.startRevision,
+        revision: result.revision,
+        commands: result.commands,
+      });
+      return;
+    }
+    const lines = [
+      `已记录决策：${decisionId}`,
+      `  选项：${options.length} 条 · 内嵌命令：${commandCount} 条 · 推荐：${
+        draft.recommendation ?? '无'
+      }`,
+      `  基准 revision：${command.baseRevision}（当前 ${state.project.revision}）→ ${result.revision}`,
+      `  变更集：${planId}`,
+      `  裁决：rdhub decide resolve ${decisionId} --option <key> --reason <原因>`,
+      `  读回：rdhub decide`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 裁决决策：先本地校验 open / 选项 / 可逆约束，再把 resolve_decision 与选项命令
+   * 作为同一原子批次提交；--dry-run 先展示将执行的命令，不落库。
+   */
+  async 'decide resolve'(ctx, args) {
+    const ref = args.positionals[0];
+    const optionKey = flagString(args.flags, 'option');
+    const reason = flagString(args.flags, 'reason');
+    if (!ref || optionKey === undefined || reason === undefined) {
+      fail(
+        '用法：rdhub decide resolve <决策> --option <key> --reason <原因> [--dry-run] [--json]',
+      );
+    }
+    const { project, state } = await loadModel(ctx, args);
+    let resolution: ReturnType<typeof assertDecisionResolution>;
+    try {
+      resolution = assertDecisionResolution(
+        state,
+        { decisionId: ref, optionKey, reason },
+        'user',
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+    const resolveCommand: Command = {
+      type: 'resolve_decision',
+      decisionId: resolution.payload.decisionId,
+      optionKey: resolution.payload.optionKey,
+      reason: resolution.payload.reason,
+    };
+    const commands: Command[] = [resolveCommand, ...resolution.commands];
+    const planId = decisionPlanId('resolve', resolution.payload.decisionId);
+    const planReason = resolution.payload.reason;
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let simulation: ReturnType<typeof simulatePlan>;
+    try {
+      simulation = simulatePlan(
+        state,
+        commands,
+        createSystemContext({
+          actor: { id: 'decide-resolve', type: 'user' },
+          plan: { id: planId, reason: planReason },
+        }),
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (!simulation.ok) {
+      const failure = simulation.failure!;
+      return failDomain(
+        new DomainError(
+          failure.code,
+          `决策裁决预演失败：第 ${failure.index + 1} 条 ${failure.type}（${failure.code}）${failure.message}`,
+          { ...failure.details, index: failure.index, commandType: failure.type },
+        ),
+      );
+    }
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: true,
+          dryRun: true,
+          decisionId: resolution.payload.decisionId,
+          planId,
+          optionKey: resolution.payload.optionKey,
+          optionLabel: resolution.payload.optionLabel,
+          reason: planReason,
+          startRevision: state.project.revision,
+          revision: simulation.finalRevision,
+          plannedCommands: commands,
+          steps: simulation.steps,
+        });
+        return;
+      }
+      const lines = [
+        `裁决预演通过（不落库）：${resolution.payload.decisionId} → ${resolution.payload.optionKey}（${resolution.payload.optionLabel}）`,
+        `  理由：${planReason}`,
+        '  将执行命令（同批原子；任一失败整批回滚）：',
+      ];
+      commands.forEach((command, index) => {
+        lines.push(`    ${index + 1}. ${decisionCommandLabel(command)}`);
+      });
+      lines.push(
+        `  revision：${state.project.revision} → ${simulation.finalRevision}（未写入）`,
+      );
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+    const request = {
+      commands,
+      expectedRevision: state.project.revision,
+      planId,
+      reason: planReason,
+    };
+    const result = await ctx.client.commandBatch(project.id, request);
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        dryRun: false,
+        decisionId: resolution.payload.decisionId,
+        planId,
+        optionKey: resolution.payload.optionKey,
+        optionLabel: resolution.payload.optionLabel,
+        reason: planReason,
+        startRevision: result.startRevision,
+        revision: result.revision,
+        commands: result.commands,
+      });
+      return;
+    }
+    const lines = [
+      `已裁决决策：${resolution.payload.decisionId}`,
+      `  所选选项：${resolution.payload.optionKey}（${resolution.payload.optionLabel}）`,
+      `  理由：${planReason}`,
+      `  revision：${result.startRevision} → ${result.revision}`,
+      `  执行命令：${commands.length} 条（同批原子）`,
+    ];
+    for (const step of result.commands) {
+      const events = step.events.map((event) => event.type).join('、') || '无事件';
+      lines.push(
+        `    ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`,
+      );
+    }
+    lines.push(`  变更集：${planId}`, '  读回：rdhub decide');
     process.stdout.write(`${lines.join('\n')}\n`);
   },
 
@@ -10135,6 +10502,10 @@ async function main(): Promise<void> {
   const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'inquiry', 'align', 'scope', 'acceptance', 'promise', 'audit']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
+  }
+  // decide 默认是单段只读命令；只有 decide record / decide resolve 才是写入子命令。
+  if (first === 'decide' && (second === 'record' || second === 'resolve')) {
+    key = `decide ${second}`;
   }
   // align 默认是单段命令（align <版本>）；只有 align record / align repair 才是两段子命令。
   if (
