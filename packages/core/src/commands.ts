@@ -81,6 +81,10 @@ import {
   type ChangeTotals,
 } from './changes.js';
 import {
+  REALITY_REASON_MAX_LENGTH,
+  normalizeDeclaredPaths,
+} from './reality.js';
+import {
   childItemIds,
   getEntity,
   getItem,
@@ -425,6 +429,15 @@ export type Command =
       files: ChangeFileInput[];
       /** 可选总计；files 不得小于 files.length，缺省时由文件清单求和。 */
       totals?: ChangeTotals;
+    }
+  | {
+      type: 'declare_item_paths';
+      /** 必须是存在、未删除的事项。 */
+      itemId: string;
+      /** 0–20 条；复用改动路径规范化（相对路径、拒绝绝对路径与 ..），去重并稳定排序。 */
+      paths: string[];
+      /** 去空白后 1–2000 字。 */
+      reason: string;
     }
   | {
       type: 'record_inquiry';
@@ -2845,6 +2858,37 @@ export function execute(
               filesTruncated: normalized.filesTruncated,
             },
             normalized.summary,
+          ),
+        ],
+        ctx,
+      );
+    }
+
+    case 'declare_item_paths': {
+      // 路径声明是审计事实：只追加一条 item.paths_declared，不改事项状态或字段。
+      const item = state.items[command.itemId];
+      if (item === undefined || item.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${command.itemId}`, {
+          itemId: command.itemId,
+        });
+      }
+      const paths = normalizeDeclaredPaths(command.paths);
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > REALITY_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `声明原因去空白后必须是 1–${REALITY_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: REALITY_REASON_MAX_LENGTH },
+        );
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'item.paths_declared',
+            item.id,
+            { itemId: item.id, paths, reason },
+            reason,
           ),
         ],
         ctx,

@@ -24,6 +24,7 @@ import {
   INTAKE_ENTITY_KINDS,
   PROPOSAL_COMMAND_LIMIT,
   PROMISE_PROOF_LIMIT_MAX,
+  REALITY_REASON_MAX_LENGTH,
   REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
   SCOPE_CHANGE_SCHEMA_VERSION,
@@ -76,6 +77,7 @@ import {
   buildPromiseProof,
   buildPromiseProposalCommand,
   buildPromiseReview,
+  buildReality,
   buildReviewPacket,
   buildReviewProposalCommand,
   buildScope,
@@ -114,6 +116,7 @@ import {
   isRiskReviewDate,
   nextAdvances,
   normalizeChangeCommit,
+  normalizeDeclaredPaths,
   normalizeRecordedChange,
   parseDecisionDraft,
   parsePromiseDraft,
@@ -182,6 +185,7 @@ import {
   type MemoryReview,
   type PromiseProof,
   type PromiseReview,
+  type RealityProjection,
   type MissionBoard,
   type MissionFinding,
   type ProjectMemory,
@@ -333,6 +337,11 @@ const HELP = `研发中台 CLI（rdhub）
                                        文件路径唯一，超过 200 个时按路径截断、总数保留；
                                        --from-git 从本机仓库采集（默认 HEAD），与 --commit / --file 互斥；
                                        只追加 change.recorded，不改事项字段
+  reality <版本> [--json]            工程现实对账 reality/v1：每事项最新路径声明、最新改动 / 证据 / 检查 /
+                                        审查 / 完成 revision、覆盖计数与固定顺序的启发式漂移（只读）
+  reality declare <事项> [--path <路径>]... --reason <原因> [--dry-run] [--json]
+                                        声明事项拥有的路径：只追加 item.paths_declared；
+                                        0–20 条相对路径（拒绝绝对路径与 ..），不改事项状态 / 进度 / 验收 / 证据
   retro <版本> [--json]                版本复盘：承诺（预期/修订数）、事实（交付/目标/事项/风险/检查）、
                                        未清债务（固定 code 顺序，每条带关闭提示；只读）
   inbox [--version <版本>] [--limit N] [--json]
@@ -1901,6 +1910,75 @@ function renderRetro(retro: VersionRetro): string {
   lines.push('');
   lines.push(`revision：${retro.revision}（生成于 ${retro.generatedAt}）`);
   return lines.join('\n');
+}
+
+function revisionText(value: number | null): string {
+  return value === null ? '无' : String(value);
+}
+
+/** 工程现实对账的人读摘要；--json 时才输出完整协议。 */
+function renderReality(reality: RealityProjection): string[] {
+  const lines: string[] = [];
+  lines.push(
+    `工程现实对账：${reality.version === null ? '全项目' : `${reality.version.name}（${reality.version.id}）`}  (${reality.schemaVersion})`,
+  );
+  const counts = reality.counts;
+  lines.push(
+    `  revision：${reality.revision}  事项：${counts.items}（已声明 ${counts.declared} / 未声明 ${counts.undeclared}）  改动：${counts.changes}`,
+  );
+  const codeSummary = [...new Set(reality.hints.map((hint) => hint.code))]
+    .map((code) => `${code} ${counts.byCode[code]}`)
+    .join(' · ');
+  lines.push(
+    `  提示：${counts.hints} 条${codeSummary === '' ? '' : `（${codeSummary}）`}  heuristic: true，不阻断命令、不改变门禁`,
+  );
+
+  const visible = reality.entries.filter(
+    (entry) => entry.declared || entry.drifts.length > 0 || entry.latestChangeRevision !== null,
+  );
+  if (visible.length === 0) lines.push('  （没有声明、改动或提示）');
+  for (const entry of visible) {
+    lines.push(`  - ${entry.itemName}（${entry.itemId}） · ${entry.status}`);
+    lines.push(
+      entry.declared
+        ? `      声明：${entry.declaredPaths.length} 条 · revision ${revisionText(entry.declaredRevision)}${entry.declaredReason === null ? '' : ` · ${entry.declaredReason}`}`
+        : '      声明：（未声明）',
+    );
+    lines.push(
+      `      最新：改动 ${revisionText(entry.latestChangeRevision)} · 证据 ${revisionText(entry.latestEvidenceRevision)} · 检查 ${revisionText(entry.latestCheckRevision)} · 审查 ${revisionText(entry.latestReviewRevision)} · 完成 ${revisionText(entry.completionRevision)}`,
+    );
+    if (entry.declared) {
+      lines.push(
+        `      覆盖：covered ${entry.coveredChanges} / outside ${entry.outsidePathChanges} 次（文件 ${entry.outsidePathFiles}）${entry.truncatedChanges === 0 ? '' : ` · 截断改动 ${entry.truncatedChanges}`}`,
+      );
+    }
+    for (const drift of entry.drifts) {
+      const refs = drift.refs.length === 0 ? '' : `  refs=${drift.refs.join('、')}`;
+      lines.push(`      漂移：${drift.code} ×${drift.count}（${drift.severity}）${refs}`);
+    }
+  }
+  if (visible.length < reality.entries.length) {
+    lines.push(
+      `  （另有 ${reality.entries.length - visible.length} 个事项无声明、无改动、无提示，未展开）`,
+    );
+  }
+
+  if (reality.hints.length > 0) {
+    lines.push('  提示详情：');
+    for (const hint of reality.hints) {
+      lines.push(
+        `    [${hint.severity}] ${hint.code} ×${hint.count}  ${hint.itemName}（${hint.itemId}）  ${hint.message}`,
+      );
+      lines.push(`        关闭：${hint.closeHint}`);
+    }
+  }
+
+  lines.push('');
+  lines.push(
+    `边界：只读（writes ${reality.boundary.writes.length}） · heuristic ${reality.boundary.heuristic ? 'true' : 'false'} · gate ${reality.boundary.gate}`,
+  );
+  lines.push(`  ${reality.boundary.hints}`);
+  return lines;
 }
 
 /** 缺口清单：--check 的唯一输出；blocking 在前、warning 在后（核心已固定排序）。 */
@@ -5674,6 +5752,101 @@ const handlers: Record<string, Handler> = {
       );
     }
     process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 工程现实对账：只读投影，按版本子树。
+   * 所有漂移提示都是启发式的，不阻断命令，也不改变任何门禁。
+   */
+  async reality(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub reality <版本> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    if (state.versions[version.id] === undefined) fail(`不是版本：${ref}`);
+    const projection = buildReality(state, { versionId: version.id });
+    if (flagBool(args.flags, 'json')) {
+      print(projection);
+      return;
+    }
+    process.stdout.write(`${renderReality(projection).join('\n')}\n`);
+  },
+
+  /**
+   * 路径声明：只追加 item.paths_declared，不改事项状态、条件、证据或进度。
+   */
+  async 'reality declare'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub reality declare <事项> [--path <路径>]... --reason <原因> [--dry-run] [--json]',
+      );
+    }
+    const pathFlags = args.lists['path'] ?? [];
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason || reason.length > REALITY_REASON_MAX_LENGTH) {
+      fail(`--reason 必须是去空白后 1–${REALITY_REASON_MAX_LENGTH} 字`);
+    }
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const { project, state, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    if (state.items[node.id] === undefined) fail(`不是事项：${ref}`);
+    let paths: string[];
+    try {
+      paths = normalizeDeclaredPaths(pathFlags);
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: true,
+          dryRun: true,
+          item: { id: node.id, name: node.name },
+          paths,
+          reason,
+          revision: null,
+        });
+        return;
+      }
+      const lines = [
+        '路径声明草案可写入（未写入）：',
+        `  事项：${node.name}（${node.id}）`,
+        `  路径：${paths.length} 条${paths.length === 0 ? '（显式声明无路径）' : ''}`,
+        ...paths.map((path) => `    - ${path}`),
+        `  原因：${reason}`,
+        `  当前 revision：${state.project.revision}`,
+        '  去掉 --dry-run 即写入；只追加 item.paths_declared。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await sendCommand(ctx, project.id, {
+      type: 'declare_item_paths',
+      itemId: node.id,
+      paths,
+      reason,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        dryRun: false,
+        revision: result.revision,
+        item: { id: node.id, name: node.name },
+        paths,
+        reason,
+      });
+      return;
+    }
+    process.stdout.write(
+      `已声明路径：${node.name}（${node.id}）\n` +
+        `路径：${paths.length} 条${paths.length === 0 ? '（显式声明无路径）' : ''}\n` +
+        paths.map((path) => `  - ${path}\n`).join('') +
+        `原因：${reason}\n` +
+        `revision：${result.revision}\n`,
+    );
   },
 
   /**
@@ -10931,6 +11104,8 @@ async function main(): Promise<void> {
   ) {
     key = `challenge ${second}`;
   }
+  // reality 默认是单段只读命令（reality <版本>）；只有 reality declare 才是写入子命令。
+  if (first === 'reality' && second === 'declare') key = 'reality declare';
   // learn 默认是单段只读命令（learn [<版本>]）；只有 learn propose 才是写入子命令。
   if (first === 'learn' && second === 'propose') key = 'learn propose';
   // memory 默认是单段只读命令；memory add / memory retract / review / propose 才是写入 / 子命令。

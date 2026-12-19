@@ -406,6 +406,14 @@ const baseCommandSchema = z.discriminatedUnion('type', [
       .optional(),
   }),
   z.object({
+    type: z.literal('declare_item_paths'),
+    itemId: z.string().min(1),
+    // 与 core 同口径：0–20 条；规范化（相对路径、拒绝绝对路径与 ..）/ 去重由命令层校验。
+    paths: z.array(z.string().min(1)).max(20),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(2000),
+  }),
+  z.object({
     type: z.literal('record_inquiry'),
     scope: z.enum(['project', 'version', 'goal', 'item', 'system']),
     scopeId: z.string().trim().min(1).optional(),

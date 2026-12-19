@@ -276,6 +276,7 @@ export type DomainEventType =
   | 'review.recorded'
   | 'finding.resolved'
   | 'change.recorded'
+  | 'item.paths_declared'
   | 'inquiry.recorded'
   | 'inquiry.answered'
   | 'alignment.recorded'
@@ -565,6 +566,20 @@ export interface WorkDeviationAcknowledgedPayload {
   contractId: string;
   code: WorkReconcileCode;
   entityId: string;
+  reason: string;
+}
+
+/**
+ * item.paths_declared 事件 payload。
+ *
+ * 事项声明自己拥有的路径，作为工程现实对账的输入；
+ * 只追加事实，不修改事项状态、验收条件、证据或进度。
+ */
+export interface PathsDeclaredPayload {
+  itemId: string;
+  /** 规范化后的相对路径，0–20 条，去重且稳定排序。 */
+  paths: string[];
+  /** 去空白后 1–2000 字。 */
   reason: string;
 }
 

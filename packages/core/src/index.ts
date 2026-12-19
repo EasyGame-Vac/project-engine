@@ -15,6 +15,7 @@ export * from './inquiry.js';
 export * from './alignment.js';
 export * from './scope.js';
 export * from './changes.js';
+export * from './reality.js';
 export * from './transaction.js';
 export * from './project.js';
 export * from './commands.js';
