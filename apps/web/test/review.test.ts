@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CHALLENGE_ATTEMPT_MAX_LENGTH,
+  CHALLENGE_EVIDENCE_LIMIT,
+  CHALLENGE_METHODS,
+  CHALLENGE_OUTCOMES,
+  CHALLENGE_REASON_MAX_LENGTH,
   REVIEW_FALSIFICATION_HINT_CODES,
   REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
@@ -7,6 +12,8 @@ import {
   REVIEW_REASON_MAX_LENGTH,
   REVIEW_SCHEMA_VERSION,
   REVIEW_VERDICTS,
+  type ChallengeProjection,
+  type ChallengeRecord,
   type ReviewPacket,
   type ReviewPacketCriterion,
   type ReviewRecord,
@@ -14,13 +21,26 @@ import {
 } from '@project-engine/core';
 import { commandBatchRequestSchema } from '@project-engine/schema';
 import {
+  CHALLENGE_HINT_LABEL,
+  CHALLENGE_METHOD_LABEL,
+  CHALLENGE_OUTCOME_LABEL,
+  CHALLENGE_STATUS_LABEL,
   REVIEW_FALSIFICATION_HINT_LABEL,
   REVIEW_FINDING_KIND_LABEL,
   REVIEW_FINDING_STATUS_LABEL,
   REVIEW_INDEPENDENCE_LABEL,
   REVIEW_NOTE_MAX_LENGTH,
   REVIEW_VERDICT_LABEL,
+  challengeCriterionViews,
+  challengeFormError,
+  challengeHintLabel,
+  challengeMethodLabel,
+  challengeOutcomeLabel,
+  challengeRecordCommand,
+  challengeStatusLabel,
+  challengeStatusTone,
   createReviewSubmitLock,
+  emptyChallengeForm,
   reconcileReviewDrafts,
   reviewErrorText,
   reviewExpiryView,
@@ -33,6 +53,7 @@ import {
   reviewPacketSections,
   reviewRecordCommand,
   reviewVerdictLabel,
+  type ChallengeForm,
   type ReviewForm,
 } from '../src/pages/review';
 
@@ -782,5 +803,282 @@ describe('错误文案', () => {
     );
     expect(reviewErrorText(new Error('普通失败'))).toBe('普通失败');
     expect(reviewErrorText('字符串失败')).toBe('字符串失败');
+  });
+});
+
+function challengeRecord(overrides: Partial<ChallengeRecord> = {}): ChallengeRecord {
+  return {
+    challengeId: 'ch_1',
+    itemId: 'item_1',
+    criterionId: 'crit_1',
+    method: 'test',
+    outcome: 'refuted',
+    attempt: '运行测试',
+    reason: '断言失败',
+    evidenceIds: ['ev_1'],
+    eventId: 'evt_ch_1',
+    projectRevision: 10,
+    recordedAt: GENERATED_AT,
+    actorId: 'alice',
+    actorType: 'user',
+    ...overrides,
+  };
+}
+
+function challengeProjection(): ChallengeProjection {
+  const first = challengeRecord({ challengeId: 'ch_1', outcome: 'survived', projectRevision: 5 });
+  const second = challengeRecord({ challengeId: 'ch_2', outcome: 'refuted', projectRevision: 10 });
+  return {
+    schemaVersion: 'challenge/v1',
+    projectId: 'proj_1',
+    itemId: 'item_1',
+    revision: 12,
+    entries: [first, second, challengeRecord({ challengeId: 'ch_3', criterionId: 'crit_2', outcome: 'survived', projectRevision: 6 }), challengeRecord({ challengeId: 'ch_4', criterionId: 'crit_3', outcome: 'unknown', projectRevision: 7 })],
+    criteria: [
+      {
+        criterionId: 'crit_1',
+        description: '必须能登录',
+        required: true,
+        status: 'refuted',
+        latest: second,
+        history: [first, second],
+        counts: { refuted: 1, survived: 1, unknown: 0 },
+      },
+      {
+        criterionId: 'crit_2',
+        description: '必须能登出',
+        required: true,
+        status: 'survived',
+        latest: challengeRecord({ challengeId: 'ch_3', criterionId: 'crit_2', outcome: 'survived', projectRevision: 6 }),
+        history: [challengeRecord({ challengeId: 'ch_3', criterionId: 'crit_2', outcome: 'survived', projectRevision: 6 })],
+        counts: { refuted: 0, survived: 1, unknown: 0 },
+      },
+      {
+        criterionId: 'crit_3',
+        description: '必须能改密',
+        required: true,
+        status: 'unknown',
+        latest: challengeRecord({ challengeId: 'ch_4', criterionId: 'crit_3', outcome: 'unknown', projectRevision: 7 }),
+        history: [challengeRecord({ challengeId: 'ch_4', criterionId: 'crit_3', outcome: 'unknown', projectRevision: 7 })],
+        counts: { refuted: 0, survived: 0, unknown: 1 },
+      },
+      {
+        criterionId: 'crit_4',
+        description: '必须能审计',
+        required: false,
+        status: 'unrecorded',
+        latest: null,
+        history: [],
+        counts: { refuted: 0, survived: 0, unknown: 0 },
+      },
+    ],
+    counts: {
+      total: 4,
+      refuted: 1,
+      survived: 2,
+      unknown: 1,
+      byMethod: { counterexample: 0, test: 4, inspection: 0, question: 0 },
+      criteria: 4,
+      unrecorded: 1,
+    },
+  };
+}
+
+function challengeForm(overrides: Partial<ChallengeForm> = {}): ChallengeForm {
+  return {
+    criterionId: 'crit_1',
+    method: 'test',
+    outcome: 'unknown',
+    attempt: '  运行测试  ',
+    reason: '  原因  ',
+    evidenceIds: ['ev_1'],
+    ...overrides,
+  };
+}
+
+describe('反证台账视图与文案', () => {
+  it('unknown 明确标为未验证，refuted 与 survived 视觉可区分', () => {
+    expect(challengeStatusLabel('unknown')).toContain('未验证');
+    expect(CHALLENGE_STATUS_LABEL.unknown).not.toContain('通过');
+    expect(challengeStatusTone('refuted')).toBe('danger');
+    expect(challengeStatusTone('survived')).toBe('ok');
+    expect(challengeStatusTone('unknown')).toBe('warn');
+    expect(challengeStatusTone('unrecorded')).toBe('neutral');
+    expect(challengeMethodLabel('test')).toBe(CHALLENGE_METHOD_LABEL.test);
+    expect(challengeOutcomeLabel('unknown')).toContain('未验证');
+    expect(challengeMethodLabel('bogus')).toContain('未知方法');
+    expect(challengeOutcomeLabel('bogus')).toContain('未知结论');
+    expect(challengeHintLabel('challenge_unknown')).toBe(
+      CHALLENGE_HINT_LABEL.challenge_unknown,
+    );
+  });
+
+  it('按条件投影最新结论、计数、历史与陈旧标记，不修改输入', () => {
+    const projection = challengeProjection();
+    const snapshot = JSON.parse(JSON.stringify(projection)) as ChallengeProjection;
+    const views = challengeCriterionViews(projection, 11, 9);
+    expect(projection).toEqual(snapshot);
+    expect(views.map((view) => view.criterionId)).toEqual([
+      'crit_1',
+      'crit_2',
+      'crit_3',
+      'crit_4',
+    ]);
+    const refuted = views[0]!;
+    expect(refuted).toMatchObject({
+      status: 'refuted',
+      statusLabel: '反证成立（refuted）',
+      tone: 'danger',
+      unverified: false,
+      stale: true,
+    });
+    expect(refuted.staleLabel).toContain('陈旧');
+    expect(refuted.countsLabel).toBe('反证成立 1 · 幸存 1 · 未验证 0');
+    expect(refuted.latest?.outcomeLabel).toBe(CHALLENGE_OUTCOME_LABEL.refuted);
+    expect(refuted.latest?.methodLabel).toBe(CHALLENGE_METHOD_LABEL.test);
+    expect(refuted.latest?.evidenceLabel).toBe('ev_1');
+    expect(refuted.history.map((item) => item.record.outcome)).toEqual(['survived', 'refuted']);
+    expect(refuted.hintLabels).toEqual([
+      CHALLENGE_HINT_LABEL.challenge_refuted,
+      CHALLENGE_HINT_LABEL.challenge_stale,
+    ]);
+    const survived = views[1]!;
+    expect(survived.tone).toBe('ok');
+    expect(survived.statusLabel).toBe('幸存（survived）');
+    const unknown = views[2]!;
+    expect(unknown.unverified).toBe(true);
+    expect(unknown.statusLabel).toContain('未验证');
+    expect(unknown.tone).toBe('warn');
+    expect(unknown.hintLabels).toContain(CHALLENGE_HINT_LABEL.challenge_unknown);
+    const unrecorded = views[3]!;
+    expect(unrecorded.latest).toBeNull();
+    expect(unrecorded.countsLabel).toBe('反证成立 0 · 幸存 0 · 未验证 0');
+    expect(unrecorded.stale).toBe(false);
+    expect(unrecorded.staleLabel).toBeNull();
+    expect(unrecorded.hintLabels).toEqual([CHALLENGE_HINT_LABEL.no_challenge]);
+  });
+
+  it('最近改动或审查不晚于最新挑战时不标陈旧', () => {
+    const views = challengeCriterionViews(challengeProjection(), 10, 10);
+    expect(views[0]!.stale).toBe(false);
+    expect(views[0]!.hintLabels).toEqual([CHALLENGE_HINT_LABEL.challenge_refuted]);
+    const reviewStale = challengeCriterionViews(challengeProjection(), null, 11);
+    expect(reviewStale[0]!.stale).toBe(true);
+  });
+});
+
+describe('反证记录表单校验与命令', () => {
+  const criteria = [{ id: 'crit_1' }, { id: 'crit_2' }];
+  const evidence = [{ id: 'ev_1' }];
+
+  it('默认不预选 method / outcome 或证据', () => {
+    expect(emptyChallengeForm('crit_1')).toEqual({
+      criterionId: 'crit_1',
+      method: '',
+      outcome: '',
+      attempt: '',
+      reason: '',
+      evidenceIds: [],
+    });
+  });
+
+  it('按命令层口径报错：条件、枚举、长度、证据', () => {
+    expect(challengeFormError(challengeForm(), { criteria, evidence })).toBeNull();
+    expect(
+      challengeFormError(challengeForm({ criterionId: 'gone' }), { criteria, evidence }),
+    ).toContain('NODE_NOT_FOUND');
+    expect(
+      challengeFormError(challengeForm({ method: '' as ChallengeForm['method'] }), {
+        criteria,
+        evidence,
+      }),
+    ).toContain('method 非法');
+    expect(
+      challengeFormError(challengeForm({ method: 'bogus' as ChallengeForm['method'] }), {
+        criteria,
+        evidence,
+      }),
+    ).toContain('method 非法');
+    expect(
+      challengeFormError(challengeForm({ outcome: '' as ChallengeForm['outcome'] }), {
+        criteria,
+        evidence,
+      }),
+    ).toContain('outcome 非法');
+    expect(challengeFormError(challengeForm({ attempt: '   ' }), { criteria, evidence })).toContain(
+      'attempt',
+    );
+    expect(
+      challengeFormError(challengeForm({ attempt: 'a'.repeat(CHALLENGE_ATTEMPT_MAX_LENGTH + 1) }), {
+        criteria,
+        evidence,
+      }),
+    ).toContain(`1–${CHALLENGE_ATTEMPT_MAX_LENGTH}`);
+    expect(challengeFormError(challengeForm({ reason: '   ' }), { criteria, evidence })).toContain(
+      'reason',
+    );
+    expect(
+      challengeFormError(challengeForm({ reason: 'a'.repeat(CHALLENGE_REASON_MAX_LENGTH + 1) }), {
+        criteria,
+        evidence,
+      }),
+    ).toContain(`1–${CHALLENGE_REASON_MAX_LENGTH}`);
+    expect(
+      challengeFormError(challengeForm({ evidenceIds: ['ev_1', 'ev_1'] }), {
+        criteria,
+        evidence,
+      }),
+    ).toContain('DUPLICATE');
+    expect(
+      challengeFormError(challengeForm({ evidenceIds: [''] }), { criteria, evidence }),
+    ).toContain('空 id');
+    expect(
+      challengeFormError(challengeForm({ evidenceIds: ['ev_missing'] }), {
+        criteria,
+        evidence,
+      }),
+    ).toContain('NODE_NOT_FOUND');
+    expect(
+      challengeFormError(
+        challengeForm({
+          evidenceIds: Array.from(
+            { length: CHALLENGE_EVIDENCE_LIMIT + 1 },
+            (_, index) => `ev_${index}`,
+          ),
+        }),
+        { criteria },
+      ),
+    ).toContain(`不能超过 ${CHALLENGE_EVIDENCE_LIMIT} 条`);
+  });
+
+  it('构造 record_challenge 命令：去空白、空证据不带字段、符合批量 schema', () => {
+    const command = challengeRecordCommand('item_1', challengeForm());
+    expect(command).toEqual({
+      type: 'record_challenge',
+      itemId: 'item_1',
+      criterionId: 'crit_1',
+      method: 'test',
+      outcome: 'unknown',
+      attempt: '运行测试',
+      reason: '原因',
+      evidenceIds: ['ev_1'],
+    });
+    const parsed = commandBatchRequestSchema.safeParse({ commands: [command] });
+    expect(parsed.success).toBe(true);
+    const noEvidence = challengeRecordCommand(
+      'item_1',
+      challengeForm({ evidenceIds: [], attempt: '  a  ', reason: '  b  ' }),
+    );
+    expect(noEvidence).not.toHaveProperty('evidenceIds');
+    expect(noEvidence).toMatchObject({ attempt: 'a', reason: 'b' });
+    expect(CHALLENGE_METHODS).toContain('test');
+    expect(CHALLENGE_OUTCOMES).toContain('unknown');
+  });
+
+  it('非法表单不构造命令（Fail Fast）', () => {
+    expect(() =>
+      challengeRecordCommand('item_1', challengeForm({ method: '' as ChallengeForm['method'] })),
+    ).toThrow('INVALID_ARGUMENT');
+    expect(() => challengeRecordCommand('  ', challengeForm())).toThrow('INVALID_ARGUMENT');
   });
 });

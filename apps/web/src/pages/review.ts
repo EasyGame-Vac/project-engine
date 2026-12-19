@@ -1,12 +1,26 @@
 import {
+  CHALLENGE_ATTEMPT_MAX_LENGTH,
+  CHALLENGE_EVIDENCE_LIMIT,
+  CHALLENGE_METHODS,
+  CHALLENGE_OUTCOMES,
+  CHALLENGE_REASON_MAX_LENGTH,
   REVIEW_FALSIFICATION_HINT_CODES,
   REVIEW_FINDING_KINDS,
   REVIEW_INDEPENDENCE_VALUES,
   REVIEW_FINDING_STATUSES,
   REVIEW_REASON_MAX_LENGTH,
   REVIEW_VERDICTS,
+  challengeSummaryOf,
+  isChallengeMethod,
+  isChallengeOutcome,
   type ChallengeCriterionStatus,
+  type ChallengeCriterionSummary,
   type ChallengeHintCode,
+  type ChallengeMethod,
+  type ChallengeOutcome,
+  type ChallengeOutcomeCounts,
+  type ChallengeProjection,
+  type ChallengeRecord,
   type ChangeRecord,
   type CheckOutcome,
   type Command,
@@ -114,12 +128,12 @@ export function reviewFalsificationHintLabel(code: ReviewFalsificationHintCode |
   );
 }
 
-/** 挑战覆盖状态文案；未知状态不伪造成通过。 */
+/** 挑战覆盖状态文案；未知状态不伪造成通过，unknown 明确标为未验证。 */
 export const CHALLENGE_STATUS_LABEL: Record<ChallengeCriterionStatus, string> = {
   unrecorded: '未挑战（unrecorded）',
   refuted: '反证成立（refuted）',
   survived: '幸存（survived）',
-  unknown: '结论未知（unknown）',
+  unknown: '未验证（unknown）',
 };
 
 export function challengeStatusLabel(status: ChallengeCriterionStatus | string): string {
@@ -129,11 +143,50 @@ export function challengeStatusLabel(status: ChallengeCriterionStatus | string):
   );
 }
 
+/** 挑战方法文案；包含原始 code 以便对照 CLI。 */
+export const CHALLENGE_METHOD_LABEL: Record<ChallengeMethod, string> = {
+  counterexample: '反例（counterexample）',
+  test: '测试（test）',
+  inspection: '检查（inspection）',
+  question: '提问（question）',
+};
+
+export function challengeMethodLabel(method: ChallengeMethod | string): string {
+  return (
+    CHALLENGE_METHOD_LABEL[method as ChallengeMethod] ??
+    `未知方法（${String(method)}）`
+  );
+}
+
+/** 挑战结论文案；unknown 明确标为未验证，不算通过。 */
+export const CHALLENGE_OUTCOME_LABEL: Record<ChallengeOutcome, string> = {
+  refuted: '反证成立（refuted）',
+  survived: '幸存（survived）',
+  unknown: '未验证（unknown）',
+};
+
+export function challengeOutcomeLabel(outcome: ChallengeOutcome | string): string {
+  return (
+    CHALLENGE_OUTCOME_LABEL[outcome as ChallengeOutcome] ??
+    `未知结论（${String(outcome)}）`
+  );
+}
+
+/** 挑战状态对应的视觉语义：refuted 警示、survived 通过、unknown 未验证。 */
+export function challengeStatusTone(
+  status: ChallengeCriterionStatus,
+): 'neutral' | 'danger' | 'ok' | 'warn' {
+  if (status === 'refuted') return 'danger';
+  if (status === 'survived') return 'ok';
+  if (status === 'unknown') return 'warn';
+  return 'neutral';
+}
+
 /** 挑战提示码文案；启发式提示，不是审查结论。 */
 export const CHALLENGE_HINT_LABEL: Record<ChallengeHintCode, string> = {
   no_challenge: '未挑战（no_challenge）',
   challenge_refuted: '反证成立（challenge_refuted）',
-  challenge_unknown: '结论未知（challenge_unknown）',
+  challenge_unknown: '未验证（challenge_unknown）',
   challenge_stale: '挑战可能陈旧（challenge_stale）',
 };
 
@@ -148,6 +201,179 @@ export function challengeHintLabel(code: ChallengeHintCode | string): string {
 }
 
 export const reviewChallengeHintLabel = challengeHintLabel;
+
+// ---------------------------------------------------------------------------
+// 反证台账：覆盖视图与记录表单（只读投影 / 命令构造，不重算规则）
+// ---------------------------------------------------------------------------
+
+export interface ChallengeRecordView {
+  record: ChallengeRecord;
+  methodLabel: string;
+  outcomeLabel: string;
+  evidenceLabel: string;
+}
+
+export interface ChallengeCriterionView {
+  criterionId: string;
+  description: string | null;
+  required: boolean | null;
+  status: ChallengeCriterionStatus;
+  statusLabel: string;
+  tone: 'neutral' | 'danger' | 'ok' | 'warn';
+  /** unknown 明确标为未验证，绝不折算为通过。 */
+  unverified: boolean;
+  latest: ChallengeRecordView | null;
+  counts: ChallengeOutcomeCounts;
+  countsLabel: string;
+  /** 全部历史，保持 core 的旧 → 新顺序。 */
+  history: ChallengeRecordView[];
+  stale: boolean;
+  staleLabel: string | null;
+  hints: ChallengeHintCode[];
+  hintLabels: string[];
+}
+
+function challengeRecordView(record: ChallengeRecord): ChallengeRecordView {
+  return {
+    record,
+    methodLabel: challengeMethodLabel(record.method),
+    outcomeLabel: challengeOutcomeLabel(record.outcome),
+    evidenceLabel:
+      record.evidenceIds.length === 0 ? '无证据' : record.evidenceIds.join('、'),
+  };
+}
+
+/**
+ * 由 challenge/v1 投影与最近改动 / 审查 revision 派生页面视图。
+ *
+ * 顺序与条件描述来自 core 投影；陈旧与提示复用 challengeSummaryOf，
+ * 页面只做文案与色调映射，不自行判定通过或过期。
+ */
+export function challengeCriterionViews(
+  projection: ChallengeProjection,
+  latestChangeRevision: number | null = null,
+  latestReviewRevision: number | null = null,
+): ChallengeCriterionView[] {
+  return projection.criteria.map((coverage) => {
+    const summary: ChallengeCriterionSummary = challengeSummaryOf({
+      coverage,
+      latestChangeRevision,
+      latestReviewRevision,
+    });
+    return {
+      criterionId: summary.criterionId,
+      description: summary.description,
+      required: summary.required,
+      status: summary.status,
+      statusLabel: challengeStatusLabel(summary.status),
+      tone: challengeStatusTone(summary.status),
+      unverified: summary.status === 'unknown',
+      latest: summary.latest === null ? null : challengeRecordView(summary.latest),
+      counts: summary.counts,
+      countsLabel: `反证成立 ${summary.counts.refuted} · 幸存 ${summary.counts.survived} · 未验证 ${summary.counts.unknown}`,
+      history: coverage.history.map(challengeRecordView),
+      stale: summary.stale,
+      staleLabel: summary.stale ? '陈旧：最新挑战之后有改动或审查' : null,
+      hints: [...summary.hints],
+      hintLabels: summary.hints.map((code) => challengeHintLabel(code)),
+    };
+  });
+}
+
+export interface ChallengeForm {
+  criterionId: string;
+  /** 未选择时为 ''，校验阶段明确报错。 */
+  method: ChallengeMethod | '';
+  outcome: ChallengeOutcome | '';
+  attempt: string;
+  reason: string;
+  evidenceIds: string[];
+}
+
+/** 新表单默认不预选 method / outcome，也不带证据。 */
+export function emptyChallengeForm(criterionId: string): ChallengeForm {
+  return { criterionId, method: '', outcome: '', attempt: '', reason: '', evidenceIds: [] };
+}
+
+export interface ChallengeValidationContext {
+  criteria?: readonly Pick<ReviewPacketCriterion, 'id'>[];
+  evidence?: readonly Pick<ReviewPacketEvidence, 'id'>[];
+}
+
+/**
+ * 反证记录表单校验：与命令层 / schema 同口径提前报错，最终仍由服务端把关。
+ */
+export function challengeFormError(
+  form: ChallengeForm,
+  context: ChallengeValidationContext = {},
+): string | null {
+  const criterionId = typeof form.criterionId === 'string' ? form.criterionId.trim() : '';
+  if (criterionId.length === 0) return 'INVALID_ARGUMENT：验收条件 id 不能为空';
+  if (
+    context.criteria !== undefined &&
+    !context.criteria.some((criterion) => criterion.id === criterionId)
+  ) {
+    return `NODE_NOT_FOUND：验收条件不属于该事项：${criterionId}`;
+  }
+  if (!isChallengeMethod(form.method)) {
+    return `INVALID_ARGUMENT：method 非法：${String(form.method)}（可选 ${CHALLENGE_METHODS.join(' / ')}）`;
+  }
+  if (!isChallengeOutcome(form.outcome)) {
+    return `INVALID_ARGUMENT：outcome 非法：${String(form.outcome)}（可选 ${CHALLENGE_OUTCOMES.join(' / ')}）`;
+  }
+  const attempt = typeof form.attempt === 'string' ? form.attempt.trim() : '';
+  if (attempt.length === 0 || attempt.length > CHALLENGE_ATTEMPT_MAX_LENGTH) {
+    return `INVALID_ARGUMENT：尝试 attempt 去空白后必须是 1–${CHALLENGE_ATTEMPT_MAX_LENGTH} 字：${attempt.length}`;
+  }
+  const reason = typeof form.reason === 'string' ? form.reason.trim() : '';
+  if (reason.length === 0 || reason.length > CHALLENGE_REASON_MAX_LENGTH) {
+    return `INVALID_ARGUMENT：原因 reason 去空白后必须是 1–${CHALLENGE_REASON_MAX_LENGTH} 字：${reason.length}`;
+  }
+  if (!Array.isArray(form.evidenceIds)) {
+    return 'INVALID_ARGUMENT：evidenceIds 必须是数组';
+  }
+  if (form.evidenceIds.length > CHALLENGE_EVIDENCE_LIMIT) {
+    return `INVALID_ARGUMENT：evidenceIds 不能超过 ${CHALLENGE_EVIDENCE_LIMIT} 条：${form.evidenceIds.length}`;
+  }
+  const knownEvidence =
+    context.evidence === undefined
+      ? null
+      : new Set(context.evidence.map((evidence) => evidence.id));
+  const seen = new Set<string>();
+  for (const raw of form.evidenceIds) {
+    const evidenceId = typeof raw === 'string' ? raw.trim() : '';
+    if (evidenceId.length === 0) return 'INVALID_ARGUMENT：evidenceIds 不能包含空 id';
+    if (seen.has(evidenceId)) return `DUPLICATE：evidenceIds 重复：${evidenceId}`;
+    if (knownEvidence !== null && !knownEvidence.has(evidenceId)) {
+      return `NODE_NOT_FOUND：证据不属于该事项：${evidenceId}`;
+    }
+    seen.add(evidenceId);
+  }
+  return null;
+}
+
+/**
+ * 只构造 record_challenge 命令：去首尾空白、空证据不带字段。
+ * 不校验、不执行；调用方必须先通过 challengeFormError。
+ */
+export function challengeRecordCommand(itemId: string, form: ChallengeForm): Command {
+  if (itemId.trim().length === 0) {
+    throw new Error('INVALID_ARGUMENT：事项 id 不能为空');
+  }
+  const invalid = challengeFormError(form);
+  if (invalid !== null) throw new Error(invalid);
+  const evidenceIds = form.evidenceIds.map((id) => id.trim());
+  return {
+    type: 'record_challenge',
+    itemId,
+    criterionId: form.criterionId.trim(),
+    method: form.method as ChallengeMethod,
+    outcome: form.outcome as ChallengeOutcome,
+    attempt: form.attempt.trim(),
+    reason: form.reason.trim(),
+    ...(evidenceIds.length === 0 ? {} : { evidenceIds }),
+  };
+}
 
 /** 审查独立性文案；只陈述操作者事实，不评价审查质量。 */
 export const REVIEW_INDEPENDENCE_LABEL: Record<ReviewIndependence, string> = {

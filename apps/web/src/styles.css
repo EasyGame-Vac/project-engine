@@ -9470,3 +9470,55 @@ input[type='range'] {
   border-radius: 8px;
   background: var(--panel);
 }
+
+/* 反证台账：refuted / survived / unknown 视觉区分，复用审查表单 */
+.challenge-row {
+  border-left: 3px solid var(--line-strong);
+  padding-left: 10px;
+}
+.challenge-row-refuted {
+  border-left-color: var(--danger);
+}
+.challenge-row-survived {
+  border-left-color: var(--ok);
+}
+.challenge-row-unknown,
+.challenge-row-unrecorded {
+  border-left-color: var(--warn);
+}
+.challenge-evidence-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.challenge-evidence-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.evo-form .challenge-evidence-option {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-alt);
+  color: var(--text-secondary);
+}
+.evo-form .challenge-evidence-option input {
+  width: auto;
+  margin: 0;
+}
+.challenge-record {
+  margin-top: 6px;
+}
+.challenge-record > summary {
+  cursor: pointer;
+  color: var(--accent-text);
+}
+.challenge-form {
+  margin-top: 8px;
+}

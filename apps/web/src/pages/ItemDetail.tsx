@@ -1,11 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CHALLENGE_EVIDENCE_LIMIT,
+  CHALLENGE_METHODS,
+  CHALLENGE_OUTCOMES,
   DomainError,
   FINDING_RESOLUTIONS,
   buildAuditContext,
   buildAuditProposalCommand,
   buildCaptureContext,
   buildCaptureProposalCommand,
+  buildChallenge,
   buildJudgment,
   buildReviewPacket,
   changesForItem,
@@ -78,7 +82,20 @@ import {
   parseCaptureDraftText,
   parseCaptureSince,
 } from './capture';
-import { reviewErrorText, reviewHistoryView, REVIEW_FINDING_STATUS_LABEL, reviewFindingKindLabel } from './review';
+import {
+  CHALLENGE_METHOD_LABEL,
+  CHALLENGE_OUTCOME_LABEL,
+  challengeCriterionViews,
+  challengeFormError,
+  challengeRecordCommand,
+  createReviewSubmitLock,
+  emptyChallengeForm,
+  reviewErrorText,
+  reviewHistoryView,
+  REVIEW_FINDING_STATUS_LABEL,
+  reviewFindingKindLabel,
+  type ChallengeForm,
+} from './review';
 import {
   inquiryAgeText,
   inquiryAnsweredText,
@@ -350,6 +367,167 @@ function FindingDispositionRow({
   );
 }
 
+/**
+ * 反证记录表单：字段只做输入与本地校验，写入统一经 commandBatch。
+ * 成功后刷新工作区重新读 challenge/v1 投影，不做乐观更新。
+ */
+function ChallengeRecordForm({
+  projectId,
+  itemId,
+  criterionId,
+  evidence,
+  onReload,
+}: {
+  projectId: string;
+  itemId: string;
+  criterionId: string;
+  evidence: readonly { id: string; uri: string }[];
+  onReload: () => Promise<void>;
+}) {
+  const [form, setForm] = useState<ChallengeForm>(() => emptyChallengeForm(criterionId));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const lock = useRef(createReviewSubmitLock());
+
+  const patch = (next: Partial<ChallengeForm>) => {
+    setForm((current) => ({ ...current, ...next }));
+    setError(null);
+    setNotice(null);
+  };
+
+  const submit = (event: { preventDefault(): void }) => {
+    event.preventDefault();
+    if (busy || !lock.current.tryLock()) return;
+    const invalid = challengeFormError(form, {
+      criteria: [{ id: criterionId }],
+      evidence,
+    });
+    if (invalid !== null) {
+      lock.current.unlock();
+      setError(invalid);
+      setNotice(null);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    void (async () => {
+      try {
+        const command = challengeRecordCommand(itemId, form);
+        await api.commandBatch(projectId, { commands: [command] });
+        await onReload();
+        setForm(emptyChallengeForm(criterionId));
+        setNotice('已记录反证；覆盖与历史以刷新后的结果为准。');
+      } catch (caught) {
+        setError(reviewErrorText(caught));
+      } finally {
+        lock.current.unlock();
+        setBusy(false);
+      }
+    })();
+  };
+
+  return (
+    <form className="evo-form finding-form challenge-form" onSubmit={submit}>
+      <div className="form-row">
+        <label>
+          方法<em className="required">必填</em>
+          <select
+            value={form.method}
+            disabled={busy}
+            onChange={(event) =>
+              patch({ method: event.target.value as ChallengeForm['method'] })
+            }
+          >
+            <option value="">选择反证方法…</option>
+            {CHALLENGE_METHODS.map((method) => (
+              <option key={method} value={method}>
+                {CHALLENGE_METHOD_LABEL[method]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          结论<em className="required">必填</em>
+          <select
+            value={form.outcome}
+            disabled={busy}
+            onChange={(event) =>
+              patch({ outcome: event.target.value as ChallengeForm['outcome'] })
+            }
+          >
+            <option value="">选择结论…</option>
+            {CHALLENGE_OUTCOMES.map((outcome) => (
+              <option key={outcome} value={outcome}>
+                {CHALLENGE_OUTCOME_LABEL[outcome]}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <label>
+        尝试<em className="required">必填</em>
+        <textarea
+          rows={2}
+          value={form.attempt}
+          disabled={busy}
+          placeholder="做了什么尝试（去空白后 1–2000 字）"
+          onChange={(event) => patch({ attempt: event.target.value })}
+        />
+      </label>
+      <label>
+        原因<em className="required">必填</em>
+        <textarea
+          rows={2}
+          value={form.reason}
+          disabled={busy}
+          placeholder="说明为何得出该结论（去空白后 1–2000 字）"
+          onChange={(event) => patch({ reason: event.target.value })}
+        />
+      </label>
+      <div className="challenge-evidence-field">
+        <span className="muted small">
+          证据（可选，最多 {CHALLENGE_EVIDENCE_LIMIT} 条）
+        </span>
+        {evidence.length === 0 ? (
+          <span className="muted small">（该事项还没有证据）</span>
+        ) : (
+          <div className="challenge-evidence-list">
+            {evidence.map((item) => {
+              const checked = form.evidenceIds.includes(item.id);
+              return (
+                <label key={item.id} className="challenge-evidence-option">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={busy}
+                    onChange={(event) =>
+                      patch({
+                        evidenceIds: event.target.checked
+                          ? [...form.evidenceIds.filter((id) => id !== item.id), item.id]
+                          : form.evidenceIds.filter((id) => id !== item.id),
+                      })
+                    }
+                  />
+                  证据 {item.uri}（{item.id}）
+                </label>
+              );
+            })}
+          </div>
+        )}
+      </div>
+      <div className="form-row">
+        <button type="submit" disabled={busy}>
+          {busy ? '提交中…' : '提交反证'}
+        </button>
+      </div>
+      {error === null ? null : <p className="notice notice-warn">{error}</p>}
+      {notice === null ? null : <p className="notice notice-ok">{notice}</p>}
+    </form>
+  );
+}
+
 /** 事项详情：事项概览 / 挂载目标 / 推进记录三个页签。 */
 export function ItemDetailPage({
   workspace,
@@ -406,6 +584,27 @@ export function ItemDetailPage({
       }),
     };
   }, [state, selectedNodeId]);
+  // 反证台账来自 core challenge/v1 投影；陈旧与提示只通过 core 摘要派生，不在页面判定。
+  const challengeView = useMemo(() => {
+    if (!selectedNodeId || !state.items[selectedNodeId]) return null;
+    const projection = buildChallenge(state, selectedNodeId);
+    const latestChangeRevision =
+      changes.length === 0
+        ? null
+        : changes.reduce(
+            (max, change) => Math.max(max, change.recordedRevision),
+            0,
+          );
+    const latestReviewRevision = reviewHistory?.packet.latest?.projectRevision ?? null;
+    return {
+      projection,
+      criteria: challengeCriterionViews(
+        projection,
+        latestChangeRevision,
+        latestReviewRevision,
+      ),
+    };
+  }, [state, selectedNodeId, changes, reviewHistory]);
   // 判断请求来自 core 的 judgment/v1 信封（与 CLI judge / MCP judge_item 同一函数）；
   // 非 review 事项明确 decision:null，页面不伪造条件清单。
   const judgment = useMemo(() => {
@@ -1167,6 +1366,98 @@ export function ItemDetailPage({
                 context={findingContext}
                 onRunCommands={onRunCommands}
               />
+            ))}
+          </ul>
+        )}
+      </div>
+    );
+
+  const challengePanel =
+    challengeView === null ? null : (
+      <div className="panel">
+        <div className="between">
+          <h2>反证台账 ({challengeView.criteria.length})</h2>
+          <span className="muted small">
+            {challengeView.projection.schemaVersion} · revision{' '}
+            {challengeView.projection.revision}
+          </span>
+        </div>
+        <p className="muted small">
+          按验收条件展示最新结论、计数、历史与陈旧标记；提示是启发式，不是审查结论，
+          也不改变事项状态或门禁。unknown 明确标为未验证，不算通过。
+        </p>
+        {challengeView.criteria.length === 0 ? (
+          <p className="muted small">该事项没有验收条件。</p>
+        ) : (
+          <ul className="finding-list challenge-list">
+            {challengeView.criteria.map((entry) => (
+              <li
+                key={entry.criterionId}
+                className={`finding-row challenge-row challenge-row-${entry.status}`}
+              >
+                <div className="finding-head">
+                  <Tag tone={entry.tone}>{entry.statusLabel}</Tag>
+                  {entry.stale ? <Tag tone="warn">陈旧</Tag> : null}
+                  {entry.unverified ? <Tag tone="warn">未验证，不算通过</Tag> : null}
+                  <strong>
+                    {entry.description ?? `未知条件（${entry.criterionId}）`}
+                  </strong>
+                  <code className="finding-id">{entry.criterionId}</code>
+                </div>
+                <p className="muted small">{entry.countsLabel}</p>
+                {entry.stale && entry.staleLabel !== null ? (
+                  <p className="notice notice-warn">{entry.staleLabel}</p>
+                ) : null}
+                {entry.hints.length === 0 ? null : (
+                  <p className="muted small">
+                    挑战提示：{entry.hintLabels.join(' / ')}
+                  </p>
+                )}
+                {entry.latest === null ? (
+                  <p className="muted small">最新结论：还没有挑战记录。</p>
+                ) : (
+                  <p className="muted small">
+                    最新结论：{entry.latest.outcomeLabel} · {entry.latest.methodLabel} ·{' '}
+                    {entry.latest.record.attempt} · 原因 {entry.latest.record.reason} ·
+                    证据 {entry.latest.evidenceLabel} · revision{' '}
+                    {entry.latest.record.projectRevision} · {entry.latest.record.actorId} ·{' '}
+                    {stamp(entry.latest.record.recordedAt)}
+                  </p>
+                )}
+                {entry.history.length === 0 ? null : (
+                  <details>
+                    <summary className="muted small">历史 {entry.history.length} 次</summary>
+                    <ul>
+                      {entry.history.map((item) => (
+                        <li key={item.record.challengeId} className="muted small">
+                          revision {item.record.projectRevision} · {item.outcomeLabel} ·{' '}
+                          {item.methodLabel} · {item.record.attempt} · 原因{' '}
+                          {item.record.reason} · 证据 {item.evidenceLabel} ·{' '}
+                          {item.record.actorId} · {stamp(item.record.recordedAt)}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+                {writable ? (
+                  <details className="challenge-record">
+                    <summary>记录反证</summary>
+                    <ChallengeRecordForm
+                      key={entry.criterionId}
+                      projectId={state.project.id}
+                      itemId={node.id}
+                      criterionId={entry.criterionId}
+                      evidence={(reviewHistory?.packet.evidence ?? []).map((item) => ({
+                        id: item.id,
+                        uri: item.uri,
+                      }))}
+                      onReload={onReload}
+                    />
+                  </details>
+                ) : (
+                  <p className="muted small">只读成员可以查看覆盖，不能记录反证。</p>
+                )}
+              </li>
             ))}
           </ul>
         )}
@@ -2392,6 +2683,7 @@ export function ItemDetailPage({
         {tab === 'all' || tab === 'reviews' ? preReviewPanel : null}
         {tab === 'all' || tab === 'reviews' ? judgmentPanel : null}
         {tab === 'all' || tab === 'reviews' ? auditPanel : null}
+        {tab === 'all' || tab === 'reviews' ? challengePanel : null}
         {tab === 'all' ? capturePanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewFindingsPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewPanel : null}
