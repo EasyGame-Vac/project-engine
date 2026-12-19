@@ -6,7 +6,7 @@ import {
   projectWitnesses,
   type ProjectService,
 } from '../src/index.js';
-import { addNode, catchDomainError, makeService } from './helpers.js';
+import { addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
 
 function addCriterion(
   svc: ProjectService,
@@ -21,6 +21,41 @@ function addCriterion(
 
 function witnessOf(svc: ProjectService, nodeId: string, criterionId: string) {
   return projectWitnesses(svc.state, nodeId).find((entry) => entry.criterionId === criterionId)!;
+}
+
+function bindWitness(
+  svc: ProjectService,
+  nodeId: string,
+  criterionId: string,
+  command = 'pnpm test',
+  expectedExitCode?: number,
+): void {
+  svc.dispatch({
+    type: 'set_criterion_witness',
+    nodeId,
+    criterionId,
+    command,
+    ...(expectedExitCode === undefined ? {} : { expectedExitCode }),
+  });
+}
+
+function recordWitnessCheck(
+  svc: ProjectService,
+  nodeId: string,
+  criterionId: string,
+  command = 'pnpm test',
+  exitCode = 0,
+): void {
+  svc.dispatch({ type: 'record_check', nodeId, criterionId, command, exitCode });
+}
+
+function satisfyCriterion(svc: ProjectService, nodeId: string, criterionId: string): void {
+  svc.dispatch({
+    type: 'submit_evidence',
+    nodeId,
+    uri: 'file:///report',
+    criterionIds: [criterionId],
+  });
 }
 
 describe('set_criterion_witness', () => {
@@ -340,5 +375,146 @@ describe('见证投影 projectWitnesses', () => {
       exitCode: 0,
     });
     expect(projectChecks(svc.state, itemId)[0]!.outcome).toBe('pass');
+  });
+});
+
+describe('完成门禁：绑定见证必须匹配且通过', () => {
+  it('绑定但未运行：拒绝完成，reason 含「见证未运行」与下一条 witness run', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    satisfyCriterion(svc, itemId, criterionId);
+    bindWitness(svc, itemId, criterionId);
+    submitForReview(svc, itemId);
+
+    const acceptance = svc.acceptanceOf(itemId);
+    expect(acceptance.accepted).toBe(false);
+    const text = acceptance.reasons.join('；');
+    expect(text).toContain('见证未运行');
+    expect(text).toContain('witness run');
+
+    const error = catchDomainError(() =>
+      svc.dispatch({ type: 'complete_node', nodeId: itemId }),
+    );
+    expect(error.code).toBe('ACCEPTANCE_NOT_MET');
+    expect(error.message).toContain('见证未运行');
+    expect(error.message).toContain('witness run');
+  });
+
+  it('运行失败：退出码不等于期望时拒绝完成，并给出下一条命令', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    satisfyCriterion(svc, itemId, criterionId);
+    bindWitness(svc, itemId, criterionId);
+    recordWitnessCheck(svc, itemId, criterionId, 'pnpm test', 1);
+    submitForReview(svc, itemId);
+
+    const acceptance = svc.acceptanceOf(itemId);
+    expect(acceptance.accepted).toBe(false);
+    const text = acceptance.reasons.join('；');
+    expect(text).toContain('见证未通过');
+    expect(text).toContain('witness run');
+
+    const error = catchDomainError(() =>
+      svc.dispatch({ type: 'complete_node', nodeId: itemId }),
+    );
+    expect(error.code).toBe('ACCEPTANCE_NOT_MET');
+
+    recordWitnessCheck(svc, itemId, criterionId, 'pnpm test', 0);
+    expect(svc.acceptanceOf(itemId).accepted).toBe(true);
+    svc.dispatch({ type: 'complete_node', nodeId: itemId });
+    expect(svc.state.items[itemId]!.status).toBe('completed');
+  });
+
+  it('命令不一致：最近检查是别的命令时仍算未运行并拒绝完成', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    satisfyCriterion(svc, itemId, criterionId);
+    bindWitness(svc, itemId, criterionId, 'pnpm test');
+    recordWitnessCheck(svc, itemId, criterionId, 'pnpm lint', 0);
+    submitForReview(svc, itemId);
+
+    const acceptance = svc.acceptanceOf(itemId);
+    expect(acceptance.accepted).toBe(false);
+    const text = acceptance.reasons.join('；');
+    expect(text).toContain('见证未运行');
+    expect(text).toContain('命令不一致');
+    expect(text).toContain('witness run');
+    expect(catchDomainError(() => svc.dispatch({ type: 'complete_node', nodeId: itemId })).code).toBe(
+      'ACCEPTANCE_NOT_MET',
+    );
+  });
+
+  it('见证通过但条件不是 met：仍按原证据门禁阻断', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    bindWitness(svc, itemId, criterionId);
+    recordWitnessCheck(svc, itemId, criterionId);
+    submitForReview(svc, itemId);
+
+    const acceptance = svc.acceptanceOf(itemId);
+    expect(acceptance.accepted).toBe(false);
+    const text = acceptance.reasons.join('；');
+    expect(text).toContain('必要验收条件未满足');
+    expect(text).not.toContain('见证未运行');
+    expect(text).not.toContain('见证未通过');
+    expect(catchDomainError(() => svc.dispatch({ type: 'complete_node', nodeId: itemId })).code).toBe(
+      'ACCEPTANCE_NOT_MET',
+    );
+  });
+
+  it('见证通过且条件 met：允许完成', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    satisfyCriterion(svc, itemId, criterionId);
+    bindWitness(svc, itemId, criterionId);
+    recordWitnessCheck(svc, itemId, criterionId);
+    submitForReview(svc, itemId);
+
+    expect(svc.acceptanceOf(itemId).accepted).toBe(true);
+    svc.dispatch({ type: 'complete_node', nodeId: itemId });
+    expect(svc.state.items[itemId]!.status).toBe('completed');
+  });
+
+  it('回归：没有见证绑定时行为不变', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    satisfyCriterion(svc, itemId, criterionId);
+    submitForReview(svc, itemId);
+
+    expect(svc.acceptanceOf(itemId).accepted).toBe(true);
+    svc.dispatch({ type: 'complete_node', nodeId: itemId });
+    expect(svc.state.items[itemId]!.status).toBe('completed');
+  });
+
+  it('清除绑定后不再参与门禁', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId);
+    satisfyCriterion(svc, itemId, criterionId);
+    bindWitness(svc, itemId, criterionId);
+    svc.dispatch({ type: 'set_criterion_witness', nodeId: itemId, criterionId });
+    submitForReview(svc, itemId);
+
+    expect(svc.acceptanceOf(itemId).accepted).toBe(true);
+    svc.dispatch({ type: 'complete_node', nodeId: itemId });
+    expect(svc.state.items[itemId]!.status).toBe('completed');
+  });
+
+  it('可选条件即使绑定见证也不阻断完成', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.state.project.rootId, '验收事项');
+    const criterionId = addCriterion(svc, itemId, '可选条件', false);
+    bindWitness(svc, itemId, criterionId);
+    submitForReview(svc, itemId);
+
+    expect(svc.acceptanceOf(itemId).accepted).toBe(true);
+    svc.dispatch({ type: 'complete_node', nodeId: itemId });
+    expect(svc.state.items[itemId]!.status).toBe('completed');
   });
 });

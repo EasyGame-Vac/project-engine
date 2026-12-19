@@ -11,7 +11,7 @@ import {
   versionItemIds,
 } from './graph.js';
 import { findExpectation } from './evolution.js';
-import { projectChecks } from './checks.js';
+import { projectChecks, evaluateWitnessGates } from './checks.js';
 import type {
   AcceptanceResult,
   BlockedReason,
@@ -365,6 +365,28 @@ export class ProjectCalculator {
       descriptions.push(criterion.description);
       if (!unmetRequiredCriteria.includes(criterion.id)) unmetRequiredCriteria.push(criterion.id);
     }
+    // 显式绑定的见证是必要条件的追加约束：必须匹配且通过。
+    // 未绑定条件不产生条目，完全沿用上面的原逻辑。
+    const witnessReasons: string[] = [];
+    if (kind === 'item' || kind === 'system') {
+      const criterionById = new Map(criteria.map((criterion) => [criterion.id, criterion]));
+      for (const gate of evaluateWitnessGates(this.state, entityId, checked)) {
+        const criterion = criterionById.get(gate.criterionId);
+        if (criterion === undefined || !criterion.required) continue;
+        if (gate.status === 'passed') continue;
+        const next = `rdhub witness run ${entityId} --criterion ${gate.criterionId}`;
+        const detail =
+          gate.status === 'not_run'
+            ? '见证未运行'
+            : gate.status === 'command_mismatch'
+              ? `见证未运行（命令不一致：绑定命令 ${gate.command}，最近检查命令 ${gate.latestCommand ?? '（无）'}）`
+              : `见证未通过（退出码 ${gate.matchedExitCode ?? '（无）'}，期望 ${gate.expectedExitCode}）`;
+        witnessReasons.push(`必要验收条件的${detail}：${gate.description}（下一条：${next}）`);
+        if (!unmetRequiredCriteria.includes(gate.criterionId)) {
+          unmetRequiredCriteria.push(gate.criterionId);
+        }
+      }
+    }
     const incompleteChildren: string[] = [];
     const incompleteNames: string[] = [];
     // 版本只统计直接归属的事项；系统关联不能重复计入，也不递归展开子事项。
@@ -397,6 +419,7 @@ export class ProjectCalculator {
     if (staleCheckDescriptions.length > 0) {
       reasons.push(`必要验收条件的检查已过期：${staleCheckDescriptions.join('、')}`);
     }
+    reasons.push(...witnessReasons);
     const result: AcceptanceResult = {
       accepted: reasons.length === 0,
       unmetRequiredCriteria,

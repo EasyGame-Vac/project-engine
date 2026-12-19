@@ -263,7 +263,7 @@ function latestChecksByCommand(state: ProjectState, nodeId: string): Map<string,
  * - 只取最新一条合法 `criterion.witness_set`；command 为 null 表示已清除；
  * - 检查只匹配与当前绑定命令相同的最新一条 `criterion.checked`；
  * - 返回值按条件 id 排序并覆盖节点的全部条件，同一 revision 连续投影一致；
- * - 不改变 projectChecks 的口径，也不参与完成门禁。
+ * - 不改变 projectChecks 的口径；只有显式绑定的条件通过 evaluateWitnessGates 参与完成门禁。
  */
 export function projectWitnesses(state: ProjectState, nodeId: string): CriterionWitness[] {
   const criteria = criteriaOf(state, nodeId);
@@ -301,4 +301,78 @@ export function projectWitnesses(state: ProjectState, nodeId: string): Criterion
       };
     })
     .sort((a, b) => a.criterionId.localeCompare(b.criterionId));
+}
+
+// ---------------------------------------------------------------------------
+// 见证完成门禁：显式绑定才生效，复用上面的投影，不重算事件
+// ---------------------------------------------------------------------------
+
+/**
+ * 绑定见证的门禁状态：
+ * - not_run：还没有与绑定命令相同的检查；
+ * - command_mismatch：有检查，但最近一条检查是别的命令（绑定命令尚未运行）；
+ * - exit_mismatch：同命令检查存在，但退出码不等于期望；
+ * - passed：同命令检查的退出码等于期望。
+ */
+export type WitnessGateStatus = 'not_run' | 'command_mismatch' | 'exit_mismatch' | 'passed';
+
+/** 单条绑定见证的完成门禁投影；只读，不写回任何事实。 */
+export interface WitnessGate {
+  criterionId: string;
+  description: string;
+  status: WitnessGateStatus;
+  /** 当前绑定的命令；未绑定的条件不会出现在结果里。 */
+  command: string;
+  expectedExitCode: number;
+  /** 最近一条检查（不限命令）的命令；没有检查或旧事件缺命令时为 null。 */
+  latestCommand: string | null;
+  /** 最近一条检查（不限命令）的退出码；没有检查时为 null。 */
+  latestExitCode: number | null;
+  /** 与绑定命令相同的最新检查的退出码；没有同命令检查时为 null。 */
+  matchedExitCode: number | null;
+}
+
+/**
+ * 绑定见证的完成门禁投影。
+ *
+ * 纯函数、只读，复用既有投影而不是重新解释事件：
+ * - 绑定来自 projectWitnesses；最新检查来自 projectChecks（可由调用方传入已算好的结果）；
+ * - 只有 command 非 null 的条件才有条目；未绑定 / 已清除的条件完全不受影响；
+ * - 不把条件标成 met，也不替代证据：它只回答「绑定的见证是否匹配且通过」。
+ */
+export function evaluateWitnessGates(
+  state: ProjectState,
+  nodeId: string,
+  checks: readonly CriterionCheck[] = projectChecks(state, nodeId),
+): WitnessGate[] {
+  const descriptions = new Map(
+    criteriaOf(state, nodeId).map((criterion) => [criterion.id, criterion.description]),
+  );
+  const latestChecks = new Map(checks.map((check) => [check.criterionId, check]));
+  const gates: WitnessGate[] = [];
+  for (const witness of projectWitnesses(state, nodeId)) {
+    if (witness.command === null) continue;
+    const latest = latestChecks.get(witness.criterionId);
+    const latestCommand = latest?.command ?? null;
+    let status: WitnessGateStatus;
+    if (witness.check === null) {
+      status =
+        latestCommand !== null && latestCommand !== witness.command
+          ? 'command_mismatch'
+          : 'not_run';
+    } else {
+      status = witness.check.matched ? 'passed' : 'exit_mismatch';
+    }
+    gates.push({
+      criterionId: witness.criterionId,
+      description: descriptions.get(witness.criterionId) ?? '',
+      status,
+      command: witness.command,
+      expectedExitCode: witness.expectedExitCode ?? 0,
+      latestCommand,
+      latestExitCode: latest?.exitCode ?? null,
+      matchedExitCode: witness.check?.exitCode ?? null,
+    });
+  }
+  return gates;
 }
