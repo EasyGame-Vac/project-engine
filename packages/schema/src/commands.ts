@@ -18,6 +18,11 @@ import {
   VERIFICATION_METHODS,
   VERIFICATION_OUTCOMES,
   VERIFICATION_REASON_MAX_LENGTH,
+  WITNESS_COMMAND_MAX_LENGTH,
+  WITNESS_EXPECTED_EXIT_MAX,
+  WITNESS_EXPECTED_EXIT_MIN,
+  WITNESS_TIMEOUT_MAX_MS,
+  WITNESS_TIMEOUT_MIN_MS,
   WORK_RECONCILE_CODES,
   type Command,
 } from '@project-engine/core';
@@ -220,6 +225,20 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     output: z.string().max(2000).optional(),
     timedOut: z.boolean().optional(),
     durationMs: z.number().int().min(0).optional(),
+  }),
+  z.object({
+    type: z.literal('set_criterion_witness'),
+    nodeId: z.string().min(1),
+    criterionId: z.string().min(1),
+    // 省略或 null 表示清除；空白命令由 core 命令层拒绝。
+    command: z.string().min(1).max(WITNESS_COMMAND_MAX_LENGTH).nullable().optional(),
+    expectedExitCode: z
+      .number()
+      .int()
+      .min(WITNESS_EXPECTED_EXIT_MIN)
+      .max(WITNESS_EXPECTED_EXIT_MAX)
+      .optional(),
+    timeoutMs: z.number().int().min(WITNESS_TIMEOUT_MIN_MS).max(WITNESS_TIMEOUT_MAX_MS).optional(),
   }),
   // 演化式项目管理
   z.object({

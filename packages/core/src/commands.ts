@@ -63,7 +63,16 @@ import {
   requirementEntriesOfVersion,
 } from './requirement.js';
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
-import { CHECK_OUTPUT_LIMIT } from './checks.js';
+import {
+  CHECK_OUTPUT_LIMIT,
+  projectWitnesses,
+  WITNESS_COMMAND_MAX_LENGTH,
+  WITNESS_DEFAULT_TIMEOUT_MS,
+  WITNESS_EXPECTED_EXIT_MAX,
+  WITNESS_EXPECTED_EXIT_MIN,
+  WITNESS_TIMEOUT_MAX_MS,
+  WITNESS_TIMEOUT_MIN_MS,
+} from './checks.js';
 import {
   COMPLETION_POLICY_REASON_MAX_LENGTH,
   COMPLETION_POLICY_UNMET_DISPLAY_LIMIT,
@@ -182,6 +191,7 @@ import type {
   ConclusionKind,
   ConclusionScope,
   CriterionStatus,
+  CriterionWitnessSetPayload,
   DecisionOptionInput,
   DeliveryDecision,
   DelegationGrantCode,
@@ -301,6 +311,19 @@ export type Command =
       output?: string;
       timedOut?: boolean;
       durationMs?: number;
+    }
+  | {
+      type: 'set_criterion_witness';
+      /** 必须是存在、未删除的事项或系统。 */
+      nodeId: string;
+      /** 必须属于该节点。 */
+      criterionId: string;
+      /** 去空白后 1–4000 字；省略或 null 表示清除绑定。 */
+      command?: string | null;
+      /** 期望退出码 0–255；默认 0。 */
+      expectedExitCode?: number;
+      /** 超时毫秒 1000–600000；默认 120000。 */
+      timeoutMs?: number;
     }
   | {
       type: 'create_goal';
@@ -1947,6 +1970,86 @@ export function execute(
             durationMs: command.durationMs ?? null,
           }),
         ],
+        ctx,
+      );
+    }
+
+    case 'set_criterion_witness': {
+      // 绑定是事实：只追加 criterion.witness_set，不改验收条件实体字段。
+      const entity = requireActiveEntity(state, command.nodeId);
+      const kind = kindOf(state, entity.id);
+      if (kind === 'version') {
+        throw new DomainError('INVALID_ARGUMENT', '版本没有验收条件', { nodeId: entity.id });
+      }
+      const criteria =
+        kind === 'item' ? getItem(state, entity.id).criteria : getSystem(state, entity.id).criteria;
+      const criterion = criteria.find((entry) => entry.id === command.criterionId);
+      if (!criterion) {
+        throw new DomainError('NODE_NOT_FOUND', `验收条件不存在：${command.criterionId}`, {
+          nodeId: entity.id,
+          criterionId: command.criterionId,
+        });
+      }
+      let witnessCommand: string | null = null;
+      if (command.command !== undefined && command.command !== null) {
+        witnessCommand = command.command.trim();
+        if (witnessCommand.length === 0) {
+          throw new DomainError('INVALID_ARGUMENT', '见证命令不能为空；清除绑定请省略 command', {
+            nodeId: entity.id,
+            criterionId: criterion.id,
+          });
+        }
+        if (witnessCommand.length > WITNESS_COMMAND_MAX_LENGTH) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `见证命令不能超过 ${WITNESS_COMMAND_MAX_LENGTH} 字：${witnessCommand.length}`,
+            {
+              nodeId: entity.id,
+              criterionId: criterion.id,
+              length: witnessCommand.length,
+              limit: WITNESS_COMMAND_MAX_LENGTH,
+            },
+          );
+        }
+      }
+      const expectedExitCode = command.expectedExitCode ?? 0;
+      if (
+        !Number.isInteger(expectedExitCode) ||
+        expectedExitCode < WITNESS_EXPECTED_EXIT_MIN ||
+        expectedExitCode > WITNESS_EXPECTED_EXIT_MAX
+      ) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `期望退出码必须是 ${WITNESS_EXPECTED_EXIT_MIN}–${WITNESS_EXPECTED_EXIT_MAX} 的整数：${expectedExitCode}`,
+          { nodeId: entity.id, criterionId: criterion.id, expectedExitCode },
+        );
+      }
+      const timeoutMs = command.timeoutMs ?? WITNESS_DEFAULT_TIMEOUT_MS;
+      if (
+        !Number.isInteger(timeoutMs) ||
+        timeoutMs < WITNESS_TIMEOUT_MIN_MS ||
+        timeoutMs > WITNESS_TIMEOUT_MAX_MS
+      ) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `见证超时必须是 ${WITNESS_TIMEOUT_MIN_MS}–${WITNESS_TIMEOUT_MAX_MS} 毫秒的整数：${timeoutMs}`,
+          { nodeId: entity.id, criterionId: criterion.id, timeoutMs },
+        );
+      }
+      const from =
+        projectWitnesses(state, entity.id).find((entry) => entry.criterionId === criterion.id)
+          ?.command ?? null;
+      const payload: CriterionWitnessSetPayload = {
+        nodeId: entity.id,
+        criterionId: criterion.id,
+        command: witnessCommand,
+        expectedExitCode,
+        timeoutMs,
+        from,
+      };
+      return commit(
+        state,
+        [draftEvent('criterion.witness_set', entity.id, { ...payload })],
         ctx,
       );
     }

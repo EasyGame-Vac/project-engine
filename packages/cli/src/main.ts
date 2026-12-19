@@ -12,6 +12,7 @@ import {
   VERIFICATION_METHODS,
   VERIFICATION_OUTCOMES,
   CHECK_OUTPUT_LIMIT,
+  WITNESS_DEFAULT_TIMEOUT_MS,
   FINDING_RESOLUTIONS,
   FINDING_SCHEMA_VERSION,
   DomainError,
@@ -152,6 +153,7 @@ import {
   projectFindings,
   projectProposals,
   projectRiskDispositions,
+  projectWitnesses,
   riskDispositionStatus,
   simulatePlan,
   versionDraftClauseCoverage,
@@ -169,6 +171,7 @@ import {
   type ScopeChangeFile,
   type Command,
   type CompletionPolicyProjection,
+  type CriterionWitness,
   type DecisionProjection,
   type DelegationEvaluation,
   type DelegationLedgerProjection,
@@ -568,6 +571,12 @@ const HELP = `研发中台 CLI（rdhub）
   criterion unset <节点> <条件 id>          把条件恢复为未判定（静态证据不等于验收）
   check <节点> --criterion <id|描述> [--timeout ms] [--no-output] [--json] -- <命令...>
                                         本地执行检查并记录退出码与输出尾部；失败也记录，退出码 0/1
+  witness <节点> [--json]               见证读回：每条件最新绑定与最近同命令检查（只读）
+  witness bind <节点> --criterion <id> [--expect <n>] [--timeout <ms>] -- <命令...>
+                                        绑定见证命令：只追加 criterion.witness_set，不自动执行
+  witness run <节点> [--criterion <id>] [--dry-run] [--json]
+                                        显式执行已绑定命令：逐条打印后执行，经 record_check 记录
+                                        退出码 / 输出尾部 / 耗时；--dry-run 只打印不执行
   policy <版本|事项> [--json]            完成策略 completion-policy/v1：来源 / 要求 / 逐条现状与关闭提示（只读）
   policy record <版本> --require <code> --reason <原因> [--dry-run] [--json]
                                         记录完成策略：只追加 completion.policy_recorded（人执行）；
@@ -2067,6 +2076,26 @@ function resolveCriterionRef(
     fail(`有 ${matches.length} 个验收条件描述为「${ref}」，请用条件 id 指定`);
   }
   fail(`验收条件不存在：${ref}`);
+}
+
+/** 节点当前验收条件：事项与系统都支持；版本 / 未知节点返回空。 */
+function criteriaOfNode(state: ProjectState, nodeId: string) {
+  return state.items[nodeId]?.criteria ?? state.systems[nodeId]?.criteria ?? [];
+}
+
+/** 见证投影的领域错误转成 CLI 错误，保留错误码。 */
+function projectWitnessesOrFail(state: ProjectState, nodeId: string): CriterionWitness[] {
+  try {
+    return projectWitnesses(state, nodeId);
+  } catch (error) {
+    return failDomain(error);
+  }
+}
+
+/** 把 argv 还原成可读的 shell 命令：安全字符原样保留，其余用单引号转义。 */
+function shellQuotePart(part: string): string {
+  if (part.length > 0 && /^[A-Za-z0-9_@%+=:,./-]+$/.test(part)) return part;
+  return `'${part.replace(/'/g, `'\\''`)}'`;
 }
 
 /** 交付裁决状态的中文标签；与 core 的 DeliveryShipState 一一对应。 */
@@ -12259,6 +12288,271 @@ const handlers: Record<string, Handler> = {
     if (!passed) process.exitCode = 1;
   },
 
+  /** 见证读回：只投影事件，不执行任何命令。 */
+  async witness(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub witness <节点> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const witnesses = projectWitnessesOrFail(state, node.id);
+    if (flagBool(args.flags, 'json')) {
+      print({
+        node: { id: node.id, name: node.name },
+        revision: state.project.revision,
+        witnesses,
+      });
+      return;
+    }
+    const descriptions = new Map(
+      criteriaOfNode(state, node.id).map((criterion) => [criterion.id, criterion.description]),
+    );
+    const lines = [`见证：${node.name}（${node.id}）  revision：${state.project.revision}`];
+    const bound = witnesses.filter((entry) => entry.command !== null);
+    if (bound.length === 0) {
+      lines.push('（空态：没有见证绑定）');
+      lines.push(`绑定：rdhub witness bind ${node.name} --criterion <条件 id> -- <命令...>`);
+    } else {
+      for (const entry of witnesses) {
+        const description = descriptions.get(entry.criterionId) ?? '（条件已不存在）';
+        if (entry.command === null) {
+          lines.push(`  - [未绑定] ${description}（${entry.criterionId}）`);
+          continue;
+        }
+        lines.push(`  - [已绑定] ${description}（${entry.criterionId}）`);
+        lines.push(`      命令：${entry.command}`);
+        lines.push(`      期望退出码：${entry.expectedExitCode}  超时：${entry.timeoutMs}ms`);
+        lines.push(
+          entry.check === null
+            ? '      最近同命令检查：（无）'
+            : `      最近同命令检查：${entry.check.matched ? '符合期望' : '不符合期望'}` +
+                `（exit=${entry.check.exitCode}）  revision=${entry.check.revision}  at ${entry.check.occurredAt}`,
+        );
+      }
+    }
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /** 绑定见证命令：只写 criterion.witness_set，不执行。 */
+  async 'witness bind'(ctx, args) {
+    const ref = args.positionals[0];
+    const commandParts = args.positionals.slice(1);
+    if (!ref || commandParts.length === 0) {
+      fail(
+        '用法：rdhub witness bind <节点> --criterion <条件 id> [--expect <n>] [--timeout <ms>] -- <命令...>',
+      );
+    }
+    const criterionRef = flagString(args.flags, 'criterion');
+    if (!criterionRef) fail('rdhub witness bind 需要 --criterion <条件 id>');
+    const expectRaw = flagString(args.flags, 'expect');
+    if (args.flags['expect'] !== undefined && expectRaw === undefined) {
+      fail('--expect 需要退出码');
+    }
+    const expectedExitCode = expectRaw === undefined ? undefined : Number(expectRaw);
+    if (
+      expectedExitCode !== undefined &&
+      (!Number.isInteger(expectedExitCode) || expectedExitCode < 0 || expectedExitCode > 255)
+    ) {
+      fail(`--expect 必须是 0–255 的整数：${expectRaw}`);
+    }
+    const timeoutRaw = flagString(args.flags, 'timeout');
+    if (args.flags['timeout'] !== undefined && timeoutRaw === undefined) {
+      fail('--timeout 需要毫秒数');
+    }
+    const timeoutMs = timeoutRaw === undefined ? undefined : Number(timeoutRaw);
+    if (
+      timeoutMs !== undefined &&
+      (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 600000)
+    ) {
+      fail(`--timeout 必须是 1000–600000 的整数毫秒：${timeoutRaw}`);
+    }
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const criterionId = resolveCriterionRef(criteriaOfNode(state, node.id), criterionRef);
+    const commandText = commandParts.map(shellQuotePart).join(' ');
+    const result = await sendCommand(ctx, project.id, {
+      type: 'set_criterion_witness',
+      nodeId: node.id,
+      criterionId,
+      command: commandText,
+      ...(expectedExitCode === undefined ? {} : { expectedExitCode }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    });
+    print({
+      ok: true,
+      node: node.name,
+      criterionId,
+      command: commandText,
+      expectedExitCode: expectedExitCode ?? 0,
+      timeoutMs: timeoutMs ?? WITNESS_DEFAULT_TIMEOUT_MS,
+      revision: result.revision,
+    });
+  },
+
+  /**
+   * 显式执行已绑定的见证命令。
+   *
+   * 安全约束：只在用户明确调用 witness run 时执行，绝不自动触发；
+   * 执行前逐条打印命令与期望；输出只保留尾部，超时由绑定决定。
+   */
+  async 'witness run'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail('用法：rdhub witness run <节点> [--criterion <id>] [--dry-run] [--json]');
+    }
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const json = flagBool(args.flags, 'json');
+    const { project, state, model } = await loadModel(ctx, args);
+    const node = resolveNode(model, ref);
+    const criteria = criteriaOfNode(state, node.id);
+    const descriptions = new Map(
+      criteria.map((criterion) => [criterion.id, criterion.description]),
+    );
+    const criterionRef = flagString(args.flags, 'criterion');
+    const selectedCriterion =
+      criterionRef === undefined ? undefined : resolveCriterionRef(criteria, criterionRef);
+    const witnesses = projectWitnessesOrFail(state, node.id);
+    const bound = witnesses.filter((entry) => entry.command !== null);
+    const selected =
+      selectedCriterion === undefined
+        ? bound
+        : bound.filter((entry) => entry.criterionId === selectedCriterion);
+
+    if (selected.length === 0) {
+      const reason =
+        selectedCriterion === undefined
+          ? '没有见证绑定'
+          : `条件「${criterionRef}」没有见证绑定`;
+      if (json) {
+        print({
+          ok: true,
+          node: { id: node.id, name: node.name },
+          dryRun,
+          revision: state.project.revision,
+          results: [],
+          empty: reason,
+        });
+      } else {
+        process.stdout.write(`（空态：${reason}）\n`);
+        process.stdout.write(
+          `绑定：rdhub witness bind ${node.name} --criterion <条件 id> -- <命令...>\n`,
+        );
+      }
+      return;
+    }
+
+    const results: Array<Record<string, unknown>> = [];
+    let lastRevision = state.project.revision;
+    let unmatched = false;
+    for (const entry of selected) {
+      const description = descriptions.get(entry.criterionId) ?? '（条件已不存在）';
+      const command = entry.command!;
+      const expectedExitCode = entry.expectedExitCode ?? 0;
+      const timeoutMs = entry.timeoutMs ?? WITNESS_DEFAULT_TIMEOUT_MS;
+      if (json) {
+        // JSON 模式下 stdout 只输出最终对象；执行前的逐条披露走 stderr。
+        process.stderr.write(`见证：${description}（${entry.criterionId}）  命令：${command}\n`);
+      } else {
+        process.stdout.write(`见证：${description}（${entry.criterionId}）\n`);
+        process.stdout.write(`  命令：${command}\n`);
+        process.stdout.write(`  期望退出码：${expectedExitCode}  超时：${timeoutMs}ms\n`);
+      }
+
+      if (dryRun) {
+        if (!json) process.stdout.write('  [dry-run] 不执行\n');
+        results.push({
+          criterionId: entry.criterionId,
+          criterion: description,
+          command,
+          expectedExitCode,
+          timeoutMs,
+          executed: false,
+          exitCode: null,
+          matched: null,
+          timedOut: false,
+          durationMs: null,
+          output: null,
+          outputTruncated: false,
+          revision: null,
+        });
+        continue;
+      }
+
+      const started = Date.now();
+      const result = spawnSync(command, {
+        shell: true,
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      const durationMs = Date.now() - started;
+      const timedOut =
+        (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' ||
+        result.signal === 'SIGTERM';
+      const stdout = result.stdout ?? '';
+      const stderr = result.stderr ?? '';
+      const rawOutput = [stdout, stderr]
+        .filter((part) => part.length > 0)
+        .join(stdout.length > 0 && stderr.length > 0 ? '\n' : '');
+      const errorText = result.error !== undefined && !timedOut ? `${result.error.message}\n` : '';
+      const fullOutput = `${errorText}${rawOutput}`;
+      const truncated = fullOutput.length > CHECK_OUTPUT_LIMIT;
+      const output = truncated ? fullOutput.slice(-CHECK_OUTPUT_LIMIT) : fullOutput;
+      const exitCode = typeof result.status === 'number' ? result.status : timedOut ? 124 : 1;
+      const matched = exitCode === expectedExitCode;
+      if (!matched) unmatched = true;
+
+      const recorded = await sendCommand(ctx, project.id, {
+        type: 'record_check',
+        nodeId: node.id,
+        criterionId: entry.criterionId,
+        command,
+        exitCode,
+        ...(output.length === 0 ? {} : { output }),
+        timedOut,
+        durationMs,
+      });
+      lastRevision = recorded.revision;
+      results.push({
+        criterionId: entry.criterionId,
+        criterion: description,
+        command,
+        expectedExitCode,
+        timeoutMs,
+        executed: true,
+        exitCode,
+        matched,
+        timedOut,
+        durationMs,
+        output: output.length === 0 ? null : output,
+        outputTruncated: truncated,
+        revision: recorded.revision,
+      });
+      if (!json) {
+        process.stdout.write(
+          `  退出码：${exitCode}（${matched ? '符合期望' : timedOut ? '超时' : '不符合期望'}）` +
+            `  耗时：${durationMs}ms  revision：${recorded.revision}\n`,
+        );
+        if (output.length > 0) {
+          process.stdout.write(
+            truncated ? `  输出（只保留尾部 ${CHECK_OUTPUT_LIMIT} 字符）：\n` : '  输出：\n',
+          );
+          process.stdout.write(`${output}\n`);
+        }
+      }
+    }
+    if (json) {
+      print({
+        ok: true,
+        node: { id: node.id, name: node.name },
+        dryRun,
+        revision: lastRevision,
+        results,
+      });
+    }
+    if (unmatched) process.exitCode = 1;
+  },
+
   async note(ctx, args) {
     const ref = args.positionals[0];
     const text = args.positionals.slice(1).join(' ').trim();
@@ -12936,6 +13230,8 @@ async function main(): Promise<void> {
   if (first === 'judge' && second === 'delivery') key = 'judge delivery';
   // mission 默认是单段命令（mission <版本>）；只有 mission plan 才是变更集子命令。
   if (first === 'mission' && second === 'plan') key = 'mission plan';
+  // witness 默认是单段只读命令（witness <节点>）；bind / run 才是子命令。
+  if (first === 'witness' && (second === 'bind' || second === 'run')) key = `witness ${second}`;
   // active <事项> on|off 的第二个参数是事项名，只有 active system 才是双段命令。
   if (first === 'active' && second === 'system') key = 'active system';
   if (first === 'local' && second === 'docs' && ['add', 'rm', 'scan', 'import'].includes(third ?? '')) {

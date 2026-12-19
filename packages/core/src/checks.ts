@@ -162,3 +162,143 @@ export function projectChecks(state: ProjectState, nodeId: string): CriterionChe
     .map((criterion) => toCheck(criterion.id, latest.get(criterion.id), anchorTime(state, nodeId, criterion.id)))
     .sort((a, b) => a.criterionId.localeCompare(b.criterionId));
 }
+
+// ---------------------------------------------------------------------------
+// 见证绑定：criterion.witness_set 的只读投影
+// ---------------------------------------------------------------------------
+
+/** 见证命令文本上限；与 record_check 的命令上限一致。 */
+export const WITNESS_COMMAND_MAX_LENGTH = 4000;
+/** 默认见证超时（毫秒）：witness run 未指定时使用，也是绑定的默认值。 */
+export const WITNESS_DEFAULT_TIMEOUT_MS = 120_000;
+export const WITNESS_TIMEOUT_MIN_MS = 1_000;
+export const WITNESS_TIMEOUT_MAX_MS = 600_000;
+export const WITNESS_EXPECTED_EXIT_MIN = 0;
+export const WITNESS_EXPECTED_EXIT_MAX = 255;
+
+/** 与绑定命令相同的最新一条检查；matched 表示退出码等于绑定时的期望值。 */
+export interface WitnessCheckResult {
+  matched: boolean;
+  exitCode: number;
+  revision: number;
+  occurredAt: string;
+}
+
+/** 单条验收条件的见证现状；只读，不写回任何事实。 */
+export interface CriterionWitness {
+  criterionId: string;
+  /** 最新绑定的命令；没有绑定或已清除时为 null。 */
+  command: string | null;
+  expectedExitCode: number | null;
+  timeoutMs: number | null;
+  /** 最新一条同命令检查；没有绑定或没有检查时为 null。 */
+  check: WitnessCheckResult | null;
+}
+
+interface WitnessBinding {
+  command: string | null;
+  expectedExitCode: number;
+  timeoutMs: number;
+}
+
+/** 解析一条绑定事件；字段缺失或畸形的旧事件返回 null，不猜测。 */
+function readWitnessBinding(event: DomainEvent): WitnessBinding | null {
+  const rawCommand = event.payload['command'];
+  let command: string | null = null;
+  if (rawCommand !== null) {
+    if (typeof rawCommand !== 'string') return null;
+    const trimmed = rawCommand.trim();
+    if (trimmed.length === 0) return null;
+    command = trimmed;
+  }
+  const expectedExitCode = event.payload['expectedExitCode'];
+  const timeoutMs = event.payload['timeoutMs'];
+  if (typeof expectedExitCode !== 'number' || !Number.isInteger(expectedExitCode)) return null;
+  if (typeof timeoutMs !== 'number' || !Number.isInteger(timeoutMs)) return null;
+  return { command, expectedExitCode, timeoutMs };
+}
+
+/** 每个条件的最新绑定事件（按 revision + eventId 判定先后）。 */
+function latestWitnessBindings(state: ProjectState, nodeId: string): Map<string, WitnessBinding> {
+  const latest = new Map<string, DomainEvent>();
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id || event.nodeId !== nodeId) continue;
+    if (event.type !== 'criterion.witness_set') continue;
+    const criterionId = event.payload['criterionId'];
+    if (typeof criterionId !== 'string' || criterionId.length === 0) continue;
+    if (readWitnessBinding(event) === null) continue;
+    const current = latest.get(criterionId);
+    if (current === undefined || isLater(event, current)) latest.set(criterionId, event);
+  }
+  const bindings = new Map<string, WitnessBinding>();
+  for (const [criterionId, event] of latest) {
+    const binding = readWitnessBinding(event);
+    if (binding !== null) bindings.set(criterionId, binding);
+  }
+  return bindings;
+}
+
+/** 每个「条件 + 命令」组合的最新检查事件。 */
+function latestChecksByCommand(state: ProjectState, nodeId: string): Map<string, DomainEvent> {
+  const latest = new Map<string, DomainEvent>();
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id || event.nodeId !== nodeId) continue;
+    if (event.type !== 'criterion.checked') continue;
+    const criterionId = event.payload['criterionId'];
+    const command = event.payload['command'];
+    const exitCode = event.payload['exitCode'];
+    if (typeof criterionId !== 'string' || typeof command !== 'string') continue;
+    if (typeof exitCode !== 'number' || !Number.isInteger(exitCode)) continue;
+    const key = `${criterionId}\u0000${command.trim()}`;
+    const current = latest.get(key);
+    if (current === undefined || isLater(event, current)) latest.set(key, event);
+  }
+  return latest;
+}
+
+/**
+ * 从事件流投影每个验收条件的见证现状。
+ *
+ * 纯函数、只读：
+ * - 只取最新一条合法 `criterion.witness_set`；command 为 null 表示已清除；
+ * - 检查只匹配与当前绑定命令相同的最新一条 `criterion.checked`；
+ * - 返回值按条件 id 排序并覆盖节点的全部条件，同一 revision 连续投影一致；
+ * - 不改变 projectChecks 的口径，也不参与完成门禁。
+ */
+export function projectWitnesses(state: ProjectState, nodeId: string): CriterionWitness[] {
+  const criteria = criteriaOf(state, nodeId);
+  const bindings = latestWitnessBindings(state, nodeId);
+  const checks = latestChecksByCommand(state, nodeId);
+  return criteria
+    .map((criterion): CriterionWitness => {
+      const binding = bindings.get(criterion.id);
+      if (binding === undefined || binding.command === null) {
+        return {
+          criterionId: criterion.id,
+          command: null,
+          expectedExitCode: null,
+          timeoutMs: null,
+          check: null,
+        };
+      }
+      const checked = checks.get(`${criterion.id}\u0000${binding.command}`);
+      let check: WitnessCheckResult | null = null;
+      if (checked !== undefined) {
+        const exitCode = checked.payload['exitCode'] as number;
+        check = {
+          matched: exitCode === binding.expectedExitCode,
+          exitCode,
+          revision: checked.projectRevision,
+          occurredAt: checked.occurredAt,
+        };
+      }
+      return {
+        criterionId: criterion.id,
+        command: binding.command,
+        expectedExitCode: binding.expectedExitCode,
+        timeoutMs: binding.timeoutMs,
+        check,
+      };
+    })
+    .sort((a, b) => a.criterionId.localeCompare(b.criterionId));
+}

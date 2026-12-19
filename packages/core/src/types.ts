@@ -69,6 +69,24 @@ export interface Evidence {
   createdAt: string;
 }
 
+/**
+ * criterion.witness_set 事件 payload。
+ *
+ * 只追加绑定事实，不修改验收条件实体字段：
+ * - command 为 null 表示清除绑定；
+ * - from 是绑定前的命令（首次绑定或此前已清除时为 null），用于审计。
+ */
+export interface CriterionWitnessSetPayload {
+  nodeId: string;
+  criterionId: string;
+  command: string | null;
+  /** 期望退出码 0–255。 */
+  expectedExitCode: number;
+  /** 超时毫秒 1000–600000。 */
+  timeoutMs: number;
+  from: string | null;
+}
+
 /** 进度策略：叶事项如何得到 0~1 的工作进度。 */
 export type ProgressStrategyType =
   | 'manual'
@@ -256,6 +274,7 @@ export type DomainEventType =
   | 'evidence.submitted'
   | 'criterion.updated'
   | 'criterion.checked'
+  | 'criterion.witness_set'
   | 'item.system_linked'
   | 'item.system_unlinked'
   | 'system.relation_added'
