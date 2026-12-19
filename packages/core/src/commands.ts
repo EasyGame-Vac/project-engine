@@ -71,7 +71,7 @@ import {
   evaluateCompletionPolicy,
   normalizeCompletionRequirements,
 } from './completion-policy.js';
-import { normalizeDelegationPolicyInput } from './delegation.js';
+import { delegatedApprovalFor, normalizeDelegationPolicyInput } from './delegation.js';
 import {
   assertDeliveryShipCurrent,
   DELIVERY_REASON_MAX_LENGTH,
@@ -2296,7 +2296,31 @@ export function execute(
     case 'record_proposal': {
       // 提案只追加事实事件，不改任何实体；完整命令留在 payload，供后续批准复查。
       const payload = assertProposalDraft(command, state.events);
-      return commit(state, [draftEvent('plan.proposed', null, { ...payload }, payload.reason)], ctx);
+      const drafts: DraftEvent[] = [
+        draftEvent('plan.proposed', null, { ...payload }, payload.reason),
+      ];
+      // 代批守卫：只有 Agent 记录且当前授权完全覆盖时才在同一命令内追加批准。
+      // 守卫失败只保留普通提案：不报错、不改提案内容；两条事件共享同一个 revision。
+      if (ctx.actor.type === 'agent') {
+        const delegated = delegatedApprovalFor(state, payload);
+        if (delegated !== null) {
+          drafts.push(
+            draftEvent(
+              'plan.approved',
+              null,
+              {
+                proposalId: payload.proposalId,
+                planId: payload.planId,
+                baselineRevision: payload.baselineRevision,
+                reason: delegated.reason,
+                delegatedBy: delegated.source,
+              },
+              delegated.reason,
+            ),
+          );
+        }
+      }
+      return commit(state, drafts, ctx);
     }
 
     case 'resolve_proposal': {

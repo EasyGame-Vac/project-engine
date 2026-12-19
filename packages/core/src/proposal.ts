@@ -1,4 +1,5 @@
 import type { Command } from './commands.js';
+import { normalizeDelegationGrants } from './delegation.js';
 import { DomainError } from './errors.js';
 import { checkPlan, simulatePlan, type PlanCheckFinding } from './plan.js';
 import type { CommandContext } from './runtime.js';
@@ -7,6 +8,7 @@ import type {
   ProjectState,
   ProposalCheckFindingSummary,
   ProposalCheckSummary,
+  ProposalDelegatedBy,
   ProposalDiffSummary,
   ProposalPayload,
   ProposalRecord,
@@ -398,6 +400,31 @@ function optionalText(value: unknown, field: string, limit = 500): string | null
   return trimmed;
 }
 
+/**
+ * 可选代批来源：旧事件 / 人工批准没有该字段（null）；有则必须完整合法。
+ * 只有批准事件可以携带 delegatedBy，授权码复用委派策略的固定集合与顺序。
+ */
+function delegatedByFromPayload(
+  value: unknown,
+  decision: ProposalResolutionDecision,
+): ProposalDelegatedBy | null {
+  if (value === undefined || value === null) return null;
+  if (decision !== 'approve') {
+    throw invalid('只有批准事件可以携带 delegatedBy');
+  }
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw invalid('提案字段 delegatedBy 必须是对象', { field: 'delegatedBy' });
+  }
+  const record = value as Record<string, unknown>;
+  const policyId = requireText(record['policyId'], 'delegatedBy.policyId');
+  const policyEventId = requireText(record['policyEventId'], 'delegatedBy.policyEventId');
+  const grantCodes = normalizeDelegationGrants(record['grantCodes']);
+  if (grantCodes.length === 0) {
+    throw invalid('提案字段 delegatedBy.grantCodes 不能为空', { field: 'delegatedBy.grantCodes' });
+  }
+  return { policyId, grantCodes, policyEventId };
+}
+
 function resolutionFromEvent(
   event: DomainEvent,
   decision: ProposalResolutionDecision,
@@ -423,6 +450,7 @@ function resolutionFromEvent(
         resolvedAt: event.occurredAt,
         actorId: event.actorId,
         actorType: event.actorType,
+        delegatedBy: delegatedByFromPayload(payload['delegatedBy'], decision),
       },
     };
   } catch (error) {

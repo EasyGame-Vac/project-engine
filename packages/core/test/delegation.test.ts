@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildDelegationPolicy,
+  checkPlan,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  DELEGATION_FORBIDDEN_COMMANDS,
   DELEGATION_GRANT_CODES,
   DELEGATION_GRANT_COMMANDS,
+  delegatedApprovalFor,
   delegationApprovalBudget,
   delegationPolicyRecordOfEvent,
   evaluateDelegation,
@@ -220,6 +223,28 @@ describe('record_delegation_policy', () => {
     );
     expect(snapshot(svc.state)).toEqual(before);
   });
+
+  it('checkPlan 把 record_delegation_policy 当作人专属：blocking，与不可逆同级提示', () => {
+    const svc = makeService();
+    const command: Command = {
+      type: 'record_delegation_policy',
+      grants: ['delegate_memory'],
+      maxCommands: 5,
+      maxApprovals: 20,
+      reason: REASON,
+    };
+
+    const findings = checkPlan(svc.state, [command], createSystemContext(), {
+      expectedRevision: svc.revision,
+    });
+    const finding = findings.find((entry) => entry.code === 'irreversible_command');
+
+    expect(finding).toBeDefined();
+    expect(finding!.severity).toBe('blocking');
+    expect(finding!.message).toContain('只能由人执行');
+    expect(finding!.message).toContain('record_delegation_policy');
+    expect(finding!.commandIndex).toBe(0);
+  });
 });
 
 describe('delegation-policy/v1 投影', () => {
@@ -263,6 +288,27 @@ describe('delegation-policy/v1 投影', () => {
     expect(DELEGATION_GRANT_COMMANDS.delegate_memory).toContain('record_conclusion');
     expect(DELEGATION_GRANT_COMMANDS.delegate_inquiry).toContain('record_inquiry');
     expect(DELEGATION_GRANT_COMMANDS.delegate_capture).toContain('record_change');
+  });
+
+  it('禁止代批集合是人专属 / 不可逆 / 裁决 / 提案类的第二道防线，且与白名单不相交', () => {
+    const forbidden = [
+      'record_completion_policy',
+      'record_delegation_policy',
+      'complete_node',
+      'cancel_node',
+      'delete_node',
+      'resolve_decision',
+      'resolve_proposal',
+      'record_proposal',
+    ] as const;
+    for (const type of forbidden) {
+      expect(DELEGATION_FORBIDDEN_COMMANDS.has(type)).toBe(true);
+    }
+    for (const code of DELEGATION_GRANT_CODES) {
+      for (const type of DELEGATION_GRANT_COMMANDS[code]) {
+        expect(DELEGATION_FORBIDDEN_COMMANDS.has(type)).toBe(false);
+      }
+    }
   });
 
   it('坏事件 payload fail fast（INVARIANT_VIOLATION），不静默跳过', () => {
@@ -404,6 +450,77 @@ describe('evaluateDelegation', () => {
     expect(evaluation.canDelegate).toBe(false);
     expect(evaluation.revoked).toBe(true);
     expect(evaluation.summary).toBe('无授权：策略已撤销');
+  });
+
+  it('提案 check.blocking > 0 时不可代批', () => {
+    const svc = makeService();
+    recordPolicy(svc);
+
+    const evaluation = evaluateDelegation(svc.state, {
+      commands: [conclusionCommand()],
+      check: { blocking: 2 },
+    });
+
+    expect(evaluation.canDelegate).toBe(false);
+    expect(evaluation.blocking).toBe(2);
+    expect(evaluation.summary).toBe('不可代批：提案检查存在 blocking（2）');
+    expect(evaluation.reasons).toContain('不可代批：提案检查存在 blocking（2）');
+  });
+
+  it('禁止代批的命令被单独标出：即使未来白名单误加也不能代批', () => {
+    const svc = makeService();
+    recordPolicy(svc);
+    const commands: Command[] = [
+      {
+        type: 'record_delegation_policy',
+        grants: ['delegate_memory'],
+        maxCommands: 5,
+        maxApprovals: 20,
+        reason: '自授权',
+      },
+    ];
+
+    const evaluation = evaluateDelegation(svc.state, { commands, check: { blocking: 0 } });
+
+    expect(evaluation.canDelegate).toBe(false);
+    expect(evaluation.forbiddenCommands.map((view) => view.type)).toEqual([
+      'record_delegation_policy',
+    ]);
+    expect(evaluation.commands[0]!.forbidden).toBe(true);
+    expect(evaluation.reasons).toContain(
+      '不可代批：包含禁止代批的命令（record_delegation_policy）',
+    );
+  });
+
+  it('delegatedApprovalFor 只在全部守卫通过时返回策略来源', () => {
+    const svc = makeService();
+    recordPolicy(svc);
+    const policy = latestDelegationPolicy(svc.state)!;
+
+    const approval = delegatedApprovalFor(svc.state, {
+      commands: [conclusionCommand()],
+      check: { blocking: 0 },
+    });
+    expect(approval).not.toBeNull();
+    expect(approval!.source).toEqual({
+      policyId: policy.policyId,
+      grantCodes: ['delegate_memory'],
+      policyEventId: policy.eventId,
+    });
+    expect(approval!.reason).toContain('代批');
+
+    expect(
+      delegatedApprovalFor(svc.state, {
+        commands: [completeCommand()],
+        check: { blocking: 0 },
+      }),
+    ).toBeNull();
+    expect(
+      delegatedApprovalFor(svc.state, {
+        commands: [conclusionCommand()],
+        check: { blocking: 1 },
+      }),
+    ).toBeNull();
   });
 
   it('只读：评估前后 state 完全一致', () => {

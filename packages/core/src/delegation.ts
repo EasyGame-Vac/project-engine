@@ -67,6 +67,32 @@ export const DELEGATION_GRANT_COMMANDS: Readonly<
   delegate_capture: ['set_progress', 'add_progress_record', 'record_change'],
 };
 
+/**
+ * 即使将来白名单误加也不能代批的命令：人专属 / 不可逆 / 裁决 / 提案类。
+ *
+ * 与 plan.PERSON_ONLY_COMMANDS、plan.IRREVERSIBLE_COMMANDS、proposal 的提案生命周期
+ * 保持同一口径；这里不能 import 它们（plan/proposal 反向依赖 commands），所以显式列出。
+ * 白名单本身已经排除了这些命令，本集合是第二道防线。
+ */
+export const DELEGATION_FORBIDDEN_COMMANDS: ReadonlySet<Command['type']> = new Set([
+  // 人专属：策略与授权只能由人记录。
+  'record_completion_policy',
+  'record_delegation_policy',
+  // 不可逆：完成 / 取消 / 删除 / 裁决。
+  'complete_node',
+  'cancel_node',
+  'delete_node',
+  'resolve_decision',
+  // 裁决类事实。
+  'record_delivery',
+  'record_risk_disposition',
+  'record_review',
+  'resolve_finding',
+  // 提案生命周期：提案不能代批提案。
+  'record_proposal',
+  'resolve_proposal',
+]);
+
 /** 是否是固定授权码；命令层与投影共用同一收口。 */
 export function isDelegationGrantCode(value: unknown): value is DelegationGrantCode {
   return (
@@ -372,6 +398,8 @@ export interface DelegationCommandView {
   granted: boolean;
   /** 覆盖该命令的授权码，固定顺序；未命中为空数组。 */
   grants: DelegationGrantCode[];
+  /** 是否属于禁止代批的命令（人专属 / 不可逆 / 裁决 / 提案类）。 */
+  forbidden: boolean;
   /** 逐条原因。 */
   reason: string;
 }
@@ -396,16 +424,23 @@ export interface DelegationEvaluation {
   /** 命中的授权码并集，固定顺序。 */
   grants: DelegationGrantCode[];
   commands: DelegationCommandView[];
+  /** 禁止代批的命令；正常提案为空。 */
+  forbiddenCommands: DelegationCommandView[];
+  /** 提案检查摘要里的 blocking 数；调用方未提供 check 时为 null。 */
+  blocking: number | null;
   commandBudget: DelegationCommandBudget;
   approvalBudget: DelegationApprovalBudget | null;
-  /** 顶层原因，固定优先级：无授权 → 命令未覆盖 → 命令预算 → 批准预算。 */
+  /** 顶层原因，固定优先级：无授权 → 命令未覆盖 → 禁止命令 → blocking → 命令预算 → 批准预算。 */
   reasons: string[];
   /** 一句话结论；CLI 文本输出直接使用。 */
   summary: string;
 }
 
-/** 评估只需要命令列表；接受提案投影便于 CLI 直接传入。 */
-export type DelegationProposalLike = { commands: readonly Command[] };
+/** 评估只需要命令列表与检查摘要；接受提案投影便于 CLI 直接传入。 */
+export type DelegationProposalLike = {
+  commands: readonly Command[];
+  check?: { blocking?: number } | null;
+};
 
 /**
  * 只读评估一份提案能否由当前授权代批。
@@ -417,11 +452,21 @@ export function evaluateDelegation(
   state: ProjectState,
   input: readonly Command[] | DelegationProposalLike,
 ): DelegationEvaluation {
+  const proposalLike = Array.isArray(input) ? null : (input as DelegationProposalLike);
   const commands: readonly Command[] = Array.isArray(input)
     ? (input as readonly Command[])
-    : (input as DelegationProposalLike).commands;
+    : proposalLike!.commands;
   if (!Array.isArray(commands)) {
     throw invalid('commands 必须是数组', { field: 'commands' });
+  }
+  let blocking: number | null = null;
+  const rawCheck = proposalLike?.check;
+  if (rawCheck !== undefined && rawCheck !== null) {
+    const value = rawCheck.blocking;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+      throw invalid('check.blocking 必须是非负整数', { field: 'check.blocking', value });
+    }
+    blocking = value;
   }
 
   const policy = latestDelegationPolicy(state);
@@ -453,9 +498,11 @@ export function evaluateDelegation(
       type: type as Command['type'],
       granted: covering.length > 0,
       grants: covering,
+      forbidden: DELEGATION_FORBIDDEN_COMMANDS.has(type as Command['type']),
       reason,
     };
   });
+  const forbiddenCommands = commandViews.filter((view) => view.forbidden);
 
   const grants = DELEGATION_GRANT_CODES.filter((code) =>
     commandViews.some((view) => view.grants.includes(code)),
@@ -477,6 +524,16 @@ export function evaluateDelegation(
   } else {
     if (commandViews.some((view) => !view.granted)) {
       reasons.push('不可代批：命令不在授权集合内');
+    }
+    if (forbiddenCommands.length > 0) {
+      reasons.push(
+        `不可代批：包含禁止代批的命令（${forbiddenCommands
+          .map((view) => view.type)
+          .join('、')}）`,
+      );
+    }
+    if (blocking !== null && blocking > 0) {
+      reasons.push(`不可代批：提案检查存在 blocking（${blocking}）`);
     }
     if (commandBudget.exceeded) {
       reasons.push(
@@ -504,9 +561,48 @@ export function evaluateDelegation(
     canDelegate: reasons.length === 0,
     grants,
     commands: commandViews,
+    forbiddenCommands,
+    blocking,
     commandBudget,
     approvalBudget,
     reasons,
     summary,
+  };
+}
+
+/** plan.approved 里 delegatedBy 的策略来源；字段与 ProposalDelegatedBy 一致。 */
+export interface DelegationApprovalSource {
+  policyId: string;
+  grantCodes: DelegationGrantCode[];
+  policyEventId: string;
+}
+
+/** 一次可代批的批准：来源 + 固定以「代批」开头的 reason。 */
+export interface DelegatedApproval {
+  source: DelegationApprovalSource;
+  reason: string;
+}
+
+/**
+ * 代批守卫的唯一判断入口：所有守卫通过时返回批准来源，否则返回 null。
+ *
+ * 纯只读：不修改 state、不写事件、不改 revision。守卫失败不抛错
+ * （命令本身的非法输入仍由 evaluateDelegation fail fast），调用方只需回退为普通提案。
+ */
+export function delegatedApprovalFor(
+  state: ProjectState,
+  proposal: DelegationProposalLike,
+): DelegatedApproval | null {
+  const evaluation = evaluateDelegation(state, proposal);
+  if (!evaluation.canDelegate || evaluation.policy === null) return null;
+  const grantCodes = [...evaluation.grants];
+  if (grantCodes.length === 0) return null;
+  return {
+    source: {
+      policyId: evaluation.policy.policyId,
+      grantCodes,
+      policyEventId: evaluation.policy.eventId,
+    },
+    reason: `代批：${grantCodes.join('、')}（策略 ${evaluation.policy.policyId}）`,
   };
 }

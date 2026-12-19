@@ -534,6 +534,7 @@ const IRREVERSIBLE_COMMANDS: ReadonlySet<Command['type']> = new Set([
  */
 export const PERSON_ONLY_COMMANDS: ReadonlySet<Command['type']> = new Set([
   'record_completion_policy',
+  'record_delegation_policy',
 ]);
 
 const DETAIL_ENTITY_KEYS = [

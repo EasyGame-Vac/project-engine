@@ -8,9 +8,12 @@ import {
   createSystemContext,
   findProposal,
   irreversibleCommandsOf,
+  latestDelegationPolicy,
+  projectMemoryEntries,
   projectProposals,
   simulatePlan,
   type Command,
+  type ProjectState,
   type ProposalCheckFindingSummary,
   type ProposalCheckSummary,
   type ProposalDiffSummary,
@@ -661,3 +664,275 @@ describe('Agent 不可逆命令门禁', () => {
     expect(details.nextCommand).toBe('rdhub plan apply proposal-agent');
   });
 });
+
+const DELEGATION_REASON = '记忆整理可代批';
+const AGENT = { id: 'agent-1', type: 'agent' } as const;
+
+function recordMemoryPolicy(
+  svc: ReturnType<typeof makeService>,
+  maxCommands = 5,
+  maxApprovals = 20,
+): void {
+  svc.dispatch({
+    type: 'record_delegation_policy',
+    grants: ['delegate_memory'],
+    maxCommands,
+    maxApprovals,
+    reason: DELEGATION_REASON,
+  });
+}
+
+function memoryCommand(text = '记录一条记忆'): Command {
+  return { type: 'record_conclusion', kind: 'note', text, scope: 'project' };
+}
+
+function agentProposalCommand(overrides: Partial<Record<string, unknown>> = {}): Command {
+  return proposalCommand({
+    proposalId: 'proposal-agent',
+    planId: 'plan-agent',
+    commands: [memoryCommand()],
+    ...overrides,
+  });
+}
+
+function snapshot<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** 实体表快照：排除事件流与 project（revision / updatedAt 本来就应变化）。 */
+function entitySnapshot(state: ProjectState): unknown {
+  const { events: _events, project: _project, ...entities } = state;
+  return snapshot(entities);
+}
+
+describe('record_proposal 代批守卫', () => {
+  it('Agent 在授权内记录记忆提案：同一命令内追加 plan.approved，状态直接 approved 并带代批来源', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc);
+    const policy = latestDelegationPolicy(svc.state)!;
+    const revisionBefore = svc.revision;
+    svc.withActor(AGENT);
+
+    const events = svc.dispatch(agentProposalCommand());
+
+    expect(events.map((event) => event.type)).toEqual(['plan.proposed', 'plan.approved']);
+    // 一个命令只加一次 revision：提案与代批共享同一个 revision。
+    expect(svc.revision).toBe(revisionBefore + 1);
+    expect(events.every((event) => event.projectRevision === revisionBefore + 1)).toBe(true);
+
+    const proposal = findProposal(svc.state, 'proposal-agent');
+    expect(proposal.status).toBe('approved');
+    expect(proposal.resolution).toMatchObject({
+      decision: 'approve',
+      delegatedBy: {
+        policyId: policy.policyId,
+        grantCodes: ['delegate_memory'],
+        policyEventId: policy.eventId,
+      },
+    });
+    expect(proposal.resolution!.reason).toContain('代批');
+    // 代批事件显式记录策略来源，而不是只写一句原因。
+    const approval = svc.state.events.find((event) => event.type === 'plan.approved')!;
+    expect(approval.payload['delegatedBy']).toEqual({
+      policyId: policy.policyId,
+      grantCodes: ['delegate_memory'],
+      policyEventId: policy.eventId,
+    });
+  });
+
+  it('人 actor 记录的提案不代批：只有 plan.proposed，仍为 proposed', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc);
+
+    const events = svc.dispatch(agentProposalCommand());
+
+    expect(events.map((event) => event.type)).toEqual(['plan.proposed']);
+    const proposal = findProposal(svc.state, 'proposal-agent');
+    expect(proposal.status).toBe('proposed');
+    expect(proposal.resolution).toBeNull();
+  });
+
+  it('没有策略时 Agent 提案不代批（默认无策略）', () => {
+    const svc = makeService();
+    svc.withActor(AGENT);
+
+    const events = svc.dispatch(agentProposalCommand());
+
+    expect(events.map((event) => event.type)).toEqual(['plan.proposed']);
+    expect(findProposal(svc.state, 'proposal-agent').status).toBe('proposed');
+  });
+
+  it('策略已撤销时不代批', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc);
+    svc.dispatch({
+      type: 'record_delegation_policy',
+      grants: [],
+      maxCommands: 5,
+      maxApprovals: 20,
+      reason: '撤销授权',
+    });
+    svc.withActor(AGENT);
+
+    svc.dispatch(agentProposalCommand());
+
+    expect(findProposal(svc.state, 'proposal-agent').status).toBe('proposed');
+  });
+
+  it('只看最新策略：后一条策略不再授权记忆时不代批', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc);
+    svc.dispatch({
+      type: 'record_delegation_policy',
+      grants: ['delegate_inquiry'],
+      maxCommands: 5,
+      maxApprovals: 20,
+      reason: '改为问询授权',
+    });
+    svc.withActor(AGENT);
+
+    svc.dispatch(agentProposalCommand());
+
+    expect(findProposal(svc.state, 'proposal-agent').status).toBe('proposed');
+  });
+
+  it('命令未被授权码覆盖（submit_evidence）时不代批，提案内容原样保留', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc);
+    svc.withActor(AGENT);
+    const commands: Command[] = [
+      { type: 'submit_evidence', nodeId: svc.rootId, uri: 'https://example.com/evidence' },
+    ];
+
+    svc.dispatch(agentProposalCommand({ commands }));
+
+    const proposal = findProposal(svc.state, 'proposal-agent');
+    expect(proposal.status).toBe('proposed');
+    expect(proposal.commands).toEqual(commands);
+    expect(svc.state.events.filter((event) => event.type === 'plan.approved')).toHaveLength(0);
+  });
+
+  it('命令数超过 maxCommands 时不代批', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc, 1, 20);
+    svc.withActor(AGENT);
+
+    svc.dispatch(
+      agentProposalCommand({ commands: [memoryCommand('一'), memoryCommand('二')] }),
+    );
+
+    expect(findProposal(svc.state, 'proposal-agent').status).toBe('proposed');
+  });
+
+  it('代批预算用尽后不再代批：第一份自动批准，第二份仍为 proposed', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc, 5, 1);
+    svc.withActor(AGENT);
+
+    svc.dispatch(agentProposalCommand({ proposalId: 'proposal-first' }));
+    svc.dispatch(agentProposalCommand({ proposalId: 'proposal-second' }));
+
+    expect(findProposal(svc.state, 'proposal-first').status).toBe('approved');
+    expect(findProposal(svc.state, 'proposal-second').status).toBe('proposed');
+    expect(svc.state.events.filter((event) => event.type === 'plan.approved')).toHaveLength(1);
+  });
+
+  it('提案检查存在 blocking 时不代批', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc);
+    svc.withActor(AGENT);
+    const finding: ProposalCheckFindingSummary = {
+      code: 'simulation_failed',
+      severity: 'blocking',
+      message: '预演失败',
+      commandIndex: 0,
+      entityId: null,
+    };
+
+    svc.dispatch(agentProposalCommand({ check: checkSummary([finding]) }));
+
+    expect(findProposal(svc.state, 'proposal-agent').status).toBe('proposed');
+  });
+
+  it('提案含人专属 / 提案类命令时不代批', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc);
+    svc.withActor(AGENT);
+    const commands: Command[] = [
+      {
+        type: 'record_delegation_policy',
+        grants: ['delegate_memory'],
+        maxCommands: 5,
+        maxApprovals: 20,
+        reason: '自授权',
+      },
+    ];
+
+    svc.dispatch(agentProposalCommand({ commands }));
+
+    expect(findProposal(svc.state, 'proposal-agent').status).toBe('proposed');
+  });
+
+  it('代批成功前后除 revision 外实体状态等价', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc);
+    const before = entitySnapshot(svc.state);
+    const revisionBefore = svc.revision;
+    svc.withActor(AGENT);
+
+    svc.dispatch(agentProposalCommand());
+
+    expect(entitySnapshot(svc.state)).toEqual(before);
+    expect(svc.revision).toBe(revisionBefore + 1);
+  });
+
+  it('代批后的提案可直接应用：记忆结论出现在投影里', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc);
+    svc.withActor(AGENT);
+    svc.dispatch(agentProposalCommand({ commands: [memoryCommand('代批记忆')] }));
+
+    const proposal = findProposal(svc.state, 'proposal-agent');
+    expect(proposal.status).toBe('approved');
+    const simulation = simulatePlan(svc.state, proposal.commands, applyContext(proposal));
+    expect(simulation.ok).toBe(true);
+    expect(
+      projectMemoryEntries(simulation.state).some((entry) => entry.text === '代批记忆'),
+    ).toBe(true);
+  });
+
+  it('人工批准与旧事件没有 delegatedBy：投影为 null', () => {
+    const svc = makeService();
+    svc.dispatch(proposalCommand());
+    svc.dispatch(resolveCommand('proposal-1', 'approve'));
+
+    expect(projectProposals(svc.state)[0]!.resolution!.delegatedBy).toBeNull();
+  });
+
+  it('delegatedBy 损坏时 fail fast（INVARIANT_VIOLATION），不静默丢弃', () => {
+    const svc = makeService();
+    recordMemoryPolicy(svc);
+    svc.withActor(AGENT);
+    svc.dispatch(agentProposalCommand());
+    const tampered: ProjectState = {
+      ...svc.state,
+      events: svc.state.events.map((event) =>
+        event.type === 'plan.approved'
+          ? {
+              ...event,
+              payload: {
+                ...event.payload,
+                delegatedBy: { policyId: '', grantCodes: [], policyEventId: '' },
+              },
+            }
+          : event,
+      ),
+    };
+
+    const error = catchDomainError(() => projectProposals(tampered));
+
+    expect(error.code).toBe('INVARIANT_VIOLATION');
+    expect(error.message).toContain('delegatedBy.policyId');
+  });
+});
+

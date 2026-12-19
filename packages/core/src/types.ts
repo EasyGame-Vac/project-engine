@@ -914,6 +914,16 @@ export type ProposalResolutionDecision = 'approve' | 'reject';
 /** 提案状态由事件事实派生：提出 → （批准 → 已应用）或 驳回。 */
 export type ProposalStatus = 'proposed' | 'approved' | 'rejected' | 'applied';
 
+/**
+ * 代批来源：哪条委派策略、哪些授权码在同一命令内批准了提案。
+ * 旧事件与人工批准没有该字段，投影为 null。
+ */
+export interface ProposalDelegatedBy {
+  policyId: string;
+  grantCodes: DelegationGrantCode[];
+  policyEventId: string;
+}
+
 /** 裁决事件（plan.approved / plan.rejected）的事实投影。 */
 export interface ProposalResolution {
   decision: ProposalResolutionDecision;
@@ -924,6 +934,8 @@ export interface ProposalResolution {
   resolvedAt: string;
   actorId: string;
   actorType: ActorType;
+  /** 代批来源；人工批准或旧事件为 null。 */
+  delegatedBy: ProposalDelegatedBy | null;
 }
 
 /**
