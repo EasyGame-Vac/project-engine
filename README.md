@@ -30,6 +30,7 @@ AI 的天然倾向是「能跑就继续跑」——沿着自己找到的方向�
 - **依赖与阻塞**：阻塞由前置计算，前置完成自动解除，并给出可执行清单；
 - **验收门禁**：`complete` 要求处于 `review`、必要验收条件全部 `met`、必要子目标完成，且验收前必须有证据；
 - **验收检查**：`check` 在本地执行命令并把命令、退出码与输出尾部记为事实；必要条件的检查失败或过期会阻断完成，没有检查时保持原行为；
+- **作业单与结果回收**：`assignment/v1` 组合开工 / 工作 / 验证 / 收工投影并给出提交合同；`submission/v1` 只把结果编译成一条提案，批准与应用仍由人完成；
 - **提案审批**：计划先记录为提案事实，批准只授权这份具体命令集、不执行；应用按 `planId` 一次性落库，Agent 的不可逆命令必须引用已批准提案；
 - **事件流**：每次写入记录 actor、原因与时间，可审计、可复盘；
 - **版本 / 目标 / 事项 / 系统**：版本管理目标，事项可关联多个系统；
@@ -97,6 +98,8 @@ node packages/cli/bin/rdhub.mjs reality declare <事项> --path packages/core/sr
 node packages/cli/bin/rdhub.mjs reality git <版本> --from <rev> --out changes.json
 node packages/cli/bin/rdhub.mjs reality context <版本> --limit 5
 node packages/cli/bin/rdhub.mjs reality propose --from reality-draft.json
+node packages/cli/bin/rdhub.mjs work assign <事项> --json > assignment.json
+node packages/cli/bin/rdhub.mjs work submit <事项> --from result.json
 node packages/cli/bin/rdhub.mjs show <节点>
 node packages/cli/bin/rdhub.mjs status <节点> in_progress
 node packages/cli/bin/rdhub.mjs progress <叶节点> 60
@@ -960,6 +963,50 @@ warning。版本必须存在、未删除且未取消。
 MCP 对应工具为 `requirement_context`（只读）与 `propose_requirement`（只写提案，不批准、不应用）；
 Web 版本页有同源「需求论证」分节。协议口径见 [实现决策](docs/实现决策.md) §50。
 
+### 作业单与结果回收：作业单是投影，提交只成案
+
+```bash
+# 1. 生成作业单（只读）：brief / work / verification / capture 的定长切片 +
+#    submission 合同（白名单操作、上限、模板与后续步骤）
+node packages/cli/bin/rdhub.mjs work assign <事项>
+node packages/cli/bin/rdhub.mjs work assign <事项> --limit 10 --json > assignment.json
+
+# 2. 按 submission.template 填写 result.json：operations 至少 1 条，操作只允许
+#    set_progress / add_progress_record / submit_evidence / record_check / record_verification
+cat > result.json <<'JSON'
+{
+  "schemaVersion": "submission/v1",
+  "item": "<事项>",
+  "reason": "本次提交解决了什么",
+  "baseRevision": 12,
+  "operations": [
+    { "type": "add_progress_record", "kind": "implementation", "content": "实现登录校验" },
+    { "type": "submit_evidence", "uri": "artifact://login", "criterionIds": ["<条件 id>"] }
+  ]
+}
+JSON
+
+# 3. 预演：结构 / 槽位 / 基线 / 引用 + 命令层预演，不落库
+node packages/cli/bin/rdhub.mjs work submit <事项> --from result.json --dry-run
+
+# 4. 成案：只写一条 record_proposal，内嵌命令不执行
+node packages/cli/bin/rdhub.mjs work submit <事项> --from result.json
+
+# 5. 人批准并应用后才追加进度 / 记录 / 证据 / 检查 / 验证事件
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意提交"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+```
+
+**作业单是投影，不是验收单；提交只成案，不是完成。** `assignment/v1` 只组合既有
+brief / work / verify / capture 投影，每节有上限并显式保留 `total / truncated`；它只读，
+不写 state、不产生事件，同一 revision 输出稳定。`submission/v1` 只编译上面五种既有命令，
+统一包进 `record_proposal`：不包含完成、取消、删除、状态流转或目标修改，也不批准、不应用、
+不执行内嵌命令。`baseRevision` 过期固定返回 `VERSION_CONFLICT`；槽位重复、条件 / 证据不属于
+该事项、超过上限都在落库前拒绝。`record_check` 的退出码与输出是提交者提供的事实，不是服务端
+执行证明；`submit_evidence` 可以按既有命令标记条件 `met`，但完成仍要过验收门禁与 `complete_node`。
+MCP 对应 `work_assignment`（只读）与 `propose_submission`（只写提案，不批准、不应用）；
+Web 事项详情有同源「作业单」分节。协议口径见 [实现决策](docs/实现决策.md) §54。
+
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
 MCP 是新的对外接口，但只是**传输与工具发现**：它不新增门禁，也不提供绕过门禁的捷径；
@@ -1022,6 +1069,8 @@ node packages/cli/bin/rdhub.mjs mcp --project <项目 id 或名称>
 | 提案 | `propose_memory` | `draft` | 记忆草案 `memory-draft/v1` 只落一条提案；不批准、不应用 |
 | 只读 | `reality_context` | `version`、`limit?` | 工程现实上下文 `reality-context/v1`：承诺 / 子句、路径与漂移、最近事实、命令白名单、上限与截断；不运行 git、不写库 |
 | 提案 | `propose_reality` | `draft`、`dryRun?` | 工程现实草案 `reality-draft/v1` 只落一条提案；不批准、不应用、不暴露裁决入口 |
+| 只读 | `work_assignment` | `item`、`limit?` | 作业单 `assignment/v1`：brief / work / verification / capture 定长切片 + 提交合同；不写库 |
+| 提案 | `propose_submission` | `item`、`submission`、`dryRun?` | 作业提交 `submission/v1` 只落一条提案；不批准、不应用、不执行内嵌命令 |
 
 - **边界**：MCP 只是传输与工具发现，不新增门禁；Agent 仍受现有提案门禁与验收门禁约束。
   工具清单不包含 `complete_node` / `cancel_node` / `delete_node` / 批准或应用提案等不可逆入口；
