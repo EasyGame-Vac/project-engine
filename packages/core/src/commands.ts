@@ -110,6 +110,7 @@ import {
   WORK_LEASE_TTL_MAX_MINUTES,
   WORK_LEASE_TTL_MIN_MINUTES,
   activeWorkLease,
+  assertWorkLeaseAvailable,
   projectWorkLeases,
 } from './work-lease.js';
 import { findExpectation, requireGoal, requireVersion } from './evolution.js';
@@ -1228,6 +1229,7 @@ export function execute(
     }
 
     case 'change_status': {
+      assertWorkLeaseAvailable(state, command.nodeId, ctx, now);
       const entity = requireActiveEntity(state, command.nodeId);
       if (command.to === 'completed') {
         throw new DomainError(
@@ -1262,6 +1264,7 @@ export function execute(
     }
 
     case 'complete_node': {
+      assertWorkLeaseAvailable(state, command.nodeId, ctx, now);
       const entity = requireActiveEntity(state, command.nodeId);
       if (entity.status !== 'review') {
         throw new DomainError(
@@ -1348,6 +1351,7 @@ export function execute(
     }
 
     case 'reopen_node': {
+      assertWorkLeaseAvailable(state, command.nodeId, ctx, now);
       const entity = requireActiveEntity(state, command.nodeId);
       if (entity.status !== 'completed') {
         throw new DomainError('INVALID_TRANSITION', `只有已完成实体可以重新打开：${entity.status}`, {
@@ -1377,6 +1381,7 @@ export function execute(
     }
 
     case 'cancel_node': {
+      assertWorkLeaseAvailable(state, command.nodeId, ctx, now);
       if (command.nodeId === state.project.rootId) {
         throw new DomainError('ROOT_CONSTRAINT', '项目锚点版本不能取消', { nodeId: command.nodeId });
       }
@@ -1418,6 +1423,7 @@ export function execute(
     }
 
     case 'delete_node': {
+      assertWorkLeaseAvailable(state, command.nodeId, ctx, now);
       if (command.nodeId === state.project.rootId) {
         throw new DomainError('ROOT_CONSTRAINT', '项目锚点版本不能删除', { nodeId: command.nodeId });
       }

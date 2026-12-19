@@ -11,6 +11,7 @@
  * 租约不是门禁：这里只回答「谁在什么时候持有到什么时候」，不阻断完成或验收。
  */
 import { DomainError } from './errors.js';
+import type { CommandContext } from './runtime.js';
 import type { ActorType, DomainEvent, ProjectState } from './types.js';
 
 /** 租约投影的协议版本；字段一旦发布就向后兼容，只能新增。 */
@@ -438,4 +439,71 @@ export function activeWorkLease(
     limit: WORK_LEASE_LIST_MAX_LIMIT,
   });
   return projection.leases.find((lease) => lease.status === 'active') ?? null;
+}
+
+/** 有效租约的可读事实：持有人、会话、过期时间与下一步交还提示。 */
+export interface WorkLeaseAvailability {
+  leaseId: string;
+  nodeId: string;
+  holder: string;
+  holderType: ActorType;
+  session: string;
+  expiresAt: string;
+  /** 下一条可执行命令：持有人交还 / 人强制交还 / 等待过期。 */
+  releaseHint: string;
+}
+
+function releaseHintFor(lease: WorkLeaseRecord): string {
+  return (
+    `下一步：持有人运行 rdhub work release ${lease.nodeId} --reason <原因> 交还，` +
+    `或人运行 rdhub work release ${lease.nodeId} --force --reason <原因> 强制收走，` +
+    `也可等待租约过期（${lease.expiresAt}）后继续`
+  );
+}
+
+/**
+ * 写入守卫：按注入时钟判断节点的有效租约（过期即失效）。
+ *
+ * - 无租约、已过期、已交还、被接替或事项已关闭：放行，返回 null；
+ * - 人（user）保留监督权，始终放行；
+ * - Agent 只在租约持有人是自己时放行；其他 Agent 一律 WORK_LEASED，
+ *   details 给出持有人、会话、过期时间与下一条命令提示。
+ *
+ * 只读：不修改状态，也不改变验收门禁本身的判断。
+ */
+export function assertWorkLeaseAvailable(
+  state: ProjectState,
+  nodeId: string,
+  ctx: Pick<CommandContext, 'actor' | 'clock'>,
+  now: string = ctx.clock(),
+): WorkLeaseAvailability | null {
+  const lease = activeWorkLease(state, nodeId, now);
+  if (lease === null) return null;
+  const releaseHint = releaseHintFor(lease);
+  const availability: WorkLeaseAvailability = {
+    leaseId: lease.leaseId,
+    nodeId: lease.nodeId,
+    holder: lease.actorId,
+    holderType: lease.actorType,
+    session: lease.session,
+    expiresAt: lease.expiresAt,
+    releaseHint,
+  };
+  if (ctx.actor.type !== 'agent' || lease.actorId === ctx.actor.id) return availability;
+  throw new DomainError(
+    'WORK_LEASED',
+    `事项被有效租约独占：${lease.nodeId} 由 ${lease.actorId} 持有（会话 ${lease.session}），` +
+      `过期 ${lease.expiresAt}；当前 ${ctx.actor.id}（${ctx.actor.type}）不能推进。${releaseHint}`,
+    {
+      nodeId: lease.nodeId,
+      leaseId: lease.leaseId,
+      holder: lease.actorId,
+      holderType: lease.actorType,
+      session: lease.session,
+      expiresAt: lease.expiresAt,
+      actorId: ctx.actor.id,
+      actorType: ctx.actor.type,
+      releaseHint,
+    },
+  );
 }

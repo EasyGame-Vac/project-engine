@@ -8,6 +8,7 @@ import {
   WORK_LEASE_TTL_MIN_MINUTES,
   activeWorkLease,
   projectWorkLeases,
+  type Command,
   type DomainEvent,
 } from '../src/index.js';
 import { FIXED_START, addNode, catchDomainError, completeLeaf, makeService } from './helpers.js';
@@ -339,5 +340,77 @@ describe('工作租约 work-lease/v1', () => {
     };
     const withBad = { ...svc.state, events: [...svc.state.events, badEvent] };
     expect(projectWorkLeases(withBad, clock.now()).counts.total).toBe(3);
+  });
+});
+
+describe('工作租约独占守卫', () => {
+  it('他人持有有效租约时 Agent 不能完成 / 取消 / 流转 / 重开 / 删除，details 含持有人与过期时间', () => {
+    const { svc } = leaseService();
+    const item = addNode(svc, svc.rootId, '登录校验');
+    svc.withActor({ id: 'agent-a', type: 'agent' });
+    const claimed = claim(svc, item, { ttlMinutes: 5, session: 'session-a' });
+
+    svc.withActor({ id: 'agent-b', type: 'agent' });
+    const commands: Command[] = [
+      { type: 'complete_node', nodeId: item },
+      { type: 'cancel_node', nodeId: item, reason: '不做' },
+      { type: 'change_status', nodeId: item, to: 'in_progress' },
+      { type: 'reopen_node', nodeId: item },
+      { type: 'delete_node', nodeId: item },
+    ];
+    for (const command of commands) {
+      const error = catchDomainError(() => svc.dispatch(command));
+      expect(error.code).toBe('WORK_LEASED');
+      expect(error.details['holder']).toBe('agent-a');
+      expect(error.details['session']).toBe('session-a');
+      expect(error.details['expiresAt']).toBe(expiresAtOf(claimed));
+      expect(String(error.details['releaseHint'])).toContain('work release');
+    }
+  });
+
+  it('持有人自己可以推进；过期后他人可以推进', () => {
+    const { svc, clock } = leaseService();
+    const held = addNode(svc, svc.rootId, '持有人推进');
+    svc.withActor({ id: 'agent-a', type: 'agent' });
+    claim(svc, held, { ttlMinutes: 5 });
+    completeLeaf(svc, held);
+    expect(svc.state.items[held]!.status).toBe('completed');
+    expect(projectWorkLeases(svc.state, clock.now()).counts.item_closed).toBe(1);
+
+    const expiring = addNode(svc, svc.rootId, '过期后推进');
+    const claimed = claim(svc, expiring, { ttlMinutes: 5 });
+    clock.set(expiresAtOf(claimed));
+    svc.withActor({ id: 'agent-b', type: 'agent' });
+    completeLeaf(svc, expiring);
+    expect(svc.state.items[expiring]!.status).toBe('completed');
+  });
+
+  it('人不受租约阻断，并可用 work release --force 收走租约', () => {
+    const { svc, clock } = leaseService();
+    const item = addNode(svc, svc.rootId, '人监督');
+    svc.withActor({ id: 'agent-a', type: 'agent' });
+    const claimed = claim(svc, item, { ttlMinutes: 5 });
+
+    svc.withActor({ id: 'human', type: 'user' });
+    svc.dispatch({ type: 'change_status', nodeId: item, to: 'in_progress' });
+    const forced = eventOf(
+      svc.dispatch({ type: 'release_work', nodeId: item, reason: '人接管', force: true }),
+      'work.lease_released',
+    );
+    expect(forced.payload['leaseId']).toBe(leaseIdOf(claimed));
+    expect(forced.payload['forced']).toBe(true);
+    expect(activeWorkLease(svc.state, item, clock.now())).toBeNull();
+
+    // 收走租约后 Agent 可以继续。
+    svc.withActor({ id: 'agent-b', type: 'agent' });
+    svc.dispatch({ type: 'change_status', nodeId: item, to: 'review' });
+  });
+
+  it('无租约项目行为不变：Agent 直接完成', () => {
+    const { svc } = leaseService();
+    const item = addNode(svc, svc.rootId, '无租约');
+    svc.withActor({ id: 'agent-b', type: 'agent' });
+    completeLeaf(svc, item);
+    expect(svc.state.items[item]!.status).toBe('completed');
   });
 });
