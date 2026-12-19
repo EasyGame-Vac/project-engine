@@ -20,6 +20,8 @@ import {
   PROMISE_PROOF_LIMIT,
   PROMISE_PROOF_LIMIT_MAX,
   PROPOSAL_COMMAND_LIMIT,
+  REALITY_CONTEXT_SCHEMA_VERSION,
+  REALITY_DRAFT_SCHEMA_VERSION,
   ProjectService,
   REQUIREMENT_DRAFT_SCHEMA_VERSION,
   askFactIds,
@@ -33,6 +35,7 @@ import {
   buildMemoryReview,
   buildPromiseProof,
   buildPromiseReview,
+  buildRealityContext,
   buildRequirementContext,
   buildScope,
   createSequentialIds,
@@ -322,7 +325,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定三十五个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定三十七个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -369,6 +372,8 @@ describe('MCP stdio 协议帧', () => {
       'propose_convergence',
       'requirement_context',
       'propose_requirement',
+      'reality_context',
+      'propose_reality',
     ]);
     // 只有读取 / 提案入口：不暴露完成、批准或应用工具。
     expect(
@@ -399,6 +404,15 @@ describe('MCP stdio 协议帧', () => {
     const proposeRequirement = tools.find((tool) => tool['name'] === 'propose_requirement')!;
     expect(proposeRequirement['description']).toContain('不批准');
     expect(proposeRequirement['description']).toContain('不应用');
+    const realityContext = tools.find((tool) => tool['name'] === 'reality_context')!;
+    expect(realityContext['description']).toContain('只读');
+    expect(realityContext['description']).toContain('不接受 git 参数');
+    expect(
+      Object.keys((realityContext['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['version', 'limit']);
+    const proposeReality = tools.find((tool) => tool['name'] === 'propose_reality')!;
+    expect(proposeReality['description']).toContain('不批准');
+    expect(proposeReality['description']).toContain('不应用');
     const challengeContext = tools.find((tool) => tool['name'] === 'challenge_context')!;
     expect(challengeContext['description']).toContain('只读');
     expect(challengeContext['description']).toContain('不写库');
@@ -3573,6 +3587,308 @@ describe('MCP 反证工具', () => {
         name: 'propose_challenge',
         arguments: { draft: challengeDraft(itemId, [challengeOperation(criterionA)]), dryRun: 'yes' },
       },
+    });
+    expect(badDryRun).toMatchObject({
+      id: 11,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+  });
+});
+
+describe('MCP 工程现实工具', () => {
+  const COMMIT_A = 'a'.repeat(40);
+  const COMMIT_B = 'b'.repeat(40);
+  const COMMIT_C = 'c'.repeat(40);
+
+  function makeRealityProject() {
+    const project = makeProject();
+    const { svc, itemId } = project;
+    const versionId = svc.rootId;
+    svc.dispatch({ type: 'set_version_expectation', versionId, expectation: '上线可用' });
+    svc.dispatch({
+      type: 'record_alignment',
+      versionId,
+      promise: svc.state.versions[versionId]!.description,
+      clauses: [{ key: 'c1', text: '登录可用', goalIds: [] }],
+      supportGoals: [],
+      reason: '核对版本交付',
+    });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: itemId,
+      description: '可登录',
+      required: true,
+    });
+    const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+    svc.dispatch({
+      type: 'declare_item_paths',
+      itemId,
+      paths: ['packages/core/src'],
+      reason: '拥有路径',
+    });
+    svc.dispatch({
+      type: 'record_change',
+      itemId,
+      commit: COMMIT_A,
+      summary: '登录改动',
+      files: [{ path: 'packages/core/src/login.ts' }],
+    });
+    svc.dispatch({
+      type: 'record_change',
+      itemId,
+      commit: COMMIT_B,
+      summary: '文档改动',
+      files: [{ path: 'docs/readme.md' }],
+    });
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: itemId,
+      uri: 'repo://e1',
+      criterionIds: [criterionId],
+    });
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: itemId,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+    svc.dispatch({
+      type: 'record_review',
+      itemId,
+      verdict: 'approve',
+      reason: '独立审查通过',
+    });
+    return { ...project, versionId, criterionId };
+  }
+
+  it('reality_context 与 buildRealityContext 同源：只读，不接受 git / project 参数', async () => {
+    const { svc, backend, dispatch, versionId } = makeRealityProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildRealityContext(svc.state, versionId, { generatedAt: svc.state.project.updatedAt }),
+      ),
+    ) as Record<string, unknown>;
+
+    const byId = toolPayload(
+      await callToolFrame(session, 'reality_context', { version: versionId }, 1),
+    );
+    expect(byId.isError).toBe(false);
+    expect(byId.parsed).toEqual(expected);
+    expect(byId.parsed['schemaVersion']).toBe(REALITY_CONTEXT_SCHEMA_VERSION);
+    expect(byId.parsed['boundary']).toMatchObject({ readOnly: true, writes: [] });
+
+    const versionName = svc.state.versions[versionId]!.name;
+    const byName = toolPayload(
+      await callToolFrame(session, 'reality_context', { version: versionName }, 2),
+    );
+    expect(byName.isError).toBe(false);
+    expect(byName.parsed).toEqual(expected);
+
+    const limited = toolPayload(
+      await callToolFrame(session, 'reality_context', { version: versionId, limit: 1 }, 3),
+    );
+    expect(limited.isError).toBe(false);
+    expect((limited.parsed['recent'] as { changes: unknown[] }).changes).toHaveLength(1);
+    expect(limited.parsed['truncation']).toMatchObject({
+      changes: { total: 2, kept: 1, limit: 1, truncated: true },
+    });
+    expect(limited.parsed['counts']).toEqual(expected['counts']);
+
+    // 只读工具不运行 git，也不接受 git / 项目参数（项目在启动时绑定）。
+    for (const extra of [{ from: 'HEAD' }, { gitFrom: 'HEAD' }, { project: 'p1' }]) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'reality_context', arguments: { version: versionId, ...extra } },
+      });
+      expect(response).toMatchObject({
+        id: 4,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+
+    const unknown = toolPayload(
+      await callToolFrame(session, 'reality_context', { version: '不存在' }, 5),
+    );
+    expect(unknown.isError).toBe(true);
+    expect(unknown.parsed['code']).toBe('NODE_NOT_FOUND');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('propose_reality dryRun 只校验；写入只落一条 record_proposal，不批准不应用', async () => {
+    const { svc, itemId, backend, dispatch, versionId } = makeRealityProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const pathsEventsBefore = svc.state.events.filter(
+      (event) => event.type === 'item.paths_declared',
+    ).length;
+    const draft = {
+      schemaVersion: REALITY_DRAFT_SCHEMA_VERSION,
+      version: versionId,
+      reason: '补齐路径与改动',
+      proposalId: 'proposal:mcp-reality',
+      baselineRevision: revision,
+      operations: [
+        {
+          type: 'declare_item_paths',
+          item: itemId,
+          paths: ['packages/core/src/login'],
+          reason: '声明新路径',
+        },
+        {
+          type: 'record_change',
+          item: itemId,
+          commit: COMMIT_C,
+          summary: '补充登录改动',
+          files: [{ path: 'packages/core/src/login.ts', status: 'modified' }],
+        },
+      ],
+    };
+
+    const dry = toolPayload(
+      await callToolFrame(session, 'propose_reality', { draft, dryRun: true }, 1),
+    );
+    expect(dry.isError).toBe(false);
+    expect(dry.parsed).toMatchObject({
+      ok: true,
+      dryRun: true,
+      proposalId: 'proposal:mcp-reality',
+      planId: 'proposal:mcp-reality',
+      baselineRevision: revision,
+      versionId,
+      commands: 2,
+      blocking: 0,
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const written = toolPayload(await callToolFrame(session, 'propose_reality', { draft }, 2));
+    expect(written.isError).toBe(false);
+    expect(written.parsed).toMatchObject({
+      ok: true,
+      dryRun: false,
+      proposalId: 'proposal:mcp-reality',
+      planId: 'proposal:mcp-reality',
+      baselineRevision: revision,
+      versionId,
+      commands: 2,
+      blocking: 0,
+      revision: revision + 1,
+    });
+    expect(written.parsed['eventIds']).toHaveLength(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.map((command) => command.type)).toEqual([
+      'declare_item_paths',
+      'record_change',
+    ]);
+    expect(dispatch.mock.calls[0]![1]).toBe(revision);
+
+    // 只记录提案：内嵌命令未执行，也没有批准 / 应用事件。
+    expect(
+      svc.state.events.filter((event) => event.type === 'item.paths_declared'),
+    ).toHaveLength(pathsEventsBefore);
+    expect(
+      svc.state.events.filter(
+        (event) =>
+          event.type === 'change.recorded' &&
+          (event as { commit?: string }).commit === COMMIT_C,
+      ),
+    ).toHaveLength(0);
+    expect(
+      svc.state.events.filter(
+        (event) => event.type === 'plan.approved' || event.type === 'plan.rejected',
+      ),
+    ).toHaveLength(0);
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: 'proposal:mcp-reality', status: 'proposed' },
+    ]);
+  });
+
+  it('propose_reality 业务拒绝以 isError:true 返回且不写库；缺参数 / 非法 dryRun 是协议错误', async () => {
+    const { svc, itemId, backend, dispatch, versionId } = makeRealityProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const base = {
+      schemaVersion: REALITY_DRAFT_SCHEMA_VERSION,
+      version: versionId,
+      reason: '现实草案',
+      operations: [
+        {
+          type: 'declare_item_paths',
+          item: itemId,
+          paths: ['packages/core/src'],
+          reason: '重复声明',
+        },
+      ],
+    };
+
+    const cases: Array<{ label: string; draft: Record<string, unknown>; code: string }> = [
+      {
+        label: '协议版本',
+        draft: { ...base, schemaVersion: 'reality-draft/v2' },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '未知事项',
+        draft: {
+          ...base,
+          operations: [
+            { type: 'declare_item_paths', item: '不存在', paths: ['a'], reason: 'x' },
+          ],
+        },
+        code: 'NODE_NOT_FOUND',
+      },
+      {
+        label: '基线过期',
+        draft: { ...base, baselineRevision: revision - 1 },
+        code: 'VERSION_CONFLICT',
+      },
+      { label: '空操作', draft: { ...base, operations: [] }, code: 'INVALID_ARGUMENT' },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'propose_reality', { draft: entry.draft }, index + 1),
+      );
+      expect(payload.isError, entry.label).toBe(true);
+      expect(payload.parsed['code'], entry.label).toBe(entry.code);
+      expect(typeof payload.parsed['message'], entry.label).toBe('string');
+      expect(payload.parsed['details'], entry.label).toBeTruthy();
+      expect(svc.revision, entry.label).toBe(revision);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const missingDraft = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'propose_reality', arguments: {} },
+    });
+    expect(missingDraft).toMatchObject({
+      id: 10,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+
+    const badDryRun = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'propose_reality', arguments: { draft: base, dryRun: 'yes' } },
     });
     expect(badDryRun).toMatchObject({
       id: 11,

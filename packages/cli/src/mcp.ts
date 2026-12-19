@@ -10,6 +10,8 @@ import {
   DomainError,
   PROPOSAL_COMMAND_LIMIT,
   PROMISE_PROOF_LIMIT_MAX,
+  REALITY_DRAFT_OPERATION_LIMIT,
+  REALITY_DRAFT_SCHEMA_VERSION,
   SCOPE_REASON_MAX_LENGTH,
   SCOPE_RESOLUTIONS,
   SCOPE_TARGET_KINDS,
@@ -28,6 +30,8 @@ import {
   buildPromiseProof,
   buildPromiseProposalCommand,
   buildPromiseReview,
+  buildRealityContext,
+  buildRealityProposalCommand,
   buildRequirementContext,
   buildRequirementProposalCommand,
   buildReviewProposalCommand,
@@ -62,6 +66,7 @@ import {
   type PromiseProof,
   type PromiseReview,
   type ProposalDiffSummary,
+  type RealityContext,
   type RequirementContext,
   type Scope,
   type ScopeResolution,
@@ -845,6 +850,60 @@ const REQUIREMENT_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const REALITY_CONTEXT_NAME = 'reality_context';
+const PROPOSE_REALITY_NAME = 'propose_reality';
+
+/**
+ * 工程现实工具：读只调用 core 的 buildRealityContext，写只把 reality-draft/v1
+ * 交给 core 的 buildRealityProposalCommand 并落成一条 record_proposal；
+ * MCP 不复制规则，也不提供批准 / 应用 / 裁决入口，更不运行 git。
+ */
+const REALITY_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: REALITY_CONTEXT_NAME,
+    description:
+      '读取工程现实上下文 reality-context/v1：版本承诺与子句、事项路径与漂移、最近改动 / 证据 / 检查 / 审查、命令白名单、草案合同、上限与截断。只读；与 CLI `rdhub reality context` 同源。不运行 git、不接受 git 参数（改动事实只来自已记录事件）；不写库、不产生事件、不改 revision。limit 只截断各节并保留全量计数。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '版本 id 或唯一名称。',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description: '每节条数上限（正整数）；省略时使用 reality-context/v1 默认值。',
+        },
+      },
+      required: ['version'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: PROPOSE_REALITY_NAME,
+    description:
+      `把工程现实草案落成提案：${REALITY_DRAFT_SCHEMA_VERSION} 的结构、白名单与引用由 core 校验，再逐条复用命令层预演，只构造一条 record_proposal（内嵌不超过 ${REALITY_DRAFT_OPERATION_LIMIT} 条白名单命令）并交给命令层写入。只写提案，不执行内嵌命令，不批准、不应用，也不暴露裁决入口；reopen_node 仍走原状态机与权限校验。dryRun 时只校验并返回摘要，不写入。`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        draft: {
+          type: 'object',
+          description:
+            '工程现实草案对象（reality-draft/v1：{ schemaVersion, version?, reason, intent?, baselineRevision?, proposalId?, planId?, operations }）。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '可选：只校验并返回提案摘要，不写入。',
+        },
+      },
+      required: ['draft'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -860,6 +919,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...ASK_TOOL_DEFINITIONS,
     ...CONVERGE_TOOL_DEFINITIONS,
     ...REQUIREMENT_TOOL_DEFINITIONS,
+    ...REALITY_TOOL_DEFINITIONS,
   ];
 }
 
@@ -2104,6 +2164,113 @@ async function proposeRequirement(
   };
 }
 
+/**
+ * 工程现实上下文：只读 getState 后调用 core 的 buildRealityContext，与 CLI 同口径。
+ * generatedAt 注入 project.updatedAt，同一 revision 输出稳定；不运行 git、不写库、不改 revision。
+ */
+async function realityContext(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<RealityContext> {
+  const tool = REALITY_CONTEXT_NAME;
+  const args = input as Record<string, unknown>;
+  const versionRef = requireScopeString(args['version'], 'version', tool);
+  const limit = optionalScopeLimit(args['limit'], tool);
+
+  const state = await backend.getState();
+  return buildRealityContext(state, versionRef, {
+    generatedAt: state.project.updatedAt,
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+interface ProposeRealityOutput {
+  ok: true;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  versionId: string | null;
+  commands: number;
+  blocking: number;
+  warning: number;
+  diff: ProposalDiffSummary;
+  /** 写入后的 revision；dryRun 时为 null。 */
+  revision: number | null;
+  eventIds: string[];
+}
+
+/**
+ * 工程现实提案：只构造并（可选）写入 record_proposal，不执行内嵌命令。
+ * 草案解析、引用校验与 plan 检查复用 core 的 buildRealityProposalCommand，
+ * MCP 不新增规则或门禁，也不批准、不应用。
+ */
+async function proposeReality(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeRealityOutput> {
+  const tool = PROPOSE_REALITY_NAME;
+  const args = input as Record<string, unknown>;
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', { tool, field: 'dryRun' });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+  const built = buildRealityProposalCommand(
+    state,
+    { draft: args['draft'], proposalId: context.ids.next('proposal') },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        versionId: built.versionId,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  const summary = {
+    ok: true as const,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    versionId: built.versionId,
+    commands: built.commands.length,
+    blocking: built.blocking,
+    warning: built.warning,
+    diff: built.diff,
+  };
+
+  if (dryRun) {
+    return { ...summary, dryRun: true, revision: null, eventIds: [] };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ...summary,
+    dryRun: false,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -2168,6 +2335,10 @@ async function callTool(
       output = await requirementContext(backend, args);
     } else if (name === PROPOSE_REQUIREMENT_NAME) {
       output = await proposeRequirement(backend, args);
+    } else if (name === REALITY_CONTEXT_NAME) {
+      output = await realityContext(backend, args);
+    } else if (name === PROPOSE_REALITY_NAME) {
+      output = await proposeReality(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }
