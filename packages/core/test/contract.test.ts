@@ -504,6 +504,103 @@ describe('回合契约 work-contract/v1', () => {
     expect(crossContract.deviations.every((entry) => !entry.acknowledged)).toBe(true);
   });
 
+  it('未解决 refuted 进入对账：blocking、ack 保留严重度与计数、survived 后消失、无契约不生效', () => {
+    const svc = makeService();
+    const item = addItem(svc, '事项 A', ['条件一', '条件二']);
+    const [first, second] = criterionIdsOf(svc, item);
+
+    // 让契约条件的事实其余部分都满足，只剩反证这一条。
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'https://example.com/report',
+      criterionIds: [first!],
+    });
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId: first!,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+    recordContract(svc, item, { criteriaIds: [first!] });
+
+    const challenge = (
+      criterionId: string,
+      outcome: 'refuted' | 'survived' | 'unknown',
+    ): void => {
+      svc.dispatch({
+        type: 'record_challenge',
+        itemId: item,
+        criterionId,
+        method: 'test',
+        outcome,
+        attempt: `尝试 ${outcome}`,
+        reason: `结论 ${outcome}`,
+      });
+    };
+
+    // 契约未引用的条件有反证也不产生偏差。
+    challenge(second!, 'refuted');
+    expect(buildWorkReconcile(svc.state, item).deviations.map((entry) => entry.code)).toEqual([]);
+
+    challenge(first!, 'refuted');
+    const refuted = buildWorkReconcile(svc.state, item);
+    expect(
+      refuted.deviations.map((entry) => [entry.code, entry.severity, entry.entityId]),
+    ).toEqual([['challenge_refuted', 'blocking', first]]);
+    expect(refuted.counts).toMatchObject({ blocking: 1, total: 1 });
+    expect(refuted.ready).toBe(false);
+    expect(refuted.deviations[0]!.acknowledged).toBe(false);
+
+    // unknown 不解决 refuted。
+    challenge(first!, 'unknown');
+    expect(buildWorkReconcile(svc.state, item).deviations.map((entry) => entry.code)).toEqual([
+      'challenge_refuted',
+    ]);
+
+    // ack 后不再阻断，但偏差仍保留 blocking 与计数。
+    svc.dispatch({
+      type: 'acknowledge_work_deviation',
+      itemId: item,
+      code: 'challenge_refuted',
+      entityId: first!,
+      reason: '已复核反证，仍接受该条件',
+    });
+    const acked = buildWorkReconcile(svc.state, item);
+    expect(acked.deviations).toHaveLength(1);
+    expect(acked.deviations[0]).toMatchObject({
+      code: 'challenge_refuted',
+      severity: 'blocking',
+      entityId: first,
+      acknowledged: true,
+      ackReason: '已复核反证，仍接受该条件',
+    });
+    expect(acked.counts).toMatchObject({ blocking: 1, total: 1 });
+    expect(acked.ready).toBe(true);
+
+    // 新的 survived 让偏差消失。
+    challenge(first!, 'survived');
+    const survived = buildWorkReconcile(svc.state, item);
+    expect(survived.deviations).toEqual([]);
+    expect(survived.ready).toBe(true);
+
+    // 无契约：不产生 challenge_refuted，只有 contract_missing(info)。
+    const noContract = addItem(svc, '无契约事项', ['条件一']);
+    const [noContractCriterion] = criterionIdsOf(svc, noContract);
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId: noContract,
+      criterionId: noContractCriterion!,
+      method: 'inspection',
+      outcome: 'refuted',
+      attempt: '只读检查发现缺口',
+      reason: '存在反例',
+    });
+    const missing = buildWorkReconcile(svc.state, noContract);
+    expect(missing.deviations.map((entry) => entry.code)).toEqual(['contract_missing']);
+  });
+
   it('确认偏差校验：无契约、未知 code、非当前偏差、原因非法与终态事项全部 fail fast 且不落库', () => {
     const svc = makeService();
     const item = addItem(svc, '事项 A', ['条件一']);

@@ -10,6 +10,7 @@
  *
  * 契约只是记录，不阻断任何流程：这里不判定是否遵守契约，也不改变验收门禁。
  */
+import { buildChallenge, challengeRefutedUnresolved } from './challenge.js';
 import { changesForItem } from './changes.js';
 import { projectChecks } from './checks.js';
 import { DomainError } from './errors.js';
@@ -347,6 +348,7 @@ export const WORK_RECONCILE_CODES = [
   'no_evidence',
   'check_failed',
   'check_stale',
+  'challenge_refuted',
   'change_after_contract',
   'open_finding',
   'unanswered_inquiry',
@@ -361,6 +363,7 @@ export const WORK_RECONCILE_SEVERITY: Record<WorkReconcileCode, WorkReconcileSev
   no_evidence: 'blocking',
   check_failed: 'blocking',
   check_stale: 'blocking',
+  challenge_refuted: 'blocking',
   change_after_contract: 'warning',
   open_finding: 'warning',
   unanswered_inquiry: 'warning',
@@ -541,7 +544,9 @@ export function unacknowledgedBlockingDeviations(
  *
  * 只读、不产生事件：
  * - 没有契约时只给一条 contract_missing(info)，accept 维持原行为；
- * - blocking 只覆盖契约内条件的硬事实缺口（未满足、无证据、检查失败 / 过期）；
+ * - blocking 只覆盖契约内条件的硬事实缺口（未满足、无证据、检查失败 / 过期、未解决反证）；
+ * - challenge_refuted 只看当前契约引用的条件：最后一次 survived 之后仍有 refuted 才算未解决，
+ *   unknown 不解决；ack 后保留 severity / counts，只有新的 survived 才让偏差消失；
  * - 契约后的改动、未处置发现、未回答问询先按 warning；
  * - 固定 code 顺序，再按 entityId / message 排序，同一 revision 输出稳定。
  */
@@ -581,6 +586,12 @@ export function buildWorkReconcile(state: ProjectState, itemId: string): WorkRec
       `记录回合契约：rdhub work contract ${item.name} --criterion <id> --intent <文本> --stop <文本> --reason <原因>`,
     );
   } else {
+    const challengeCoverage = new Map(
+      buildChallenge(state, item.id).criteria.map((coverage) => [
+        coverage.criterionId,
+        coverage,
+      ]),
+    );
     for (const criterion of contract.criteria) {
       const label = `${criterion.description}（${criterion.id}）`;
       if (criterion.status !== 'met') {
@@ -613,6 +624,15 @@ export function buildWorkReconcile(state: ProjectState, itemId: string): WorkRec
           criterion.id,
           `契约验收条件的检查已过期：${label}`,
           `重跑检查：rdhub check ${item.name} --criterion ${criterion.id} -- <命令>`,
+        );
+      }
+      const coverage = challengeCoverage.get(criterion.id);
+      if (coverage !== undefined && challengeRefutedUnresolved(coverage)) {
+        pushDeviation(
+          'challenge_refuted',
+          criterion.id,
+          `契约验收条件存在未解决的反证（refuted）：${label}`,
+          `复核反证并记录 survived：rdhub challenge record ${item.name} --criterion ${criterion.id} --method <方法> --outcome survived --attempt "<尝试>" --reason <原因>；或确认接受：rdhub work ack ${item.name} --code challenge_refuted --entity ${criterion.id} --reason <原因>`,
         );
       }
     }

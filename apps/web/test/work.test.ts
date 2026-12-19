@@ -472,6 +472,27 @@ describe('回合对账展示', () => {
     expect(text).not.toContain('- 未确认');
   });
 
+  it('challenge_refuted 按 blocking 展示，ack 后仍显示确认理由', () => {
+    const refuted = reconcile({
+      deviations: [deviation({ code: 'challenge_refuted' })],
+    });
+    const text = workReconcileLines(refuted).join('\n');
+    expect(text).toContain('[blocking · 阻断] challenge_refuted（反证未解决）');
+    expect(text).toContain('entity=crit_1');
+    expect(text).toContain('未确认');
+
+    const acked = reconcile({
+      deviations: [
+        deviation({
+          code: 'challenge_refuted',
+          acknowledged: true,
+          ackReason: '已复核反证，仍接受',
+        }),
+      ],
+    });
+    expect(workReconcileLines(acked).join('\n')).toContain('已确认：已复核反证，仍接受');
+  });
+
   it('空状态与无契约各有明确文案', () => {
     expect(workReconcileLines(reconcile()).join('\n')).toContain(
       '（无偏差：契约承诺与当前事实一致。）',
@@ -576,6 +597,29 @@ describe('偏差确认（ack）表单', () => {
     ).toContain('还没有回合契约');
   });
 
+  it('challenge_refuted 可回填并只构造 acknowledge_work_deviation', () => {
+    const currentChallenge = reconcile({
+      deviations: [deviation({ code: 'challenge_refuted' })],
+    });
+    const deviationEntry = currentChallenge.deviations[0]!;
+    const form = workDeviationAckForm(deviationEntry);
+    expect(form).toEqual({ code: 'challenge_refuted', entityId: 'crit_1', reason: '' });
+    expect(workDeviationAckError({ ...form, reason: '接受' }, currentChallenge)).toBeNull();
+    expect(
+      workDeviationAckCommand(
+        'item_1',
+        { ...form, entityId: ' crit_1 ', reason: '  已复核  ' },
+        currentChallenge,
+      ),
+    ).toEqual({
+      type: 'acknowledge_work_deviation',
+      itemId: 'item_1',
+      code: 'challenge_refuted',
+      entityId: 'crit_1',
+      reason: '已复核',
+    });
+  });
+
   it('提交只构造 acknowledge_work_deviation 并去空白', () => {
     const command = workDeviationAckCommand('item_1', {
       ...validForm,
@@ -608,6 +652,29 @@ describe('accept 门禁与裁决表单', () => {
     expect(reason).toContain('1 条未确认的 blocking 偏差');
     expect(reason).toContain('criterion_unmet@crit_1');
     expect(reason).not.toContain('change_after_contract');
+  });
+
+  it('challenge_refuted 未确认时阻断 accept，确认后放行', () => {
+    const refuted = reconcile({
+      deviations: [deviation({ code: 'challenge_refuted' })],
+    });
+    expect(workAcceptBlockedReason(refuted)).toContain('challenge_refuted@crit_1');
+    expect(
+      workVerdictFormError({ verdict: 'accept', reason: '完成', goal: '' }, refuted),
+    ).toContain('WORK_CONTRACT_DEVIATION');
+    expect(
+      workAcceptBlockedReason(
+        reconcile({
+          deviations: [
+            deviation({
+              code: 'challenge_refuted',
+              acknowledged: true,
+              ackReason: '复核后接受',
+            }),
+          ],
+        }),
+      ),
+    ).toBeNull();
   });
 
   it('已确认 blocking、warning / info 或空偏差不阻断 accept', () => {

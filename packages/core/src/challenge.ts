@@ -6,7 +6,8 @@
  * - 记录挑战只追加事件，不改事项状态、验收条件、证据或进度；
  * - method / outcome 是固定枚举；attempt 必填并进入投影；
  * - 按验收条件给出覆盖状态、计数与固定排序；unknown 不算通过；
- * - 本轮不把任何挑战当门禁，后续只对 refuted 追责；
+ * - 反证投影本身不做门禁；未解决的 refuted 由 reconcile/v1 作为 blocking 偏差消费，
+ *   人可以 ack 留下接受理由，新的 survived 会让偏差消失；
  * - 坏 payload 跳过，不伪造默认值。
  */
 import type { Command } from './commands.js';
@@ -217,6 +218,24 @@ export function challengeSummaryFor(
     counts: { refuted: 0, survived: 0, unknown: 0 },
   };
   return challengeSummaryOf({ coverage, latestChangeRevision, latestReviewRevision });
+}
+
+/**
+ * 该条件是否存在未解决的反证：最后一次 survived 之后仍有 refuted。
+ *
+ * 口径：按历史顺序扫描，refuted 置为未解决，survived 清除，unknown 不改变状态。
+ * 因此「refuted → unknown」仍未解决，「refuted → survived」才算解决；
+ * 只看最新一次 outcome 会把 unknown 误当成已解决。
+ */
+export function challengeRefutedUnresolved(
+  coverage: ChallengeCriterionCoverage,
+): boolean {
+  let unresolved = false;
+  for (const record of coverage.history) {
+    if (record.outcome === 'refuted') unresolved = true;
+    else if (record.outcome === 'survived') unresolved = false;
+  }
+  return unresolved;
 }
 
 /** 反证投影的全局计数。 */

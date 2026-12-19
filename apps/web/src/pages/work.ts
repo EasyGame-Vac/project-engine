@@ -29,6 +29,7 @@ export const WORK_RECONCILE_CODE_LABEL: Record<WorkReconcileCode, string> = {
   no_evidence: '缺少证据',
   check_failed: '检查未通过',
   check_stale: '检查已过期',
+  challenge_refuted: '反证未解决',
   change_after_contract: '契约后改动',
   open_finding: '未处置发现',
   unanswered_inquiry: '未回答问询',
