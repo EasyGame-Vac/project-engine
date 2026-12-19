@@ -97,6 +97,52 @@ describe('判断请求 judgment/v1', () => {
     expect(svc.state.events).toHaveLength(eventCount);
   });
 
+  it('信封带完成策略现状与未满足项：无策略为空，有策略引用同一投影；只读且稳定', () => {
+    const svc = makeService();
+    const version = addNode(svc, svc.state.project.rootId, '策略版本', { type: 'version' });
+    const itemId = addNode(svc, version, '策略事项', { status: 'in_progress' });
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: itemId,
+      description: '测试通过',
+      required: true,
+    });
+    const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+    submitForReview(svc, itemId);
+
+    const empty = judgment(svc, itemId);
+    expect(empty.decision).not.toBeNull();
+    expect(empty.policy.empty).toBe(true);
+    expect(empty.policy.source).toBeNull();
+    expect(empty.policy.requirements).toEqual([]);
+    expect(empty.policy.hints).toEqual([]);
+    expect(empty.policy.satisfied).toBe(true);
+
+    svc.dispatch({
+      type: 'record_completion_policy',
+      versionId: version,
+      requirements: ['require_check'],
+      reason: '本版必须有新鲜检查',
+    });
+    const before = JSON.stringify(svc.state);
+
+    const first = judgment(svc, itemId);
+    const second = judgment(svc, itemId);
+    expect(first.policy.empty).toBe(false);
+    expect(first.policy.source?.versionId).toBe(version);
+    expect(first.policy.satisfied).toBe(false);
+    expect(first.policy.unmetTotal).toBe(1);
+    expect(first.policy.requirements.map((entry) => entry.code)).toEqual(['require_check']);
+    expect(first.policy.requirements[0]!.unmet[0]!.criterionId).toBe(criterionId);
+    expect(first.policy.requirements[0]!.closeHint).toContain('rdhub check');
+    expect(first.policy.hints.map((hint) => hint.code)).toEqual(['require_check']);
+
+    // 同一 revision 与 generatedAt 输出稳定；只读，不产生事件。
+    expect(second).toEqual(first);
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+    expect(JSON.stringify(svc.state)).toBe(before);
+  });
+
   it('review 事项逐条必要条件给出证据、最新检查（含 fail / stale）、最近改动、历史发现与可证伪提示', () => {
     const svc = makeService();
     const item = addNode(svc, svc.state.project.rootId, '待验收事项', {

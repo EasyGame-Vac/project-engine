@@ -21,10 +21,16 @@ import type {
   BriefGap,
   BriefInquiries,
   BriefNext,
+  BriefPolicy,
   BriefVersionQa,
 } from './brief.js';
 import { CHECK_OUTPUT_LIMIT, type CriterionCheck } from './checks.js';
 import type { Command } from './commands.js';
+import type {
+  CompletionPolicyOutcome,
+  CompletionPolicySource,
+  CompletionRequirementSource,
+} from './completion-policy.js';
 import type { DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import { resolvePlanTarget, type PlanCheckFinding } from './plan.js';
@@ -36,6 +42,7 @@ import type { ReviewIndependence } from './review.js';
 import type { CommandContext } from './runtime.js';
 import type {
   AcceptanceResult,
+  CompletionRequirementCode,
   LifecycleStatus,
   ProgressKind,
   ProjectState,
@@ -196,6 +203,52 @@ export interface AssignmentSubmissionContract {
   steps: string[];
 }
 
+/** 作业单里的一条未满足策略项：原样搬运 completion-policy/v1 的现状。 */
+export interface AssignmentPolicyUnmet {
+  itemId: string;
+  itemName: string;
+  criterionId: string;
+  criterionDescription: string;
+  /** 现状来源的原始状态，不做二次语义判断。 */
+  outcome: CompletionPolicyOutcome;
+  /** 最新检查命令；没有检查时为 null。 */
+  command: string | null;
+  /** 固定关闭命令；来自策略投影，不在这里重写。 */
+  closeHint: string;
+  source: CompletionRequirementSource;
+  factId: string | null;
+  independence: ReviewIndependence | null;
+  independenceBasis: 'actor_snapshot' | null;
+}
+
+/** 作业单里的单条策略要求：状态 / 关闭提示 / 未满足项（各自限量）。 */
+export interface AssignmentPolicyRequirement {
+  code: CompletionRequirementCode;
+  source: CompletionRequirementSource;
+  satisfied: boolean;
+  /** 固定关闭提示；与策略投影逐字一致。 */
+  closeHint: string;
+  /** 本次检查的条目数。 */
+  checked: number;
+  unmet: AssignmentSection<AssignmentPolicyUnmet>;
+}
+
+/**
+ * 作业单的 policy 分节：completion-policy/v1 的定长切片。
+ *
+ * 来源版本与逐条要求都来自同一投影；没有策略时 empty=true、source=null、
+ * requirements 为空，不伪造要求。
+ */
+export interface AssignmentPolicy {
+  /** 有效策略来源；没有策略时为 null。 */
+  source: CompletionPolicySource | null;
+  requirements: AssignmentSection<AssignmentPolicyRequirement>;
+  satisfied: boolean;
+  empty: boolean;
+  /** 未满足总数（含展示省略）。 */
+  unmetTotal: number;
+}
+
 /** 作业单：brief / work / verify / capture 的定长切片 + 提交合同。 */
 export interface WorkAssignment {
   schemaVersion: typeof ASSIGNMENT_SCHEMA_VERSION;
@@ -235,6 +288,8 @@ export interface WorkAssignment {
     hints: AssignmentSection<CaptureContextHint>;
     inquiries: AssignmentSection<BriefInquiries['entries'][number]>;
   };
+  /** completion-policy/v1 切片：来源版本、逐条要求、现状、关闭提示与截断。 */
+  policy: AssignmentPolicy;
   submission: AssignmentSubmissionContract;
 }
 
@@ -272,6 +327,43 @@ function nextOf(next: BriefNext, limit: number): BriefNext {
     primary: next.primary,
     allowed: next.allowed.slice(0, limit).map((action) => ({ ...action })),
     forbidden: next.forbidden.slice(0, limit).map((action) => ({ ...action })),
+  };
+}
+
+/**
+ * 策略分节：只切片同一 completion-policy/v1 投影，不重新评估。
+ *
+ * - requirements 按 limit 截断，total 保留截断前数量；
+ * - 每条要求的 unmet 同样按 limit 截断，total 含投影自身的展示省略；
+ * - 没有策略时 source=null、requirements 为空。
+ */
+function policyOf(policy: BriefPolicy, limit: number): AssignmentPolicy {
+  const requirements: AssignmentPolicyRequirement[] = policy.requirements.map(
+    (requirement) => {
+      const total = requirement.unmet.length + requirement.omitted;
+      const entries = requirement.unmet
+        .slice(0, limit)
+        .map((entry) => ({ ...entry }));
+      return {
+        code: requirement.code,
+        source: requirement.source,
+        satisfied: requirement.satisfied,
+        closeHint: requirement.closeHint,
+        checked: requirement.checked,
+        unmet: {
+          entries,
+          total,
+          truncated: total > entries.length,
+        },
+      };
+    },
+  );
+  return {
+    source: policy.source === null ? null : { ...policy.source },
+    requirements: sectionOf(requirements, limit),
+    satisfied: policy.satisfied,
+    empty: policy.empty,
+    unmetTotal: policy.unmetTotal,
   };
 }
 
@@ -477,6 +569,7 @@ export function buildWorkAssignment(
         limit,
       ),
     },
+    policy: policyOf(episode.contract.policy, limit),
     submission: submissionContractOf(state, itemId),
   };
 }

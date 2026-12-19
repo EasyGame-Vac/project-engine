@@ -6,6 +6,11 @@ import {
   type AlignmentSupportGoalView,
   type AlignmentUnmappedGoal,
 } from './alignment.js';
+import {
+  buildCompletionPolicy,
+  type CompletionPolicyProjection,
+  type CompletionRequirementSource,
+} from './completion-policy.js';
 import { buildWorkReconcile, type WorkReconcileDeviation } from './contract.js';
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
@@ -32,6 +37,7 @@ import type {
   AcceptanceResult,
   BlockedReason,
   BlockedReasonType,
+  CompletionRequirementCode,
   CriterionStatus,
   DomainEvent,
   Evidence,
@@ -329,6 +335,36 @@ export interface BriefInquiries {
   truncated: boolean;
 }
 
+/**
+ * 开工包里的完成策略提示：只引用未满足要求，不新增提示码。
+ *
+ * code 直接复用 completion-policy/v1 的既有要求码；closeHint 也来自同一投影，
+ * 这里不重新判定，也不生成新的规则词表。
+ */
+export interface BriefPolicyHint {
+  code: CompletionRequirementCode;
+  source: CompletionRequirementSource;
+  /** 该要求下未满足的条数（含投影展示上限之外省略的条数）。 */
+  unmet: number;
+  /** 固定关闭提示；与策略投影逐字一致。 */
+  closeHint: string;
+}
+
+/**
+ * 开工包里的完成策略：直接复用 completion-policy/v1 投影。
+ *
+ * 只读提示：不改变缺口规则、下一步或任何命令合法性。
+ * 没有策略时 empty=true、requirements / hints 为空，行为与未引入策略时一致。
+ */
+export interface BriefPolicy extends CompletionPolicyProjection {
+  /**
+   * 未满足要求的提示；code 复用要求码，不新增提示码。
+   *
+   * 缺口规则保持固定：策略未满足不会伪造 BriefGap，而是通过这里引用同一投影。
+   */
+  hints: BriefPolicyHint[];
+}
+
 /** 开工包契约偏差默认上限：只带最需要关注的偏差，避免长契约淹没开工事实。 */
 export const BRIEF_CONTRACT_DEVIATION_LIMIT = 5;
 
@@ -404,6 +440,8 @@ export interface WorkBrief {
   inquiries: BriefInquiries;
   /** 当前事项的契约偏差（含已确认）；只读提示，不重算 reconcile 规则。 */
   contractDeviations: BriefContractDeviations;
+  /** 当前事项继承的完成策略；只读提示，未满足项不改变缺口规则。 */
+  policy: BriefPolicy;
   /** 自 sinceRevision 以来的相关变更；仅在调用方传入 sinceRevision 时出现。 */
   changes?: BriefChanges;
 }
@@ -643,6 +681,33 @@ function buildBriefContractDeviations(
     entries,
     total: deviations.length,
     truncated: deviations.length > entries.length,
+  };
+}
+
+/**
+ * 构建开工包完成策略：直接消费 completion-policy/v1，不重算要求规则。
+ *
+ * hints 只从同一投影派生：每条未满足要求一条，code 复用要求码。
+ * 缺口规则保持固定，策略未满足不新增 BriefGapCode。
+ */
+function buildBriefPolicy(state: ProjectState, itemId: string): BriefPolicy {
+  const projection = buildCompletionPolicy(state, itemId);
+  return {
+    ...projection,
+    target: { ...projection.target },
+    source: projection.source === null ? null : { ...projection.source },
+    requirements: projection.requirements.map((requirement) => ({
+      ...requirement,
+      unmet: requirement.unmet.map((entry) => ({ ...entry })),
+    })),
+    hints: projection.requirements
+      .filter((requirement) => !requirement.satisfied)
+      .map((requirement) => ({
+        code: requirement.code,
+        source: requirement.source,
+        unmet: requirement.unmet.length + requirement.omitted,
+        closeHint: requirement.closeHint,
+      })),
   };
 }
 
@@ -1393,6 +1458,7 @@ export function buildWorkBrief(
   );
   const inquiries = buildBriefInquiries(state, itemInquiryScope(state, item.id));
   const contractDeviations = buildBriefContractDeviations(state, item.id);
+  const policy = buildBriefPolicy(state, item.id);
 
   const brief: WorkBrief = {
     schemaVersion: BRIEF_SCHEMA_VERSION,
@@ -1432,6 +1498,7 @@ export function buildWorkBrief(
     memory,
     inquiries,
     contractDeviations,
+    policy,
     ...(changes === undefined ? {} : { changes }),
   };
   // 未决清单依赖已构建的合同（验收条件 / 依赖 / 风险范围），最后再回填线程摘要。

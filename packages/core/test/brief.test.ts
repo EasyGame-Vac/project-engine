@@ -20,6 +20,7 @@ import {
   type AlignmentMapClauseInput,
   type AlignmentMapSupportGoalInput,
   type Command,
+  type CompletionRequirementCode,
   type ProjectState,
   type VersionBrief,
   type WorkBrief,
@@ -1810,5 +1811,100 @@ describe('开工包契约偏差 contractDeviations（只读投影）', () => {
       'no_evidence',
     ]);
     expect(second).toEqual(first);
+  });
+});
+
+describe('开工包完成策略 policy（只读引用，不新增缺口规则）', () => {
+  function recordPolicy(
+    svc: ReturnType<typeof makeService>,
+    versionId: string,
+    requirements: CompletionRequirementCode[] = ['require_check'],
+  ): void {
+    svc.dispatch({
+      type: 'record_completion_policy',
+      versionId,
+      requirements,
+      reason: '本版必须有新鲜检查',
+    });
+  }
+
+  function policyFixture(
+    svc: ReturnType<typeof makeService>,
+    criteria = 1,
+  ): { version: string; item: string; criterionIds: string[] } {
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '策略事项', { status: 'in_progress' });
+    const criterionIds: string[] = [];
+    for (let index = 0; index < criteria; index += 1) {
+      svc.dispatch({
+        type: 'add_criterion',
+        nodeId: item,
+        description: `条件 ${index}`,
+        required: true,
+      });
+      criterionIds.push(svc.state.items[item]!.criteria.at(-1)!.id);
+    }
+    return { version, item, criterionIds };
+  }
+
+  it('无策略时为空；有策略时引用同一投影的未满足项与关闭提示，不新增缺口', () => {
+    const svc = makeService();
+    const { version, item, criterionIds } = policyFixture(svc);
+    const criterionId = criterionIds[0]!;
+
+    const withoutPolicy = brief(svc.state, item);
+    expect(withoutPolicy.policy.empty).toBe(true);
+    expect(withoutPolicy.policy.source).toBeNull();
+    expect(withoutPolicy.policy.requirements).toEqual([]);
+    expect(withoutPolicy.policy.hints).toEqual([]);
+    expect(withoutPolicy.policy.satisfied).toBe(true);
+
+    recordPolicy(svc, version);
+    const due = brief(svc.state, item);
+    expect(due.policy.empty).toBe(false);
+    expect(due.policy.source?.versionId).toBe(version);
+    expect(due.policy.satisfied).toBe(false);
+    expect(due.policy.unmetTotal).toBe(1);
+    expect(due.policy.requirements.map((entry) => entry.code)).toEqual(['require_check']);
+    expect(due.policy.requirements[0]!.unmet[0]!.criterionId).toBe(criterionId);
+    expect(due.policy.requirements[0]!.closeHint).toContain('rdhub check');
+    // hints 复用要求码与同一关闭提示，不新增提示词表。
+    expect(due.policy.hints).toEqual([
+      {
+        code: 'require_check',
+        source: 'check',
+        unmet: 1,
+        closeHint: due.policy.requirements[0]!.closeHint,
+      },
+    ]);
+    // 缺口规则保持固定：记录策略不改变任何既有缺口。
+    expect(due.gaps).toEqual(withoutPolicy.gaps);
+
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+    const satisfied = brief(svc.state, item);
+    expect(satisfied.policy.satisfied).toBe(true);
+    expect(satisfied.policy.hints).toEqual([]);
+    expect(satisfied.policy.unmetTotal).toBe(0);
+  });
+
+  it('同一 revision 输出稳定且只读：不产生事件、不改 state', () => {
+    const svc = makeService();
+    const { version, item } = policyFixture(svc, 2);
+    recordPolicy(svc, version, ['require_check', 'require_verification']);
+    const before = JSON.stringify(svc.state);
+    const eventCount = svc.state.events.length;
+
+    const first = brief(svc.state, item);
+    const second = brief(svc.state, item);
+    expect(second).toEqual(first);
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(svc.state.events).toHaveLength(eventCount);
   });
 });

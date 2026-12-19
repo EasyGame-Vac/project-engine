@@ -16,6 +16,7 @@ import {
   projectChecks,
   ProjectService,
   type Command,
+  type CompletionRequirementCode,
 } from '../src/index.js';
 import { FIXED_START, addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
 
@@ -141,6 +142,75 @@ describe('作业单 assignment/v1', () => {
     // 默认 limit 复用固定分节预算。
     const defaulted = buildWorkAssignment(svc.state, item, { generatedAt: GENERATED_AT });
     expect(defaulted.brief.criteria.entries).toHaveLength(ASSIGNMENT_SECTION_LIMIT);
+  });
+
+  it('policy 分节：来源版本、逐条要求、现状与关闭提示都按 limit 截断；无策略为空', () => {
+    const svc = makeService('策略作业单');
+    const version = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+    const item = addNode(svc, version, '登录事项');
+    const criterionIds = [1, 2, 3].map((index) =>
+      addCriterion(svc, item, `条件 ${index}`),
+    );
+
+    const withoutPolicy = buildWorkAssignment(svc.state, item, { generatedAt: GENERATED_AT });
+    expect(withoutPolicy.policy).toEqual({
+      source: null,
+      requirements: { entries: [], total: 0, truncated: false },
+      satisfied: true,
+      empty: true,
+      unmetTotal: 0,
+    });
+
+    const requirements: CompletionRequirementCode[] = [
+      'require_check',
+      'require_verification',
+    ];
+    svc.dispatch({
+      type: 'record_completion_policy',
+      versionId: version,
+      requirements,
+      reason: '本版必须有新鲜检查与验证',
+    });
+
+    const assignment = buildWorkAssignment(svc.state, item, {
+      generatedAt: GENERATED_AT,
+      limit: 1,
+    });
+    expect(assignment.policy.source?.versionId).toBe(version);
+    expect(assignment.policy.source?.eventId.length).toBeGreaterThan(0);
+    expect(assignment.policy.empty).toBe(false);
+    expect(assignment.policy.satisfied).toBe(false);
+    // require_check / require_verification 各 3 条必要条件。
+    expect(assignment.policy.unmetTotal).toBe(6);
+    expect(assignment.policy.requirements.entries).toHaveLength(1);
+    expect(assignment.policy.requirements.total).toBe(2);
+    expect(assignment.policy.requirements.truncated).toBe(true);
+
+    const first = assignment.policy.requirements.entries[0]!;
+    expect(first.code).toBe('require_check');
+    expect(first.source).toBe('check');
+    expect(first.satisfied).toBe(false);
+    expect(first.checked).toBe(3);
+    expect(first.closeHint).toContain('rdhub check');
+    expect(first.unmet.entries).toHaveLength(1);
+    expect(first.unmet.total).toBe(3);
+    expect(first.unmet.truncated).toBe(true);
+    expect(first.unmet.entries[0]!.criterionId).toBe(criterionIds[0]);
+    expect(first.unmet.entries[0]!.closeHint).toContain(
+      `rdhub check ${item} --criterion ${criterionIds[0]}`,
+    );
+
+    // 默认 limit：两条要求都放得下，不再截断。
+    const defaulted = buildWorkAssignment(svc.state, item, { generatedAt: GENERATED_AT });
+    expect(defaulted.policy.requirements.entries).toHaveLength(2);
+    expect(defaulted.policy.requirements.truncated).toBe(false);
+
+    // 同一 revision 输出稳定。
+    const repeated = buildWorkAssignment(svc.state, item, {
+      generatedAt: GENERATED_AT,
+      limit: 1,
+    });
+    expect(JSON.stringify(repeated)).toBe(JSON.stringify(assignment));
   });
 
   it('limit 必须是正整数；版本目标明确拒绝', () => {

@@ -8,6 +8,7 @@ import {
   type BriefGap,
   type BriefInquiries,
   type BriefMemory,
+  type BriefPolicy,
   type BriefVersionQa,
   type WorkBrief,
 } from './brief.js';
@@ -152,6 +153,11 @@ export interface Judgment {
     status: LifecycleStatus;
   };
   /**
+   * 完成策略现状与未满足项；直接来自开工包的同一 completion-policy/v1 投影。
+   * 没有策略时 empty=true，requirements / hints 为空。
+   */
+  policy: BriefPolicy;
+  /**
    * 待判断请求；只有 review 事项才有。
    * 其它状态一律为 null，并在 reason 说明原因，不伪造请求。
    */
@@ -273,6 +279,7 @@ export function buildJudgment(
       name: item.name,
       status: item.status,
     },
+    policy: brief.policy,
     sources: { ...SOURCES },
   };
 
