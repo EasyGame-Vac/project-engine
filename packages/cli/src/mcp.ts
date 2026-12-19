@@ -15,6 +15,9 @@ import {
   SCOPE_REASON_MAX_LENGTH,
   SCOPE_RESOLUTIONS,
   SCOPE_TARGET_KINDS,
+  SUBMISSION_OPERATION_LIMIT,
+  SUBMISSION_OPERATION_TYPES,
+  SUBMISSION_SCHEMA_VERSION,
   buildAskContext,
   buildAskProposalCommand,
   buildAuditContext,
@@ -23,6 +26,7 @@ import {
   buildCaptureProposalCommand,
   buildConverge,
   buildScope,
+  buildWorkAssignment,
   buildJudgment,
   buildDeliveryJudgment,
   buildExperienceContext,
@@ -40,6 +44,7 @@ import {
   compileConvergeDraft,
   compileVersionDraftStructure,
   compileVersionDraftWiring,
+  compileWorkSubmission,
   createSystemContext,
   diffVersionDraft,
   isBlockingDraftGap,
@@ -75,6 +80,7 @@ import {
   type VersionDraftDiffEntry,
   type VersionDraftGap,
   type VersionRecord,
+  type WorkAssignment,
 } from '@project-engine/core';
 import { HubClient, HubError } from './client.js';
 
@@ -904,6 +910,65 @@ const REALITY_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const WORK_ASSIGNMENT_NAME = 'work_assignment';
+const PROPOSE_SUBMISSION_NAME = 'propose_submission';
+
+/**
+ * 作业工具：读只调用 core 的 buildWorkAssignment，写只把 submission/v1
+ * 交给 core 的 compileWorkSubmission 并落成一条 record_proposal；
+ * MCP 不复制规则，也不提供批准 / 应用 / 完成 / 裁决入口。
+ */
+const WORK_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: WORK_ASSIGNMENT_NAME,
+    description:
+      '读取作业单 assignment/v1：brief / work / verification / capture 的定长切片 + submission 合同（白名单操作、上限、模板与后续步骤）。只读；与 CLI `rdhub work assign` 同源。limit 只截断各分节（total / truncated 保留），不改变事实与 revision。不写库、不产生事件。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        item: {
+          type: 'string',
+          minLength: 1,
+          description: '事项 id 或唯一名称。',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description: '每节条数上限（正整数）；省略时使用 assignment/v1 默认值。',
+        },
+      },
+      required: ['item'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: PROPOSE_SUBMISSION_NAME,
+    description:
+      `把作业提交落成提案：${SUBMISSION_SCHEMA_VERSION} 结构与白名单操作由 core 校验（只支持 ${SUBMISSION_OPERATION_TYPES.join(' / ')}，最多 ${SUBMISSION_OPERATION_LIMIT} 条），在同一 revision 重建作业单校验槽位 / 基线 / 上限，再复用命令层预演，只构造一条 record_proposal 交给命令层写入。只写提案：不执行内嵌命令，不批准、不应用，不暴露完成 / 裁决入口。dryRun 时只校验并返回摘要，不写入。`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        item: {
+          type: 'string',
+          minLength: 1,
+          description: '事项 id 或唯一名称；与提交 item 同时存在时必须一致。',
+        },
+        submission: {
+          type: 'object',
+          description:
+            '提交对象（submission/v1：{ schemaVersion, item?, reason, intent?, baseRevision?, proposalId?, planId?, operations }）。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '可选：只校验并返回提案摘要，不写入。',
+        },
+      },
+      required: ['item', 'submission'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -920,6 +985,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...CONVERGE_TOOL_DEFINITIONS,
     ...REQUIREMENT_TOOL_DEFINITIONS,
     ...REALITY_TOOL_DEFINITIONS,
+    ...WORK_TOOL_DEFINITIONS,
   ];
 }
 
@@ -2271,6 +2337,126 @@ async function proposeReality(
   };
 }
 
+/**
+ * 作业单：只读 getState 后调用 core 的 buildWorkAssignment，与 CLI `rdhub work assign` 同源。
+ * generatedAt 注入 project.updatedAt，同一 revision 输出稳定；不写库、不产生事件、不改 revision。
+ */
+async function workAssignment(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<WorkAssignment> {
+  const tool = WORK_ASSIGNMENT_NAME;
+  const args = input as Record<string, unknown>;
+  const itemRef = requireScopeString(args['item'], 'item', tool);
+  const limit = optionalScopeLimit(args['limit'], tool);
+
+  const state = await backend.getState();
+  return buildWorkAssignment(state, itemRef, {
+    generatedAt: state.project.updatedAt,
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+interface ProposeSubmissionOutput {
+  ok: true;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  itemId: string;
+  commands: number;
+  blocking: number;
+  warning: number;
+  diff: ProposalDiffSummary;
+  /** 写入后的 revision；dryRun 时为 null。 */
+  revision: number | null;
+  eventIds: string[];
+}
+
+/**
+ * 提交提案：只构造并（可选）写入 record_proposal，不执行内嵌命令。
+ * 结构、引用、槽位 / 基线与 plan 检查全部复用 core 的 compileWorkSubmission，
+ * MCP 不新增规则或门禁，也不批准、不应用。
+ */
+async function proposeSubmission(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeSubmissionOutput> {
+  const tool = PROPOSE_SUBMISSION_NAME;
+  const args = input as Record<string, unknown>;
+  const itemRef = requireScopeString(args['item'], 'item', tool);
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', { tool, field: 'dryRun' });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+  // 同一 state 上重建作业单：槽位 / 基线 / 上限与 CLI work submit 同口径。
+  const assignment = buildWorkAssignment(state, itemRef, {
+    generatedAt: state.project.updatedAt,
+  });
+  const compiled = compileWorkSubmission(
+    state,
+    {
+      submission: args['submission'],
+      item: itemRef,
+      proposalId: context.ids.next('proposal'),
+      assignment,
+    },
+    context,
+  );
+  const itemId = assignment.target.id;
+
+  if (!compiled.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${compiled.blocking} 个 blocking finding（${compiled.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: compiled.proposalId,
+        planId: compiled.planId,
+        baselineRevision: compiled.baselineRevision,
+        itemId,
+        commands: compiled.commands.length,
+        blocking: compiled.blocking,
+        warning: compiled.warning,
+        findings: compiled.findings,
+      },
+    );
+  }
+
+  const summary = {
+    ok: true as const,
+    proposalId: compiled.proposalId,
+    planId: compiled.planId,
+    baselineRevision: compiled.baselineRevision,
+    itemId,
+    commands: compiled.commands.length,
+    blocking: compiled.blocking,
+    warning: compiled.warning,
+    diff: compiled.diff,
+  };
+
+  if (dryRun) {
+    return { ...summary, dryRun: true, revision: null, eventIds: [] };
+  }
+
+  const result = await backend.dispatch(compiled.command, compiled.baselineRevision);
+  return {
+    ...summary,
+    dryRun: false,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -2339,6 +2525,10 @@ async function callTool(
       output = await realityContext(backend, args);
     } else if (name === PROPOSE_REALITY_NAME) {
       output = await proposeReality(backend, args);
+    } else if (name === WORK_ASSIGNMENT_NAME) {
+      output = await workAssignment(backend, args);
+    } else if (name === PROPOSE_SUBMISSION_NAME) {
+      output = await proposeSubmission(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }
