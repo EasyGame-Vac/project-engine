@@ -31,6 +31,7 @@ AI 的天然倾向是「能跑就继续跑」——沿着自己找到的方向�
 - **验收门禁**：`complete` 要求处于 `review`、必要验收条件全部 `met`、必要子目标完成，且验收前必须有证据；
 - **验收检查**：`check` 在本地执行命令并把命令、退出码与输出尾部记为事实；必要条件的检查失败或过期会阻断完成，没有检查时保持原行为；
 - **作业单与结果回收**：`assignment/v1` 组合开工 / 工作 / 验证 / 收工投影并给出提交合同；`submission/v1` 只把结果编译成一条提案，批准与应用仍由人完成；
+- **完成契约**：人把完成前必须满足的标准记在版本上，完成时在验收之后检查（版本还要先有 ship 裁决）；策略满足不是验收通过，未知不算满足；
 - **提案审批**：计划先记录为提案事实，批准只授权这份具体命令集、不执行；应用按 `planId` 一次性落库，Agent 的不可逆命令必须引用已批准提案；
 - **事件流**：每次写入记录 actor、原因与时间，可审计、可复盘；
 - **版本 / 目标 / 事项 / 系统**：版本管理目标，事项可关联多个系统；
@@ -100,6 +101,8 @@ node packages/cli/bin/rdhub.mjs reality context <版本> --limit 5
 node packages/cli/bin/rdhub.mjs reality propose --from reality-draft.json
 node packages/cli/bin/rdhub.mjs work assign <事项> --json > assignment.json
 node packages/cli/bin/rdhub.mjs work submit <事项> --from result.json
+node packages/cli/bin/rdhub.mjs policy <版本>
+node packages/cli/bin/rdhub.mjs policy record <版本> --require require_check --reason "本版本完成标准"
 node packages/cli/bin/rdhub.mjs show <节点>
 node packages/cli/bin/rdhub.mjs status <节点> in_progress
 node packages/cli/bin/rdhub.mjs progress <叶节点> 60
@@ -1006,6 +1009,39 @@ brief / work / verify / capture 投影，每节有上限并显式保留 `total /
 执行证明；`submit_evidence` 可以按既有命令标记条件 `met`，但完成仍要过验收门禁与 `complete_node`。
 MCP 对应 `work_assignment`（只读）与 `propose_submission`（只写提案，不批准、不应用）；
 Web 事项详情有同源「作业单」分节。协议口径见 [实现决策](docs/实现决策.md) §54。
+
+### 完成契约：人声明标准，完成时检查，满足不是验收
+
+```bash
+# 1. 记录策略（人执行；Agent 会被命令层拒绝）：1–8 条要求码，最新一条完全替换旧策略
+node packages/cli/bin/rdhub.mjs policy record <版本> \
+  --require require_check --require require_independent_review \
+  --reason "本版本完成前必须满足的标准"
+
+# 2. 读回（只读）：来源版本 / 事件 / 记录者 / 逐条要求现状 / 未满足项与关闭命令
+node packages/cli/bin/rdhub.mjs policy <版本|事项>
+node packages/cli/bin/rdhub.mjs policy <版本> --json
+
+# 3. 预演：走同一命令层，显示这条策略落地后会卡住多少必要条件，不落库
+node packages/cli/bin/rdhub.mjs policy record <版本> \
+  --require require_verification --reason "..." --dry-run
+
+# 4. 完成：验收通过之后才检查策略；版本还要先有针对当前 revision 的 ship 裁决
+node packages/cli/bin/rdhub.mjs complete <节点> --reason "验收与策略都通过"
+```
+
+要求码固定为 8 个：`require_check`、`require_independent_review`、`require_verification`、
+`require_challenge`、`require_no_open_findings`、`require_experience_pass`、
+`require_no_blocking_delivery`、`require_promise_proof_supported`；前五个约束事项 / 系统 / 版本子树，
+后三个只在版本目标上评估。策略记录在版本上，事项沿父链继承所属版本的最新策略，系统不继承；
+没有策略时默认不额外约束。
+
+**边界**：策略满足不是验收通过，也不是完成证明——`complete_node` 仍先要求 `review`、必要验收
+条件全 `met`、必要子目标完成；版本还要求当前 revision 的 ship 裁决。策略未满足不是 `hold`：
+它不改变交付裁决，也不会自动解除 `hold`；记录策略会推进 revision，使旧 ship 过期，补齐后要重新
+裁决。未知不算满足：没有检查 / 审查、`unknown`、`stale`、`unattempted`、`refuted` 都不通过；
+关闭提示只是下一条命令，不会自动执行。Agent 不能记录策略（`APPROVAL_REQUIRED`），只能只读消费，
+把未满足项当作待办。协议口径见 [实现决策](docs/实现决策.md) §55。
 
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
