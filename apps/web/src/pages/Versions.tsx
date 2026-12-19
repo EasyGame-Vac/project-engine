@@ -1,10 +1,13 @@
 import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
+  COMPLETION_POLICY_REASON_MAX_LENGTH,
+  COMPLETION_REQUIREMENT_CODES,
   DECLARED_PATHS_LIMIT,
   DomainError,
   REALITY_REASON_MAX_LENGTH,
   SCOPE_REASON_MAX_LENGTH,
+  buildCompletionPolicy,
   buildConverge,
   buildConvergeDraft,
   buildDeliveryJudgment,
@@ -93,6 +96,25 @@ import {
   type ScopeDecisionForm,
 } from './scope';
 import {
+  COMPLETION_REQUIREMENT_TEXT,
+  EMPTY_COMPLETION_POLICY_FORM,
+  completionCloseCommands,
+  completionOutcomeLabel,
+  completionOutcomeTone,
+  completionPolicyCommand,
+  completionPolicyCommandText,
+  completionPolicyFormError,
+  completionPolicyHistory,
+  completionPolicyPreview,
+  completionPolicyRecordText,
+  completionPolicySourceText,
+  completionPolicySummaryText,
+  completionRequirementSummaryText,
+  toggleCompletionRequirement,
+  type CompletionPolicyForm,
+  type CompletionPolicyPreview,
+} from './completion';
+import {
   convergeCommandHints,
   convergeDraftView,
   convergePlanView,
@@ -170,7 +192,7 @@ import {
   requirementTruncationLines,
 } from './requirement';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'reality' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'reality' | 'completion' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -288,6 +310,13 @@ export function VersionsPage({
   const [declarationBusy, setDeclarationBusy] = useState(false);
   const [declarationError, setDeclarationError] = useState<string | null>(null);
   const [declarationNotice, setDeclarationNotice] = useState<string | null>(null);
+  const [completionForm, setCompletionForm] = useState<CompletionPolicyForm>(
+    EMPTY_COMPLETION_POLICY_FORM,
+  );
+  const [completionPreview, setCompletionPreview] = useState<CompletionPolicyPreview | null>(null);
+  const [completionError, setCompletionError] = useState<string | null>(null);
+  const [completionNotice, setCompletionNotice] = useState<string | null>(null);
+  const [completionBusy, setCompletionBusy] = useState(false);
   const writable = canWrite(me.role);
 
   const selected = versions.find((v) => v.id === versionId) ?? versions[0] ?? null;
@@ -458,6 +487,20 @@ export function VersionsPage({
         : null,
     [state, selected?.id],
   );
+  // 完成契约与 CLI `rdhub policy` 同源：只在该页签打开时消费 completion-policy/v1 投影。
+  const completionPolicy = useMemo(
+    () =>
+      selected && tab === 'completion' ? buildCompletionPolicy(state, selected.id) : null,
+    [state, selected?.id, tab],
+  );
+  const completionHistory = useMemo(
+    () =>
+      selected && tab === 'completion'
+        ? completionPolicyHistory(state.events, selected.id)
+        : [],
+    [state.events, selected?.id, tab],
+  );
+  const completionFormError = completionPolicyFormError(completionForm);
   useEffect(() => {
     if (!scope) return;
     const kind = scope.clauses.length > 0 ? 'clause' : 'goal';
@@ -676,6 +719,14 @@ export function VersionsPage({
     setDeclarationForm(EMPTY_REALITY_DECLARATION_FORM);
     setDeclarationError(null);
     setDeclarationNotice(null);
+  }, [selected?.id]);
+
+  useEffect(() => {
+    // 完成契约表单与预演结果属于当前版本；切换版本只清展示，不改服务端事实。
+    setCompletionForm(EMPTY_COMPLETION_POLICY_FORM);
+    setCompletionPreview(null);
+    setCompletionError(null);
+    setCompletionNotice(null);
   }, [selected?.id]);
 
   // 承诺答辩只读上下文直接消费 core promise-review/v1；Q&A 来自本页已加载的版本数据。
@@ -1638,6 +1689,59 @@ export function VersionsPage({
     })();
   };
 
+  /** 本地预演完成契约：走 core 命令层，不发请求、不落库。 */
+  const previewCompletionPolicy = () => {
+    if (!selected) return;
+    const preview = completionPolicyPreview(state, selected.id, completionForm, me.id);
+    setCompletionPreview(preview);
+    setCompletionError(preview.ok ? null : preview.error);
+    setCompletionNotice(null);
+  };
+
+  /**
+   * 记录完成契约：先本地校验；非法输入绝不发请求。
+   * 预演存在时必须仍是同一 revision，避免用过期影响误导。
+   */
+  const recordCompletionPolicy = () => {
+    if (!selected || !writable || completionBusy) return;
+    const invalid = completionPolicyFormError(completionForm);
+    if (invalid !== null) {
+      setCompletionError(invalid);
+      setCompletionNotice(null);
+      return;
+    }
+    if (completionPreview !== null && completionPreview.revision !== state.project.revision) {
+      setCompletionError(
+        `revision 已从 ${completionPreview.revision} 前进到 ${state.project.revision}，请重新预演`,
+      );
+      setCompletionNotice(null);
+      return;
+    }
+    let command: ReturnType<typeof completionPolicyCommand>;
+    try {
+      command = completionPolicyCommand(selected.id, completionForm);
+    } catch (caught) {
+      setCompletionError(caught instanceof Error ? caught.message : String(caught));
+      setCompletionNotice(null);
+      return;
+    }
+    setCompletionBusy(true);
+    setCompletionError(null);
+    setCompletionNotice(null);
+    void onRunCommands([command])
+      .then(() => {
+        setCompletionNotice('已记录完成契约（最新一条完全替换旧策略）；以刷新后的投影为准。');
+        setCompletionForm(EMPTY_COMPLETION_POLICY_FORM);
+        setCompletionPreview(null);
+      })
+      .catch((caught: unknown) => {
+        setCompletionError(caught instanceof Error ? caught.message : String(caught));
+      })
+      .finally(() => {
+        setCompletionBusy(false);
+      });
+  };
+
   const nameOf = (id: string | null) => (id ? entityName(state, id) : '—');
   const promiseNoAlignment = promiseReview ? promiseNoAlignmentText(promiseReview) : null;
   const promiseQaEmpty = promiseReview ? promiseQaEmptyText(promiseReview) : null;
@@ -1661,6 +1765,7 @@ export function VersionsPage({
       tab === 'converge' ||
       tab === 'requirement' ||
       tab === 'reality' ||
+      tab === 'completion' ||
       tab === 'draft'
     ) {
       return null;
@@ -1687,6 +1792,7 @@ export function VersionsPage({
           tab !== 'converge' &&
           tab !== 'requirement' &&
           tab !== 'reality' &&
+          tab !== 'completion' &&
           tab !== 'draft'
         }
         searchPlaceholder={
@@ -1823,6 +1929,12 @@ export function VersionsPage({
                 工程现实{' '}
                 <span className={`tab-count${(reality?.counts.hints ?? 0) > 0 ? ' is-warn' : ''}`}>
                   {reality ? reality.counts.hints : '—'}
+                </span>
+              </button>
+              <button type="button" className={tab === 'completion' ? 'tab active' : 'tab'} onClick={() => setTab('completion')}>
+                完成契约{' '}
+                <span className={`tab-count${(completionPolicy?.unmetTotal ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {completionPolicy ? completionPolicy.unmetTotal : '—'}
                 </span>
               </button>
               <button type="button" className={tab === 'draft' ? 'tab active' : 'tab'} onClick={() => setTab('draft')}>
@@ -4791,6 +4903,299 @@ export function VersionsPage({
                             onClick={submitPathDeclaration}
                           >
                             {declarationBusy ? '提交中…' : '声明路径'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </section>
+            ) : null}
+
+            {tab === 'completion' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>完成契约</h2>
+                    <p className="muted small">
+                      只读消费 core 的 completion-policy/v1：策略声明在版本上，事项沿父链继承当前有效策略。
+                      页面只展示来源、逐条要求与未满足项，不重算通过与否；关闭命令原样来自投影。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {completionPolicy
+                        ? `${completionPolicy.schemaVersion} · revision ${completionPolicy.revision}`
+                        : '—'}
+                    </span>
+                    <Tag tone="neutral">只读投影</Tag>
+                  </div>
+                </div>
+
+                {completionPolicy === null ? (
+                  <p className="muted small">还没有选中版本。</p>
+                ) : (
+                  <>
+                    {completionPolicy.empty ? (
+                      <div className="notice">
+                        <b>该版本还没有完成契约</b>
+                        <p className="muted small">
+                          没有策略事件时默认不额外约束；在下方记录一条策略即可开始。
+                        </p>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="version-accept-list">
+                          <div>
+                            <span>来源</span>
+                            <b>{completionPolicySourceText(completionPolicy)}</b>
+                          </div>
+                          <div>
+                            <span>原因</span>
+                            <b>{completionPolicy.source?.reason ?? '—'}</b>
+                          </div>
+                          <div>
+                            <span>结论</span>
+                            <b className={completionPolicy.satisfied ? undefined : 'is-warn-text'}>
+                              {completionPolicySummaryText(completionPolicy)}
+                            </b>
+                          </div>
+                        </div>
+
+                        {completionPolicy.requirements.map((entry) => (
+                          <div key={entry.code} className="completion-requirement">
+                            <div className="finding-head">
+                              <Tag tone={entry.satisfied ? 'ok' : 'warn'}>
+                                {entry.satisfied ? '已满足' : '未满足'}
+                              </Tag>
+                              <b>{COMPLETION_REQUIREMENT_TEXT[entry.code].label}</b>
+                              <code>{entry.code}</code>
+                              <span className="muted small">
+                                {completionRequirementSummaryText(entry)}
+                              </span>
+                            </div>
+                            <p className="muted small">
+                              {COMPLETION_REQUIREMENT_TEXT[entry.code].detail}
+                            </p>
+                            {entry.unmet.length === 0 ? null : (
+                              <ul className="mission-list">
+                                {entry.unmet.map((unmetEntry, index) => (
+                                  <li
+                                    key={`${unmetEntry.itemId}:${unmetEntry.criterionId}:${
+                                      unmetEntry.factId ?? index
+                                    }`}
+                                  >
+                                    <div className="finding-head">
+                                      <Tag
+                                        tone={completionOutcomeTone(
+                                          unmetEntry.source,
+                                          unmetEntry.outcome,
+                                        )}
+                                      >
+                                        {completionOutcomeLabel(
+                                          unmetEntry.source,
+                                          unmetEntry.outcome,
+                                        )}
+                                      </Tag>
+                                      <span>{unmetEntry.itemName}</span>
+                                      <code>{unmetEntry.itemId}</code>
+                                      {unmetEntry.criterionId.length === 0 ? (
+                                        <span className="muted small">
+                                          {unmetEntry.criterionDescription}
+                                        </span>
+                                      ) : (
+                                        <span className="muted small">
+                                          {unmetEntry.criterionDescription}（
+                                          {unmetEntry.criterionId}）
+                                        </span>
+                                      )}
+                                    </div>
+                                    {unmetEntry.command === null ? null : (
+                                      <p className="muted small">
+                                        最近检查命令：<code>{unmetEntry.command}</code>
+                                      </p>
+                                    )}
+                                    <div className="completion-command">
+                                      <code>{unmetEntry.closeHint}</code>
+                                      <button
+                                        type="button"
+                                        className="ghost"
+                                        onClick={() => copyText(unmetEntry.closeHint)}
+                                      >
+                                        复制关闭命令
+                                      </button>
+                                    </div>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                            {entry.omitted > 0 ? (
+                              <p className="muted small">… 另有 {entry.omitted} 条未显示</p>
+                            ) : null}
+                          </div>
+                        ))}
+
+                        {completionCloseCommands(completionPolicy).length === 0 ? null : (
+                          <div className="modal-actions">
+                            <button
+                              type="button"
+                              className="ghost"
+                              onClick={() =>
+                                copyText(
+                                  completionCloseCommands(completionPolicy).join('\n'),
+                                )
+                              }
+                            >
+                              复制全部关闭命令（
+                              {completionCloseCommands(completionPolicy).length}）
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      策略历史（{completionHistory.length}）
+                    </h3>
+                    {completionHistory.length === 0 ? (
+                      <p className="muted small">（还没有策略记录）</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {completionHistory.map((record) => (
+                          <li key={record.eventId}>
+                            <div className="finding-head">
+                              <Tag
+                                tone={
+                                  record.eventId === completionPolicy.source?.eventId
+                                    ? 'ok'
+                                    : 'neutral'
+                                }
+                              >
+                                {record.eventId === completionPolicy.source?.eventId
+                                  ? '当前有效'
+                                  : '历史'}
+                              </Tag>
+                              <span className="muted small">
+                                {completionPolicyRecordText(record)}
+                              </span>
+                            </div>
+                            <p>{record.reason}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    {writable ? (
+                      <div className="qa-form version-qa-form">
+                        <h2>记录完成契约</h2>
+                        <p className="muted small">
+                          只能由人记录；最新一条完全替换旧策略。要求 1–
+                          {COMPLETION_REQUIREMENT_CODES.length} 条，原因去空白后 1–
+                          {COMPLETION_POLICY_REASON_MAX_LENGTH} 字。
+                        </p>
+                        <div className="completion-checks">
+                          {COMPLETION_REQUIREMENT_CODES.map((code) => (
+                            <label key={code} className="completion-check">
+                              <input
+                                type="checkbox"
+                                checked={completionForm.requirements.includes(code)}
+                                onChange={() => {
+                                  setCompletionForm((current) =>
+                                    toggleCompletionRequirement(current, code),
+                                  );
+                                  setCompletionPreview(null);
+                                  setCompletionError(null);
+                                }}
+                              />
+                              <span>
+                                <b>{COMPLETION_REQUIREMENT_TEXT[code].label}</b>{' '}
+                                <code>{code}</code>
+                                <br />
+                                <span className="muted small">
+                                  {COMPLETION_REQUIREMENT_TEXT[code].detail}
+                                </span>
+                              </span>
+                            </label>
+                          ))}
+                        </div>
+                        <label className="field field-wide">
+                          <span>
+                            原因（必填，去空白后 1–{COMPLETION_POLICY_REASON_MAX_LENGTH} 字）
+                          </span>
+                          <textarea
+                            rows={2}
+                            value={completionForm.reason}
+                            onChange={(event) => {
+                              setCompletionForm((current) => ({
+                                ...current,
+                                reason: event.target.value,
+                              }));
+                              setCompletionPreview(null);
+                              setCompletionError(null);
+                            }}
+                            placeholder="为什么这些要求是完成的前提"
+                          />
+                        </label>
+                        {completionFormError !== null &&
+                        (completionForm.requirements.length > 0 ||
+                          completionForm.reason.trim().length > 0) ? (
+                          <p className="notice notice-warn">
+                            本地校验：{completionFormError}
+                          </p>
+                        ) : null}
+                        {completionPreview === null ? null : completionPreview.ok ? (
+                          <div className="notice notice-ok">
+                            <b>预演通过（未落库）</b>
+                            <p className="muted small">
+                              基准 revision {completionPreview.revision} → 预演 revision{' '}
+                              {completionPreview.nextRevision}；影响：
+                              {completionPreview.policy?.satisfied
+                                ? '当前没有未满足的必要条件'
+                                : `${completionPreview.policy?.unmetTotal ?? 0} 条必要条件会被卡住`}
+                            </p>
+                          </div>
+                        ) : (
+                          <p className="notice notice-warn">
+                            预演失败：{completionPreview.error}
+                          </p>
+                        )}
+                        {completionError === null ? null : (
+                          <p className="notice notice-warn">{completionError}</p>
+                        )}
+                        {completionNotice === null ? null : (
+                          <p className="notice notice-ok">{completionNotice}</p>
+                        )}
+                        <div className="modal-actions">
+                          <button
+                            type="button"
+                            disabled={completionBusy}
+                            onClick={previewCompletionPolicy}
+                          >
+                            预演（不发请求）
+                          </button>
+                          {completionFormError === null ? (
+                            <button
+                              type="button"
+                              className="ghost"
+                              onClick={() =>
+                                copyText(
+                                  completionPolicyCommandText(
+                                    selected.id,
+                                    completionForm,
+                                  ),
+                                )
+                              }
+                            >
+                              复制 CLI 命令
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="primary"
+                            disabled={completionBusy}
+                            onClick={recordCompletionPolicy}
+                          >
+                            {completionBusy ? '提交中…' : '记录策略'}
                           </button>
                         </div>
                       </div>

@@ -9852,3 +9852,59 @@ input[type='range'] {
 .assignment-steps code {
   overflow-wrap: anywhere;
 }
+
+/* ---------------- 完成契约：要求块、勾选与关闭命令 ---------------- */
+.completion-requirement {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+
+.completion-requirement .finding-head {
+  margin-bottom: 4px;
+}
+
+.completion-command {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.completion-command code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.completion-command button {
+  flex: none;
+}
+
+.completion-checks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 8px;
+}
+
+.completion-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 12.5px;
+}
+
+.completion-check input {
+  margin-top: 3px;
+}
+
+.completion-check code {
+  font-size: 11px;
+}

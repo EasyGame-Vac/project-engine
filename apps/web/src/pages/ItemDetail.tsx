@@ -16,6 +16,7 @@ import {
   buildCaptureContext,
   buildCaptureProposalCommand,
   buildChallenge,
+  buildCompletionPolicy,
   buildJudgment,
   buildReviewPacket,
   buildVerification,
@@ -139,6 +140,14 @@ import {
   verificationFormError,
   type VerificationForm,
 } from './verification';
+import {
+  completionCloseCommands,
+  completionOutcomeLabel,
+  completionOutcomeTone,
+  completionPolicySourceText,
+  completionPolicySummaryText,
+  completionRequirementLabel,
+} from './completion';
 import {
   assignmentErrorText,
   assignmentJsonText,
@@ -843,6 +852,18 @@ export function ItemDetailPage({
     if (!selectedNodeId || !state.items[selectedNodeId]) return null;
     return buildJudgment(state, selectedNodeId, { generatedAt: state.project.updatedAt });
   }, [state, selectedNodeId]);
+  // 完成契约来自 completion-policy/v1：事项沿父链继承所属版本的有效策略；只读，不写事件。
+  const completionPolicy = useMemo(
+    () =>
+      selectedNodeId && state.items[selectedNodeId] !== undefined
+        ? buildCompletionPolicy(state, selectedNodeId)
+        : null,
+    [state, selectedNodeId],
+  );
+  const completionCommands = useMemo(
+    () => (completionPolicy === null ? [] : completionCloseCommands(completionPolicy)),
+    [completionPolicy],
+  );
   // 证据核对上下文来自 core 的 audit-context/v1（与 CLI `rdhub audit context` 同一函数）；
   // 非 review 事项不构建，分节显示显式空态。diff 工件在 Web 无法读取，全部显式不可用。
   const auditContext = useMemo(() => {
@@ -2235,6 +2256,117 @@ export function ItemDetailPage({
     );
 
   /**
+   * 完成契约分节：只读 completion-policy/v1。
+   * 策略由所属版本声明，页面只展示来源、逐条要求、未满足项与关闭命令，不直接写入。
+   */
+  const completionPanel =
+    completionPolicy === null ? null : (
+      <div className="panel">
+        <div className="between">
+          <h2>完成契约</h2>
+          <span className="muted small">
+            {completionPolicy.schemaVersion} · revision {completionPolicy.revision}
+          </span>
+        </div>
+        <p className="muted small">
+          来自 completion-policy/v1 只读投影：策略由所属版本声明，事项沿父链继承；
+          这里只展示未满足项与关闭命令，不直接写入。声明或调整策略在版本页进行。
+        </p>
+        {completionPolicy.empty ? (
+          <p className="muted small">所属版本还没有声明完成契约，默认不额外约束。</p>
+        ) : (
+          <>
+            <div className="version-accept-list">
+              <div>
+                <span>来源</span>
+                <b>{completionPolicySourceText(completionPolicy)}</b>
+              </div>
+              <div>
+                <span>版本</span>
+                <b>
+                  {versionName(completionPolicy.source?.versionId ?? null) ??
+                    completionPolicy.source?.versionId ??
+                    '—'}
+                </b>
+              </div>
+              <div>
+                <span>原因</span>
+                <b>{completionPolicy.source?.reason ?? '—'}</b>
+              </div>
+              <div>
+                <span>结论</span>
+                <b className={completionPolicy.satisfied ? undefined : 'is-warn-text'}>
+                  {completionPolicySummaryText(completionPolicy)}
+                </b>
+              </div>
+            </div>
+
+            {completionPolicy.requirements.map((entry) => (
+              <div key={entry.code} className="completion-requirement">
+                <div className="finding-head">
+                  <Tag tone={entry.satisfied ? 'ok' : 'warn'}>
+                    {entry.satisfied ? '已满足' : '未满足'}
+                  </Tag>
+                  <b>{completionRequirementLabel(entry.code)}</b>
+                  <code>{entry.code}</code>
+                  <span className="muted small">检查 {entry.checked} 条</span>
+                </div>
+                {entry.unmet.length === 0 ? null : (
+                  <ul className="finding-list">
+                    {entry.unmet.map((unmet, index) => (
+                      <li
+                        key={`${unmet.itemId}:${unmet.criterionId}:${unmet.factId ?? index}`}
+                      >
+                        <div className="finding-head">
+                          <Tag tone={completionOutcomeTone(unmet.source, unmet.outcome)}>
+                            {completionOutcomeLabel(unmet.source, unmet.outcome)}
+                          </Tag>
+                          <span>{unmet.itemName}</span>
+                          <code className="finding-id">{unmet.itemId}</code>
+                        </div>
+                        <p className="muted small">
+                          {unmet.criterionDescription}
+                          {unmet.criterionId.length === 0
+                            ? ''
+                            : ` · 条件 ${unmet.criterionId}`}
+                        </p>
+                        <div className="completion-command">
+                          <code>{unmet.closeHint}</code>
+                          <button
+                            type="button"
+                            className="ghost"
+                            onClick={() => copyText(unmet.closeHint)}
+                          >
+                            复制关闭命令
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {entry.omitted > 0 ? (
+                  <p className="muted small">… 另有 {entry.omitted} 条未显示</p>
+                ) : null}
+              </div>
+            ))}
+
+            {completionCommands.length === 0 ? null : (
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="ghost"
+                  onClick={() => copyText(completionCommands.join('\n'))}
+                >
+                  复制全部关闭命令（{completionCommands.length}）
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    );
+
+  /**
    * 证据核对分节：条件 / 证据 / 检查 / 改动全部来自 audit-context/v1；
    * 草案预演与提案命令来自 buildAuditProposalCommand（与 CLI `audit propose` 同源）。
    * 页面只负责分组、文案与输入，不重算任何审查规则。
@@ -3585,6 +3717,7 @@ export function ItemDetailPage({
         {tab !== 'goals' && tab !== 'changes' && tab !== 'reviews' ? timeline : null}
         {tab !== 'goals' && tab !== 'history' && tab !== 'reviews' ? changeTimeline : null}
         {tab === 'all' || tab === 'reviews' ? preReviewPanel : null}
+        {tab === 'all' ? completionPanel : null}
         {tab === 'all' || tab === 'reviews' ? judgmentPanel : null}
         {tab === 'all' || tab === 'reviews' ? auditPanel : null}
         {tab === 'all' || tab === 'reviews' ? challengePanel : null}
