@@ -1,5 +1,13 @@
 import { z } from 'zod';
-import { WORK_RECONCILE_CODES, type Command } from '@project-engine/core';
+import {
+  CHALLENGE_ATTEMPT_MAX_LENGTH,
+  CHALLENGE_EVIDENCE_LIMIT,
+  CHALLENGE_METHODS,
+  CHALLENGE_OUTCOMES,
+  CHALLENGE_REASON_MAX_LENGTH,
+  WORK_RECONCILE_CODES,
+  type Command,
+} from '@project-engine/core';
 
 /**
  * 命令协议：与 @project-engine/core 的 Command 一一对应。
@@ -513,6 +521,21 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     outcome: z.enum(['pass', 'fail', 'unknown']),
     // 与 core 同口径：去空白后 1–2000 字。
     reason: z.string().trim().min(1).max(2000),
+  }),
+  z.object({
+    type: z.literal('record_challenge'),
+    itemId: z.string().min(1),
+    criterionId: z.string().trim().min(1),
+    // 与 core 同口径：固定四种方法。
+    method: z.enum(CHALLENGE_METHODS),
+    // 与 core 同口径：固定三种结论；unknown 不算通过。
+    outcome: z.enum(CHALLENGE_OUTCOMES),
+    // 与 core 同口径：去空白后 1–2000 字。
+    attempt: z.string().trim().min(1).max(CHALLENGE_ATTEMPT_MAX_LENGTH),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(CHALLENGE_REASON_MAX_LENGTH),
+    // 可选证据 id：最多 20 条；非空 / 去重 / 归属由命令层校验。
+    evidenceIds: z.array(z.string().trim().min(1)).max(CHALLENGE_EVIDENCE_LIMIT).optional(),
   }),
   z.object({
     type: z.literal('record_requirement'),

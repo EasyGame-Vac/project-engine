@@ -8,6 +8,7 @@
  */
 
 import type { Command } from './commands.js';
+import type { ChallengeMethod, ChallengeOutcome } from './challenge.js';
 import type { WorkReconcileCode } from './contract.js';
 import type { ReviewCriterionSnapshot, ReviewFinding, ReviewVerdict } from './review.js';
 
@@ -284,7 +285,8 @@ export type DomainEventType =
   | 'experience.recorded'
   | 'requirement.recorded'
   | 'decision.recorded'
-  | 'decision.resolved';
+  | 'decision.resolved'
+  | 'challenge.recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -590,6 +592,26 @@ export interface ExperienceRecordedPayload {
   reason: string;
   /** 记录时被观察的 revision；事件自身提交后项目 revision 为 +1。 */
   reviewedRevision: number;
+}
+
+// ---------------------------------------------------------------------------
+// 反证记录：challenge.recorded 事件的 payload
+// ---------------------------------------------------------------------------
+
+/**
+ * challenge.recorded 事件 payload。
+ *
+ * 挑战 id 即事件 id，不建实体表。
+ * 只追加反证尝试事实，不改事项状态、验收条件、证据或进度。
+ */
+export interface ChallengeRecordedPayload {
+  itemId: string;
+  criterionId: string;
+  method: ChallengeMethod;
+  outcome: ChallengeOutcome;
+  attempt: string;
+  reason: string;
+  evidenceIds: string[];
 }
 
 // ---------------------------------------------------------------------------

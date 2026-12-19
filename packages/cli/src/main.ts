@@ -7,6 +7,8 @@ import {
   AUDIT_DIFF_LIMIT,
   CHANGE_FILE_LIMIT,
   CHANGE_SUMMARY_LIMIT,
+  CHALLENGE_METHODS,
+  CHALLENGE_OUTCOMES,
   CHECK_OUTPUT_LIMIT,
   FINDING_RESOLUTIONS,
   FINDING_SCHEMA_VERSION,
@@ -43,6 +45,7 @@ import {
   buildBrief,
   buildCaptureContext,
   buildCaptureProposalCommand,
+  buildChallenge,
   buildConverge,
   buildConvergeDraft,
   buildDecisions,
@@ -101,6 +104,8 @@ import {
   findExpectation,
   findInquiry,
   findProposal,
+  isChallengeMethod,
+  isChallengeOutcome,
   isFindingReviewDate,
   hasVersionDraftEntities,
   isItemActive,
@@ -154,6 +159,7 @@ import {
   type BriefInquiries,
   type BriefMemory,
   type BriefVersionQa,
+  type ChallengeProjection,
   type ConvergePlan,
   type DeliveryReview,
   type Handoff,
@@ -365,6 +371,13 @@ const HELP = `研发中台 CLI（rdhub）
   work ack <事项> --code <code> --entity <id> --reason <原因> [--json]
                                        确认一条当前契约偏差：只追加 work.deviation_acknowledged，
                                        不改事项 / 条件 / 证据 / 状态；旧确认在新契约下不再适用
+  challenge <事项> [--json]            反证投影 challenge/v1：每条验收条件的覆盖状态、计数与固定排序
+                                       （只读；unknown 不算通过，本轮不作为门禁）
+  challenge record <事项> --criterion <条件> --method <方法> --outcome <结论>
+         --attempt "..." --reason "..." [--evidence <证据>]... [--dry-run] [--json]
+                                       记录反证尝试：只追加 challenge.recorded，不改事项 / 条件 / 证据 / 进度；
+                                       method 为 counterexample|test|inspection|question，
+                                       outcome 为 refuted|survived|unknown；--dry-run 只预演不落库
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
                                        回合裁决：接受完成 / 打回返工 / 改向；--dry-run 只预演不落库；
                                        accept 前检查最新审查：当前有效的 reject 会拒绝（REVIEW_REJECTED），
@@ -3529,6 +3542,53 @@ function renderAuditContext(context: AuditContext): string {
   lines.push(`  提示：${context.boundary.hints}`);
   lines.push(`  草案：${context.boundary.draft}`);
   lines.push(`  结论：${context.boundary.conclusion}`);
+  return lines.join('\n');
+}
+
+/** 反证投影的人读输出：每条条件的覆盖状态、最新尝试与历史计数；unknown 显式标出不算通过。 */
+function renderChallenge(projection: ChallengeProjection, itemName?: string): string {
+  const lines: string[] = [];
+  const title =
+    itemName === undefined ? projection.itemId : `${itemName}（${projection.itemId}）`;
+  lines.push(`挑战投影：${title}  (${projection.schemaVersion})`);
+  lines.push(
+    `  revision：${projection.revision}  条件：${projection.counts.criteria} 条  挑战：${projection.counts.total} 条`,
+  );
+  lines.push(
+    `  挑战计数：refuted ${projection.counts.refuted} / survived ${projection.counts.survived} / unknown ${projection.counts.unknown}  未覆盖 ${projection.counts.unrecorded}`,
+  );
+  lines.push(
+    `  方法计数：${CHALLENGE_METHODS.map(
+      (method) => `${method} ${projection.counts.byMethod[method]}`,
+    ).join(' · ')}`,
+  );
+  if (projection.criteria.length === 0) {
+    lines.push('  （该事项没有验收条件）');
+    return lines.join('\n');
+  }
+  for (const entry of projection.criteria) {
+    const description = entry.description ?? '（条件已不存在）';
+    lines.push(`  [${entry.status}] ${entry.criterionId}  ${description}`);
+    lines.push(
+      `      计数：refuted ${entry.counts.refuted} / survived ${entry.counts.survived} / unknown ${entry.counts.unknown}（共 ${entry.history.length} 次）`,
+    );
+    const latest = entry.latest;
+    if (latest === null) {
+      lines.push('      最新：（无挑战记录）');
+      continue;
+    }
+    lines.push(
+      `      最新：${latest.challengeId} · ${latest.method} → ${latest.outcome} · r${latest.projectRevision} · ${latest.recordedAt}`,
+    );
+    lines.push(`      尝试：${latest.attempt}`);
+    lines.push(`      理由：${latest.reason}`);
+    if (latest.evidenceIds.length > 0) {
+      lines.push(`      证据：${latest.evidenceIds.join('、')}`);
+    }
+  }
+  lines.push(
+    '  说明：挑战只记录反证尝试，不是门禁；unknown 不算通过，本轮不据挑战阻断或推进事项。',
+  );
   return lines.join('\n');
 }
 
@@ -7211,6 +7271,135 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 反证投影：只读 challenge/v1，不产生事件。
+   * 条件覆盖状态、计数与固定排序由 core 保证。
+   */
+  async challenge(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub challenge <事项> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`challenge 只支持事项：${target.name}`);
+    let projection: ChallengeProjection;
+    try {
+      projection = buildChallenge(state, target.id);
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(projection);
+      return;
+    }
+    process.stdout.write(`${renderChallenge(projection, target.name)}\n`);
+  },
+
+  /**
+   * 记录反证尝试：只追加 challenge.recorded，不改事项 / 条件 / 证据 / 进度。
+   * 存在性、条件归属、枚举、attempt / reason 与证据归属都由命令层校验；
+   * --dry-run 在本地走同一命令层预演，不落库。
+   */
+  async 'challenge record'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub challenge record <事项> --criterion <条件> --method <方法> --outcome <结论> --attempt "..." --reason "..." [--evidence <证据>]... [--dry-run] [--json]',
+      );
+    }
+    const criterionId = flagString(args.flags, 'criterion')?.trim();
+    if (!criterionId) fail('必须给出 --criterion <验收条件 id>');
+    const method = flagString(args.flags, 'method');
+    if (method === undefined || !isChallengeMethod(method)) {
+      fail(`--method 必须是 ${CHALLENGE_METHODS.join('|')}`);
+    }
+    const outcome = flagString(args.flags, 'outcome');
+    if (outcome === undefined || !isChallengeOutcome(outcome)) {
+      fail(`--outcome 必须是 ${CHALLENGE_OUTCOMES.join('|')}`);
+    }
+    const attempt = flagString(args.flags, 'attempt');
+    if (attempt === undefined || attempt.trim().length === 0) {
+      fail('必须给出 --attempt <尝试内容>');
+    }
+    const reason = flagString(args.flags, 'reason');
+    if (reason === undefined || reason.trim().length === 0) fail('必须给出 --reason <原因>');
+    const evidenceIds = flagList(args.lists, 'evidence');
+    if (args.flags['evidence'] !== undefined && evidenceIds.length === 0) {
+      fail('--evidence 需要证据 id');
+    }
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) {
+      fail(`challenge record 只支持事项：${target.name}`);
+    }
+
+    const command: Command = {
+      type: 'record_challenge',
+      itemId: target.id,
+      criterionId,
+      method,
+      outcome,
+      attempt,
+      reason,
+      ...(evidenceIds.length === 0 ? {} : { evidenceIds }),
+    };
+
+    if (flagBool(args.flags, 'dry-run')) {
+      const simulation = simulatePlan(
+        state,
+        [command],
+        createSystemContext({ actor: { id: 'challenge-record', type: 'agent' } }),
+      );
+      if (!simulation.ok) {
+        const failure = simulation.failure!;
+        failDomain(new DomainError(failure.code, failure.message, failure.details));
+      }
+      const projection = buildChallenge(simulation.state, target.id);
+      if (flagBool(args.flags, 'json')) {
+        print({ ok: true, dryRun: true, revision: simulation.finalRevision, projection });
+        return;
+      }
+      process.stdout.write(
+        `反证尝试预演通过（不落库）：${target.name}（${target.id}）\n` +
+          `${renderChallenge(projection, target.name)}\n` +
+          `revision：${simulation.finalRevision}（未写入）\n`,
+      );
+      return;
+    }
+
+    const result = await sendCommand(ctx, project.id, command);
+    const event = (
+      result.events as Array<{
+        type?: string;
+        eventId?: string;
+        payload?: Record<string, unknown>;
+      }>
+    ).find((entry) => entry.type === 'challenge.recorded');
+    const challengeId = typeof event?.eventId === 'string' ? event.eventId : null;
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        revision: result.revision,
+        challengeId,
+        itemId: target.id,
+        criterionId,
+        method,
+        outcome,
+        attempt: attempt.trim(),
+        reason: reason.trim(),
+        evidenceIds,
+      });
+      return;
+    }
+    process.stdout.write(
+      `已记录反证尝试：${criterionId} → ${outcome} · ${target.name}（${target.id}） · revision ${result.revision}\n` +
+        `挑战：${challengeId ?? '（未知）'} · 方法：${method}\n` +
+        `尝试：${attempt.trim()}\n` +
+        `理由：${reason.trim()}\n` +
+        `提示：只追加事件，不改变事项 / 条件 / 证据 / 进度，也不作为门禁；用 rdhub challenge ${ref} 读回。\n`,
+    );
+  },
+
+  /**
    * 假设审查：只追加 assumption.reviewed，不改假设文本或任何实体字段。
    * 假设存在性 / 未撤回 / kind / status / 理由长度都由命令层校验。
    */
@@ -10532,6 +10721,8 @@ async function main(): Promise<void> {
   if (first === 'experience' && second === 'propose') key = 'experience propose';
   // requirement 默认是单段只读命令（requirement <版本>）；只有 requirement propose 才是写入子命令。
   if (first === 'requirement' && second === 'propose') key = 'requirement propose';
+  // challenge 默认是单段只读命令（challenge <事项>）；只有 challenge record 才是写入子命令。
+  if (first === 'challenge' && second === 'record') key = 'challenge record';
   // learn 默认是单段只读命令（learn [<版本>]）；只有 learn propose 才是写入子命令。
   if (first === 'learn' && second === 'propose') key = 'learn propose';
   // memory 默认是单段只读命令；memory add / memory retract / review / propose 才是写入 / 子命令。
