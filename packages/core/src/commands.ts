@@ -867,6 +867,49 @@ function kindOf(state: ProjectState, id: string): 'item' | 'system' | 'version' 
 }
 
 /**
+ * 完成策略是完成前置检查：未满足时拒绝，并给出可执行的关闭路径。
+ *
+ * 不替代 delivery.recorded：版本仍必须先有当前 ship 裁决；
+ * 策略未满足不是 hold，也不会改变任何交付裁决。
+ */
+function assertCompletionPolicySatisfied(
+  state: ProjectState,
+  entity: ItemRecord | SystemRecord | VersionRecord,
+): void {
+  const policy = evaluateCompletionPolicy(state, entity.id);
+  if (policy.satisfied) return;
+  const unmetRequirements = policy.requirements.filter((entry) => !entry.satisfied);
+  const allUnmet = unmetRequirements.flatMap((entry) => entry.unmet);
+  const shown = allUnmet.slice(0, COMPLETION_POLICY_UNMET_DISPLAY_LIMIT);
+  const closeHints = [...new Set(shown.map((entry) => entry.closeHint))];
+  const examples = shown
+    .slice(0, 3)
+    .map((entry) => `${entry.itemName}·${entry.criterionDescription}（${entry.outcome}）`)
+    .join('；');
+  throw new DomainError(
+    'COMPLETION_POLICY_UNMET',
+    `完成策略未满足（来源版本 ${policy.source?.versionId ?? '未知'}）：` +
+      `${allUnmet.length} 条必要条件未满足${examples.length === 0 ? '' : `，例如 ${examples}`}。` +
+      `关闭：${closeHints.slice(0, 3).join('；')}`,
+    {
+      nodeId: entity.id,
+      policySource: policy.source,
+      codes: unmetRequirements.map((entry) => entry.code),
+      requirements: unmetRequirements.map((entry) => ({
+        code: entry.code,
+        source: entry.source,
+        closeHint: COMPLETION_REQUIREMENT_CLOSE_HINTS[entry.code],
+        unmet: entry.unmet.length,
+      })),
+      unmet: shown,
+      unmetTotal: allUnmet.length,
+      truncated: allUnmet.length > shown.length,
+      closeHints,
+    },
+  );
+}
+
+/**
  * 命令入口：唯一允许的写入方式。
  * 命令协议保持兼容，内部按实体集合分发写入，不修改入参。
  */
@@ -1194,37 +1237,10 @@ export function execute(
         );
       }
       // 验收通过之后再看人声明的完成策略：默认空策略不改变任何行为。
-      const policy = evaluateCompletionPolicy(state, entity.id);
-      if (!policy.satisfied) {
-        const unmetRequirements = policy.requirements.filter((entry) => !entry.satisfied);
-        const allUnmet = unmetRequirements.flatMap((entry) => entry.unmet);
-        const shown = allUnmet.slice(0, COMPLETION_POLICY_UNMET_DISPLAY_LIMIT);
-        const closeHints = [...new Set(shown.map((entry) => entry.closeHint))];
-        const examples = shown
-          .slice(0, 3)
-          .map((entry) => `${entry.itemName}·${entry.criterionDescription}（${entry.outcome}）`)
-          .join('；');
-        throw new DomainError(
-          'COMPLETION_POLICY_UNMET',
-          `完成策略未满足（来源版本 ${policy.source?.versionId ?? '未知'}）：` +
-            `${allUnmet.length} 条必要条件未满足${examples.length === 0 ? '' : `，例如 ${examples}`}。` +
-            `关闭：${closeHints.slice(0, 3).join('；')}`,
-          {
-            nodeId: entity.id,
-            policySource: policy.source,
-            codes: unmetRequirements.map((entry) => entry.code),
-            requirements: unmetRequirements.map((entry) => ({
-              code: entry.code,
-              source: entry.source,
-              closeHint: COMPLETION_REQUIREMENT_CLOSE_HINTS[entry.code],
-              unmet: entry.unmet.length,
-            })),
-            unmet: shown,
-            unmetTotal: allUnmet.length,
-            truncated: allUnmet.length > shown.length,
-            closeHints,
-          },
-        );
+      // 版本级要求只在版本目标上评估；事项 / 系统不为版本的体验、交付面或承诺证明负责。
+      const completingVersion = kindOf(state, entity.id) === 'version';
+      if (!completingVersion) {
+        assertCompletionPolicySatisfied(state, entity);
       }
       if (kindOf(state, entity.id) === 'item') {
         const item = getItem(state, entity.id);
@@ -1240,8 +1256,10 @@ export function execute(
         }
       }
       // 版本完成是交付决定：验收通过还不够，必须有一次针对当前 revision 的 ship 裁决。
-      if (kindOf(state, entity.id) === 'version') {
+      // 策略只在 ship 裁决之外加严：先看 ship，再看版本级要求；未满足不是 hold。
+      if (completingVersion) {
         assertDeliveryShipCurrent(state, entity.id);
+        assertCompletionPolicySatisfied(state, entity);
       }
       const next = patchEntity(
         state,

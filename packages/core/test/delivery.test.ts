@@ -7,6 +7,7 @@ import {
   buildDeliveryJudgment,
   buildDeliveryReview,
   deliveryFindingKey,
+  deliveryShipStatus,
   latestDeliveryDecision,
   projectDeliveryDecisions,
   projectFindings,
@@ -150,6 +151,7 @@ describe('交付审查 delivery/v1', () => {
       'promise_clause_unproven',
       'requirement_missing',
       'requirement_assumption_open',
+      'completion_policy_unmet',
       'version_status',
     ]);
 
@@ -1511,5 +1513,83 @@ describe('版本完成门禁 assertDeliveryShipCurrent', () => {
     svc.dispatch({ type: 'change_status', nodeId: system, to: 'review' });
     svc.dispatch({ type: 'complete_node', nodeId: system });
     expect(svc.state.systems[system]!.status).toBe('completed');
+  });
+});
+
+describe('交付面与完成策略', () => {
+  it('ship 状态附带策略现状：未满足不自动 hold，补齐也不自动解除 hold', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'in_progress' });
+
+    const empty = deliveryShipStatus(svc.state, version);
+    expect(empty.state).toBe('missing');
+    expect(empty.policy).toEqual({
+      empty: true,
+      satisfied: true,
+      sourceEventId: null,
+      reason: null,
+      requirements: [],
+      unmetTotal: 0,
+    });
+
+    svc.dispatch({
+      type: 'record_completion_policy',
+      versionId: version,
+      requirements: ['require_experience_pass'],
+      reason: '体验必须 pass',
+    });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '先记录交付',
+    });
+
+    const current = deliveryShipStatus(svc.state, version);
+    expect(current.state).toBe('current');
+    expect(current.policy.empty).toBe(false);
+    expect(current.policy.satisfied).toBe(false);
+    expect(current.policy.requirements).toEqual([
+      { code: 'require_experience_pass', satisfied: false, unmet: 1 },
+    ]);
+    expect(current.policy.unmetTotal).toBe(1);
+    expect(current.policy.reason).toBe('体验必须 pass');
+
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'hold',
+      reason: '暂缓交付',
+    });
+    expect(deliveryShipStatus(svc.state, version).state).toBe('hold');
+
+    recordExperience(svc, version, 'login', 'pass');
+    const afterFix = deliveryShipStatus(svc.state, version);
+    expect(afterFix.policy.satisfied).toBe(true);
+    // hold 是人的明确表态：策略补齐不会自动解除。
+    expect(afterFix.state).toBe('hold');
+  });
+
+  it('交付审查显式展示未满足的策略；补齐后条目消失', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'in_progress' });
+    svc.dispatch({
+      type: 'record_completion_policy',
+      versionId: version,
+      requirements: ['require_experience_pass'],
+      reason: '体验必须 pass',
+    });
+
+    const review = delivery(svc.state, version);
+    const entry = review.blocking.find((item) => item.code === 'completion_policy_unmet');
+    expect(entry).toBeDefined();
+    expect(entry?.message).toContain('require_experience_pass');
+    expect(entry?.closeHint).toContain('rdhub experience');
+
+    recordExperience(svc, version, 'login', 'pass');
+    const after = delivery(svc.state, version);
+    expect(after.blocking.some((item) => item.code === 'completion_policy_unmet')).toBe(false);
   });
 });

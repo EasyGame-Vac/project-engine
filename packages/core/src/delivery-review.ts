@@ -1,6 +1,7 @@
 import { buildChallenge } from './challenge.js';
 import type { BriefVersionTarget, BuildWorkBriefOptions } from './brief.js';
 import { changesForItem } from './changes.js';
+import { buildCompletionPolicy } from './completion-policy.js';
 import { latestDeliveryDecision } from './delivery.js';
 import { buildExperienceContext } from './experience.js';
 import { projectFindings, type FindingRecord } from './findings.js';
@@ -63,7 +64,8 @@ export type DeliveryRuleCode =
   | 'experience_unknown'
   | 'promise_clause_unproven'
   | 'requirement_missing'
-  | 'requirement_assumption_open';
+  | 'requirement_assumption_open'
+  | 'completion_policy_unmet';
 
 export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'unfinished_items',
@@ -84,6 +86,7 @@ export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'promise_clause_unproven',
   'requirement_missing',
   'requirement_assumption_open',
+  'completion_policy_unmet',
   'version_status',
 ];
 
@@ -340,6 +343,13 @@ function proposalTouchesVersion(
 /** 交付审查选项：沿用版本开工包选项，另加复核点比较用的 today。 */
 export interface BuildDeliveryReviewOptions extends BuildWorkBriefOptions {
   today?: string;
+  /**
+   * 是否把版本完成策略现状作为审查条目展示；默认 true。
+   *
+   * 策略的 require_no_blocking_delivery 评估会以 false 构建内层审查，
+   * 避免「策略未满足」把自己算成交付 blocking 的自证循环。
+   */
+  completionPolicy?: boolean;
 }
 
 /**
@@ -819,6 +829,36 @@ export function buildDeliveryReview(
           closeHint: `rdhub requirement ${version.name} 查看假设与可证伪条件；补充证据或记录新论证取代它。审查是启发式的：只有交付裁决事实是 ship 门禁依据。`,
         },
         deliveryRank('requirement_assumption_open'),
+      );
+    }
+  }
+
+  // 交付级提醒：版本完成策略现状。只展示未满足项，不把策略变成 hold：
+  // 策略是完成前置检查，ship 裁决仍由 delivery.recorded 独立表达。
+  if (options.completionPolicy !== false) {
+    const policy = buildCompletionPolicy(state, version.id);
+    for (const requirement of policy.requirements) {
+      if (requirement.satisfied) continue;
+      const examples = requirement.unmet
+        .slice(0, 3)
+        .map((entry) => `${entry.itemName}·${entry.criterionDescription}（${entry.outcome}）`)
+        .join('；');
+      const first = requirement.unmet[0];
+      push(
+        {
+          code: 'completion_policy_unmet',
+          severity: 'blocking',
+          source: 'delivery',
+          message:
+            `版本「${version.name}」完成策略未满足：${requirement.code}` +
+            `（${requirement.unmet.length + requirement.omitted} 条）` +
+            `${examples.length === 0 ? '' : `，例如 ${examples}`}`,
+          entityId: version.id,
+          closeHint:
+            requirement.closeHint +
+            (first === undefined ? '' : `；例：${first.closeHint}`),
+        },
+        deliveryRank('completion_policy_unmet'),
       );
     }
   }

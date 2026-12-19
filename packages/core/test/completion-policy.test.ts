@@ -19,6 +19,7 @@ import {
 import {
   addNode,
   catchDomainError,
+  completeLeaf,
   FIXED_START,
   makeService,
   submitForReview,
@@ -135,6 +136,38 @@ function recordChallenge(
     outcome,
     attempt: `反证 ${outcome}`,
     reason: '尝试反驳',
+  });
+}
+
+function recordExperience(
+  svc: ProjectService,
+  versionId: string,
+  scenarioKey: string,
+  outcome: 'pass' | 'fail' | 'unknown',
+): void {
+  svc.dispatch({
+    type: 'record_experience',
+    versionId,
+    scenarioKey,
+    title: `场景 ${scenarioKey}`,
+    expectation: '预期结果',
+    description: '实际走查说明',
+    outcome,
+    reason: '策略测试观察',
+  });
+}
+
+function recordAlignment(
+  svc: ProjectService,
+  versionId: string,
+  clauses: Array<{ key: string; text: string; goalIds: string[] }>,
+): void {
+  svc.dispatch({
+    type: 'record_alignment',
+    versionId,
+    promise: svc.state.versions[versionId]!.description,
+    clauses,
+    reason: '记录映射',
   });
 }
 
@@ -300,6 +333,9 @@ describe('record_completion_policy', () => {
       'require_verification',
       'require_challenge',
       'require_no_open_findings',
+      'require_experience_pass',
+      'require_no_blocking_delivery',
+      'require_promise_proof_supported',
     ]);
     expect(COMPLETION_REQUIREMENT_SOURCES).toEqual({
       require_check: 'check',
@@ -307,6 +343,9 @@ describe('record_completion_policy', () => {
       require_verification: 'verification',
       require_challenge: 'challenge',
       require_no_open_findings: 'finding',
+      require_experience_pass: 'experience',
+      require_no_blocking_delivery: 'delivery',
+      require_promise_proof_supported: 'promise',
     });
   });
 });
@@ -689,6 +728,173 @@ describe('完成策略门禁：新要求码', () => {
     recordChallenge(svc, itemId, criterionId, 'survived');
     svc.dispatch({ type: 'complete_node', nodeId: itemId });
     expect(svc.state.items[itemId]!.status).toBe('completed');
+  });
+});
+
+describe('版本级要求码', () => {
+  function versionSetup(requirements: CompletionRequirementCode[]) {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    svc.dispatch({ type: 'change_status', nodeId: versionId, to: 'in_progress' });
+    recordPolicy(svc, versionId, requirements);
+    return { svc, versionId };
+  }
+
+  it('require_experience_pass：没有观察 / fail / unknown 未满足，pass 后满足', () => {
+    const { svc, versionId } = versionSetup(['require_experience_pass']);
+
+    let entry = requirementOf(svc, versionId, 'require_experience_pass');
+    expect(entry.satisfied).toBe(false);
+    expect(entry.unmet[0]!.outcome).toBe('none');
+
+    recordExperience(svc, versionId, 'login', 'fail');
+    entry = requirementOf(svc, versionId, 'require_experience_pass');
+    expect(entry.unmet[0]!.outcome).toBe('fail');
+
+    recordExperience(svc, versionId, 'login', 'unknown');
+    entry = requirementOf(svc, versionId, 'require_experience_pass');
+    expect(entry.unmet[0]!.outcome).toBe('unknown');
+
+    recordExperience(svc, versionId, 'login', 'pass');
+    entry = requirementOf(svc, versionId, 'require_experience_pass');
+    expect(entry.satisfied).toBe(true);
+    expect(entry.unmet).toEqual([]);
+  });
+
+  it('require_experience_pass：版本交付变化后旧观察不算 pass', () => {
+    const { svc, versionId } = versionSetup(['require_experience_pass']);
+    recordExperience(svc, versionId, 'login', 'pass');
+    expect(requirementOf(svc, versionId, 'require_experience_pass').satisfied).toBe(true);
+
+    svc.dispatch({ type: 'update_node', nodeId: versionId, patch: { goal: '新的交付' } });
+    const entry = requirementOf(svc, versionId, 'require_experience_pass');
+    expect(entry.satisfied).toBe(false);
+    expect(entry.unmet[0]!.outcome).toBe('stale');
+  });
+
+  it('require_no_blocking_delivery：有 blocking 未满足；清空后满足且不把自己算成 blocking', () => {
+    const { svc, versionId } = versionSetup(['require_no_blocking_delivery']);
+
+    const before = requirementOf(svc, versionId, 'require_no_blocking_delivery');
+    expect(before.satisfied).toBe(false);
+    expect(before.unmet.length).toBeGreaterThan(0);
+    // 内层审查关闭策略条目：策略未满足不能自证为自己未满足的原因。
+    expect(
+      before.unmet.some((entry) => entry.criterionDescription.includes('completion_policy_unmet')),
+    ).toBe(false);
+
+    const goalId = svc.dispatch({
+      type: 'create_goal',
+      name: '完成目标',
+      content: '目标内容',
+      scope: 'version',
+      versionId,
+    })[0]!.nodeId!;
+    svc.dispatch({ type: 'update_goal', goalId, patch: { status: 'completed', progress: 1 } });
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId,
+      expectation: '版本预期',
+      reason: '测试补齐预期',
+    });
+
+    const after = requirementOf(svc, versionId, 'require_no_blocking_delivery');
+    expect(after.satisfied).toBe(true);
+    expect(after.unmet).toEqual([]);
+  });
+
+  it('require_promise_proof_supported：未证明未满足；补齐对账、事项与审查后满足', () => {
+    const { svc, versionId } = versionSetup(['require_promise_proof_supported']);
+    expect(requirementOf(svc, versionId, 'require_promise_proof_supported').satisfied).toBe(false);
+
+    const itemId = addItem(svc, versionId);
+    svc.dispatch({ type: 'set_progress', nodeId: itemId, value: 1 });
+    submitForReview(svc, itemId);
+    recordReview(svc, itemId, 'approve');
+    svc.dispatch({ type: 'complete_node', nodeId: itemId });
+    // 版本级要求不约束事项完成。
+    expect(svc.state.items[itemId]!.status).toBe('completed');
+
+    const goalId = svc.dispatch({
+      type: 'create_goal',
+      name: '承载目标',
+      content: '目标内容',
+      scope: 'version',
+      versionId,
+      itemIds: [itemId],
+    })[0]!.nodeId!;
+    // 没有对账时仍有未映射 / 未知：不能声称 supported。
+    expect(requirementOf(svc, versionId, 'require_promise_proof_supported').satisfied).toBe(false);
+
+    recordAlignment(svc, versionId, [{ key: 'c1', text: '承诺', goalIds: [goalId] }]);
+    const entry = requirementOf(svc, versionId, 'require_promise_proof_supported');
+    expect(entry.satisfied).toBe(true);
+    expect(entry.unmet).toEqual([]);
+  });
+
+  it('版本级要求不继承到事项：事项完成不受版本体验失败影响', () => {
+    const { svc, versionId } = versionSetup(['require_experience_pass']);
+    recordExperience(svc, versionId, 'login', 'fail');
+    const itemId = addItem(svc, versionId);
+
+    expect(buildCompletionPolicy(svc.state, itemId).requirements).toEqual([]);
+    completeLeaf(svc, itemId);
+    expect(svc.state.items[itemId]!.status).toBe('completed');
+  });
+});
+
+describe('版本完成：版本级策略与 ship 边界', () => {
+  it('策略未满足：版本完成被拒并列出关闭路径；补齐后必须重新 ship 才能完成', () => {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    svc.dispatch({ type: 'change_status', nodeId: versionId, to: 'review' });
+    recordPolicy(svc, versionId, ['require_experience_pass']);
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId,
+      decision: 'ship',
+      reason: '先记录交付',
+    });
+
+    const error = catchDomainError(() =>
+      svc.dispatch({ type: 'complete_node', nodeId: versionId }),
+    );
+    expect(error.code).toBe('COMPLETION_POLICY_UNMET');
+    expect(error.details['codes']).toEqual(['require_experience_pass']);
+    expect(
+      (error.details['closeHints'] as string[]).some((hint) => hint.includes('rdhub experience')),
+    ).toBe(true);
+    expect(svc.state.versions[versionId]!.status).toBe('review');
+
+    recordExperience(svc, versionId, 'flow', 'pass');
+    // 策略事实推进 revision：旧 ship 过期，既不自动解除，也不自动续期。
+    expect(
+      catchDomainError(() => svc.dispatch({ type: 'complete_node', nodeId: versionId })).code,
+    ).toBe('INVARIANT_VIOLATION');
+
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId,
+      decision: 'ship',
+      reason: '策略补齐后重新交付',
+    });
+    svc.dispatch({ type: 'complete_node', nodeId: versionId });
+    expect(svc.state.versions[versionId]!.status).toBe('completed');
+  });
+
+  it('没有策略时行为不变：体验缺失也不额外阻断，ship 后即可完成', () => {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    svc.dispatch({ type: 'change_status', nodeId: versionId, to: 'review' });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId,
+      decision: 'ship',
+      reason: '没有策略，只需要交付裁决',
+    });
+
+    svc.dispatch({ type: 'complete_node', nodeId: versionId });
+    expect(svc.state.versions[versionId]!.status).toBe('completed');
   });
 });
 

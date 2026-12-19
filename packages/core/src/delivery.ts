@@ -1,6 +1,8 @@
+import { buildCompletionPolicy } from './completion-policy.js';
 import { DomainError } from './errors.js';
 import type {
   ActorType,
+  CompletionRequirementCode,
   DeliveryDecision,
   DomainEvent,
   ProjectState,
@@ -144,6 +146,51 @@ export type DeliveryShipState = 'missing' | 'hold' | 'stale' | 'current';
 export interface DeliveryShipStatus {
   state: DeliveryShipState;
   latest: DeliveryDecisionRecord | null;
+  /**
+   * 版本完成策略现状：只读展示，不参与 ship / hold 判定。
+   *
+   * 策略未满足不是 hold：ship 状态保持原样，hold 也不会因为策略补齐而自动解除。
+   */
+  policy: DeliveryPolicyStatus;
+}
+
+/** 版本完成策略的紧凑现状：完整评估见 completion-policy/v1。 */
+export interface DeliveryPolicyStatus {
+  empty: boolean;
+  satisfied: boolean;
+  sourceEventId: string | null;
+  reason: string | null;
+  requirements: Array<{
+    code: CompletionRequirementCode;
+    satisfied: boolean;
+    /** 未满足条数（含投影展示上限之外省略的条数）。 */
+    unmet: number;
+  }>;
+  unmetTotal: number;
+}
+
+/**
+ * 版本策略现状：直接复用 completion-policy/v1，不在这里重判要求。
+ *
+ * 只读：不写事件、不改版本字段，也不改变 ship / hold 状态。
+ */
+export function deliveryPolicyStatus(
+  state: ProjectState,
+  versionId: string,
+): DeliveryPolicyStatus {
+  const projection = buildCompletionPolicy(state, versionId);
+  return {
+    empty: projection.empty,
+    satisfied: projection.satisfied,
+    sourceEventId: projection.source?.eventId ?? null,
+    reason: projection.source?.reason ?? null,
+    requirements: projection.requirements.map((entry) => ({
+      code: entry.code,
+      satisfied: entry.satisfied,
+      unmet: entry.unmet.length + entry.omitted,
+    })),
+    unmetTotal: projection.unmetTotal,
+  };
 }
 
 /**
@@ -151,22 +198,25 @@ export interface DeliveryShipStatus {
  *
  * 只有「最新裁决为 ship，且该事件就是当前 revision」才算有效：
  * 裁决之后任何写入都会推进 revision，让旧裁决过期，必须重新裁决。
+ *
+ * policy 只是附带的只读现状：未满足不会把 ship 改成 hold，也不会解除 hold。
  */
 export function deliveryShipStatus(
   state: ProjectState,
   versionId: string,
 ): DeliveryShipStatus {
   const latest = latestDeliveryDecision(state, versionId);
+  const policy = deliveryPolicyStatus(state, versionId);
   if (latest === null || latest.decision === null) {
-    return { state: 'missing', latest };
+    return { state: 'missing', latest, policy };
   }
   if (latest.decision === 'hold') {
-    return { state: 'hold', latest };
+    return { state: 'hold', latest, policy };
   }
   if (latest.projectRevision === state.project.revision && latest.reviewedRevision !== null) {
-    return { state: 'current', latest };
+    return { state: 'current', latest, policy };
   }
-  return { state: 'stale', latest };
+  return { state: 'stale', latest, policy };
 }
 
 /**

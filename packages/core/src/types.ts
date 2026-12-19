@@ -678,16 +678,23 @@ export interface VerificationRecordedPayload {
  * - require_independent_review：每个范围内事项的最新审查必须 approve 且独立性快照为 independent；
  * - require_verification：每条必要验收条件的最新验证必须 survived 且未陈旧；
  * - require_challenge：每条必要验收条件的最新反证结论必须 survived；
- * - require_no_open_findings：范围内没有需要处置的未决发现。
+ * - require_no_open_findings：范围内没有需要处置的未决发现；
+ * - require_experience_pass（版本级）：版本每个场景的最新体验观察都是 pass 且不陈旧；
+ * - require_no_blocking_delivery（版本级）：交付审查没有 blocking 条目；
+ * - require_promise_proof_supported（版本级）：承诺证明每条子句都 supported。
  *
  * unknown / unrecorded / unattempted / stale 一律不算满足。
+ * 版本级要求只约束版本完成，不继承到事项 / 系统完成。
  */
 export type CompletionRequirementCode =
   | 'require_check'
   | 'require_independent_review'
   | 'require_verification'
   | 'require_challenge'
-  | 'require_no_open_findings';
+  | 'require_no_open_findings'
+  | 'require_experience_pass'
+  | 'require_no_blocking_delivery'
+  | 'require_promise_proof_supported';
 
 /**
  * completion.policy_recorded 事件 payload。

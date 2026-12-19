@@ -73,6 +73,18 @@ export const COMPLETION_REQUIREMENT_TEXT: Readonly<
     label: '无未决发现',
     detail: '范围内没有需要处置的未决发现。',
   },
+  require_experience_pass: {
+    label: '体验通过',
+    detail: '版本每个场景的最新体验观察都必须是 pass 且不陈旧（版本级要求）。',
+  },
+  require_no_blocking_delivery: {
+    label: '交付无阻塞',
+    detail: '交付审查不能有 blocking 条目（版本级要求，不替代 ship 裁决）。',
+  },
+  require_promise_proof_supported: {
+    label: '承诺可证明',
+    detail: '承诺证明的每条子句都必须 supported（版本级要求）。',
+  },
 };
 
 export function completionRequirementLabel(code: string): string {

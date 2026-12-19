@@ -5,16 +5,28 @@
  * - 策略只来自 completion.policy_recorded 事件，不进入实体表，也不改任何实体字段或状态；
  * - 策略记录在版本上；事项的有效策略 = 所属版本最近一条策略事件（最新完全替换，不合并）；
  * - 每个要求码都复用既有投影（projectChecks、projectReviews、验证台账、反证投影、
- *   openActionableFindings），这里只翻译「有 / 没有、新 / 旧、通过 / 未通过」；
+ *   openActionableFindings、experience-context、delivery/v1、promise-proof/v1），
+ *   这里只翻译「有 / 没有、新 / 旧、通过 / 未通过」；
+ * - 版本级要求（体验 / 交付面 / 承诺证明）只约束版本完成，不继承到事项 / 系统；
  * - 只检查确定性事实，不做语义判断；每条未满足都给出可执行的关闭命令；
  * - 未知一律不算满足：unknown / unrecorded / unattempted 都不会通过；
  * - 默认空策略：没有策略事件时行为与今天完全一致。
  */
 import { buildChallenge, type ChallengeCriterionStatus } from './challenge.js';
 import { projectChecks, type CheckOutcome } from './checks.js';
+import {
+  buildDeliveryReview,
+  type DeliveryEntryCode,
+} from './delivery-review.js';
 import { DomainError } from './errors.js';
+import { buildExperienceContext } from './experience.js';
 import { openActionableFindingsFor } from './findings.js';
 import { entityKind, getItem, getSystem, getVersion, itemParentId } from './graph.js';
+import {
+  buildPromiseProof,
+  PROMISE_PROOF_GAP_CLOSE_HINTS,
+  type PromiseProofGapCode,
+} from './promise-proof.js';
 import {
   projectReviews,
   type ReviewFindingStatus,
@@ -26,6 +38,7 @@ import type {
   CompletionPolicyRecordedPayload,
   CompletionRequirementCode,
   DomainEvent,
+  ExperienceOutcome,
   ProjectState,
 } from './types.js';
 
@@ -54,7 +67,30 @@ export const COMPLETION_REQUIREMENT_CODES: readonly CompletionRequirementCode[] 
   'require_verification',
   'require_challenge',
   'require_no_open_findings',
+  'require_experience_pass',
+  'require_no_blocking_delivery',
+  'require_promise_proof_supported',
 ];
+
+/**
+ * 版本级要求码：只约束版本完成，不继承到事项 / 系统完成。
+ *
+ * 事项的标准不等于版本的标准：事项不需要为版本的体验 / 交付审查 / 承诺证明负责；
+ * 版本完成则在 ship 裁决之外再检查这些版本级事实。
+ */
+export const VERSION_SCOPED_COMPLETION_REQUIREMENT_CODES: readonly CompletionRequirementCode[] =
+  [
+    'require_experience_pass',
+    'require_no_blocking_delivery',
+    'require_promise_proof_supported',
+  ];
+
+/** 要求码是否只在版本目标上评估。 */
+export function isVersionScopedCompletionRequirement(
+  code: CompletionRequirementCode,
+): boolean {
+  return VERSION_SCOPED_COMPLETION_REQUIREMENT_CODES.includes(code);
+}
 
 /** 每个要求码固定的现状来源：策略层只翻译既有投影，不复制规则。 */
 export type CompletionRequirementSource =
@@ -62,7 +98,10 @@ export type CompletionRequirementSource =
   | 'review'
   | 'verification'
   | 'challenge'
-  | 'finding';
+  | 'finding'
+  | 'experience'
+  | 'delivery'
+  | 'promise';
 
 export const COMPLETION_REQUIREMENT_SOURCES: Readonly<
   Record<CompletionRequirementCode, CompletionRequirementSource>
@@ -72,6 +111,9 @@ export const COMPLETION_REQUIREMENT_SOURCES: Readonly<
   require_verification: 'verification',
   require_challenge: 'challenge',
   require_no_open_findings: 'finding',
+  require_experience_pass: 'experience',
+  require_no_blocking_delivery: 'delivery',
+  require_promise_proof_supported: 'promise',
 };
 
 /** 每个要求码固定的总体关闭提示。 */
@@ -88,6 +130,12 @@ export const COMPLETION_REQUIREMENT_CLOSE_HINTS: Readonly<
     '为每条必要验收条件记录一次结论为 survived 的反证：rdhub challenge record <事项> --criterion <条件> --method counterexample --outcome survived --attempt <尝试> --reason <原因>',
   require_no_open_findings:
     '处置全部未决发现：rdhub finding resolve <发现 id> --resolution fixed|accepted|deferred|invalid --reason <原因>',
+  require_experience_pass:
+    '查看版本体验并补齐 pass：rdhub experience <版本>；用同一 scenarioKey 重新记录 pass：rdhub experience propose --from <文件>',
+  require_no_blocking_delivery:
+    '处理交付审查的 blocking 条目：rdhub delivery <版本>；逐条关闭后重新记录 ship 裁决：rdhub delivery record <版本> ship --reason <原因>',
+  require_promise_proof_supported:
+    '查看未证明子句并补齐：rdhub proof <版本>；为目标挂载活跃事项并补齐验收证据、检查与审查后重试',
 };
 
 /** 要求码是否是已知枚举值；命令层与投影共用同一收口。 */
@@ -187,6 +235,9 @@ export type CompletionPolicyOutcome =
   | VerificationStatus
   | ChallengeCriterionStatus
   | ReviewFindingStatus
+  | ExperienceOutcome
+  | DeliveryEntryCode
+  | PromiseProofGapCode
   | 'reject';
 
 /** 一条未满足的必要条件及关闭命令。 */
@@ -735,6 +786,174 @@ function evaluateRequireNoOpenFindings(
   };
 }
 
+/**
+ * require_experience_pass（版本级）：每个场景的最新体验观察都必须是 pass 且不陈旧。
+ *
+ * 直接复用 experience-context/v1：没有观察、fail、unknown 都不算满足；
+ * stale 提示里的场景键同样不算满足（版本交付 / 预期已变化，旧观察只代表过去）。
+ */
+function evaluateRequireExperiencePass(
+  state: ProjectState,
+  target: CompletionPolicyTarget,
+): CompletionRequirementEvaluation {
+  const version = getVersion(state, target.id);
+  const context = buildExperienceContext(state, version.id, {
+    generatedAt: state.project.updatedAt,
+  });
+  const staleKeys = new Set(
+    context.hints
+      .filter((hint) => hint.code === 'stale_experience')
+      .flatMap((hint) => hint.refs),
+  );
+  const unmet: CompletionPolicyUnmetEntry[] = [];
+  for (const observation of context.observations) {
+    const stale = staleKeys.has(observation.scenarioKey);
+    if (observation.outcome === 'pass' && !stale) continue;
+    unmet.push({
+      itemId: version.id,
+      itemName: version.name,
+      criterionId: observation.scenarioKey,
+      criterionDescription: observation.title,
+      outcome: stale ? 'stale' : observation.outcome,
+      command: null,
+      closeHint:
+        `rdhub experience ${version.name} 查看场景 ${observation.scenarioKey}；` +
+        '修复后用同一 scenarioKey 记录 pass：rdhub experience propose --from <文件>',
+      source: 'experience',
+      factId: observation.experienceId ?? observation.eventId,
+      independence: null,
+      independenceBasis: null,
+    });
+  }
+  if (context.observations.length === 0) {
+    unmet.push({
+      itemId: version.id,
+      itemName: version.name,
+      criterionId: '',
+      criterionDescription: '尚无体验观察',
+      outcome: 'none',
+      command: null,
+      closeHint:
+        `rdhub experience ${version.name} 查看体验上下文；` +
+        '记录至少一次真实体验：rdhub experience propose --from <文件>',
+      source: 'experience',
+      factId: null,
+      independence: null,
+      independenceBasis: null,
+    });
+  }
+  unmet.sort(compareUnmet);
+  return {
+    code: 'require_experience_pass',
+    source: COMPLETION_REQUIREMENT_SOURCES.require_experience_pass,
+    satisfied: unmet.length === 0,
+    checked: Math.max(context.observations.length, 1),
+    unmet,
+  };
+}
+
+/**
+ * require_no_blocking_delivery（版本级）：交付审查不能有 blocking。
+ *
+ * 直接复用 delivery/v1；内层审查关闭策略条目，避免「策略未满足」把自己算成
+ * 交付 blocking 而形成自证循环。这里只做前置检查，不替代 delivery.recorded。
+ */
+function evaluateRequireNoBlockingDelivery(
+  state: ProjectState,
+  target: CompletionPolicyTarget,
+): CompletionRequirementEvaluation {
+  const version = getVersion(state, target.id);
+  const review = buildDeliveryReview(state, version.id, {
+    generatedAt: state.project.updatedAt,
+    completionPolicy: false,
+  });
+  const unmet: CompletionPolicyUnmetEntry[] = review.blocking.map((entry) => ({
+    itemId: version.id,
+    itemName: version.name,
+    criterionId: '',
+    criterionDescription: `${entry.code}：${entry.message}`,
+    outcome: entry.code,
+    command: null,
+    closeHint: entry.closeHint,
+    source: 'delivery',
+    factId: entry.entityId,
+    independence: null,
+    independenceBasis: null,
+  }));
+  unmet.sort(compareUnmet);
+  return {
+    code: 'require_no_blocking_delivery',
+    source: COMPLETION_REQUIREMENT_SOURCES.require_no_blocking_delivery,
+    satisfied: unmet.length === 0,
+    checked: review.counts.blocking,
+    unmet,
+  };
+}
+
+/**
+ * require_promise_proof_supported（版本级）：承诺证明每条子句都 supported。
+ *
+ * 直接复用 promise-proof/v1：supported 只表示链条没有 gap；任何 gap 或未知
+ * 都会让子句不 supported，因此这里不把 warning-only 或 unknown 当成通过。
+ */
+function evaluateRequirePromiseProofSupported(
+  state: ProjectState,
+  target: CompletionPolicyTarget,
+): CompletionRequirementEvaluation {
+  const version = getVersion(state, target.id);
+  const proof = buildPromiseProof(state, version.id, {
+    generatedAt: state.project.updatedAt,
+  });
+  const unmet: CompletionPolicyUnmetEntry[] = [];
+  for (const clause of proof.clauses) {
+    if (clause.supported) continue;
+    const gap =
+      clause.gaps.find((entry) => entry.severity === 'blocking') ?? clause.gaps[0] ?? null;
+    unmet.push({
+      itemId: version.id,
+      itemName: version.name,
+      criterionId: clause.key,
+      criterionDescription:
+        gap === null ? `未证明（${clause.status}）` : `${gap.code}：${gap.message}`,
+      outcome: gap?.code ?? 'unknown',
+      command: null,
+      closeHint:
+        gap === null
+          ? `rdhub proof ${version.name} 查看未证明子句；补齐目标 / 活跃事项 / 条件 / 检查 / 审查`
+          : PROMISE_PROOF_GAP_CLOSE_HINTS[gap.code],
+      source: 'promise',
+      factId: gap?.refs[0] ?? clause.key,
+      independence: null,
+      independenceBasis: null,
+    });
+  }
+  // 子句列表有展示上限：计数里仍有未证明但不在 clauses 里的子句时，显式补一条摘要。
+  const visibleUnproven = proof.clauses.filter((clause) => !clause.supported).length;
+  if (proof.counts.unprovenClauses > visibleUnproven) {
+    unmet.push({
+      itemId: version.id,
+      itemName: version.name,
+      criterionId: '',
+      criterionDescription: `另有 ${proof.counts.unprovenClauses - visibleUnproven} 条子句未证明（超出展示上限）`,
+      outcome: 'unknown',
+      command: null,
+      closeHint: `rdhub proof ${version.name} 查看未证明子句；补齐目标 / 活跃事项 / 条件 / 检查 / 审查`,
+      source: 'promise',
+      factId: null,
+      independence: null,
+      independenceBasis: null,
+    });
+  }
+  unmet.sort(compareUnmet);
+  return {
+    code: 'require_promise_proof_supported',
+    source: COMPLETION_REQUIREMENT_SOURCES.require_promise_proof_supported,
+    satisfied: proof.counts.unprovenClauses === 0,
+    checked: proof.counts.clauses,
+    unmet,
+  };
+}
+
 /** 单个要求码的确定性评估；未知码 fail fast，不静默跳过。 */
 function evaluateRequirement(
   state: ProjectState,
@@ -752,6 +971,12 @@ function evaluateRequirement(
       return evaluateRequireChallenge(state, target);
     case 'require_no_open_findings':
       return evaluateRequireNoOpenFindings(state, target);
+    case 'require_experience_pass':
+      return evaluateRequireExperiencePass(state, target);
+    case 'require_no_blocking_delivery':
+      return evaluateRequireNoBlockingDelivery(state, target);
+    case 'require_promise_proof_supported':
+      return evaluateRequirePromiseProofSupported(state, target);
     default: {
       const exhaustive: never = code;
       throw new DomainError('INVARIANT_VIOLATION', `没有要求码的评估实现：${String(exhaustive)}`, {
@@ -785,8 +1010,11 @@ export function evaluateCompletionPolicy(
     actorType: record.actorType,
     reason: record.reason,
   };
-  const requirements = COMPLETION_REQUIREMENT_CODES.filter((code) =>
-    record.requirements.includes(code),
+  const requirements = COMPLETION_REQUIREMENT_CODES.filter(
+    (code) =>
+      record.requirements.includes(code) &&
+      // 版本级要求只约束版本完成：事项 / 系统不为版本的体验、交付面或承诺证明负责。
+      (target.kind === 'version' || !isVersionScopedCompletionRequirement(code)),
   ).map((code) => evaluateRequirement(state, target, code));
   return {
     target,

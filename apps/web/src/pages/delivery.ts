@@ -46,6 +46,7 @@ export const DELIVERY_RULE_LABEL: Record<DeliveryRuleCode, string> = {
   promise_clause_unproven: '承诺子句未证明',
   requirement_missing: '缺少问题论证',
   requirement_assumption_open: '假设待验证',
+  completion_policy_unmet: '完成策略未满足',
 };
 
 /** 条目标签：交付级规则给中文标签，其它 code 原样返回，不丢信息。 */
