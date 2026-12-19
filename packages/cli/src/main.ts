@@ -51,7 +51,12 @@ import {
   buildChallenge,
   buildChallengeContext,
   buildChallengeProposalCommand,
+  assertVerificationDraft,
   buildVerification,
+  buildVerificationContext,
+  buildVerificationDraft,
+  parseVerificationDraft,
+  verificationDraftCommands,
   buildConverge,
   buildConvergeDraft,
   buildDecisions,
@@ -81,6 +86,7 @@ import {
   buildPromiseProof,
   buildPromiseProposalCommand,
   buildPromiseReview,
+  buildRecordProposalCommand,
   buildReality,
   buildRealityContext,
   buildRealityProposalCommand,
@@ -175,6 +181,8 @@ import {
   type BriefVersionQa,
   type ChallengeProjection,
   type ChallengeContext,
+  type VerificationContext,
+  type VerificationDraft,
   type VerificationProjection,
   type ConvergePlan,
   type DeliveryReview,
@@ -429,6 +437,15 @@ const HELP = `研发中台 CLI（rdhub）
   verify <事项> [--json]              验证台账 verification/v1：每个条件的主张基线（最新证据 / 检查 /
                                        改动 / 审查）、历次尝试（独立性 / 陈旧）、状态、固定 hints、
                                        计数与截断（只读；unknown 不算通过，本轮不作为门禁）
+  verify context <事项> [--limit N] [--json]
+                                       验证上下文 verification-context/v1：事项、主张基线、条件与已有尝试、
+                                       可引用事实 ref、上限与截断、hints 与草案合同（只读，不产生事件）
+  verify draft <事项> [--out <文件>]   导出可填写的 verification-draft/v1 草案骨架（每个条件一条占位操作；
+                                       默认 stdout；只读，不产生事件）
+  verify propose --from <文件> [--dry-run] [--json]
+                                       把 verification-draft/v1 草案落成一条 record_proposal（内嵌
+                                       record_verification）；校验结构 / 引用 / baseRevision 并逐条预演，
+                                       不批准、不应用
   verify record <事项> --criterion <条件> --method <方法> --outcome <结论>
          --attempt "..." --reason "..." [--evidence <证据>]... [--dry-run] [--json]
                                        记录验证尝试：只追加 verification.recorded，不改事项 / 条件 / 证据 / 进度；
@@ -3997,6 +4014,90 @@ function renderVerification(projection: VerificationProjection, itemName?: strin
   lines.push(
     '  说明：验证只记录对主张的尝试，不是门禁；unknown 不算通过，stale 只提示尝试早于最新主张。',
   );
+  return lines.join('\n');
+}
+
+/** 验证上下文的人读输出：事项 / 主张基线 / 条件与尝试 / 事实 ref / 上限与截断 / hints / 草案合同。 */
+function renderVerificationContext(context: VerificationContext): string {
+  const lines: string[] = [];
+  lines.push(
+    `验证上下文：${context.item.name}（${context.item.id}）  (${context.schemaVersion})`,
+  );
+  lines.push(
+    `  revision：${context.revision}  事项版本：${context.item.version}  状态：${context.item.status}  条件：${context.criteria.length} 条`,
+  );
+  lines.push('主张基线：');
+  lines.push(
+    `  当前 revision：${context.baseline.revision} · 事项版本：${context.baseline.itemVersion}`,
+  );
+  lines.push(
+    `  最新主张：${
+      context.baseline.claimRevision === null
+        ? '（无主张事件）'
+        : `r${context.baseline.claimRevision} · ${context.baseline.claimEventId}`
+    }`,
+  );
+  if (context.baseline.claims.length === 0) lines.push('  （无条件级主张事件）');
+  for (const claim of context.baseline.claims) {
+    lines.push(
+      `  - ${claim.criterionId} · ${claim.kind} · r${claim.revision} · ${claim.eventId}`,
+    );
+  }
+  lines.push('条件与已有尝试：');
+  if (context.criteria.length === 0) lines.push('  （无验收条件）');
+  for (const criterion of context.criteria) {
+    const description = criterion.description ?? '（条件已不存在）';
+    lines.push(`  [${criterion.status}] ${criterion.criterionId}  ${description}`);
+    lines.push(
+      `      尝试：refuted ${criterion.counts.refuted} / survived ${criterion.counts.survived} / unknown ${criterion.counts.unknown}（共 ${criterion.truncation.total} 次${
+        criterion.truncation.truncated ? `，只显示最近 ${criterion.truncation.kept}` : ''
+      }）`,
+    );
+    lines.push(
+      `      hints：${criterion.hints.length === 0 ? '（无）' : criterion.hints.join(', ')}（启发式）`,
+    );
+  }
+  lines.push(
+    `可引用事实 ref（${context.facts.length}）：${
+      context.facts.length === 0 ? '（无）' : context.facts.map((fact) => fact.ref).join('、')
+    }`,
+  );
+  lines.push(
+    `上限：最近 ${context.limits.recent} / 历史 ${context.limits.history} / attempt ${context.limits.attempt} / reason ${context.limits.reason} / evidence ${context.limits.evidence} / operations ${context.limits.operations} / 提案 reason ${context.limits.proposalReason} / intent ${context.limits.intent}`,
+  );
+  lines.push(
+    `截断：最近尝试 ${context.truncation.recent.kept}/${context.truncation.recent.total}${
+      context.truncation.recent.truncated ? '（已截断）' : ''
+    } · 历史被截断条件 ${context.truncation.criteria} 条`,
+  );
+  lines.push(`hints（${context.hints.length}，启发式、不是结论、不阻断提案）：`);
+  if (context.hints.length === 0) lines.push('  （无）');
+  for (const hint of context.hints) {
+    lines.push(`  - [${hint.code}] ${hint.criterionId}：${hint.message}`);
+  }
+  lines.push('草案合同：');
+  lines.push(
+    `  协议：${context.draftContract.schemaVersion} · 操作：${context.draftContract.operations.join(' / ')}`,
+  );
+  lines.push(
+    `  上限：operations ${context.draftContract.limits.operations} / attempt ${context.draftContract.limits.attempt} / reason ${context.draftContract.limits.reason} / evidence ${context.draftContract.limits.evidence} / 提案 reason ${context.draftContract.limits.proposalReason} / intent ${context.draftContract.limits.intent}`,
+  );
+  lines.push(`  事项：${context.draftContract.item}`);
+  lines.push(`  操作：${context.draftContract.operation}`);
+  lines.push(`  基线：${context.draftContract.baseRevision}`);
+  lines.push(`  校验：${context.draftContract.check}`);
+  lines.push(`  提案：${context.draftContract.propose}`);
+  lines.push(`  批准：${context.draftContract.approve}`);
+  lines.push(`  应用：${context.draftContract.apply}`);
+  lines.push(`  读回：${context.draftContract.readBack}`);
+  lines.push('边界：');
+  lines.push(
+    `  只读：${context.boundary.readOnly ? '是' : '否'} · 写入：${context.boundary.writes.length === 0 ? '无' : context.boundary.writes.join(', ')}`,
+  );
+  lines.push(`  事实：${context.boundary.facts}`);
+  lines.push(`  提示：${context.boundary.hints}`);
+  lines.push(`  草案：${context.boundary.draft}`);
+  lines.push(`  应用：${context.boundary.apply}`);
   return lines.join('\n');
 }
 
@@ -8457,6 +8558,213 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 验证上下文：只读 verification-context/v1，不产生事件。
+   * generatedAt 注入 project.updatedAt，同一 revision 输出稳定。
+   */
+  async 'verify context'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub verify context <事项> [--limit N] [--json]');
+    const rawLimit = flagString(args.flags, 'limit');
+    let limit: number | undefined;
+    if (rawLimit !== undefined) {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1) fail('--limit 必须是正整数');
+      limit = parsed;
+    }
+    const { state } = await loadModel(ctx, args);
+    let context: VerificationContext;
+    try {
+      context = buildVerificationContext(state, ref, {
+        generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderVerificationContext(context)}\n`);
+  },
+
+  /**
+   * 导出可填写的验证草案骨架：只读，默认 stdout，--out 写文件。
+   * 每个条件一条占位操作；空事项得到空 operations，需先补条件。
+   */
+  async 'verify draft'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub verify draft <事项> [--out <文件>]');
+    const { state } = await loadModel(ctx, args);
+    let draft: VerificationDraft;
+    try {
+      const context = buildVerificationContext(state, ref, {
+        generatedAt: state.project.updatedAt,
+      });
+      draft = buildVerificationDraft(context);
+    } catch (error) {
+      return failDomain(error);
+    }
+    const text = `${JSON.stringify(draft, null, 2)}\n`;
+    const out = flagString(args.flags, 'out');
+    if (out !== undefined) {
+      writeFileSync(out, text, 'utf8');
+      process.stdout.write(
+        `验证草案已导出：${out}（事项 ${draft.item}，操作 ${draft.operations.length} 条）\n`,
+      );
+      return;
+    }
+    process.stdout.write(text);
+  },
+
+  /**
+   * 验证提案：verification-draft/v1 → 一条 record_proposal（内嵌 record_verification）。
+   * 先结构 / 引用校验，再逐条命令层预演；--dry-run 不落库，绝不批准或应用。
+   */
+  async 'verify propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub verify propose --from <文件> [--dry-run] [--json]');
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取验证草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+
+    let draft: VerificationDraft;
+    let itemId: string;
+    try {
+      draft = parseVerificationDraft(parsed);
+      itemId = assertVerificationDraft(state, draft);
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    const commands = verificationDraftCommands(itemId, draft);
+    const context = createSystemContext({ actor: { id: 'verify-propose', type: 'agent' } });
+    // 逐条预演：任何一条失败都在写提案前结束，不落半成品。
+    let previewState = state;
+    for (let index = 0; index < commands.length; index += 1) {
+      const command = commands[index]!;
+      const simulation = simulatePlan(previewState, [command], context);
+      if (!simulation.ok) {
+        const failure = simulation.failure!;
+        return failDomain(
+          new DomainError(
+            failure.code,
+            `第 ${index + 1} 条 ${failure.type} 预演失败：${failure.message}`,
+            failure.details,
+          ),
+        );
+      }
+      previewState = simulation.state;
+    }
+
+    const proposalId = (draft.proposalId ?? `proposal:${randomUUID()}`).trim();
+    const planId = draft.planId ?? proposalId;
+    const baselineRevision = draft.baseRevision ?? state.project.revision;
+    let built: ReturnType<typeof buildRecordProposalCommand>;
+    try {
+      built = buildRecordProposalCommand(
+        state,
+        {
+          proposalId,
+          planId,
+          reason: draft.reason,
+          ...(draft.intent === undefined ? {} : { intent: draft.intent }),
+          commands,
+          expectedRevision: baselineRevision,
+        },
+        context,
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          itemId,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 verify propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      itemId,
+      commands: commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '验证草案可落成提案（未写入）：',
+        `  事项：${itemId}`,
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${commands.length} 条 record_verification  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案；批准与应用仍由人完成。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  事项：${itemId}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${commands.length} 条 record_verification  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+      `  读回：rdhub verify ${itemId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
    * 假设审查：只追加 assumption.reviewed，不改假设文本或任何实体字段。
    * 假设存在性 / 未撤回 / kind / status / 理由长度都由命令层校验。
    */
@@ -11788,8 +12096,13 @@ async function main(): Promise<void> {
   ) {
     key = `challenge ${second}`;
   }
-  // verify 默认是单段只读命令（verify <事项>）；只有 verify record 才是写入子命令。
-  if (first === 'verify' && second === 'record') key = 'verify record';
+  // verify 默认是单段只读命令（verify <事项>）；record / context / draft / propose 才是子命令。
+  if (
+    first === 'verify' &&
+    (second === 'record' || second === 'context' || second === 'draft' || second === 'propose')
+  ) {
+    key = `verify ${second}`;
+  }
   // reality 默认是单段只读命令（reality <版本>）；declare 写入，git 归属是本地只读子命令，
   // context 只读，propose 只记录提案。
   if (first === 'reality' && second === 'declare') key = 'reality declare';
