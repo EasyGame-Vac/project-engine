@@ -11,6 +11,11 @@ import {
   type CompletionPolicyProjection,
   type CompletionRequirementSource,
 } from './completion-policy.js';
+import {
+  projectWitnesses,
+  type WitnessCheckResult,
+  type WitnessStaleReason,
+} from './checks.js';
 import { buildWorkReconcile, type WorkReconcileDeviation } from './contract.js';
 import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
@@ -169,6 +174,45 @@ export interface BriefEvidence {
   createdAt: string;
 }
 
+/**
+ * 每条件见证结果的固定展示上限：只带最新一条同命令检查。
+ *
+ * 上限固定而不是配置项：开工包是摘要，完整历史仍在事件流里。
+ */
+export const BRIEF_WITNESS_RESULT_LIMIT = 1;
+
+/** 单条件见证历史的截断元信息：总数、保留数、上限与是否截断。 */
+export interface BriefWitnessTruncation {
+  /** 与当前绑定命令相同的检查总数。 */
+  total: number;
+  /** 实际展示的检查数（≤ limit）。 */
+  kept: number;
+  limit: number;
+  truncated: boolean;
+}
+
+/**
+ * 开工包里的单条件见证摘要。
+ *
+ * 只搬运 checks.ts 的 witness 投影，不新增判定：
+ * - command / expectedExitCode / timeoutMs 是最新绑定；
+ * - latest 是最近一条同命令检查（固定上限 BRIEF_WITNESS_RESULT_LIMIT 条）；
+ * - staleReason 与 latest.staleReason 相同，没有检查时为 null；
+ * - closeCommand 是下一条可执行命令（重跑见证）。
+ *
+ * 未绑定见证的条件为 null；不改变验收、门禁或任何事实。
+ */
+export interface BriefCriterionWitness {
+  command: string;
+  expectedExitCode: number | null;
+  timeoutMs: number | null;
+  latest: WitnessCheckResult | null;
+  staleReason: WitnessStaleReason | null;
+  /** 关闭命令：重跑该条件见证；已带事项与条件 id，可直接执行。 */
+  closeCommand: string;
+  truncation: BriefWitnessTruncation;
+}
+
 export interface BriefCriterion {
   id: string;
   description: string;
@@ -177,6 +221,8 @@ export interface BriefCriterion {
   evidenceIds: string[];
   /** 按 evidenceIds 解析出的证据；悬空 id 被忽略而不是猜测内容。 */
   evidence: BriefEvidence[];
+  /** 见证摘要；没有绑定见证时为 null。 */
+  witness: BriefCriterionWitness | null;
 }
 
 /** 前置依赖：即使已完成也列出，便于看清完整依赖面。 */
@@ -484,6 +530,65 @@ function lookupName(state: ProjectState, id: string): string | null {
   const version = state.versions[id];
   if (version && version.deletedAt === null) return version.name;
   return null;
+}
+
+/**
+ * 与绑定命令相同的合法检查事件数。
+ *
+ * 只用于截断标注；检查的选取仍由 checks.ts 的 projectWitnesses 负责，
+ * 这里不重新判断哪条最新，也不改变任何口径。
+ */
+function witnessCheckCount(
+  state: ProjectState,
+  nodeId: string,
+  criterionId: string,
+  command: string,
+): number {
+  let total = 0;
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id || event.nodeId !== nodeId) continue;
+    if (event.type !== 'criterion.checked') continue;
+    if (event.payload['criterionId'] !== criterionId) continue;
+    const eventCommand = event.payload['command'];
+    if (typeof eventCommand !== 'string' || eventCommand.trim() !== command) continue;
+    const exitCode = event.payload['exitCode'];
+    if (typeof exitCode !== 'number' || !Number.isInteger(exitCode)) continue;
+    total += 1;
+  }
+  return total;
+}
+
+/**
+ * 每条件的见证摘要：绑定命令、最近同命令结果、过期原因与关闭命令。
+ *
+ * 未绑定 / 已清除的条件不产生条目；每条件最多展示
+ * BRIEF_WITNESS_RESULT_LIMIT 条结果，并用 truncation 标注是否截断。
+ */
+function buildBriefWitnesses(
+  state: ProjectState,
+  itemId: string,
+): Map<string, BriefCriterionWitness> {
+  const out = new Map<string, BriefCriterionWitness>();
+  for (const witness of projectWitnesses(state, itemId)) {
+    if (witness.command === null) continue;
+    const total = witnessCheckCount(state, itemId, witness.criterionId, witness.command);
+    const kept = Math.min(total, BRIEF_WITNESS_RESULT_LIMIT);
+    out.set(witness.criterionId, {
+      command: witness.command,
+      expectedExitCode: witness.expectedExitCode,
+      timeoutMs: witness.timeoutMs,
+      latest: witness.check === null ? null : { ...witness.check },
+      staleReason: witness.staleReason,
+      closeCommand: `rdhub witness run ${itemId} --criterion ${witness.criterionId}`,
+      truncation: {
+        total,
+        kept,
+        limit: BRIEF_WITNESS_RESULT_LIMIT,
+        truncated: total > kept,
+      },
+    });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1364,6 +1469,7 @@ export function buildWorkBrief(
   const ready = calculator.isReady(item.id);
 
   const evidenceById = new Map(item.evidence.map((evidence) => [evidence.id, evidence]));
+  const witnesses = buildBriefWitnesses(state, item.id);
   const criteria: BriefCriterion[] = item.criteria.map((criterion) => ({
     id: criterion.id,
     description: criterion.description,
@@ -1374,6 +1480,7 @@ export function buildWorkBrief(
       .map((id) => evidenceById.get(id))
       .filter((evidence): evidence is Evidence => evidence !== undefined)
       .map(toBriefEvidence),
+    witness: witnesses.get(criterion.id) ?? null,
   }));
   const evidence = [...item.evidence]
     .sort((a, b) => a.id.localeCompare(b.id))

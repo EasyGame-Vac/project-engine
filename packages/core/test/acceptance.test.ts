@@ -6,6 +6,7 @@ import {
   acceptanceDraftCommands,
   buildAcceptanceContext,
   buildAcceptanceProposalCommand,
+  buildWorkBrief,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
@@ -168,6 +169,51 @@ describe('验收上下文 acceptance-context/v1', () => {
     expect(first.boundary.writes).toEqual([]);
   });
 
+  it('条件视图带见证摘要与关闭命令，提示同源；只读投影不改变 revision', () => {
+    const { svc, itemId, criterionId } = richItem();
+    svc.dispatch({
+      type: 'set_criterion_witness',
+      nodeId: itemId,
+      criterionId,
+      command: 'pnpm test login',
+      expectedExitCode: 0,
+      timeoutMs: 10_000,
+    });
+    const revision = svc.state.project.revision;
+    const before = JSON.stringify(svc.state);
+
+    const context = buildAcceptanceContext(svc.state, itemId, {
+      generatedAt: svc.state.project.updatedAt,
+    });
+
+    const criterion = context.criteria.find((entry) => entry.id === criterionId)!;
+    expect(criterion.witness).toMatchObject({
+      command: 'pnpm test login',
+      expectedExitCode: 0,
+      timeoutMs: 10_000,
+      staleReason: null,
+      closeCommand: `rdhub witness run ${itemId} --criterion ${criterionId}`,
+    });
+    // richItem 已记录过同命令检查：最近结果与截断可见。
+    expect(criterion.witness!.latest).toMatchObject({ matched: true, exitCode: 0 });
+    expect(criterion.witness!.truncation).toMatchObject({
+      total: 1,
+      kept: 1,
+      truncated: false,
+    });
+    const hint = context.hints.find((entry) => entry.source === 'witness')!;
+    expect(hint.code).toBe('witness_passed');
+    expect(hint.heuristic).toBe(true);
+    expect(hint.refs).toEqual([criterionId]);
+    expect(hint.message).toContain('pnpm test login');
+    expect(hint.message).toContain(criterion.witness!.closeCommand);
+
+    expect(svc.state.project.revision).toBe(revision);
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(context.revision).toBe(revision);
+  });
+
+
   it('版本没有对账记录时 status=missing、子句与目标显式为空', () => {
     const svc = makeService('无对账项目');
     const itemId = addNode(svc, svc.rootId, '孤立事项');
@@ -216,6 +262,45 @@ describe('验收草案 acceptance-draft/v1', () => {
     ]);
   });
 
+  it('set_criterion_witness：字段去空白并映射为命令，可选期望退出码 / 超时；范围留给命令层', () => {
+    const itemId = 'item_1';
+    const draft = parseAcceptanceDraft(
+      validDraft(itemId, [
+        {
+          type: 'set_criterion_witness',
+          criterionId: ' criterion_1 ',
+          command: '  pnpm test  ',
+          expectedExitCode: 1,
+          timeoutMs: 5000,
+        },
+        { type: 'set_criterion_witness', criterionId: 'criterion_2', command: 'pnpm lint' },
+      ]),
+    );
+    expect(draft.operations[0]).toEqual({
+      type: 'set_criterion_witness',
+      criterionId: 'criterion_1',
+      command: 'pnpm test',
+      expectedExitCode: 1,
+      timeoutMs: 5000,
+    });
+    expect(acceptanceDraftCommands(itemId, draft)).toEqual([
+      {
+        type: 'set_criterion_witness',
+        nodeId: itemId,
+        criterionId: 'criterion_1',
+        command: 'pnpm test',
+        expectedExitCode: 1,
+        timeoutMs: 5000,
+      },
+      {
+        type: 'set_criterion_witness',
+        nodeId: itemId,
+        criterionId: 'criterion_2',
+        command: 'pnpm lint',
+      },
+    ]);
+  });
+
   it('未知字段 / 空操作 / 空描述 / 无更新字段 / 未知操作类型都是稳定结构错误', () => {
     const itemId = 'item_1';
     const parse = (operations: unknown[], extra: Record<string, unknown> = {}) =>
@@ -232,6 +317,26 @@ describe('验收草案 acceptance-draft/v1', () => {
     expect(parse([{ type: 'add_criterion', description: 'x', extra: 1 }]).message).toContain(
       '未知字段',
     );
+    expect(
+      parse([{ type: 'set_criterion_witness', command: 'pnpm test' }]).message,
+    ).toContain('criterionId');
+    expect(
+      parse([{ type: 'set_criterion_witness', criterionId: 'c1', command: '   ' }]).message,
+    ).toContain('不能为空');
+    expect(
+      parse([
+        { type: 'set_criterion_witness', criterionId: 'c1', command: 'x', expectedExitCode: 1.5 },
+      ]).message,
+    ).toContain('整数');
+    expect(
+      parse([
+        { type: 'set_criterion_witness', criterionId: 'c1', command: 'x', timeoutMs: '1000' },
+      ]).message,
+    ).toContain('整数');
+    expect(
+      parse([{ type: 'set_criterion_witness', criterionId: 'c1', command: 'x', extra: 1 }])
+        .message,
+    ).toContain('未知字段');
     expect(
       catchDomainError(() =>
         parseAcceptanceDraft({ ...validDraft(itemId, [{ type: 'add_criterion', description: 'x' }]), extra: 1 }),
@@ -323,6 +428,102 @@ describe('验收提案 acceptance propose', () => {
     const updated = applied.state.items[itemId]!.criteria[0]!;
     expect(updated.description).toBe('可以安全登录');
     expect(updated.status).toBe('unknown');
+  });
+
+  it('含 set_criterion_witness 的草案：批准并应用后 brief 出现绑定，应用前不变', () => {
+    const { svc, itemId, criterionId } = richItem();
+    const built = buildAcceptanceProposalCommand(
+      svc.state,
+      {
+        draft: validDraft(itemId, [
+          {
+            type: 'set_criterion_witness',
+            criterionId,
+            command: 'pnpm test login',
+            expectedExitCode: 0,
+            timeoutMs: 10_000,
+          },
+        ]),
+        proposalId: 'proposal:witness',
+      },
+      context(),
+    );
+    if (!built.ok) throw new Error('期望提案可记录');
+    expect(built.commands).toEqual([
+      {
+        type: 'set_criterion_witness',
+        nodeId: itemId,
+        criterionId,
+        command: 'pnpm test login',
+        expectedExitCode: 0,
+        timeoutMs: 10_000,
+      },
+    ]);
+    svc.dispatch(built.command);
+    // 只记录提案：应用前没有见证绑定。
+    expect(
+      buildWorkBrief(svc.state, itemId, { generatedAt: FIXED_START }).criteria[0]!.witness,
+    ).toBeNull();
+
+    svc.dispatch({
+      type: 'resolve_proposal',
+      proposalId: 'proposal:witness',
+      decision: 'approve',
+    });
+    const applied = applyProposal(svc, 'proposal:witness');
+    const witness = buildWorkBrief(applied.state, itemId, { generatedAt: FIXED_START })
+      .criteria[0]!.witness!;
+    expect(witness).toMatchObject({
+      command: 'pnpm test login',
+      expectedExitCode: 0,
+      timeoutMs: 10_000,
+      latest: { matched: true, exitCode: 0 },
+      closeCommand: `rdhub witness run ${itemId} --criterion ${criterionId}`,
+    });
+  });
+
+  it('set_criterion_witness 引用不存在条件时显式失败且不落库', () => {
+    const { svc, itemId } = richItem();
+    const eventsBefore = svc.state.events.length;
+    const error = catchDomainError(() =>
+      buildAcceptanceProposalCommand(
+        svc.state,
+        {
+          draft: validDraft(itemId, [
+            { type: 'set_criterion_witness', criterionId: 'criterion_missing', command: 'true' },
+          ]),
+          proposalId: 'proposal:witness-missing',
+        },
+        context(),
+      ),
+    );
+    expect(error.code).toBe('NODE_NOT_FOUND');
+    expect(error.details['criterionId']).toBe('criterion_missing');
+    expect(svc.state.events.length).toBe(eventsBefore);
+  });
+
+  it('见证范围属于领域语义：草案只验整数，提案预演由命令层拒绝越界值', () => {
+    const { svc, itemId, criterionId } = richItem();
+    const built = buildAcceptanceProposalCommand(
+      svc.state,
+      {
+        draft: validDraft(itemId, [
+          {
+            type: 'set_criterion_witness',
+            criterionId,
+            command: 'pnpm test',
+            expectedExitCode: 256,
+            timeoutMs: 999,
+          },
+        ]),
+        proposalId: 'proposal:witness-range',
+      },
+      context(),
+    );
+    expect(built.ok).toBe(false);
+    if (built.ok) throw new Error('期望命令层拒绝越界值');
+    expect(built.findings.some((finding) => finding.code === 'simulation_failed')).toBe(true);
+    expect(svc.state.events.filter((event) => event.type === 'plan.proposed')).toHaveLength(0);
   });
 
   it('未知条件显式失败且不落库', () => {

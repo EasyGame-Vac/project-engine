@@ -9,7 +9,7 @@
  * - generatedAt 由调用方注入，不读系统时钟，同一 revision 输出稳定。
  *
  * acceptance-draft/v1 只做结构与引用校验：
- * - 草案只映射为 add_criterion / update_criterion；
+ * - 草案只映射为 add_criterion / update_criterion / set_criterion_witness；
  * - 领域语义（事项是否存在 / 是否活跃、条件是否存在、描述是否为空、基线是否过期…）
  *   全部交给命令层的 execute / simulatePlan，不复制第二套验收规则。
  */
@@ -17,6 +17,7 @@ import {
   buildWorkBrief,
   type BriefContextExpectation,
   type BriefContextGoal,
+  type BriefCriterionWitness,
   type BriefInquiries,
   type BriefMemory,
   type BriefTarget,
@@ -67,6 +68,7 @@ export const ACCEPTANCE_DRAFT_INTENT_LIMIT = 2000;
 const ACCEPTANCE_DRAFT_OPERATION_TYPES: readonly AcceptanceDraftOperationType[] = [
   'add_criterion',
   'update_criterion',
+  'set_criterion_witness',
 ];
 
 // ---------------------------------------------------------------------------
@@ -113,9 +115,19 @@ export interface AcceptanceFindingsContext {
   truncated: boolean;
 }
 
+/**
+ * 验收上下文里的单条件视图：review/v1 原字段 + brief/v1 的见证摘要。
+ *
+ * witness 与 brief/v1 同源（同一 checks.ts 投影）；未绑定见证时为 null。
+ */
+export interface AcceptanceContextCriterion extends ReviewPacketCriterion {
+  witness: BriefCriterionWitness | null;
+}
+
 /** 启发式提示的来源：只汇总既有投影，不新增判定。 */
 export type AcceptanceHintSource =
   | 'brief_gap'
+  | 'witness'
   | 'review_open_question'
   | 'review_falsification';
 
@@ -150,6 +162,7 @@ export interface AcceptanceDraftContract {
   item: string;
   addCriterion: string;
   updateCriterion: string;
+  setCriterionWitness: string;
   check: string;
   propose: string;
   approve: string;
@@ -178,7 +191,7 @@ export interface AcceptanceContext {
   item: AcceptanceContextItem;
   version: AcceptanceVersionContext | null;
   goals: AcceptanceGoalContext;
-  criteria: ReviewPacketCriterion[];
+  criteria: AcceptanceContextCriterion[];
   evidence: ReviewPacketEvidence[];
   checks: ReviewPacketCheck[];
   findings: AcceptanceFindingsContext;
@@ -212,11 +225,13 @@ function draftContractOf(): AcceptanceDraftContract {
     addCriterion: 'add_criterion：description 必填，required 可选（缺省由命令层取 true）。',
     updateCriterion:
       'update_criterion：criterionId 必填，description / required 至少给一个；改描述会把条件状态退回 unknown。',
+    setCriterionWitness:
+      'set_criterion_witness：criterionId 与 command 必填，expectedExitCode / timeoutMs 可选；只绑定见证，不执行命令，范围与默认值由命令层校验。',
     check: 'rdhub acceptance propose --from <文件> --dry-run：解析草案、校验引用并预演；不落库。',
     propose: 'rdhub acceptance propose --from <文件>：只记录一条 record_proposal（plan.proposed）。',
     approve: 'rdhub plan approve <提案 id>：只写 plan.approved，不执行草案命令。',
     apply: 'rdhub plan apply <提案 id>：整批原子应用草案命令。',
-    readBack: 'rdhub brief <事项>：应用后读回条件与验收结论。',
+    readBack: 'rdhub brief <事项> 或 rdhub witness <事项>：应用后读回条件、见证与验收结论。',
   };
 }
 
@@ -230,6 +245,41 @@ function boundaryOf(): AcceptanceContextBoundary {
     hints: '提示原样汇总既有投影并固定标注 heuristic: true；不是验收结论，不改变任何状态。',
     draft: '草案只校验结构与引用存在性；领域语义由命令层 execute / simulatePlan 校验。',
     apply: 'acceptance propose 只写提案；批准与应用是独立步骤，应用前事项 / 条件 / 其余实体不变。',
+  };
+}
+
+/** 单条件见证提示：只搬运 brief 的 witness 摘要，不新增门禁判定。 */
+function witnessHintOf(criterion: WorkBrief['criteria'][number]): AcceptanceContextHint | null {
+  const witness = criterion.witness;
+  if (witness === null) return null;
+  const latest = witness.latest;
+  let code: string;
+  let severity: AcceptanceHintSeverity;
+  let detail: string;
+  if (latest === null) {
+    code = 'witness_not_run';
+    severity = 'warning';
+    detail = '尚未运行';
+  } else if (witness.staleReason !== null) {
+    code = 'witness_stale';
+    severity = 'warning';
+    detail = `最近结果已过期（${witness.staleReason}）`;
+  } else if (!latest.matched) {
+    code = 'witness_exit_mismatch';
+    severity = 'warning';
+    detail = `最近退出码 ${latest.exitCode}，期望 ${witness.expectedExitCode ?? 0}`;
+  } else {
+    code = 'witness_passed';
+    severity = 'info';
+    detail = `最近通过（退出码 ${latest.exitCode}）`;
+  }
+  return {
+    source: 'witness',
+    heuristic: true,
+    code,
+    severity,
+    message: `条件「${criterion.description}」见证 ${witness.command}：${detail}。下一步：${witness.closeCommand}`,
+    refs: [criterion.id],
   };
 }
 
@@ -255,6 +305,10 @@ function buildAcceptanceHints(
       message: gap.message,
       refs: [gap.entityId],
     });
+  }
+  for (const criterion of brief.criteria) {
+    const hint = witnessHintOf(criterion);
+    if (hint !== null) out.push(hint);
   }
   for (const question of hints.openQuestions) {
     out.push({
@@ -318,6 +372,10 @@ export function buildAcceptanceContext(
           latest: alignment.latest,
         };
 
+  const witnessById = new Map(
+    brief.criteria.map((criterion) => [criterion.id, criterion.witness]),
+  );
+
   return {
     schemaVersion: ACCEPTANCE_CONTEXT_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -334,7 +392,10 @@ export function buildAcceptanceContext(
       unmapped: alignment?.unmappedGoals ?? [],
       support: alignment?.supportGoals ?? [],
     },
-    criteria: review.criteria,
+    criteria: review.criteria.map((criterion) => ({
+      ...criterion,
+      witness: witnessById.get(criterion.id) ?? null,
+    })),
     evidence: review.evidence,
     checks: review.checks,
     findings: {
@@ -357,7 +418,10 @@ export function buildAcceptanceContext(
 // acceptance-draft/v1：结构校验 + 条件引用 + 命令映射
 // ---------------------------------------------------------------------------
 
-export type AcceptanceDraftOperationType = 'add_criterion' | 'update_criterion';
+export type AcceptanceDraftOperationType =
+  | 'add_criterion'
+  | 'update_criterion'
+  | 'set_criterion_witness';
 
 export interface AcceptanceDraftAddCriterion {
   type: 'add_criterion';
@@ -372,9 +436,21 @@ export interface AcceptanceDraftUpdateCriterion {
   required?: boolean;
 }
 
+/**
+ * 绑定条件见证：只描述要写入的字段，范围 / 默认值 / 清除语义都由命令层校验。
+ */
+export interface AcceptanceDraftSetCriterionWitness {
+  type: 'set_criterion_witness';
+  criterionId: string;
+  command: string;
+  expectedExitCode?: number;
+  timeoutMs?: number;
+}
+
 export type AcceptanceDraftOperation =
   | AcceptanceDraftAddCriterion
-  | AcceptanceDraftUpdateCriterion;
+  | AcceptanceDraftUpdateCriterion
+  | AcceptanceDraftSetCriterionWitness;
 
 /** 草案信封 + 操作列表；只描述要提交什么，不描述领域规则。 */
 export interface AcceptanceDraft {
@@ -401,6 +477,13 @@ const DRAFT_FIELDS = [
 
 const ADD_CRITERION_FIELDS = ['type', 'description', 'required'] as const;
 const UPDATE_CRITERION_FIELDS = ['type', 'criterionId', 'description', 'required'] as const;
+const SET_CRITERION_WITNESS_FIELDS = [
+  'type',
+  'criterionId',
+  'command',
+  'expectedExitCode',
+  'timeoutMs',
+] as const;
 
 function draftRecord(value: unknown, field: string): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -472,6 +555,20 @@ function optionalBoolean(
   return value;
 }
 
+/** 只校验整数类型；范围（退出码 / 超时）属于领域语义，交给命令层。 */
+function optionalInteger(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+): number | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw invalid(`${field} 必须是整数`, { field, value });
+  }
+  return value;
+}
+
 function optionalRevision(record: Record<string, unknown>): number | undefined {
   const value = record['baselineRevision'];
   if (value === undefined) return undefined;
@@ -485,9 +582,13 @@ function parseAcceptanceOperation(value: unknown, index: number): AcceptanceDraf
   const field = `operations[${index}]`;
   const record = draftRecord(value, field);
   const type = record['type'];
-  if (type !== 'add_criterion' && type !== 'update_criterion') {
+  if (
+    type !== 'add_criterion' &&
+    type !== 'update_criterion' &&
+    type !== 'set_criterion_witness'
+  ) {
     throw invalid(
-      `${field}.type 非法：${String(type)}（可选 add_criterion / update_criterion）`,
+      `${field}.type 非法：${String(type)}（可选 add_criterion / update_criterion / set_criterion_witness）`,
       { field, type },
     );
   }
@@ -505,6 +606,25 @@ function parseAcceptanceOperation(value: unknown, index: number): AcceptanceDraf
       type,
       description,
       ...(required === undefined ? {} : { required }),
+    };
+  }
+
+  if (type === 'set_criterion_witness') {
+    assertDraftFields(record, SET_CRITERION_WITNESS_FIELDS, field);
+    const criterionId = requiredText(record, 'criterionId', `${field}.criterionId`);
+    const witnessCommand = requiredText(record, 'command', `${field}.command`);
+    const expectedExitCode = optionalInteger(
+      record,
+      'expectedExitCode',
+      `${field}.expectedExitCode`,
+    );
+    const timeoutMs = optionalInteger(record, 'timeoutMs', `${field}.timeoutMs`);
+    return {
+      type,
+      criterionId,
+      command: witnessCommand,
+      ...(expectedExitCode === undefined ? {} : { expectedExitCode }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
     };
   }
 
@@ -583,7 +703,8 @@ export function parseAcceptanceDraft(value: unknown): AcceptanceDraft {
 }
 
 /**
- * 校验草案的条件引用：update_criterion.criterionId 必须是目标事项当前已有条件。
+ * 校验草案的条件引用：update_criterion / set_criterion_witness 的 criterionId
+ * 必须是目标事项当前已有条件。
  *
  * 只检查存在性，不判断条件状态或描述语义；不修改 state。
  */
@@ -593,7 +714,7 @@ export function assertAcceptanceDraftReferences(
 ): void {
   const known = new Set(brief.criteria.map((criterion) => criterion.id));
   draft.operations.forEach((operation, index) => {
-    if (operation.type !== 'update_criterion') return;
+    if (operation.type === 'add_criterion') return;
     if (!known.has(operation.criterionId)) {
       throw new DomainError(
         'NODE_NOT_FOUND',
@@ -624,6 +745,18 @@ export function acceptanceDraftCommands(
         nodeId: itemId,
         description: operation.description,
         ...(operation.required === undefined ? {} : { required: operation.required }),
+      };
+    }
+    if (operation.type === 'set_criterion_witness') {
+      return {
+        type: 'set_criterion_witness',
+        nodeId: itemId,
+        criterionId: operation.criterionId,
+        command: operation.command,
+        ...(operation.expectedExitCode === undefined
+          ? {}
+          : { expectedExitCode: operation.expectedExitCode }),
+        ...(operation.timeoutMs === undefined ? {} : { timeoutMs: operation.timeoutMs }),
       };
     }
     return {

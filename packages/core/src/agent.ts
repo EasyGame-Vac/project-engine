@@ -384,7 +384,7 @@ export function listAgentTools(): AgentToolDefinition[] {
     {
       name: ITEM_BRIEF_NAME,
       description:
-        '读取事项开工包 brief/v1：按事项 id 或唯一名称解析，返回事实、验收、依赖、缺口与上下文；只读。',
+        '读取事项开工包 brief/v1：按事项 id 或唯一名称解析，返回事实、验收、依赖、缺口与上下文；每条验收条件带 witness 摘要（绑定命令、最近同命令结果、过期原因、关闭命令，每条件固定上限并标注截断）。只读，不写库、不产生事件。',
       inputSchema: {
         type: 'object',
         properties: {

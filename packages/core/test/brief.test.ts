@@ -3,6 +3,7 @@ import {
   BRIEF_CONTEXT_LIMIT,
   BRIEF_CONTRACT_DEVIATION_LIMIT,
   BRIEF_SCHEMA_VERSION,
+  BRIEF_WITNESS_RESULT_LIMIT,
   DomainError,
   buildBrief,
   buildHandoff,
@@ -1906,5 +1907,135 @@ describe('开工包完成策略 policy（只读引用，不新增缺口规则）
     expect(JSON.stringify(second)).toBe(JSON.stringify(first));
     expect(JSON.stringify(svc.state)).toBe(before);
     expect(svc.state.events).toHaveLength(eventCount);
+  });
+});
+
+describe('开工包见证 witness（只读摘要，固定上限）', () => {
+  function addCriterion(
+    svc: ReturnType<typeof makeService>,
+    nodeId: string,
+    description: string,
+    required = true,
+  ): string {
+    svc.dispatch({ type: 'add_criterion', nodeId, description, required });
+    return svc.state.items[nodeId]!.criteria.at(-1)!.id;
+  }
+
+  it('未绑定为空；绑定后带命令 / 期望 / 超时 / 关闭命令，最近结果固定上限并标注截断', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '见证事项');
+    const bound = addCriterion(svc, item, '测试通过');
+    const unbound = addCriterion(svc, item, '未绑定');
+
+    const empty = brief(svc.state, item);
+    expect(empty.criteria.map((criterion) => criterion.witness)).toEqual([null, null]);
+
+    svc.dispatch({
+      type: 'set_criterion_witness',
+      nodeId: item,
+      criterionId: bound,
+      command: '  pnpm test  ',
+      expectedExitCode: 2,
+      timeoutMs: 5000,
+    });
+    const boundBrief = brief(svc.state, item);
+    const witness = boundBrief.criteria.find((criterion) => criterion.id === bound)!.witness!;
+    const untouched = boundBrief.criteria.find((criterion) => criterion.id === unbound)!;
+    expect(untouched.witness).toBeNull();
+    expect(witness).toEqual({
+      command: 'pnpm test',
+      expectedExitCode: 2,
+      timeoutMs: 5000,
+      latest: null,
+      staleReason: null,
+      closeCommand: `rdhub witness run ${item} --criterion ${bound}`,
+      truncation: {
+        total: 0,
+        kept: 0,
+        limit: BRIEF_WITNESS_RESULT_LIMIT,
+        truncated: false,
+      },
+    });
+
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId: bound,
+      command: 'pnpm test',
+      exitCode: 2,
+    });
+    const first = brief(svc.state, item).criteria.find((entry) => entry.id === bound)!.witness!;
+    expect(first.latest).toMatchObject({ matched: true, exitCode: 2, staleReason: null });
+    expect(first.truncation).toEqual({
+      total: 1,
+      kept: 1,
+      limit: BRIEF_WITNESS_RESULT_LIMIT,
+      truncated: false,
+    });
+
+    // 第二条同命令检查：只展示最新一条，总数保留。
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId: bound,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+    const second = brief(svc.state, item).criteria.find((entry) => entry.id === bound)!.witness!;
+    expect(second.latest).toMatchObject({ matched: false, exitCode: 0 });
+    expect(second.truncation).toEqual({
+      total: 2,
+      kept: 1,
+      limit: BRIEF_WITNESS_RESULT_LIMIT,
+      truncated: true,
+    });
+  });
+
+  it('改动后 stale 原因进入摘要；只读投影不改变 revision / 事件 / state', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '见证事项');
+    const criterionId = addCriterion(svc, item, '测试通过');
+    svc.dispatch({
+      type: 'set_criterion_witness',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+    });
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: item,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'a'.repeat(40),
+      summary: '修改实现',
+      files: [{ path: 'src/a.ts' }],
+    });
+
+    const before = JSON.stringify(svc.state);
+    const eventCount = svc.state.events.length;
+    const revision = svc.state.project.revision;
+    const first = brief(svc.state, item);
+    const second = brief(svc.state, item);
+    expect(second).toEqual(first);
+    expect(svc.state.project.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+    expect(JSON.stringify(svc.state)).toBe(before);
+
+    const witness = first.criteria.find((entry) => entry.id === criterionId)!.witness!;
+    expect(witness.staleReason).toBe('changed_after_check');
+    expect(witness.latest).toMatchObject({
+      matched: true,
+      exitCode: 0,
+      staleReason: 'changed_after_check',
+    });
+
+    // 清除绑定后摘要回到 null。
+    svc.dispatch({ type: 'set_criterion_witness', nodeId: item, criterionId });
+    expect(brief(svc.state, item).criteria[0]!.witness).toBeNull();
   });
 });
