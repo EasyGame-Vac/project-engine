@@ -10,7 +10,13 @@
 import type { Command } from './commands.js';
 import type { ChallengeMethod, ChallengeOutcome } from './challenge.js';
 import type { WorkReconcileCode } from './contract.js';
-import type { ReviewCriterionSnapshot, ReviewFinding, ReviewVerdict } from './review.js';
+import type {
+  ReviewCriterionSnapshot,
+  ReviewFinding,
+  ReviewIndependence,
+  ReviewVerdict,
+} from './review.js';
+import type { VerificationMethod, VerificationOutcome } from './verification.js';
 
 // ---------------------------------------------------------------------------
 // 通用值类型（生命周期状态值可复用，但实体各自独立定义，不共用实体结构）
@@ -287,7 +293,8 @@ export type DomainEventType =
   | 'requirement.recorded'
   | 'decision.recorded'
   | 'decision.resolved'
-  | 'challenge.recorded';
+  | 'challenge.recorded'
+  | 'verification.recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -627,6 +634,37 @@ export interface ChallengeRecordedPayload {
   attempt: string;
   reason: string;
   evidenceIds: string[];
+}
+
+// ---------------------------------------------------------------------------
+// 验证记录：verification.recorded 事件的 payload
+// ---------------------------------------------------------------------------
+
+/**
+ * verification.recorded 事件 payload。
+ *
+ * 验证 id 即事件 id，不建实体表。每次尝试都绑定记录时的主张基线
+ * （claimRevision）与独立性快照；只追加验证事实，不改事项状态、
+ * 验收条件、证据或进度。
+ */
+export interface VerificationRecordedPayload {
+  itemId: string;
+  criterionId: string;
+  method: VerificationMethod;
+  outcome: VerificationOutcome;
+  attempt: string;
+  reason: string;
+  evidenceIds: string[];
+  /** 记录时的事件主张基线 revision；没有主张事件时为 null。 */
+  claimRevision: number | null;
+  /** 记录时的事项 version。 */
+  itemVersion: number;
+  /** 独立性依据的完成性事件；没有可比较事件时为 null。 */
+  basisEventId: string | null;
+  /** 该完成性事件的操作者；没有可比较事件时为 null。 */
+  basisActorId: string | null;
+  /** 独立性快照：self | independent | unknown。 */
+  independence: ReviewIndependence;
 }
 
 // ---------------------------------------------------------------------------

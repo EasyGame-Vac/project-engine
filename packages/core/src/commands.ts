@@ -29,6 +29,19 @@ import {
   type ChallengeOutcome,
 } from './challenge.js';
 import {
+  VERIFICATION_ATTEMPT_MAX_LENGTH,
+  VERIFICATION_EVIDENCE_LIMIT,
+  VERIFICATION_METHODS,
+  VERIFICATION_OUTCOMES,
+  VERIFICATION_REASON_MAX_LENGTH,
+  isVerificationMethod,
+  isVerificationOutcome,
+  verificationClaimRevision,
+  verificationIndependenceFor,
+  type VerificationMethod,
+  type VerificationOutcome,
+} from './verification.js';
+import {
   EXPERIENCE_DESCRIPTION_MAX_LENGTH,
   EXPERIENCE_EXPECTATION_MAX_LENGTH,
   EXPERIENCE_OUTCOMES,
@@ -188,6 +201,7 @@ import type {
   ScopeResolution,
   ScopeTargetKind,
   SystemRecord,
+  VerificationRecordedPayload,
   VersionExpectationRecord,
   VersionRecord,
 } from './types.js';
@@ -561,6 +575,23 @@ export type Command =
       method: ChallengeMethod;
       /** refuted | survived | unknown；unknown 不算通过。 */
       outcome: ChallengeOutcome;
+      /** 去空白后 1–2000 字；必填并进入投影。 */
+      attempt: string;
+      /** 去空白后 1–2000 字。 */
+      reason: string;
+      /** 可选证据 id，最多 20 条；每条必须属于该事项，不得重复。 */
+      evidenceIds?: string[];
+    }
+  | {
+      type: 'record_verification';
+      /** 必须是存在、未删除且处于 review 的事项。 */
+      itemId: string;
+      /** 必须属于该事项的验收条件。 */
+      criterionId: string;
+      /** counterexample | test | inspection | question。 */
+      method: VerificationMethod;
+      /** refuted | survived | unknown；unknown 不算通过。 */
+      outcome: VerificationOutcome;
       /** 去空白后 1–2000 字；必填并进入投影。 */
       attempt: string;
       /** 去空白后 1–2000 字。 */
@@ -3929,6 +3960,119 @@ export function execute(
       return commit(
         state,
         [draftEvent('challenge.recorded', item.id, { ...payload }, reason)],
+        ctx,
+      );
+    }
+
+    case 'record_verification': {
+      // 验证尝试是事实：只追加 verification.recorded，不改事项状态、字段、条件、证据或进度。
+      const item = state.items[command.itemId];
+      if (item === undefined || item.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${command.itemId}`, {
+          itemId: command.itemId,
+        });
+      }
+      if (item.status !== 'review') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `只有 review 中的事项才能记录验证：${item.name}（${item.status}）`,
+          { itemId: item.id, status: item.status },
+        );
+      }
+      const criterionId = typeof command.criterionId === 'string' ? command.criterionId.trim() : '';
+      if (criterionId.length === 0) {
+        throw new DomainError('INVALID_ARGUMENT', '验收条件 id 不能为空', { itemId: item.id });
+      }
+      if (!item.criteria.some((criterion) => criterion.id === criterionId)) {
+        throw new DomainError(
+          'NODE_NOT_FOUND',
+          `验收条件不属于该事项：${criterionId}（事项 ${item.id}）`,
+          { itemId: item.id, criterionId },
+        );
+      }
+      if (!isVerificationMethod(command.method)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `method 非法：${String(command.method)}（可选 ${VERIFICATION_METHODS.join(' / ')}）`,
+          { itemId: item.id, method: command.method },
+        );
+      }
+      if (!isVerificationOutcome(command.outcome)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `outcome 非法：${String(command.outcome)}（可选 ${VERIFICATION_OUTCOMES.join(' / ')}）`,
+          { itemId: item.id, outcome: command.outcome },
+        );
+      }
+      const attempt = typeof command.attempt === 'string' ? command.attempt.trim() : '';
+      if (attempt.length === 0 || attempt.length > VERIFICATION_ATTEMPT_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `尝试 attempt 去空白后必须是 1–${VERIFICATION_ATTEMPT_MAX_LENGTH} 字：${attempt.length}`,
+          { length: attempt.length, limit: VERIFICATION_ATTEMPT_MAX_LENGTH },
+        );
+      }
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > VERIFICATION_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `原因 reason 去空白后必须是 1–${VERIFICATION_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: VERIFICATION_REASON_MAX_LENGTH },
+        );
+      }
+      const rawEvidenceIds = command.evidenceIds ?? [];
+      if (!Array.isArray(rawEvidenceIds)) {
+        throw new DomainError('INVALID_ARGUMENT', 'evidenceIds 必须是数组', { itemId: item.id });
+      }
+      if (rawEvidenceIds.length > VERIFICATION_EVIDENCE_LIMIT) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `evidenceIds 不能超过 ${VERIFICATION_EVIDENCE_LIMIT} 条：${rawEvidenceIds.length}`,
+          { itemId: item.id, count: rawEvidenceIds.length, limit: VERIFICATION_EVIDENCE_LIMIT },
+        );
+      }
+      const evidenceIds: string[] = [];
+      const seenEvidence = new Set<string>();
+      for (const raw of rawEvidenceIds) {
+        const evidenceId = typeof raw === 'string' ? raw.trim() : '';
+        if (evidenceId.length === 0) {
+          throw new DomainError('INVALID_ARGUMENT', 'evidenceIds 不能包含空 id', {
+            itemId: item.id,
+          });
+        }
+        if (seenEvidence.has(evidenceId)) {
+          throw new DomainError('DUPLICATE', `evidenceIds 重复：${evidenceId}`, {
+            itemId: item.id,
+            evidenceId,
+          });
+        }
+        if (!item.evidence.some((evidence) => evidence.id === evidenceId)) {
+          throw new DomainError(
+            'NODE_NOT_FOUND',
+            `证据不属于该事项：${evidenceId}（事项 ${item.id}）`,
+            { itemId: item.id, evidenceId },
+          );
+        }
+        seenEvidence.add(evidenceId);
+        evidenceIds.push(evidenceId);
+      }
+      // 快照记录时的主张基线、事项版本与独立性：事后可复核这条尝试绑定的是什么。
+      const independence = verificationIndependenceFor(state, item.id, ctx.actor.id);
+      const payload: VerificationRecordedPayload = {
+        itemId: item.id,
+        criterionId,
+        method: command.method,
+        outcome: command.outcome,
+        attempt,
+        reason,
+        evidenceIds,
+        claimRevision: verificationClaimRevision(state, item.id, criterionId),
+        itemVersion: item.version,
+        ...independence,
+      };
+      return commit(
+        state,
+        [draftEvent('verification.recorded', item.id, { ...payload }, reason)],
         ctx,
       );
     }

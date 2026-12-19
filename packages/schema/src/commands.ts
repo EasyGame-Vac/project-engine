@@ -5,6 +5,11 @@ import {
   CHALLENGE_METHODS,
   CHALLENGE_OUTCOMES,
   CHALLENGE_REASON_MAX_LENGTH,
+  VERIFICATION_ATTEMPT_MAX_LENGTH,
+  VERIFICATION_EVIDENCE_LIMIT,
+  VERIFICATION_METHODS,
+  VERIFICATION_OUTCOMES,
+  VERIFICATION_REASON_MAX_LENGTH,
   WORK_RECONCILE_CODES,
   type Command,
 } from '@project-engine/core';
@@ -544,6 +549,21 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     reason: z.string().trim().min(1).max(CHALLENGE_REASON_MAX_LENGTH),
     // 可选证据 id：最多 20 条；非空 / 去重 / 归属由命令层校验。
     evidenceIds: z.array(z.string().trim().min(1)).max(CHALLENGE_EVIDENCE_LIMIT).optional(),
+  }),
+  z.object({
+    type: z.literal('record_verification'),
+    itemId: z.string().min(1),
+    criterionId: z.string().trim().min(1),
+    // 与 core 同口径：固定四种方法。
+    method: z.enum(VERIFICATION_METHODS),
+    // 与 core 同口径：固定三种结论；unknown 不算通过。
+    outcome: z.enum(VERIFICATION_OUTCOMES),
+    // 与 core 同口径：去空白后 1–2000 字。
+    attempt: z.string().trim().min(1).max(VERIFICATION_ATTEMPT_MAX_LENGTH),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(VERIFICATION_REASON_MAX_LENGTH),
+    // 可选证据 id：最多 20 条；非空 / 去重 / 归属由命令层校验。
+    evidenceIds: z.array(z.string().trim().min(1)).max(VERIFICATION_EVIDENCE_LIMIT).optional(),
   }),
   z.object({
     type: z.literal('record_requirement'),

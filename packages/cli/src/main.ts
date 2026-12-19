@@ -9,6 +9,8 @@ import {
   CHANGE_SUMMARY_LIMIT,
   CHALLENGE_METHODS,
   CHALLENGE_OUTCOMES,
+  VERIFICATION_METHODS,
+  VERIFICATION_OUTCOMES,
   CHECK_OUTPUT_LIMIT,
   FINDING_RESOLUTIONS,
   FINDING_SCHEMA_VERSION,
@@ -49,6 +51,7 @@ import {
   buildChallenge,
   buildChallengeContext,
   buildChallengeProposalCommand,
+  buildVerification,
   buildConverge,
   buildConvergeDraft,
   buildDecisions,
@@ -114,6 +117,8 @@ import {
   findProposal,
   isChallengeMethod,
   isChallengeOutcome,
+  isVerificationMethod,
+  isVerificationOutcome,
   isFindingReviewDate,
   hasVersionDraftEntities,
   isItemActive,
@@ -170,6 +175,7 @@ import {
   type BriefVersionQa,
   type ChallengeProjection,
   type ChallengeContext,
+  type VerificationProjection,
   type ConvergePlan,
   type DeliveryReview,
   type Handoff,
@@ -419,6 +425,14 @@ const HELP = `研发中台 CLI（rdhub）
          --attempt "..." --reason "..." [--evidence <证据>]... [--dry-run] [--json]
                                        记录反证尝试：只追加 challenge.recorded，不改事项 / 条件 / 证据 / 进度；
                                        method 为 counterexample|test|inspection|question，
+                                       outcome 为 refuted|survived|unknown；--dry-run 只预演不落库
+  verify <事项> [--json]              验证台账 verification/v1：每个条件的主张基线（最新证据 / 检查 /
+                                       改动 / 审查）、历次尝试（独立性 / 陈旧）、状态、固定 hints、
+                                       计数与截断（只读；unknown 不算通过，本轮不作为门禁）
+  verify record <事项> --criterion <条件> --method <方法> --outcome <结论>
+         --attempt "..." --reason "..." [--evidence <证据>]... [--dry-run] [--json]
+                                       记录验证尝试：只追加 verification.recorded，不改事项 / 条件 / 证据 / 进度；
+                                       事项必须处于 review；method 为 counterexample|test|inspection|question，
                                        outcome 为 refuted|survived|unknown；--dry-run 只预演不落库
   work close <事项> --verdict accept|rework|redirect --reason <原因> [--goal <新目标>] [--handoff] [--dry-run] [--json]
                                        回合裁决：接受完成 / 打回返工 / 改向；--dry-run 只预演不落库；
@@ -3910,6 +3924,78 @@ function renderChallenge(projection: ChallengeProjection, itemName?: string): st
   }
   lines.push(
     '  说明：挑战只记录反证尝试，不是门禁；unknown 不算通过，本轮不据挑战阻断或推进事项。',
+  );
+  return lines.join('\n');
+}
+
+/** 验证台账的人读输出：主张基线、尝试、状态与 hints；unknown 显式标出不算通过。 */
+function renderVerification(projection: VerificationProjection, itemName?: string): string {
+  const lines: string[] = [];
+  const title = itemName === undefined ? projection.itemId : `${itemName}（${projection.itemId}）`;
+  lines.push(`验证台账：${title}  (${projection.schemaVersion})`);
+  lines.push(
+    `  revision：${projection.revision}  事项状态：${projection.itemStatus}  事项版本：${projection.itemVersion}  条件：${projection.counts.criteria} 条  尝试：${projection.counts.total} 条`,
+  );
+  lines.push(
+    `  状态计数：未尝试 ${projection.counts.unattempted} / 自证 ${projection.counts.selfSurvived} / 独立 ${projection.counts.independentlySurvived} / 未知操作者 ${projection.counts.survivedUnknownActor} / 未解决反证 ${projection.counts.refutedUnresolved} / 陈旧 ${projection.counts.stale}${projection.truncated ? '  （存在截断）' : ''}`,
+  );
+  lines.push(
+    `  结论计数：refuted ${projection.counts.refuted} / survived ${projection.counts.survived} / unknown ${projection.counts.unknown}`,
+  );
+  lines.push(
+    `  方法计数：${VERIFICATION_METHODS.map(
+      (method) => `${method} ${projection.counts.byMethod[method]}`,
+    ).join(' · ')}`,
+  );
+  if (projection.unresolved.length > 0) {
+    lines.push('  未解决的反证（单列）：');
+    for (const entry of projection.unresolved) {
+      lines.push(
+        `    ! ${entry.criterionId} · ${entry.verificationId} · r${entry.projectRevision} · ${entry.attempt}`,
+      );
+    }
+  }
+  if (projection.criteria.length === 0) {
+    lines.push('  （该事项没有验收条件）');
+    return lines.join('\n');
+  }
+  for (const entry of projection.criteria) {
+    const description = entry.description ?? '（条件已不存在）';
+    const unknownNote = entry.status === 'unknown_outcome' ? '  · unknown 不算通过' : '';
+    lines.push(`  [${entry.status}]${unknownNote} ${entry.criterionId}  ${description}`);
+    const baseline = entry.baseline;
+    const claims = [
+      baseline.evidence === null ? null : `evidence@r${baseline.evidence.revision}`,
+      baseline.check === null ? null : `check@r${baseline.check.revision}`,
+      baseline.change === null ? null : `change@r${baseline.change.revision}`,
+      baseline.review === null ? null : `review@r${baseline.review.revision}`,
+    ].filter((value): value is string => value !== null);
+    lines.push(
+      `      主张基线：${
+        baseline.revision === null
+          ? '（无主张事件）'
+          : `r${baseline.revision} · ${claims.join(' / ')}`
+      }`,
+    );
+    lines.push(
+      `      尝试：refuted ${entry.counts.refuted} / survived ${entry.counts.survived} / unknown ${entry.counts.unknown}（共 ${entry.truncation.total} 次${
+        entry.truncation.truncated ? `，只显示最近 ${entry.truncation.kept}` : ''
+      }）`,
+    );
+    lines.push(
+      `      hints：${entry.hints.length === 0 ? '（无）' : entry.hints.join(', ')}（启发式）`,
+    );
+    for (const attempt of entry.attempts) {
+      lines.push(
+        `      - r${attempt.projectRevision} ${attempt.actorId} · ${attempt.method} → ${attempt.outcome} · basis ${
+          attempt.basisRevision === null ? '未知' : `r${attempt.basisRevision}`
+        } · 独立性 ${attempt.independence}${attempt.stale ? ' · 已陈旧' : ''}`,
+      );
+      lines.push(`        尝试：${attempt.attempt}`);
+    }
+  }
+  lines.push(
+    '  说明：验证只记录对主张的尝试，不是门禁；unknown 不算通过，stale 只提示尝试早于最新主张。',
   );
   return lines.join('\n');
 }
@@ -8246,6 +8332,131 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 验证台账：只读 verification/v1，不产生事件。
+   * 主张基线、尝试绑定、状态与固定 hints 由 core 保证。
+   */
+  async verify(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub verify <事项> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`verify 只支持事项：${target.name}`);
+    let projection: VerificationProjection;
+    try {
+      projection = buildVerification(state, target.id);
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(projection);
+      return;
+    }
+    process.stdout.write(`${renderVerification(projection, target.name)}\n`);
+  },
+
+  /**
+   * 记录验证尝试：只追加 verification.recorded，不改事项 / 条件 / 证据 / 进度。
+   * 存在性、review 状态、条件归属、枚举、attempt / reason 与证据归属都由命令层校验；
+   * --dry-run 在本地走同一命令层预演，不落库。
+   */
+  async 'verify record'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub verify record <事项> --criterion <条件> --method <方法> --outcome <结论> --attempt "..." --reason "..." [--evidence <证据>]... [--dry-run] [--json]',
+      );
+    }
+    const criterionId = flagString(args.flags, 'criterion')?.trim();
+    if (!criterionId) fail('必须给出 --criterion <验收条件 id>');
+    const method = flagString(args.flags, 'method');
+    if (method === undefined || !isVerificationMethod(method)) {
+      fail(`--method 必须是 ${VERIFICATION_METHODS.join('|')}`);
+    }
+    const outcome = flagString(args.flags, 'outcome');
+    if (outcome === undefined || !isVerificationOutcome(outcome)) {
+      fail(`--outcome 必须是 ${VERIFICATION_OUTCOMES.join('|')}`);
+    }
+    const attempt = flagString(args.flags, 'attempt');
+    if (attempt === undefined || attempt.trim().length === 0) {
+      fail('必须给出 --attempt <尝试内容>');
+    }
+    const reason = flagString(args.flags, 'reason');
+    if (reason === undefined || reason.trim().length === 0) fail('必须给出 --reason <原因>');
+    const evidenceIds = flagList(args.lists, 'evidence');
+    if (args.flags['evidence'] !== undefined && evidenceIds.length === 0) {
+      fail('--evidence 需要证据 id');
+    }
+
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) {
+      fail(`verify record 只支持事项：${target.name}`);
+    }
+
+    const command: Command = {
+      type: 'record_verification',
+      itemId: target.id,
+      criterionId,
+      method,
+      outcome,
+      attempt,
+      reason,
+      ...(evidenceIds.length === 0 ? {} : { evidenceIds }),
+    };
+
+    if (flagBool(args.flags, 'dry-run')) {
+      const simulation = simulatePlan(
+        state,
+        [command],
+        createSystemContext({ actor: { id: 'verify-record', type: 'agent' } }),
+      );
+      if (!simulation.ok) {
+        const failure = simulation.failure!;
+        failDomain(new DomainError(failure.code, failure.message, failure.details));
+      }
+      const projection = buildVerification(simulation.state, target.id);
+      if (flagBool(args.flags, 'json')) {
+        print({ ok: true, dryRun: true, revision: simulation.finalRevision, projection });
+        return;
+      }
+      process.stdout.write(
+        `验证尝试预演通过（不落库）：${target.name}（${target.id}）\n` +
+          `${renderVerification(projection, target.name)}\n` +
+          `revision：${simulation.finalRevision}（未写入）\n`,
+      );
+      return;
+    }
+
+    const result = await sendCommand(ctx, project.id, command);
+    const event = (
+      result.events as Array<{ type?: string; eventId?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'verification.recorded');
+    const verificationId = typeof event?.eventId === 'string' ? event.eventId : null;
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        revision: result.revision,
+        verificationId,
+        itemId: target.id,
+        criterionId,
+        method,
+        outcome,
+        attempt: attempt.trim(),
+        reason: reason.trim(),
+        evidenceIds,
+      });
+      return;
+    }
+    process.stdout.write(
+      `已记录验证尝试：${criterionId} → ${outcome} · ${target.name}（${target.id}） · revision ${result.revision}\n` +
+        `验证：${verificationId ?? '（未知）'} · 方法：${method}\n` +
+        `尝试：${attempt.trim()}\n` +
+        `理由：${reason.trim()}\n` +
+        `提示：只追加事件，不改变事项 / 条件 / 证据 / 进度，也不作为门禁；用 rdhub verify ${ref} 读回。\n`,
+    );
+  },
+
+  /**
    * 假设审查：只追加 assumption.reviewed，不改假设文本或任何实体字段。
    * 假设存在性 / 未撤回 / kind / status / 理由长度都由命令层校验。
    */
@@ -11577,6 +11788,8 @@ async function main(): Promise<void> {
   ) {
     key = `challenge ${second}`;
   }
+  // verify 默认是单段只读命令（verify <事项>）；只有 verify record 才是写入子命令。
+  if (first === 'verify' && second === 'record') key = 'verify record';
   // reality 默认是单段只读命令（reality <版本>）；declare 写入，git 归属是本地只读子命令，
   // context 只读，propose 只记录提案。
   if (first === 'reality' && second === 'declare') key = 'reality declare';

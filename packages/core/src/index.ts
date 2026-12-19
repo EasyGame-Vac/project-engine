@@ -56,3 +56,4 @@ export * from './requirement.js';
 export * from './learn.js';
 export * from './decision.js';
 export * from './challenge.js';
+export * from './verification.js';
