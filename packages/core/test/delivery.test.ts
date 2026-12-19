@@ -141,6 +141,9 @@ describe('交付审查 delivery/v1', () => {
       'completed_item_change_after_review',
       'completed_item_open_finding',
       'completed_item_refuted_challenge',
+      'completed_item_verification_refuted',
+      'completed_item_verification_self_only',
+      'completed_item_verification_stale',
       'experience_missing',
       'experience_failed',
       'experience_unknown',
@@ -813,6 +816,102 @@ describe('交付审查 delivery/v1', () => {
       baseline.blocking.map((candidate) => candidate.code),
     );
     expect(cleared.ready).toBe(baseline.ready);
+  });
+
+  it('已完成事项的验证反驳 / 自证 / 过期汇总为固定 warning，不改变交付裁决', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+
+    const item = addNode(svc, version, '验证提醒完成', { status: 'in_progress' });
+    const criterionA = addCriterion(svc, item, '条件 A');
+    const criterionB = addCriterion(svc, item, '条件 B');
+    const criterionC = addCriterion(svc, item, '条件 C');
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'docs/verification.md',
+      criterionIds: [criterionA, criterionB, criterionC],
+    });
+    svc.dispatch({ type: 'set_progress', nodeId: item, value: 1 });
+    submitForReview(svc, item);
+
+    const verify = (criterionId: string, outcome: 'refuted' | 'survived'): void => {
+      svc.dispatch({
+        type: 'record_verification',
+        itemId: item,
+        criterionId,
+        method: 'test',
+        outcome,
+        attempt: `尝试 ${outcome}`,
+        reason: `结论 ${outcome}`,
+      });
+    };
+
+    verify(criterionA, 'refuted');
+    verify(criterionB, 'survived');
+    verify(criterionC, 'survived');
+    // C 的尝试之后又出现新的主张事件：尝试过期。
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'docs/verification-later.md',
+      criterionIds: [criterionC],
+    });
+
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+    expect(svc.state.items[item]!.status).toBe('completed');
+
+    const review = delivery(svc.state, version);
+    const entryOf = (code: string) =>
+      review.warning.find(
+        (candidate) => candidate.code === code && candidate.entityId === item,
+      );
+    expect(entryOf('completed_item_verification_refuted')).toMatchObject({
+      severity: 'warning',
+      source: 'delivery',
+      entityId: item,
+    });
+    expect(entryOf('completed_item_verification_refuted')?.message).toContain(criterionA);
+    expect(entryOf('completed_item_verification_self_only')?.message).toContain(criterionB);
+    expect(entryOf('completed_item_verification_stale')?.message).toContain(criterionC);
+
+    // 每个 code 同一事项只有一条。
+    for (const code of [
+      'completed_item_verification_refuted',
+      'completed_item_verification_self_only',
+      'completed_item_verification_stale',
+    ]) {
+      expect(
+        review.warning.filter(
+          (candidate) => candidate.code === code && candidate.entityId === item,
+        ),
+      ).toHaveLength(1);
+    }
+
+    // 只提醒：去掉验证事件后 blocking / ready / completion 完全一致。
+    const withoutVerification: ProjectState = {
+      ...svc.state,
+      events: svc.state.events.filter((event) => event.type !== 'verification.recorded'),
+    };
+    const baseline = delivery(withoutVerification, version);
+    expect(review.blocking).toEqual(baseline.blocking);
+    expect(review.ready).toBe(baseline.ready);
+    expect(review.completion).toEqual(baseline.completion);
+    expect(review.warning).toHaveLength(baseline.warning.length + 3);
+
+    // ship 仍可记录：warning 不进入交付裁决门禁。
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '已知验证提醒，仍然交付',
+    });
+    expect(delivery(svc.state, version).decision?.decision).toBe('ship');
   });
 
   it('体验提醒：版本处于 review 且无观察时给 experience_missing，其它状态不提示', () => {

@@ -30,9 +30,12 @@ export const WORK_RECONCILE_CODE_LABEL: Record<WorkReconcileCode, string> = {
   check_failed: '检查未通过',
   check_stale: '检查已过期',
   challenge_refuted: '反证未解决',
+  verification_refuted: '验证反驳未解决',
   change_after_contract: '契约后改动',
   open_finding: '未处置发现',
   unanswered_inquiry: '未回答问询',
+  verification_self_only: '验证只有自证',
+  verification_stale: '验证已过期',
   contract_missing: '无契约',
 };
 

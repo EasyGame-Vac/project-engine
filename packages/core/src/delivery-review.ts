@@ -23,6 +23,7 @@ import {
   type ProjectState,
   type ProposalRecord,
 } from './types.js';
+import { buildVerification, verificationSummaryFor } from './verification.js';
 
 // 裁决协议与交付审查同属公开交付面：index 只导出 delivery-review，这里一并转发。
 export * from './delivery.js';
@@ -54,6 +55,9 @@ export type DeliveryRuleCode =
   | 'completed_item_change_after_review'
   | 'completed_item_open_finding'
   | 'completed_item_refuted_challenge'
+  | 'completed_item_verification_refuted'
+  | 'completed_item_verification_self_only'
+  | 'completed_item_verification_stale'
   | 'experience_missing'
   | 'experience_failed'
   | 'experience_unknown'
@@ -71,6 +75,9 @@ export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'completed_item_change_after_review',
   'completed_item_open_finding',
   'completed_item_refuted_challenge',
+  'completed_item_verification_refuted',
+  'completed_item_verification_self_only',
+  'completed_item_verification_stale',
   'experience_missing',
   'experience_failed',
   'experience_unknown',
@@ -382,7 +389,8 @@ function promiseUnprovenEntry(
  *   由任务台发现带入，不在这里重复判定；
  * - 体验观察只作为固定 warning 提醒（missing / failed / unknown），排在既有交付级
  *   规则之后；承诺证明只汇总「已被目标覆盖但未 supported」的子句为一条 warning，
- *   未覆盖子句仍由任务台的 promise_clause_uncovered 负责；审查是启发式的，
+ *   未覆盖子句仍由任务台的 promise_clause_uncovered 负责；已完成事项的验证
+ *   未解决 / 只有自证 / 尝试过期同样只是固定 warning；审查是启发式的，
  *   只有 delivery.recorded 裁决事实是门禁依据；
  * - 未知进度保持 null，不按 0 兜底；
  * - generatedAt 由调用方注入，所有列表固定排序；同一 revision 输出完全一致。
@@ -646,6 +654,68 @@ export function buildDeliveryReview(
           closeHint: `rdhub challenge ${item.name} 查看挑战历史；记录 survived 或补充证据后重新审查（rdhub review ${item.name}）`,
         },
         deliveryRank('completed_item_refuted_challenge'),
+      );
+    }
+    // 验证台账：未解决反驳 / 只有自证 / 尝试过期。每个 code 同一事项合并为一条 warning，
+    // 只提醒，不改变 blocking / ready / ship，也不新增事项状态。
+    const verification = buildVerification(state, item.id);
+    const verificationSummaries = verification.criteria.map((entry) =>
+      verificationSummaryFor(verification, entry.criterionId),
+    );
+    const refutedVerifications = verificationSummaries.filter(
+      (entry) => entry.refutedUnresolved,
+    );
+    if (refutedVerifications.length > 0) {
+      const criterionIds = refutedVerifications.slice(0, 5).map((entry) => entry.criterionId);
+      push(
+        {
+          code: 'completed_item_verification_refuted',
+          severity: 'warning',
+          source: 'delivery',
+          message:
+            `已完成事项「${item.name}」还有 ${refutedVerifications.length} 条未解决的验证反驳（refuted）：` +
+            `${criterionIds.join('、')}${refutedVerifications.length > criterionIds.length ? ' 等' : ''}` +
+            `；后续 survived 会关闭该提醒`,
+          entityId: item.id,
+          closeHint: `rdhub verify ${item.name} 查看验证历史；记录 survived 或补充证据后重新审查（rdhub review ${item.name}）`,
+        },
+        deliveryRank('completed_item_verification_refuted'),
+      );
+    }
+    const selfOnlyVerifications = verificationSummaries.filter((entry) => entry.selfOnly);
+    if (selfOnlyVerifications.length > 0) {
+      const criterionIds = selfOnlyVerifications.slice(0, 5).map((entry) => entry.criterionId);
+      push(
+        {
+          code: 'completed_item_verification_self_only',
+          severity: 'warning',
+          source: 'delivery',
+          message:
+            `已完成事项「${item.name}」有 ${selfOnlyVerifications.length} 条验证的最新结论只有自证（self）：` +
+            `${criterionIds.join('、')}${selfOnlyVerifications.length > criterionIds.length ? ' 等' : ''}` +
+            `；独立性不足`,
+          entityId: item.id,
+          closeHint: `由不同操作者复核：rdhub verify record ${item.name} --criterion <条件> --method <方法> --outcome survived --attempt "<尝试>" --reason <原因>`,
+        },
+        deliveryRank('completed_item_verification_self_only'),
+      );
+    }
+    const staleVerifications = verificationSummaries.filter((entry) => entry.stale);
+    if (staleVerifications.length > 0) {
+      const criterionIds = staleVerifications.slice(0, 5).map((entry) => entry.criterionId);
+      push(
+        {
+          code: 'completed_item_verification_stale',
+          severity: 'warning',
+          source: 'delivery',
+          message:
+            `已完成事项「${item.name}」有 ${staleVerifications.length} 条验证尝试早于当前主张基线：` +
+            `${criterionIds.join('、')}${staleVerifications.length > criterionIds.length ? ' 等' : ''}` +
+            `；结论可能已过期`,
+          entityId: item.id,
+          closeHint: `基于当前事实重新验证：rdhub verify record ${item.name} --criterion <条件> --method <方法> --outcome <结论> --attempt "<尝试>" --reason <原因>`,
+        },
+        deliveryRank('completed_item_verification_stale'),
       );
     }
   }

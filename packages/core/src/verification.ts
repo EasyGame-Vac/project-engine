@@ -7,7 +7,8 @@
  * - 记录验证只追加事件，不改事项状态、验收条件、证据或进度；
  * - method / outcome 与 challenge 同口径；unknown 不算通过；
  * - 投影按条件给出基线、历次尝试、状态、固定 hint、计数与截断；
- * - 全部 hint 都是启发式，不新增门禁，本轮不消费、不阻断。
+ * - 全部 hint 都是启发式；验证投影本身不做门禁，未解决的反驳由 reconcile/v1
+ *   作为 blocking 偏差消费，交付审查只做 warning 提醒，人可以 ack 留下接受理由。
  */
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
@@ -768,6 +769,74 @@ export function buildVerification(state: ProjectState, itemId: string): Verifica
     },
     unresolved,
     truncated: criteria.some((entry) => entry.truncation.truncated),
+    heuristic: true,
+  };
+}
+
+/**
+ * 该条件是否存在未解决的反证：最近一次 survived 之后仍有 refuted。
+ *
+ * 口径与 challenge 一致：按全量历史顺序扫描，refuted 置为未解决，survived 清除，
+ * unknown 不改变状态。因此「refuted → unknown」仍未解决，「refuted → survived」才算解决；
+ * 最新尝试为 refuted 时必然未解决。直接读投影的 unresolved 列表（由全量历史派生），
+ * 不受 attempts 截断影响。
+ */
+export function verificationRefutedUnresolved(
+  projection: VerificationProjection,
+  criterionId: string,
+): boolean {
+  return projection.unresolved.some((entry) => entry.criterionId === criterionId);
+}
+
+/**
+ * 一条验收条件的验证摘要：对账 / 交付复用同一口径，不复制投影规则。
+ *
+ * selfOnly 只看最新尝试是否为同一操作者自证（status=self_survived）；
+ * stale 只看最新尝试是否早于当前主张基线；两者都只是提醒，不是审查结论。
+ */
+export interface VerificationCriterionSummary {
+  criterionId: string;
+  status: VerificationStatus;
+  latest: VerificationAttempt | null;
+  counts: VerificationOutcomeCounts;
+  /** 最近一次 survived 之后仍有 refuted。 */
+  refutedUnresolved: boolean;
+  /** 最新尝试 survived 且由同一操作者自证。 */
+  selfOnly: boolean;
+  /** 最新尝试早于当前主张基线。 */
+  stale: boolean;
+  hints: VerificationHintCode[];
+  heuristic: true;
+}
+
+/** 按条件 id 取验证摘要；条件不在投影里时返回未尝试的空摘要，不伪造历史。 */
+export function verificationSummaryFor(
+  projection: VerificationProjection,
+  criterionId: string,
+): VerificationCriterionSummary {
+  const ledger = projection.criteria.find((entry) => entry.criterionId === criterionId);
+  if (ledger === undefined) {
+    return {
+      criterionId,
+      status: 'unattempted',
+      latest: null,
+      counts: emptyOutcomeCounts(),
+      refutedUnresolved: false,
+      selfOnly: false,
+      stale: false,
+      hints: ['no_attempt'],
+      heuristic: true,
+    };
+  }
+  return {
+    criterionId,
+    status: ledger.status,
+    latest: ledger.latest,
+    counts: { ...ledger.counts },
+    refutedUnresolved: verificationRefutedUnresolved(projection, criterionId),
+    selfOnly: ledger.status === 'self_survived',
+    stale: ledger.latest?.stale === true,
+    hints: [...ledger.hints],
     heuristic: true,
   };
 }

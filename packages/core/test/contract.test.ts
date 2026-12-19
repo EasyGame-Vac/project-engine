@@ -5,14 +5,18 @@ import {
   WORK_DEVIATION_ACKNOWLEDGED_EVENT_TYPE,
   WORK_DEVIATION_ACK_REASON_MAX_LENGTH,
   WORK_RECONCILE_SCHEMA_VERSION,
+  buildVerification,
   buildWorkContract,
   buildWorkReconcile,
+  draftWorkVerdictPlan,
+  verificationRefutedUnresolved,
+  verificationSummaryFor,
   type Command,
   type DomainEvent,
   type ProjectService,
   type WorkReconcileCode,
 } from '../src/index.js';
-import { addNode, catchDomainError, completeLeaf, makeService } from './helpers.js';
+import { addNode, catchDomainError, completeLeaf, makeService, submitForReview } from './helpers.js';
 
 type RecordWorkContractCommand = Extract<Command, { type: 'record_work_contract' }>;
 type AcknowledgeWorkDeviationCommand = Extract<Command, { type: 'acknowledge_work_deviation' }>;
@@ -599,6 +603,136 @@ describe('回合契约 work-contract/v1', () => {
     });
     const missing = buildWorkReconcile(svc.state, noContract);
     expect(missing.deviations.map((entry) => entry.code)).toEqual(['contract_missing']);
+  });
+
+  it('验证进入回合对账：refuted 阻断 accept / complete，ack 后可继续，survived 解除，self / stale 只提醒', () => {
+    const svc = makeService();
+    const item = addItem(svc, '事项 A', ['条件一', '条件二']);
+    const [first, second] = criterionIdsOf(svc, item);
+    for (const criterionId of [first!, second!]) {
+      svc.dispatch({
+        type: 'submit_evidence',
+        nodeId: item,
+        uri: `https://example.com/${criterionId}`,
+        criterionIds: [criterionId],
+      });
+    }
+    recordContract(svc, item, { criteriaIds: [first!] });
+    submitForReview(svc, item);
+
+    const verify = (
+      criterionId: string,
+      outcome: 'refuted' | 'survived' | 'unknown',
+    ): void => {
+      svc.dispatch({
+        type: 'record_verification',
+        itemId: item,
+        criterionId,
+        method: 'test',
+        outcome,
+        attempt: `尝试 ${outcome}`,
+        reason: `结论 ${outcome}`,
+      });
+    };
+    const accept = (): Command[] =>
+      draftWorkVerdictPlan(svc.state, item, { verdict: 'accept', reason: '尝试接受' });
+
+    // 契约未引用的条件即使被反驳，也不进入对账。
+    verify(second!, 'refuted');
+    expect(buildWorkReconcile(svc.state, item).deviations).toEqual([]);
+
+    verify(first!, 'refuted');
+    const refuted = buildWorkReconcile(svc.state, item);
+    expect(
+      refuted.deviations.map((entry) => [entry.code, entry.severity, entry.entityId]),
+    ).toEqual([['verification_refuted', 'blocking', first]]);
+    expect(refuted.counts).toEqual({ blocking: 1, warning: 0, info: 0, total: 1 });
+    expect(refuted.ready).toBe(false);
+
+    const projection = buildVerification(svc.state, item);
+    expect(verificationRefutedUnresolved(projection, first!)).toBe(true);
+    expect(verificationSummaryFor(projection, first!)).toMatchObject({
+      criterionId: first,
+      status: 'refuted',
+      refutedUnresolved: true,
+      selfOnly: false,
+      stale: false,
+      heuristic: true,
+    });
+
+    expect(catchDomainError(accept).code).toBe('WORK_CONTRACT_DEVIATION');
+    expect(
+      catchDomainError(() => svc.dispatch({ type: 'complete_node', nodeId: item })).code,
+    ).toBe('WORK_CONTRACT_DEVIATION');
+
+    // ack 后可继续：偏差保留 blocking 与计数，但 accept 不再被阻断。
+    svc.dispatch({
+      type: 'acknowledge_work_deviation',
+      itemId: item,
+      code: 'verification_refuted',
+      entityId: first!,
+      reason: '已复核反驳，仍接受该条件',
+    });
+    const acked = buildWorkReconcile(svc.state, item);
+    expect(acked.deviations[0]).toMatchObject({
+      code: 'verification_refuted',
+      severity: 'blocking',
+      acknowledged: true,
+      ackReason: '已复核反驳，仍接受该条件',
+    });
+    expect(acked.counts).toEqual({ blocking: 1, warning: 0, info: 0, total: 1 });
+    expect(acked.ready).toBe(true);
+    expect(accept()).toEqual([
+      { type: 'complete_node', nodeId: item, reason: '尝试接受' },
+    ]);
+
+    // 新的 survived 自动解除反驳；self 只提醒，不阻断。
+    verify(first!, 'survived');
+    expect(verificationRefutedUnresolved(buildVerification(svc.state, item), first!)).toBe(false);
+    const survived = buildWorkReconcile(svc.state, item);
+    expect(survived.deviations.map((entry) => entry.code)).toEqual([
+      'verification_self_only',
+    ]);
+    expect(survived.counts).toEqual({ blocking: 0, warning: 1, info: 0, total: 1 });
+    expect(survived.ready).toBe(true);
+
+    // 主张基线前进后旧尝试过期：新增 stale warning，仍不阻断。
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'https://example.com/later',
+      criterionIds: [first!],
+    });
+    const stale = buildWorkReconcile(svc.state, item);
+    expect(stale.deviations.map((entry) => entry.code)).toEqual([
+      'verification_self_only',
+      'verification_stale',
+    ]);
+    expect(stale.counts).toEqual({ blocking: 0, warning: 2, info: 0, total: 2 });
+    expect(stale.counts.blocking + stale.counts.warning + stale.counts.info).toBe(
+      stale.counts.total,
+    );
+    expect(stale.ready).toBe(true);
+
+    const completed = svc.dispatch({ type: 'complete_node', nodeId: item });
+    expect(completed.map((event) => event.type)).toEqual(['item.completed']);
+
+    // 无契约：验证不进入对账，仍只有 contract_missing(info)。
+    const noContract = addItem(svc, '无契约事项', ['条件一']);
+    const [noContractCriterion] = criterionIdsOf(svc, noContract);
+    submitForReview(svc, noContract);
+    svc.dispatch({
+      type: 'record_verification',
+      itemId: noContract,
+      criterionId: noContractCriterion!,
+      method: 'inspection',
+      outcome: 'refuted',
+      attempt: '只读检查发现缺口',
+      reason: '存在反驳',
+    });
+    const missing = buildWorkReconcile(svc.state, noContract);
+    expect(missing.deviations.map((entry) => entry.code)).toEqual(['contract_missing']);
+    expect(missing.deviations[0]!.severity).toBe('info');
   });
 
   it('确认偏差校验：无契约、未知 code、非当前偏差、原因非法与终态事项全部 fail fast 且不落库', () => {
