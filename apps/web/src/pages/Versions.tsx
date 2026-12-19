@@ -1,7 +1,9 @@
 import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
+  DECLARED_PATHS_LIMIT,
   DomainError,
+  REALITY_REASON_MAX_LENGTH,
   SCOPE_REASON_MAX_LENGTH,
   buildConverge,
   buildConvergeDraft,
@@ -12,6 +14,7 @@ import {
   buildPromiseProof,
   buildPromiseProposalCommand,
   buildPromiseReview,
+  buildReality,
   buildScope,
   buildVersionRetro,
   createSystemContext,
@@ -30,6 +33,7 @@ import {
   type ExperienceDraft,
   type PromiseDraft,
   type PromiseReview,
+  type RealityProjection,
   type RequirementContext,
   type ScopeDecisionView,
   type VersionDraftPhase,
@@ -59,6 +63,18 @@ import {
 } from './riskReview';
 import { learnHintTone, learnSectionLabel, readLearnContext } from './learn';
 import { deliveryJudgmentView } from './delivery';
+import {
+  EMPTY_REALITY_DECLARATION_FORM,
+  REALITY_HEURISTIC_LABEL,
+  REALITY_HEURISTIC_TEXT,
+  groupRealityHints,
+  realityCodeCounts,
+  realityDeclarationCommand,
+  realityDeclarationFormError,
+  realityEmptyState,
+  realityEntryViews,
+  type RealityDeclarationForm,
+} from './reality';
 import {
   ALIGNMENT_STATUS_LABEL,
   ALIGNMENT_STALE_REASON_LABEL,
@@ -154,7 +170,7 @@ import {
   requirementTruncationLines,
 } from './requirement';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'reality' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -266,6 +282,12 @@ export function VersionsPage({
     result: BuildRequirementProposalResult;
   } | null>(null);
   const [requirementNotice, setRequirementNotice] = useState<string | null>(null);
+  const [declarationForm, setDeclarationForm] = useState<RealityDeclarationForm>(
+    EMPTY_REALITY_DECLARATION_FORM,
+  );
+  const [declarationBusy, setDeclarationBusy] = useState(false);
+  const [declarationError, setDeclarationError] = useState<string | null>(null);
+  const [declarationNotice, setDeclarationNotice] = useState<string | null>(null);
   const writable = canWrite(me.role);
 
   const selected = versions.find((v) => v.id === versionId) ?? versions[0] ?? null;
@@ -649,6 +671,13 @@ export function VersionsPage({
     setRequirementNotice(null);
   }, [selected?.id]);
 
+  useEffect(() => {
+    // 路径声明表单跟随版本切换清空；目标事项在渲染时回退到当前投影的第一条。
+    setDeclarationForm(EMPTY_REALITY_DECLARATION_FORM);
+    setDeclarationError(null);
+    setDeclarationNotice(null);
+  }, [selected?.id]);
+
   // 承诺答辩只读上下文直接消费 core promise-review/v1；Q&A 来自本页已加载的版本数据。
   // 非活跃版本显式空态：不构建上下文，也不提供记录提案入口。
   const promiseReviewState = useMemo((): {
@@ -825,6 +854,34 @@ export function VersionsPage({
     () => parseRequirementDraftText(requirementDraftText),
     [requirementDraftText],
   );
+
+  // 工程现实与 CLI 同源：只读 core 的 reality/v1，按版本子树对账路径声明与既有事实。
+  // 页面只分组展示，所有提示都是启发式的，不进入门禁；只在当前页签构建。
+  const realityState = useMemo((): {
+    reality: RealityProjection | null;
+    error: string | null;
+  } => {
+    if (!selected || tab !== 'reality') return { reality: null, error: null };
+    try {
+      return { reality: buildReality(state, { versionId: selected.id }), error: null };
+    } catch (caught) {
+      return { reality: null, error: describePromiseError(caught) };
+    }
+  }, [tab, state, selected?.id]);
+  const reality = realityState.reality;
+  const realityCodeCountViews = useMemo(
+    () => (reality === null ? [] : realityCodeCounts(reality)),
+    [reality],
+  );
+  const realityHintGroups = useMemo(
+    () => (reality === null ? [] : groupRealityHints(reality)),
+    [reality],
+  );
+  const realityEntries = useMemo(
+    () => (reality === null ? [] : realityEntryViews(reality)),
+    [reality],
+  );
+  const realityEmpty = reality === null ? null : realityEmptyState(reality);
 
   // 草案框：JSON 语法由本页纯函数解析，结构与引用规则仍交给 core 的
   // parseExperienceDraft / buildExperienceProposalCommand；这里只用于即时展示摘要。
@@ -1511,6 +1568,15 @@ export function VersionsPage({
   const scopeEmpty = scope ? scopePanelEmpty(scope) : null;
   const scopeKindChoices = scopeTargetKindOptions();
   const scopeResolutionChoices = scopeResolutionOptions();
+  // 表单里的目标事项可能已不在投影里（版本切换 / 事项删除）：回退到第一条，绝不提交幽灵 id。
+  const declarationItemId =
+    reality !== null && reality.entries.some((entry) => entry.itemId === declarationForm.itemId)
+      ? declarationForm.itemId
+      : (reality?.entries[0]?.itemId ?? '');
+  const declarationDraft: RealityDeclarationForm = {
+    ...declarationForm,
+    itemId: declarationItemId,
+  };
 
   const submitScopeDecision = () => {
     if (!scope) return;
@@ -1531,6 +1597,45 @@ export function VersionsPage({
       .finally(() => {
         setScopeBusy(false);
       });
+  };
+
+  /**
+   * 声明路径：只提交一条 declare_item_paths，经 commandBatch 落库。
+   * 成功后清空路径与理由、保留事项；失败保留服务端原因，绝不显示为已声明。
+   */
+  const submitPathDeclaration = () => {
+    if (!reality || !writable) return;
+    const invalid = realityDeclarationFormError(declarationDraft, reality);
+    if (invalid !== null) {
+      setDeclarationError(invalid);
+      setDeclarationNotice(null);
+      return;
+    }
+    setDeclarationBusy(true);
+    setDeclarationError(null);
+    setDeclarationNotice(null);
+    void (async () => {
+      try {
+        const command = realityDeclarationCommand(declarationDraft);
+        const result = await api.commandBatch(projectId, { commands: [command] });
+        setDeclarationNotice(
+          `已声明 ${declarationDraft.itemId} 的路径：revision ${result.startRevision} → ${result.revision}；事实以刷新后的对账为准。`,
+        );
+        setDeclarationForm({
+          itemId: declarationDraft.itemId,
+          pathsText: '',
+          reason: '',
+        });
+      } catch (caught) {
+        setDeclarationError(caught instanceof Error ? caught.message : String(caught));
+      } finally {
+        setDeclarationBusy(false);
+      }
+      // 成功读回对账；失败也刷新一次，纠正可能落后的本地状态；不自动重试。
+      await onReload().catch((caught: unknown) => {
+        setDeclarationError(caught instanceof Error ? caught.message : String(caught));
+      });
+    })();
   };
 
   const nameOf = (id: string | null) => (id ? entityName(state, id) : '—');
@@ -1555,6 +1660,7 @@ export function VersionsPage({
       tab === 'experience' ||
       tab === 'converge' ||
       tab === 'requirement' ||
+      tab === 'reality' ||
       tab === 'draft'
     ) {
       return null;
@@ -1580,6 +1686,7 @@ export function VersionsPage({
           tab !== 'experience' &&
           tab !== 'converge' &&
           tab !== 'requirement' &&
+          tab !== 'reality' &&
           tab !== 'draft'
         }
         searchPlaceholder={
@@ -1710,6 +1817,12 @@ export function VersionsPage({
                 需求论证{' '}
                 <span className={`tab-count${(requirementContext?.hints.length ?? 0) > 0 ? ' is-warn' : ''}`}>
                   {requirementContext ? requirementContext.counts.requirements.active : '—'}
+                </span>
+              </button>
+              <button type="button" className={tab === 'reality' ? 'tab active' : 'tab'} onClick={() => setTab('reality')}>
+                工程现实{' '}
+                <span className={`tab-count${(reality?.counts.hints ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {reality ? reality.counts.hints : '—'}
                 </span>
               </button>
               <button type="button" className={tab === 'draft' ? 'tab active' : 'tab'} onClick={() => setTab('draft')}>
@@ -4400,6 +4513,288 @@ export function VersionsPage({
                     {requirementNotice === null ? null : (
                       <p className="notice notice-ok">{requirementNotice}</p>
                     )}
+                  </>
+                )}
+              </section>
+            ) : null}
+
+            {tab === 'reality' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>工程现实</h2>
+                    <p className="muted small">
+                      只读消费 core 的 reality/v1：把每事项最新路径声明与改动 / 证据 / 完成事实对在一起。
+                      页面只按固定 code 顺序分组与格式化，不重算漂移、严重度或覆盖；提示全部是启发式的，不进入门禁。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {reality ? `${reality.schemaVersion} · revision ${reality.revision}` : '—'}
+                    </span>
+                    <Tag tone="neutral">只读</Tag>
+                  </div>
+                </div>
+
+                {realityState.error !== null ? (
+                  <div className="notice notice-warn">
+                    <b>无法构建工程现实</b>
+                    <p>{realityState.error}</p>
+                  </div>
+                ) : reality === null ? (
+                  <p className="muted small">还没有选中版本。</p>
+                ) : (
+                  <>
+                    <div className="version-accept-list">
+                      <div>
+                        <span>版本</span>
+                        <b>{reality.version === null ? '（全项目）' : reality.version.name}</b>
+                      </div>
+                      <div>
+                        <span>事项</span>
+                        <b>{reality.counts.items}</b>
+                      </div>
+                      <div>
+                        <span>已声明 / 未声明</span>
+                        <b className={reality.counts.undeclared > 0 ? 'is-warn-text' : undefined}>
+                          {reality.counts.declared} / {reality.counts.undeclared}
+                        </b>
+                      </div>
+                      <div>
+                        <span>改动（已覆盖）</span>
+                        <b>
+                          {reality.counts.changes}（{reality.counts.coveredChanges}）
+                        </b>
+                      </div>
+                      <div>
+                        <span>声明外改动</span>
+                        <b
+                          className={
+                            reality.counts.outsidePathChanges > 0 ? 'is-warn-text' : undefined
+                          }
+                        >
+                          {reality.counts.outsidePathChanges} 条 · {reality.counts.outsidePathFiles}{' '}
+                          个文件
+                        </b>
+                      </div>
+                      <div>
+                        <span>提示</span>
+                        <b>{reality.counts.hints}</b>
+                      </div>
+                    </div>
+
+                    <h3 className="scenario-section-title">按 code 计数（固定顺序）</h3>
+                    <div className="version-accept-list">
+                      {realityCodeCountViews.map((view) => (
+                        <div key={view.code}>
+                          <span>
+                            <code>{view.code}</code> · {view.label}（{view.severityLabel}）
+                          </span>
+                          <b className={view.count > 0 ? 'is-warn-text' : undefined}>
+                            {view.count}
+                          </b>
+                        </div>
+                      ))}
+                    </div>
+
+                    {realityEmpty === null ? null : (
+                      <div className="notice">
+                        <b>{realityEmpty.title}</b>
+                        <p className="muted small">{realityEmpty.detail}</p>
+                      </div>
+                    )}
+
+                    <h3 className="scenario-section-title">提示（启发式，不是结论）</h3>
+                    <p className="muted small">{REALITY_HEURISTIC_TEXT}</p>
+                    {realityHintGroups.filter((group) => group.total > 0).length === 0 ? (
+                      <p className="muted small">（没有提示）</p>
+                    ) : (
+                      realityHintGroups
+                        .filter((group) => group.total > 0)
+                        .map((group) => (
+                          <div key={group.code}>
+                            <h4 className="scenario-section-title">
+                              {group.label}（{group.total}）
+                            </h4>
+                            <p className="muted small">
+                              {group.message} · 关闭方式：{group.closeHint}
+                            </p>
+                            <ul className="mission-list">
+                              {group.hints.map((view) => (
+                                <li key={view.key}>
+                                  <div className="finding-head">
+                                    <Tag tone={view.tone}>{view.severityLabel}</Tag>
+                                    <Tag tone="neutral">{REALITY_HEURISTIC_LABEL}</Tag>
+                                    <code>{view.hint.code}</code>
+                                    <span>{view.hint.itemName}</span>
+                                    <span className="muted small">{view.hint.count} 处</span>
+                                    {view.hint.latestRevision === null ? null : (
+                                      <span className="muted small">
+                                        revision {view.hint.latestRevision}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p>{view.hint.message}</p>
+                                  <p className="muted small">关闭提示：{view.hint.closeHint}</p>
+                                  <p className="muted small">引用：{view.refsText}</p>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ))
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      每事项明细（{realityEntries.length}）
+                    </h3>
+                    {realityEntries.length === 0 ? (
+                      <p className="muted small">（该版本子树没有事项）</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {realityEntries.map((view) => (
+                          <li key={view.entry.itemId}>
+                            <div className="finding-head">
+                              <StatusPill status={view.entry.status} />
+                              <b>{view.entry.itemName}</b>
+                              <code>{view.entry.itemId}</code>
+                              <Tag tone={view.entry.declared ? 'ok' : 'warn'}>
+                                {view.declaredLabel}
+                              </Tag>
+                            </div>
+                            <p className="muted small">
+                              声明路径：{view.pathsText}
+                              {view.entry.declaredRevision === null
+                                ? ''
+                                : ` · revision ${view.entry.declaredRevision}`}
+                              {view.entry.declaredAt === null
+                                ? ''
+                                : ` · ${formatDateTime(view.entry.declaredAt)}`}
+                            </p>
+                            {view.entry.declared ? (
+                              <p className="muted small">理由：{view.reasonText}</p>
+                            ) : null}
+                            <p className="muted small">
+                              改动 {view.entry.changes} · 声明后{' '}
+                              {view.entry.changesAfterDeclaration} · 已覆盖{' '}
+                              {view.entry.coveredChanges} · 声明外{' '}
+                              {view.entry.outsidePathChanges} 条 / {view.entry.outsidePathFiles}{' '}
+                              个文件
+                              {view.entry.truncatedChanges > 0
+                                ? ` · ${view.entry.truncatedChanges} 条改动文件清单被截断`
+                                : ''}
+                            </p>
+                            {view.drifts.length === 0 ? (
+                              <p className="muted small">（没有漂移提示）</p>
+                            ) : (
+                              <ul className="mission-list">
+                                {view.drifts.map((drift) => (
+                                  <li key={drift.code}>
+                                    <div className="finding-head">
+                                      <Tag tone={drift.tone}>{drift.severityLabel}</Tag>
+                                      <Tag tone="neutral">{REALITY_HEURISTIC_LABEL}</Tag>
+                                      <code>{drift.code}</code>
+                                      <span>{drift.label}</span>
+                                      <span className="muted small">{drift.count} 处</span>
+                                      {drift.latestRevision === null ? null : (
+                                        <span className="muted small">
+                                          revision {drift.latestRevision}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p>{drift.message}</p>
+                                    <p className="muted small">关闭提示：{drift.closeHint}</p>
+                                    <p className="muted small">引用：{drift.refsText}</p>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    {writable ? (
+                      <div className="qa-form version-qa-form">
+                        <h2>声明事项路径</h2>
+                        <p className="muted small">
+                          只提交一条 declare_item_paths（经 commandBatch）：路径按改动路径规则规范化，
+                          命令层最终校验。声明只追加事实，不改变完成 / 交付门禁。
+                        </p>
+                        <div className="form-grid">
+                          <label className="field">
+                            <span>事项</span>
+                            <select
+                              value={declarationItemId}
+                              disabled={reality.entries.length === 0}
+                              onChange={(event) =>
+                                setDeclarationForm({
+                                  ...declarationForm,
+                                  itemId: event.target.value,
+                                })
+                              }
+                            >
+                              {reality.entries.length === 0 ? (
+                                <option value="">（该版本没有事项）</option>
+                              ) : null}
+                              {realityEntries.map((view) => (
+                                <option key={view.entry.itemId} value={view.entry.itemId}>
+                                  {view.entry.itemName}（{view.entry.itemId}）
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="field field-wide">
+                            <span>
+                              路径（每行一条或用逗号分隔，最多 {DECLARED_PATHS_LIMIT} 条；
+                              留空表示不拥有任何路径）
+                            </span>
+                            <textarea
+                              rows={3}
+                              value={declarationForm.pathsText}
+                              onChange={(event) =>
+                                setDeclarationForm({
+                                  ...declarationForm,
+                                  pathsText: event.target.value,
+                                })
+                              }
+                              placeholder="apps/web/src/pages/Versions.tsx"
+                            />
+                          </label>
+                          <label className="field field-wide">
+                            <span>
+                              理由（必填，去空白后 1–{REALITY_REASON_MAX_LENGTH} 字）
+                            </span>
+                            <textarea
+                              rows={2}
+                              value={declarationForm.reason}
+                              onChange={(event) =>
+                                setDeclarationForm({
+                                  ...declarationForm,
+                                  reason: event.target.value,
+                                })
+                              }
+                              placeholder="为什么这些路径属于该事项"
+                            />
+                          </label>
+                        </div>
+                        {declarationError === null ? null : (
+                          <p className="notice notice-warn">{declarationError}</p>
+                        )}
+                        {declarationNotice === null ? null : (
+                          <p className="notice notice-ok">{declarationNotice}</p>
+                        )}
+                        <div className="modal-actions">
+                          <button
+                            type="button"
+                            className="primary"
+                            disabled={declarationBusy || reality.entries.length === 0}
+                            onClick={submitPathDeclaration}
+                          >
+                            {declarationBusy ? '提交中…' : '声明路径'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
                   </>
                 )}
               </section>
