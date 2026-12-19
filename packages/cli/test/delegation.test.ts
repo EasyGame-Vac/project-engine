@@ -47,6 +47,30 @@ describe('authority 参数', () => {
     expect(flagBool(args.flags, 'json')).toBe(true);
   });
 
+  it('authority preview：--grant 可重复，预算与 --json 正确解析', () => {
+    const args = parseArgv([
+      'authority',
+      'preview',
+      '--grant',
+      'delegate_memory',
+      '--grant',
+      'delegate_inquiry,delegate_capture',
+      '--max-commands',
+      '3',
+      '--max-approvals',
+      '10',
+      '--json',
+    ]);
+    expect(args.positionals).toEqual(['authority', 'preview']);
+    expect(flagList(args.lists, 'grant')).toEqual([
+      'delegate_memory',
+      'delegate_inquiry,delegate_capture',
+    ]);
+    expect(flagNumber(args.flags, 'max-commands')).toBe(3);
+    expect(flagNumber(args.flags, 'max-approvals')).toBe(10);
+    expect(flagBool(args.flags, 'json')).toBe(true);
+  });
+
   it('--grant 支持 = 形式与逗号分隔，原值保留（拆分 / 去重交给 core）', () => {
     const args = parseArgv([
       'authority',

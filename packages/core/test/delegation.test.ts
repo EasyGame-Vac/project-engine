@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildDelegationLedger,
   buildDelegationPolicy,
   checkPlan,
   createSequentialIds,
@@ -8,18 +9,23 @@ import {
   DELEGATION_FORBIDDEN_COMMANDS,
   DELEGATION_GRANT_CODES,
   DELEGATION_GRANT_COMMANDS,
+  DELEGATION_LEDGER_POLICY_LIMIT,
+  DELEGATION_LEDGER_PREVIEW_LIMIT,
   delegatedApprovalFor,
   delegationApprovalBudget,
+  delegationPolicyHistory,
   delegationPolicyRecordOfEvent,
   evaluateDelegation,
   findProposal,
   latestDelegationPolicy,
   normalizeDelegationGrants,
   normalizeDelegationPolicyInput,
+  previewDelegation,
+  projectProposals,
+  ProjectService,
   simulatePlan,
   type Command,
   type DelegationGrantCode,
-  type ProjectService,
   type ProposalRecord,
 } from '../src/index.js';
 import { catchDomainError, makeService } from './helpers.js';
@@ -566,5 +572,336 @@ describe('授权码规范化', () => {
         }),
       ).code,
     ).toBe('INVALID_ARGUMENT');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// delegation/v1：监督台账与影响预览
+// ---------------------------------------------------------------------------
+
+const AGENT = { id: 'agent-1', type: 'agent' } as const;
+
+function recordAgentProposal(
+  svc: ProjectService,
+  commands: Command[],
+  proposalId: string,
+): string {
+  svc.withActor(AGENT);
+  try {
+    return recordProposal(svc, commands, proposalId);
+  } finally {
+    svc.withActor({ id: 'tester', type: 'user' });
+  }
+}
+
+/** 走真实应用路径（plan 元信息 + simulatePlan），返回已应用的新服务。 */
+function applyProposal(svc: ProjectService, proposalId: string): ProjectService {
+  const proposal = findProposal(svc.state, proposalId);
+  const simulation = simulatePlan(
+    svc.state,
+    proposal.commands,
+    createSystemContext({
+      ids: createSequentialIds(10_000),
+      clock: createSteppingClock('2026-11-24T09:00:00.000Z'),
+      actor: { id: 'applier', type: 'user' },
+      plan: { id: proposal.planId, reason: proposal.reason },
+    }),
+  );
+  expect(simulation.ok).toBe(true);
+  return new ProjectService(simulation.state);
+}
+
+describe('delegation/v1 监督台账', () => {
+  it('没有策略：明确无授权，历史与预算为空', () => {
+    const svc = makeService();
+    const ledger = buildDelegationLedger(svc.state, projectProposals(svc.state));
+
+    expect(ledger.schemaVersion).toBe('delegation/v1');
+    expect(ledger.policy).toBeNull();
+    expect(ledger.revoked).toBe(false);
+    expect(ledger.budget).toBeNull();
+    expect(ledger.policyHistory).toEqual([]);
+    expect(ledger.policyHistoryTotal).toBe(0);
+    expect(ledger.approvals).toEqual([]);
+    expect(ledger.approvalsTotal).toBe(0);
+    expect(ledger.hints).toEqual([]);
+    expect(ledger.summary).toBe('无授权（历史策略 0 条，代批 0 次）');
+  });
+
+  it('策略历史最新在前，当前策略有唯一 current 标记', () => {
+    const svc = makeService();
+    recordPolicy(svc, ['delegate_memory'], 5, 20, '第一条');
+    recordPolicy(svc, ['delegate_inquiry'], 3, 10, '第二条');
+    recordPolicy(svc, [], 1, 1, '撤销');
+
+    const history = delegationPolicyHistory(svc.state);
+    expect(history.map((entry) => entry.reason)).toEqual(['撤销', '第二条', '第一条']);
+
+    const ledger = buildDelegationLedger(svc.state, projectProposals(svc.state));
+    expect(ledger.revoked).toBe(true);
+    expect(ledger.policyHistory.map((entry) => entry.current)).toEqual([true, false, false]);
+    expect(ledger.policyHistory[0]!.revoked).toBe(true);
+    expect(ledger.summary).toContain('无授权');
+    expect(ledger.summary).toContain('历史策略 3 条');
+  });
+
+  it('代批历史：提案 / 命令摘要 / 批准 revision / 未应用状态，并给出启发式提示', () => {
+    const svc = makeService();
+    recordPolicy(svc, ['delegate_memory'], 5, 20);
+    const policy = latestDelegationPolicy(svc.state)!;
+    recordAgentProposal(
+      svc,
+      [conclusionCommand('一'), conclusionCommand('二')],
+      'proposal-d1',
+    );
+
+    const ledger = buildDelegationLedger(svc.state, projectProposals(svc.state));
+    expect(ledger.approvalsTotal).toBe(1);
+    const entry = ledger.approvals[0]!;
+    expect(entry).toMatchObject({
+      proposalId: 'proposal-d1',
+      policyId: policy.policyId,
+      policyEventId: policy.eventId,
+      grantCodes: ['delegate_memory'],
+      commandCount: 2,
+      commandSummary: 'record_conclusion×2',
+      appliedRevision: null,
+      status: 'approved',
+      applied: false,
+    });
+    expect(entry.approvalRevision).toBeGreaterThan(policy.projectRevision);
+
+    const hint = ledger.hints.find((item) => item.code === 'delegated_not_applied');
+    expect(hint).toBeDefined();
+    expect(hint!.heuristic).toBe(true);
+    expect(hint!.count).toBe(1);
+    expect(hint!.refs).toEqual(['proposal-d1']);
+  });
+
+  it('已应用的代批记录应用 revision，且不再提示未应用', () => {
+    const svc = makeService();
+    recordPolicy(svc, ['delegate_memory'], 5, 20);
+    recordAgentProposal(svc, [conclusionCommand()], 'proposal-d2');
+    const applied = applyProposal(svc, 'proposal-d2');
+
+    const ledger = buildDelegationLedger(applied.state, projectProposals(applied.state));
+    const entry = ledger.approvals[0]!;
+    expect(entry.status).toBe('applied');
+    expect(entry.applied).toBe(true);
+    expect(entry.appliedRevision).not.toBeNull();
+    expect(entry.appliedRevision!).toBeGreaterThan(entry.approvalRevision);
+    expect(ledger.hints.some((item) => item.code === 'delegated_not_applied')).toBe(false);
+  });
+
+  it('预算将尽 → 用尽：提示固定 heuristic 且不阻塞读取', () => {
+    const svc = makeService();
+    recordPolicy(svc, ['delegate_memory'], 5, 5);
+    for (let index = 1; index <= 4; index += 1) {
+      recordAgentProposal(svc, [conclusionCommand(`第 ${index} 条`)], `proposal-b${index}`);
+    }
+
+    const low = buildDelegationLedger(svc.state, projectProposals(svc.state));
+    expect(low.budget).toMatchObject({ used: 4, max: 5, remaining: 1, exhausted: false, active: true });
+    const lowHint = low.hints.find((item) => item.code === 'budget_low');
+    expect(lowHint).toBeDefined();
+    expect(lowHint!.heuristic).toBe(true);
+
+    recordAgentProposal(svc, [conclusionCommand('第五条')], 'proposal-b5');
+    const exhausted = buildDelegationLedger(svc.state, projectProposals(svc.state));
+    expect(exhausted.budget).toMatchObject({ used: 5, max: 5, remaining: 0, exhausted: true });
+    expect(exhausted.hints.some((item) => item.code === 'budget_exhausted')).toBe(true);
+    expect(exhausted.hints.some((item) => item.code === 'budget_low')).toBe(false);
+  });
+
+  it('撤销后：无授权但历史保留，并提示未监督提案', () => {
+    const svc = makeService();
+    recordPolicy(svc, ['delegate_memory'], 5, 20);
+    recordAgentProposal(svc, [conclusionCommand()], 'proposal-before-revoke');
+    recordPolicy(svc, [], 1, 1, '撤销');
+
+    svc.withActor(AGENT);
+    recordProposal(svc, [conclusionCommand('撤销后')], 'proposal-after-revoke');
+    svc.withActor({ id: 'tester', type: 'user' });
+
+    const ledger = buildDelegationLedger(svc.state, projectProposals(svc.state));
+    expect(ledger.revoked).toBe(true);
+    expect(ledger.grants).toEqual([]);
+    expect(ledger.summary).toContain('无授权');
+    expect(ledger.policyHistoryTotal).toBe(2);
+    expect(ledger.approvalsTotal).toBe(1);
+
+    const hint = ledger.hints.find((item) => item.code === 'post_revoke_unsupervised');
+    expect(hint).toBeDefined();
+    expect(hint!.heuristic).toBe(true);
+    expect(hint!.count).toBe(1);
+    expect(hint!.refs).toEqual(['proposal-after-revoke']);
+  });
+
+  it('固定上限截断：全量计数保留，输出最多 20 条', () => {
+    const svc = makeService();
+    for (let index = 1; index <= DELEGATION_LEDGER_POLICY_LIMIT + 1; index += 1) {
+      recordPolicy(svc, ['delegate_memory'], 5, 20, `策略 ${index}`);
+    }
+
+    const ledger = buildDelegationLedger(svc.state, projectProposals(svc.state));
+    expect(ledger.policyHistoryTotal).toBe(DELEGATION_LEDGER_POLICY_LIMIT + 1);
+    expect(ledger.policyHistory).toHaveLength(DELEGATION_LEDGER_POLICY_LIMIT);
+    expect(ledger.policyHistoryTruncated).toBe(true);
+  });
+
+  it('只读：台账前后 state 与提案状态完全一致', () => {
+    const svc = makeService();
+    recordPolicy(svc);
+    recordAgentProposal(svc, [conclusionCommand()], 'proposal-readonly');
+    const before = snapshot(svc.state);
+    const proposalsBefore = snapshot(projectProposals(svc.state));
+
+    buildDelegationLedger(svc.state, projectProposals(svc.state));
+
+    expect(snapshot(svc.state)).toEqual(before);
+    expect(snapshot(projectProposals(svc.state))).toEqual(proposalsBefore);
+  });
+
+  it('外来项目的提案列表直接拒绝，不静默混入', () => {
+    const svc = makeService();
+    const other = makeService('另一个项目', {
+      context: { ids: createSequentialIds(100) },
+    });
+    recordProposal(other, [conclusionCommand()], 'proposal-other');
+    const foreign = projectProposals(other.state);
+
+    expect(
+      catchDomainError(() => buildDelegationLedger(svc.state, foreign)).code,
+    ).toBe('INVALID_ARGUMENT');
+  });
+});
+
+describe('previewDelegation', () => {
+  function recordPreviewProposal(
+    svc: ProjectService,
+    proposalId: string,
+    commands: Command[],
+    check: ProposalRecord['check'] = { blocking: 0, warning: 0, findings: [] },
+  ): void {
+    svc.dispatch({
+      type: 'record_proposal',
+      proposalId,
+      planId: proposalId,
+      baselineRevision: svc.state.project.revision,
+      reason: '预览测试',
+      commands,
+      check,
+      diff: { added: 0, updated: 0, removed: 0 },
+    });
+  }
+
+  function previewState(svc: ProjectService, grants: DelegationGrantCode[], maxCommands = 2, maxApprovals = 2) {
+    return previewDelegation(
+      svc.state,
+      { grants, maxCommands, maxApprovals },
+      projectProposals(svc.state),
+    );
+  }
+
+  it('按时间正序重放：命令覆盖 / 禁止命令 / blocking / 命令预算 / 批准预算', () => {
+    const svc = makeService();
+    recordPreviewProposal(svc, 'preview-1', [conclusionCommand('一')]);
+    recordPreviewProposal(svc, 'preview-2', [completeCommand()]);
+    recordPreviewProposal(svc, 'preview-3', [conclusionCommand('二'), conclusionCommand('三')]);
+    recordPreviewProposal(svc, 'preview-4', [conclusionCommand('四')]);
+    recordPreviewProposal(svc, 'preview-5', [
+      conclusionCommand('五'),
+      conclusionCommand('六'),
+      conclusionCommand('七'),
+    ]);
+    recordPreviewProposal(svc, 'preview-6', [conclusionCommand('八')], {
+      blocking: 1,
+      warning: 0,
+      findings: [
+        {
+          code: 'test_blocking',
+          severity: 'blocking',
+          message: '测试 blocking',
+          commandIndex: null,
+          entityId: null,
+        },
+      ],
+    });
+
+    const preview = previewState(svc, ['delegate_memory'], 2, 2);
+
+    expect(preview.schemaVersion).toBe('delegation/v1');
+    expect(preview.hypothetical).toBe(true);
+    expect(preview.total).toBe(6);
+    expect(preview.matched).toBe(2);
+    expect(preview.matches.map((match) => match.proposalId)).toEqual([
+      'preview-1',
+      'preview-3',
+    ]);
+    expect(preview.matches.map((match) => match.remainingAfter)).toEqual([1, 0]);
+    expect(preview.matches[1]!.grantCodes).toEqual(['delegate_memory']);
+    expect(preview.budget).toEqual({ max: 2, used: 2, remaining: 0, exhausted: true });
+    expect(preview.summary).toBe('若采用该策略，历史 6 份提案中 2 份会被代批');
+  });
+
+  it('同一事件流与同一参数输出稳定，且不改变任何提案状态', () => {
+    const svc = makeService();
+    recordPreviewProposal(svc, 'preview-a', [conclusionCommand()]);
+    recordPreviewProposal(svc, 'preview-b', [inquiryCommand()]);
+    const proposalsBefore = snapshot(projectProposals(svc.state));
+    const stateBefore = snapshot(svc.state);
+
+    const first = previewState(svc, ['delegate_memory', 'delegate_inquiry'], 5, 20);
+    const second = previewState(svc, ['delegate_memory', 'delegate_inquiry'], 5, 20);
+
+    expect(second).toEqual(first);
+    expect(snapshot(svc.state)).toEqual(stateBefore);
+    expect(snapshot(projectProposals(svc.state))).toEqual(proposalsBefore);
+  });
+
+  it('授权码与预算非法时 fail fast，不回退默认值', () => {
+    const svc = makeService();
+    expect(
+      catchDomainError(() =>
+        previewDelegation(
+          svc.state,
+          { grants: ['delegate_unknown'], maxCommands: 5, maxApprovals: 20 },
+          projectProposals(svc.state),
+        ),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() =>
+        previewDelegation(
+          svc.state,
+          { grants: ['delegate_memory'], maxCommands: 0, maxApprovals: 20 },
+          projectProposals(svc.state),
+        ),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+  });
+
+  it('超限：列出固定上限内的 proposalId，同时保留全量计数与截断标记', () => {
+    const svc = makeService();
+    const total = DELEGATION_LEDGER_PREVIEW_LIMIT + 1;
+    for (let index = 1; index <= total; index += 1) {
+      recordPreviewProposal(svc, `preview-t${String(index).padStart(2, '0')}`, [
+        conclusionCommand(`第 ${index} 条`),
+      ]);
+    }
+
+    const preview = previewState(svc, ['delegate_memory'], 5, 100);
+
+    expect(preview.total).toBe(total);
+    expect(preview.matched).toBe(total);
+    expect(preview.matches).toHaveLength(DELEGATION_LEDGER_PREVIEW_LIMIT);
+    expect(preview.matchesTruncated).toBe(true);
+    expect(preview.matches[0]!.proposalId).toBe('preview-t01');
+    expect(preview.budget).toEqual({
+      max: 100,
+      used: total,
+      remaining: 100 - total,
+      exhausted: false,
+    });
   });
 });

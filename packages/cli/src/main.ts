@@ -61,6 +61,7 @@ import {
   buildConverge,
   buildConvergeDraft,
   buildDecisions,
+  buildDelegationLedger,
   buildDelegationPolicy,
   buildDecisionContext,
   buildDeliveryReview,
@@ -145,6 +146,7 @@ import {
   parseRequirementDraft,
   parseVersionDraft,
   planMetaOfEvent,
+  previewDelegation,
   projectAssumptions,
   projectChanges,
   projectFindings,
@@ -169,7 +171,8 @@ import {
   type CompletionPolicyProjection,
   type DecisionProjection,
   type DelegationEvaluation,
-  type DelegationPolicyProjection,
+  type DelegationLedgerProjection,
+  type DelegationPreview,
   type CaptureContext,
   type DraftContext,
   type ExperienceContext,
@@ -569,7 +572,9 @@ const HELP = `研发中台 CLI（rdhub）
   policy record <版本> --require <code> --reason <原因> [--dry-run] [--json]
                                         记录完成策略：只追加 completion.policy_recorded（人执行）；
                                         --dry-run 先看会影响多少必要条件，不落库
-  authority [--json]                    委派授权 delegation-policy/v1：当前授权码 / 白名单 / 预算 / 原因（只读）
+  authority [--json]                    委派监督台账 delegation/v1：当前授权 / 已用与剩余 / 策略与代批历史 / 提示（只读）
+  authority preview --grant <code>... --max-commands <n> --max-approvals <n> [--json]
+                                        只读预览：若采用该策略，历史提案中多少份会被代批（不落库）
   authority record --grant <code>... --max-commands <n> --max-approvals <n> --reason <原因>
                 [--revoke] [--dry-run] [--json]
                                         记录委派授权：只追加 delegation.policy_recorded（人执行）；
@@ -4721,31 +4726,107 @@ function renderCompletionPolicy(policy: CompletionPolicyProjection): string {
   return lines.join('\n');
 }
 
-/** 委派授权读回的人读输出；--json 时才输出完整协议。 */
-function renderDelegationPolicy(policy: DelegationPolicyProjection): string {
+/** 委派监督台账的人读输出；--json 时才输出完整协议。 */
+function renderDelegationLedger(ledger: DelegationLedgerProjection): string {
   const lines: string[] = [];
-  lines.push(`委派授权：${policy.summary}  (${policy.schemaVersion})`);
-  lines.push(`  revision：${policy.revision}`);
-  if (policy.policy === null) {
-    lines.push('  策略：（未记录）');
+  lines.push(`委派监督台账：${ledger.summary}  (${ledger.schemaVersion})`);
+  lines.push(`  revision：${ledger.revision}`);
+  lines.push(
+    `  当前授权：${
+      ledger.policy === null
+        ? '无授权'
+        : ledger.revoked
+          ? '无授权（已撤销）'
+          : ledger.grants.join('、')
+    }`,
+  );
+  if (ledger.budget === null) {
+    lines.push('  预算：（无策略）');
   } else {
     lines.push(
-      `  策略：${policy.policy.policyId} · r${policy.policy.projectRevision} · ${policy.policy.recordedAt}`,
+      `  预算：已用 ${ledger.budget.used}/${ledger.budget.max} · 剩余 ${ledger.budget.remaining}` +
+        ` · 每份提案最多 ${ledger.budget.maxCommands} 条命令` +
+        (ledger.budget.active ? '' : '（授权已撤销，预算不再生效）'),
     );
-    lines.push(`  记录者：${policy.policy.actorId}（${policy.policy.actorType}）`);
-    lines.push(
-      `  授权：${policy.policy.grants.length === 0 ? '（已撤销）' : policy.policy.grants.join('、')}`,
-    );
-    lines.push(
-      `  上限：每份提案 ${policy.policy.maxCommands} 条命令 · 累计 ${policy.policy.maxApprovals} 次批准`,
-    );
-    lines.push(`  预算：${policy.budget?.used ?? 0}/${policy.policy.maxApprovals} 次批准已用`);
-    lines.push(`  原因：${policy.policy.reason}`);
   }
-  lines.push('  授权码：');
-  for (const entry of policy.grantViews) {
+
+  lines.push(
+    `  策略历史（共 ${ledger.policyHistoryTotal} 条，显示 ${ledger.policyHistory.length} 条，最新在前）：`,
+  );
+  if (ledger.policyHistory.length === 0) lines.push('    （无）');
+  for (const entry of ledger.policyHistory) {
     lines.push(
-      `    ${entry.granted ? '*' : '-'} ${entry.code}：${entry.commands.join(' / ')}`,
+      `    ${entry.current ? '*' : '-'} ${entry.policyId}  r${entry.projectRevision}  ${entry.recordedAt}`,
+    );
+    lines.push(
+      `        ${entry.revoked ? '已撤销' : entry.grants.join('、')}` +
+        ` · 上限 ${entry.maxCommands} 条命令 / ${entry.maxApprovals} 次批准 · ${entry.reason}`,
+    );
+  }
+  if (ledger.policyHistoryTruncated) {
+    lines.push(
+      `    … 另有 ${ledger.policyHistoryTotal - ledger.policyHistory.length} 条未显示（截断）`,
+    );
+  }
+
+  lines.push(
+    `  代批历史（共 ${ledger.approvalsTotal} 次，显示 ${ledger.approvals.length} 次，最新在前）：`,
+  );
+  if (ledger.approvals.length === 0) lines.push('    （无）');
+  for (const entry of ledger.approvals) {
+    lines.push(
+      `    - ${entry.proposalId}（变更集 ${entry.planId}） ${entry.status}` +
+        ` · 批准 r${entry.approvalRevision}` +
+        ` · 应用 ${entry.appliedRevision === null ? '未应用' : `r${entry.appliedRevision}`}`,
+    );
+    lines.push(
+      `        命令 ${entry.commandCount}：${entry.commandSummary || '（无）'}` +
+        ` · 来源策略 ${entry.policyId}（${entry.grantCodes.join('、')}）`,
+    );
+  }
+  if (ledger.approvalsTruncated) {
+    lines.push(
+      `    … 另有 ${ledger.approvalsTotal - ledger.approvals.length} 次未显示（截断）`,
+    );
+  }
+
+  lines.push('  提示（heuristic，不作为门禁结论）：');
+  if (ledger.hints.length === 0) lines.push('    （无）');
+  for (const hint of ledger.hints) {
+    const refs =
+      hint.refs.length === 0
+        ? ''
+        : ` · ${hint.refs.join('、')}${hint.refsTruncated ? `…（全量 ${hint.count}）` : ''}`;
+    lines.push(`    [${hint.code}] ${hint.message}${refs}`);
+  }
+  return lines.join('\n');
+}
+
+/** 影响预览的人读输出：只读重放，不改变任何提案状态。 */
+function renderDelegationPreview(preview: DelegationPreview): string {
+  const lines: string[] = [];
+  lines.push(`委派影响预览（只读，不落库）：${preview.summary}`);
+  lines.push(`  revision：${preview.revision}`);
+  lines.push(
+    `  假设策略：${preview.policy.grants.length === 0 ? '（无授权）' : preview.policy.grants.join('、')}` +
+      ` · 每份提案最多 ${preview.policy.maxCommands} 条命令` +
+      ` · 累计 ${preview.policy.maxApprovals} 次批准`,
+  );
+  lines.push(
+    `  重放预算：已用 ${preview.budget.used}/${preview.budget.max} · 剩余 ${preview.budget.remaining}` +
+      (preview.budget.exhausted ? '（已用尽）' : ''),
+  );
+  lines.push(`  命中提案（${preview.matched}）：`);
+  if (preview.matches.length === 0) lines.push('    （无）');
+  for (const match of preview.matches) {
+    lines.push(
+      `    - ${match.proposalId}（变更集 ${match.planId}） 命令 ${match.commandCount}` +
+        ` · ${match.grantCodes.join('、')} · 剩余 ${match.remainingAfter} · ${match.status}`,
+    );
+  }
+  if (preview.matchesTruncated) {
+    lines.push(
+      `    … 另有 ${preview.matched - preview.matches.length} 份未显示（截断；全量 ${preview.matched} 份）`,
     );
   }
   return lines.join('\n');
@@ -11696,17 +11777,50 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
-   * 委派授权读回：项目级策略只来自 delegation.policy_recorded 事件。
+   * 委派监督台账：项目级策略只来自 delegation.policy_recorded 事件。
    * 只读：不写事件、不改 revision。
    */
   async authority(ctx, args) {
     const { state } = await loadModel(ctx, args);
-    const policy = buildDelegationPolicy(state);
+    const ledger = buildDelegationLedger(state, projectProposals(state));
     if (flagBool(args.flags, 'json')) {
-      print(policy);
+      print(ledger);
       return;
     }
-    process.stdout.write(`${renderDelegationPolicy(policy)}\n`);
+    process.stdout.write(`${renderDelegationLedger(ledger)}\n`);
+  },
+
+  /**
+   * 只读预览假设策略对历史提案的影响：不记录策略、不裁决、不应用。
+   * 同一事件流与同一参数输出稳定。
+   */
+  async 'authority preview'(ctx, args) {
+    const rawGrants = flagList(args.lists, 'grant')
+      .flatMap((value) => value.split(','))
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    if (rawGrants.length === 0) fail('至少给出一个 --grant <code>');
+    const maxCommands = flagNumber(args.flags, 'max-commands');
+    const maxApprovals = flagNumber(args.flags, 'max-approvals');
+    if (maxCommands === undefined || maxApprovals === undefined) {
+      fail('必须给出 --max-commands <n> 与 --max-approvals <n>');
+    }
+    const { state } = await loadModel(ctx, args);
+    let preview: DelegationPreview;
+    try {
+      preview = previewDelegation(
+        state,
+        { grants: rawGrants, maxCommands, maxApprovals },
+        projectProposals(state),
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(preview);
+      return;
+    }
+    process.stdout.write(`${renderDelegationPreview(preview)}\n`);
   },
 
   /**
@@ -12751,8 +12865,11 @@ async function main(): Promise<void> {
   if (first === 'requirement' && second === 'propose') key = 'requirement propose';
   // policy 默认是单段只读命令（policy <版本|事项>）；只有 policy record 才是写入子命令。
   if (first === 'policy' && second === 'record') key = 'policy record';
-  // authority 默认是单段只读命令（authority [--json]）；record / check 才是子命令。
-  if (first === 'authority' && (second === 'record' || second === 'check')) {
+  // authority 默认是单段只读命令（authority [--json]）；record / check / preview 才是子命令。
+  if (
+    first === 'authority' &&
+    (second === 'record' || second === 'check' || second === 'preview')
+  ) {
     key = `authority ${second}`;
   }
   // challenge 默认是单段只读命令（challenge <事项>）；challenge record / context / propose 才是子命令。
