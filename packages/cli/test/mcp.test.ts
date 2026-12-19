@@ -24,6 +24,7 @@ import {
   REALITY_DRAFT_SCHEMA_VERSION,
   ProjectService,
   REQUIREMENT_DRAFT_SCHEMA_VERSION,
+  VERIFICATION_DRAFT_SCHEMA_VERSION,
   askFactIds,
   buildAskContext,
   buildAuditContext,
@@ -38,6 +39,7 @@ import {
   buildRealityContext,
   buildRequirementContext,
   buildScope,
+  buildVerificationContext,
   createSequentialIds,
   createSteppingClock,
   projectProposals,
@@ -325,7 +327,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定三十七个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定三十九个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -351,6 +353,8 @@ describe('MCP stdio 协议帧', () => {
       'propose_memory',
       'challenge_context',
       'propose_challenge',
+      'verification_context',
+      'propose_verification',
       'get_scope_context',
       'record_scope_decision',
       'review_draft',
@@ -424,6 +428,20 @@ describe('MCP stdio 协议帧', () => {
     expect(
       tools.map((tool) => String(tool['name'])).filter((name) => name.includes('challenge')),
     ).toEqual(['challenge_context', 'propose_challenge']);
+    const verificationContext = tools.find((tool) => tool['name'] === 'verification_context')!;
+    expect(verificationContext['description']).toContain('只读');
+    expect(verificationContext['description']).toContain('不写库');
+    expect(verificationContext['description']).toContain('不作为门禁');
+    expect(
+      Object.keys((verificationContext['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['item', 'limit']);
+    const proposeVerification = tools.find((tool) => tool['name'] === 'propose_verification')!;
+    expect(proposeVerification['description']).toContain('不批准');
+    expect(proposeVerification['description']).toContain('不应用');
+    expect(proposeVerification['description']).toContain('record_verification');
+    expect(
+      tools.map((tool) => String(tool['name'])).filter((name) => name.includes('verification')),
+    ).toEqual(['verification_context', 'propose_verification']);
   });
 
   it('judge_item 与 core buildJudgment 同源：非 review 明确 null，review 给出请求且只读', async () => {
@@ -3592,6 +3610,298 @@ describe('MCP 反证工具', () => {
       id: 11,
       error: { code: JSON_RPC_ERROR_CODES.invalidParams },
     });
+  });
+});
+
+describe('MCP 验证工具', () => {
+  function makeVerificationProject() {
+    const project = makeProject();
+    const { svc, itemId } = project;
+    svc.dispatch({
+      type: 'add_criterion',
+      nodeId: itemId,
+      description: '测试通过',
+      required: true,
+    });
+    const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+    const evidenceId = svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: itemId,
+      uri: 'repo://login-report',
+      criterionIds: [criterionId],
+    })[0]!.payload['evidenceId'] as string;
+    svc.dispatch({ type: 'change_status', nodeId: itemId, to: 'review' });
+    return { ...project, criterionId, evidenceId };
+  }
+
+  function verificationDraft(
+    itemId: string,
+    criterionId: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      schemaVersion: VERIFICATION_DRAFT_SCHEMA_VERSION,
+      item: itemId,
+      reason: '补充验证',
+      operations: [
+        {
+          type: 'record_verification',
+          criterionId,
+          method: 'test',
+          outcome: 'survived',
+          attempt: '回归通过',
+          reason: '证据支持',
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  it('verification_context 与 buildVerificationContext 同源：只读，不接受写入参数', async () => {
+    const { svc, itemId, backend, dispatch, criterionId } = makeVerificationProject();
+    svc.dispatch({
+      type: 'record_verification',
+      itemId,
+      criterionId,
+      method: 'test',
+      outcome: 'survived',
+      attempt: '回归通过',
+      reason: '证据支持',
+    });
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildVerificationContext(svc.state, itemId, {
+          generatedAt: svc.state.project.updatedAt,
+        }),
+      ),
+    ) as Record<string, unknown>;
+
+    const byId = toolPayload(
+      await callToolFrame(session, 'verification_context', { item: itemId }, 1),
+    );
+    expect(byId.isError).toBe(false);
+    expect(byId.parsed).toEqual(expected);
+    expect(byId.parsed['schemaVersion']).toBe('verification-context/v1');
+    expect(byId.parsed['boundary']).toMatchObject({ readOnly: true, writes: [] });
+
+    const byName = toolPayload(
+      await callToolFrame(session, 'verification_context', { item: '实现登录' }, 2),
+    );
+    expect(byName.isError).toBe(false);
+    expect(byName.parsed).toEqual(expected);
+
+    const limited = toolPayload(
+      await callToolFrame(session, 'verification_context', { item: itemId, limit: 1 }, 3),
+    );
+    expect(limited.isError).toBe(false);
+    expect(limited.parsed['limits']).toMatchObject({ recent: 1 });
+
+    // 只读工具不接受写入参数（项目在启动时绑定）。
+    for (const extra of [
+      { reason: '写入原因' },
+      { operations: [] },
+      { command: { type: 'record_verification' } },
+      { project: 'p1' },
+    ]) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'verification_context', arguments: { item: itemId, ...extra } },
+      });
+      expect(response).toMatchObject({
+        id: 4,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+
+    const unknown = toolPayload(
+      await callToolFrame(session, 'verification_context', { item: '不存在' }, 5),
+    );
+    expect(unknown.isError).toBe(true);
+    expect(unknown.parsed['code']).toBe('NODE_NOT_FOUND');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('propose_verification dryRun 只校验；写入只落一条 record_proposal，不执行内嵌命令', async () => {
+    const { svc, itemId, backend, dispatch, criterionId } = makeVerificationProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const draft = verificationDraft(itemId, criterionId, {
+      proposalId: 'proposal:mcp-verify',
+      baseRevision: revision,
+    });
+
+    const dry = toolPayload(
+      await callToolFrame(session, 'propose_verification', { draft, dryRun: true }, 1),
+    );
+    expect(dry.isError).toBe(false);
+    expect(dry.parsed).toMatchObject({
+      revision: null,
+      proposalId: 'proposal:mcp-verify',
+      planId: 'proposal:mcp-verify',
+      baselineRevision: revision,
+      itemId,
+      blocking: 0,
+      warning: 0,
+      commands: 1,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const written = toolPayload(
+      await callToolFrame(session, 'propose_verification', { draft }, 2),
+    );
+    expect(written.isError).toBe(false);
+    expect(written.parsed).toMatchObject({
+      revision: revision + 1,
+      proposalId: 'proposal:mcp-verify',
+      planId: 'proposal:mcp-verify',
+      baselineRevision: revision,
+      itemId,
+      blocking: 0,
+      warning: 0,
+      commands: 1,
+    });
+    expect(written.parsed['eventIds']).toHaveLength(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.map((command) => command.type)).toEqual(['record_verification']);
+    expect(dispatch.mock.calls[0]![1]).toBe(revision);
+
+    // 只记录提案：内嵌命令未执行，也没有批准 / 应用事件。
+    expect(
+      svc.state.events.filter((event) => event.type === 'verification.recorded'),
+    ).toHaveLength(0);
+    expect(svc.state.events.filter((event) => event.type === 'plan.approved')).toHaveLength(0);
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: 'proposal:mcp-verify', status: 'proposed' },
+    ]);
+    expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('propose_verification 业务拒绝以 isError:true 返回且不写库；缺参 / 坏 dryRun 是协议错误', async () => {
+    const { svc, itemId, backend, dispatch, criterionId } = makeVerificationProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const cases: Array<{ label: string; draft: Record<string, unknown>; code: string }> = [
+      {
+        label: '过期基线',
+        draft: verificationDraft(itemId, criterionId, { baseRevision: revision - 1 }),
+        code: 'VERSION_CONFLICT',
+      },
+      {
+        label: '未知条件',
+        draft: verificationDraft(itemId, 'criterion_missing'),
+        code: 'NODE_NOT_FOUND',
+      },
+    ];
+    for (const [index, entry] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'propose_verification', { draft: entry.draft }, index + 1),
+      );
+      expect(payload.isError, entry.label).toBe(true);
+      expect(payload.parsed['code'], entry.label).toBe(entry.code);
+      expect(typeof payload.parsed['message'], entry.label).toBe('string');
+      expect(payload.parsed['details'], entry.label).toBeTruthy();
+      expect(svc.revision, entry.label).toBe(revision);
+    }
+
+    // 非 review 事项：结构与引用通过，命令层预演拒绝。
+    const other = makeProject();
+    other.svc.dispatch({
+      type: 'add_criterion',
+      nodeId: other.itemId,
+      description: '条件',
+      required: true,
+    });
+    const otherCriterion = other.svc.state.items[other.itemId]!.criteria[0]!.id;
+    const otherSession = createMcpSession(other.backend);
+    const notReview = toolPayload(
+      await callToolFrame(otherSession, 'propose_verification', {
+        draft: verificationDraft(other.itemId, otherCriterion),
+      }),
+    );
+    expect(notReview.isError).toBe(true);
+    expect(notReview.parsed['code']).toBe('PLAN_CHECK_BLOCKED');
+    expect(other.dispatch).not.toHaveBeenCalled();
+    expect(
+      other.svc.state.events.filter((event) => event.type === 'verification.recorded'),
+    ).toHaveLength(0);
+    expect(projectProposals(other.svc.state)).toEqual([]);
+
+    for (const [id, args] of [
+      [10, {}],
+      [11, { draft: verificationDraft(itemId, criterionId), dryRun: 'yes' }],
+    ] as const) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'propose_verification', arguments: args },
+      });
+      expect(response).toMatchObject({
+        id,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('项目只绑定一次：验证工具复用 createHubAgentBackend 启动时绑定的项目 id', async () => {
+    const { svc, itemId, criterionId } = makeVerificationProject();
+    const state = svc.state;
+    const getState = vi.fn(async () => state);
+    const command = vi.fn(
+      async (projectId: string, _command: Command, _expectedRevision?: number) => ({
+        revision: svc.revision + 1,
+        events: [{ eventId: 'event-verification-proposal' }],
+      }),
+    );
+    const client = { getState, command } as unknown as HubClient;
+    const backend = createHubAgentBackend(client, 'p1', () => FIXED_NOW);
+    const session = createMcpSession(backend);
+
+    const context = toolPayload(
+      await callToolFrame(session, 'verification_context', { item: itemId }, 1),
+    );
+    expect(context.isError).toBe(false);
+    expect(getState).toHaveBeenCalledTimes(1);
+    expect(getState).toHaveBeenCalledWith('p1');
+
+    const revision = svc.revision;
+    const written = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_verification',
+        {
+          draft: verificationDraft(itemId, criterionId, {
+            proposalId: 'proposal:bound-once',
+            baseRevision: revision,
+          }),
+        },
+        2,
+      ),
+    );
+    expect(written.isError).toBe(false);
+    expect(getState).toHaveBeenCalledTimes(2);
+    expect(getState).toHaveBeenLastCalledWith('p1');
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(command.mock.calls[0]![0]).toBe('p1');
+    expect((command.mock.calls[0]![1] as Command).type).toBe('record_proposal');
+    expect(command.mock.calls[0]![2]).toBe(revision);
   });
 });
 

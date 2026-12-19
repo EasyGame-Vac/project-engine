@@ -57,6 +57,15 @@ import type {
   VersionRecord,
 } from './types.js';
 import { RISK_ITEM_TYPE } from './types.js';
+import {
+  VERIFICATION_DRAFT_OPERATION_LIMIT,
+  VERIFICATION_DRAFT_SCHEMA_VERSION,
+  assertVerificationDraft,
+  buildVerificationContext,
+  parseVerificationDraft,
+  verificationDraftCommands,
+  type VerificationContext,
+} from './verification.js';
 
 /**
  * Agent 工具协议版本。
@@ -192,6 +201,19 @@ export interface ProposeChallengeOutput {
   eventIds: string[];
 }
 
+export interface ProposeVerificationOutput {
+  revision: number | null;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  itemId: string;
+  blocking: number;
+  warning: number;
+  commands: number;
+  diff: ProposalDiffSummary;
+  eventIds: string[];
+}
+
 const GET_PROJECT_CONTEXT_NAME = 'get_project_context';
 const NEXT_WORK_NAME = 'next_work';
 const ITEM_BRIEF_NAME = 'item_brief';
@@ -206,6 +228,8 @@ const MEMORY_REVIEW_NAME = 'memory_review';
 const PROPOSE_MEMORY_NAME = 'propose_memory';
 const CHALLENGE_CONTEXT_NAME = 'challenge_context';
 const PROPOSE_CHALLENGE_NAME = 'propose_challenge';
+const VERIFICATION_CONTEXT_NAME = 'verification_context';
+const PROPOSE_VERIFICATION_NAME = 'propose_verification';
 
 const NEXT_WORK_DEFAULT_LIMIT = 10;
 const NEXT_WORK_MAX_LIMIT = 50;
@@ -689,6 +713,48 @@ export function listAgentTools(): AgentToolDefinition[] {
           draft: {
             type: 'object',
             description: `反证草案对象（${CHALLENGE_DRAFT_SCHEMA_VERSION}：{ schemaVersion, item, reason, operations, proposalId?, planId?, baselineRevision?, intent? }，operations 最多 ${CHALLENGE_DRAFT_OPERATION_LIMIT} 条）。`,
+          },
+          dryRun: {
+            type: 'boolean',
+            description: '为 true 时只校验并返回摘要，不写入提案。',
+          },
+        },
+        required: ['draft'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: VERIFICATION_CONTEXT_NAME,
+      description:
+        '读取验证上下文 verification-context/v1：按事项 id 或唯一名称解析，返回主张基线、条件台账、已有尝试、可引用事实、上限、扁平 hints 与草案合同。只读，不写库、不产生事件、不改 revision，也不作为门禁；hints 恒为启发式。limit 只截断最近尝试与条件历史，不改事实与计数。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          item: {
+            type: 'string',
+            minLength: 1,
+            description: '事项 id 或唯一名称。',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            description: '最近尝试条数上限（正整数）；省略时默认 10。',
+          },
+        },
+        required: ['item'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: PROPOSE_VERIFICATION_NAME,
+      description:
+        `把验证草案落成提案：${VERIFICATION_DRAFT_SCHEMA_VERSION} 的结构、条件 / 证据引用与 baseRevision 由 core 校验，再复用命令层预演，只构造一条 record_proposal（内嵌 record_verification）并交给命令层写入。只写提案，不执行内嵌命令，不批准、不应用，也不暴露 record_verification 直接写入、resolve、批准或应用入口；批准与应用仍由人完成。dryRun 时只校验并返回摘要，不写入。`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          draft: {
+            type: 'object',
+            description: `验证草案对象（${VERIFICATION_DRAFT_SCHEMA_VERSION}：{ schemaVersion, item, reason, intent?, baseRevision?, proposalId?, planId?, operations }，operations 最多 ${VERIFICATION_DRAFT_OPERATION_LIMIT} 条）。`,
           },
           dryRun: {
             type: 'boolean',
@@ -1970,6 +2036,214 @@ async function proposeChallenge(
   };
 }
 
+/** 验证上下文：只读复用 verification-context/v1，不写库、不产生事件。 */
+async function verificationContextTool(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<VerificationContext> {
+  const tool = VERIFICATION_CONTEXT_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['item', 'limit'], tool);
+
+  const itemRef = requireNonEmptyString(args['item'], 'item', tool);
+  const limit = optionalPositiveInteger(args['limit'], 'limit', tool);
+
+  const state = await backend.getState();
+  return buildVerificationContext(state, itemRef, {
+    generatedAt: state.project.updatedAt,
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+export interface BuildVerificationProposalInput {
+  /** 草案 JSON；结构见 VerificationDraft。 */
+  draft: unknown;
+  /** 草案没有 proposalId 时使用；两者都没有则拒绝。 */
+  proposalId?: string;
+}
+
+export interface VerificationProposalSummary {
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  /** 草案解析出的目标事项。 */
+  itemId: string;
+  blocking: number;
+  warning: number;
+  findings: PlanCheckFinding[];
+}
+
+export type BuildVerificationProposalResult =
+  | (VerificationProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** command 内嵌的草案命令，顺序与 operations 一致。 */
+      commands: Command[];
+      diff: ProposalDiffSummary;
+    })
+  | (VerificationProposalSummary & { ok: false });
+
+/**
+ * 把 verification-draft/v1 落成一条 record_proposal。
+ *
+ * 分工：
+ * - 结构由 parseVerificationDraft 校验；
+ * - 条件 / 证据归属与 baseRevision 由 assertVerificationDraft 校验；
+ * - 领域语义（事项 / 条件是否仍存在、是否 review…）由
+ *   buildRecordProposalCommand 里的 checkPlan + simulatePlan 复用命令层校验；
+ * - baselineRevision 过期时抛 VERSION_CONFLICT（与其它提案一致）。
+ *
+ * 纯函数：不修改 state、不写事件；最终落库仍由 record_proposal 命令层把关。
+ */
+export function buildVerificationProposalCommand(
+  state: ProjectState,
+  input: BuildVerificationProposalInput,
+  context: CommandContext,
+): BuildVerificationProposalResult {
+  const draft = parseVerificationDraft(input.draft);
+  const itemId = assertVerificationDraft(state, draft);
+  const commands = verificationDraftCommands(itemId, draft);
+
+  const proposalId = (draft.proposalId ?? input.proposalId ?? '').trim();
+  if (proposalId.length === 0) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      '缺少提案 id：草案 proposalId 或调用方生成的 proposalId',
+    );
+  }
+  const planId = draft.planId ?? proposalId;
+  const baselineRevision = draft.baseRevision ?? state.project.revision;
+
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason: draft.reason,
+      ...(draft.intent === undefined ? {} : { intent: draft.intent }),
+      commands,
+      expectedRevision: baselineRevision,
+    },
+    context,
+  );
+
+  if (!built.ok) {
+    const stale = built.findings.find((finding) => finding.code === 'baseline_stale');
+    if (stale !== undefined) {
+      throw new DomainError('VERSION_CONFLICT', stale.message, {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        currentRevision: state.project.revision,
+      });
+    }
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      itemId,
+      blocking: built.blocking,
+      warning: built.warning,
+      findings: built.findings,
+    };
+  }
+
+  return {
+    ok: true,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    itemId,
+    blocking: built.blocking,
+    warning: built.warning,
+    findings: built.findings,
+    command: built.command,
+    commands,
+    diff: built.diff,
+  };
+}
+
+/**
+ * 验证提案：复用 verification-draft/v1 的结构 / 引用校验与命令层预演，
+ * 只构造并 dispatch 一条 record_proposal；不批准、不应用。
+ */
+async function proposeVerification(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeVerificationOutput> {
+  const tool = PROPOSE_VERIFICATION_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['draft', 'dryRun'], tool);
+  if (args['draft'] === undefined) {
+    throw new DomainError('INVALID_ARGUMENT', 'draft 必填', { tool, field: 'draft' });
+  }
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', {
+      tool,
+      field: 'dryRun',
+    });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = agentSystemContext(backend);
+  const built = buildVerificationProposalCommand(
+    state,
+    { draft: args['draft'], proposalId: context.ids.next('proposal') },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        itemId: built.itemId,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  if (dryRun) {
+    return {
+      revision: null,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      itemId: built.itemId,
+      blocking: built.blocking,
+      warning: built.warning,
+      commands: built.commands.length,
+      diff: built.diff,
+      eventIds: [],
+    };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    revision: result.revision,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    itemId: built.itemId,
+    blocking: built.blocking,
+    warning: built.warning,
+    commands: built.commands.length,
+    diff: built.diff,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 /**
  * 调用 Agent 工具：领域拒绝以 DomainError 抛出，由协议层转成工具错误内容。
  */
@@ -2007,6 +2281,10 @@ export async function callAgentTool(
       return challengeContextTool(backend, input);
     case PROPOSE_CHALLENGE_NAME:
       return proposeChallenge(backend, input);
+    case VERIFICATION_CONTEXT_NAME:
+      return verificationContextTool(backend, input);
+    case PROPOSE_VERIFICATION_NAME:
+      return proposeVerification(backend, input);
     default:
       throw new DomainError('INVALID_ARGUMENT', `未知工具：${name}`, { tool: name });
   }
