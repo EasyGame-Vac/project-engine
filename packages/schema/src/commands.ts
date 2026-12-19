@@ -5,6 +5,9 @@ import {
   CHALLENGE_METHODS,
   CHALLENGE_OUTCOMES,
   CHALLENGE_REASON_MAX_LENGTH,
+  COMPLETION_POLICY_REASON_MAX_LENGTH,
+  COMPLETION_POLICY_REQUIREMENT_LIMIT,
+  COMPLETION_REQUIREMENT_CODES,
   VERIFICATION_ATTEMPT_MAX_LENGTH,
   VERIFICATION_EVIDENCE_LIMIT,
   VERIFICATION_METHODS,
@@ -581,6 +584,17 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     // 与 core 同口径：去空白后 1–2000 字。
     reason: z.string().trim().min(1).max(2000).optional(),
   }),
+  z.object({
+    type: z.literal('record_completion_policy'),
+    versionId: z.string().min(1),
+    // 与 core 同口径：固定要求码；去重与固定顺序由命令层收口。
+    requirements: z
+      .array(z.enum(COMPLETION_REQUIREMENT_CODES))
+      .min(1)
+      .max(COMPLETION_POLICY_REQUIREMENT_LIMIT),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(COMPLETION_POLICY_REASON_MAX_LENGTH),
+  }),
 ]);
 
 const proposalCheckFindingSchema = z.object({
@@ -750,6 +764,9 @@ export const commandSchema = z
         path: ['falsify'],
         message: 'assumption 必须给出可证伪条件（falsify）',
       });
+    }
+    if (value.type === 'record_completion_policy') {
+      addDuplicateIssues(value.requirements, 'requirements', ctx);
     }
     if (
       value.type === 'answer_inquiry' &&

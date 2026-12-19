@@ -15,7 +15,8 @@ export type ErrorCode =
   | 'WORK_CONTRACT_DEVIATION'
   | 'REVIEW_REJECTED'
   | 'ROOT_CONSTRAINT'
-  | 'APPROVAL_REQUIRED';
+  | 'APPROVAL_REQUIRED'
+  | 'COMPLETION_POLICY_UNMET';
 
 export class DomainError extends Error {
   readonly code: ErrorCode;

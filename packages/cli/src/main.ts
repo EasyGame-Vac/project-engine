@@ -51,6 +51,7 @@ import {
   buildChallenge,
   buildChallengeContext,
   buildChallengeProposalCommand,
+  buildCompletionPolicy,
   assertVerificationDraft,
   buildVerification,
   buildVerificationContext,
@@ -133,6 +134,7 @@ import {
   isRiskReviewDate,
   nextAdvances,
   normalizeChangeCommit,
+  normalizeCompletionRequirements,
   normalizeDeclaredPaths,
   normalizeRecordedChange,
   parseDecisionDraft,
@@ -161,6 +163,7 @@ import {
   type Scope,
   type ScopeChangeFile,
   type Command,
+  type CompletionPolicyProjection,
   type DecisionProjection,
   type CaptureContext,
   type DraftContext,
@@ -557,6 +560,10 @@ const HELP = `研发中台 CLI（rdhub）
   criterion unset <节点> <条件 id>          把条件恢复为未判定（静态证据不等于验收）
   check <节点> --criterion <id|描述> [--timeout ms] [--no-output] [--json] -- <命令...>
                                         本地执行检查并记录退出码与输出尾部；失败也记录，退出码 0/1
+  policy <版本|事项> [--json]            完成策略 completion-policy/v1：来源 / 要求 / 逐条现状与关闭提示（只读）
+  policy record <版本> --require <code> --reason <原因> [--dry-run] [--json]
+                                        记录完成策略：只追加 completion.policy_recorded（人执行）；
+                                        --dry-run 先看会影响多少必要条件，不落库
   note <节点> <内容>                        追加一条旧式推进笔记（metadata.progressNotes）
   record <节点> <内容> [--kind implementation|exploration]   结构化推进记录
          [--outcome <结果>] [--cognition <认知>] [--decision <决策>] [--delta <目标>=<0-100>]
@@ -4659,6 +4666,47 @@ function renderRequirementContext(context: RequirementContext): string {
   lines.push(`  校验：${context.draft.check}`);
   lines.push(`  提案：${context.draft.propose}`);
   lines.push(`  读回：${context.draft.readBack}`);
+  return lines.join('\n');
+}
+
+/** 完成策略的人读输出；--json 时才输出完整协议。 */
+function renderCompletionPolicy(policy: CompletionPolicyProjection): string {
+  const lines: string[] = [];
+  lines.push(
+    `完成策略：${policy.target.name}（${policy.target.kind} ${policy.target.id}）  (${policy.schemaVersion})`,
+  );
+  lines.push(`  revision：${policy.revision}`);
+  if (policy.source === null) {
+    lines.push('  来源：（未声明）');
+    lines.push('  结论：没有完成策略，默认不额外约束。');
+    return lines.join('\n');
+  }
+  lines.push(
+    `  来源：版本 ${policy.source.versionId} · r${policy.source.projectRevision} · ${policy.source.recordedAt}`,
+  );
+  lines.push(`  记录者：${policy.source.actorId}（${policy.source.actorType}）`);
+  lines.push(`  原因：${policy.source.reason}`);
+  lines.push('');
+  lines.push('要求：');
+  for (const entry of policy.requirements) {
+    const mark = entry.satisfied ? '已满足' : '未满足';
+    lines.push(
+      `  [${entry.code}] ${mark}  检查必要验收条件 ${entry.checked} 条`,
+    );
+    if (entry.satisfied) continue;
+    lines.push(`      关闭：${entry.closeHint}`);
+    for (const unmet of entry.unmet) {
+      lines.push(
+        `      - ${unmet.itemName}（${unmet.itemId}） · ${unmet.criterionDescription}（${unmet.criterionId}） · ${unmet.outcome}`,
+      );
+      lines.push(`        关闭：${unmet.closeHint}`);
+    }
+    if (entry.omitted > 0) lines.push(`      … 另有 ${entry.omitted} 条未显示`);
+  }
+  lines.push('');
+  lines.push(
+    `结论：${policy.satisfied ? '已满足' : `未满足（${policy.unmetTotal} 条必要条件）`}`,
+  );
   return lines.join('\n');
 }
 
@@ -11471,6 +11519,136 @@ const handlers: Record<string, Handler> = {
     print({ ok: true, node: node.name, status: to, revision: result.revision });
   },
 
+  /**
+   * 完成策略读回：策略记录在版本上，事项沿父链继承所属版本的最新策略。
+   * 只读：不写事件、不改 revision。
+   */
+  async policy(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub policy <版本|事项> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    let policy: CompletionPolicyProjection;
+    try {
+      policy = buildCompletionPolicy(state, target.id);
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(policy);
+      return;
+    }
+    process.stdout.write(`${renderCompletionPolicy(policy)}\n`);
+  },
+
+  /**
+   * 记录完成策略：只追加 completion.policy_recorded（人执行）。
+   * --dry-run 在本地走同一命令层预演，并展示策略落地后会卡住多少必要条件，不落库。
+   */
+  async 'policy record'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub policy record <版本> --require <code> --reason <原因> [--dry-run] [--json]',
+      );
+    }
+    const rawRequirements = flagList(args.lists, 'require')
+      .flatMap((value) => value.split(','))
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    if (rawRequirements.length === 0) fail('至少给出一个 --require <code>');
+    let requirements: ReturnType<typeof normalizeCompletionRequirements>;
+    try {
+      requirements = normalizeCompletionRequirements(rawRequirements);
+    } catch (error) {
+      return failDomain(error);
+    }
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason) fail('必须给出 --reason <原因>');
+    const { project, state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    if (state.versions[version.id] === undefined) fail(`不是版本：${ref}`);
+    const command: Command = {
+      type: 'record_completion_policy',
+      versionId: version.id,
+      requirements,
+      reason,
+    };
+    const dryRun = flagBool(args.flags, 'dry-run');
+    if (dryRun) {
+      const planId = `completion-policy:${version.id}`;
+      let simulation: ReturnType<typeof simulatePlan>;
+      try {
+        simulation = simulatePlan(
+          state,
+          [command],
+          createSystemContext({
+            actor: { id: 'policy-record', type: 'user' },
+            plan: { id: planId, reason },
+          }),
+        );
+      } catch (error) {
+        return failDomain(error);
+      }
+      if (!simulation.ok) {
+        const failure = simulation.failure!;
+        return failDomain(
+          new DomainError(
+            failure.code,
+            `完成策略预演失败：第 ${failure.index + 1} 条 ${failure.type}（${failure.code}）${failure.message}`,
+            { ...failure.details, index: failure.index, commandType: failure.type },
+          ),
+        );
+      }
+      const impact = buildCompletionPolicy(simulation.state, version.id);
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: true,
+          dryRun: true,
+          versionId: version.id,
+          requirements,
+          reason,
+          revision: simulation.finalRevision,
+          impact,
+        });
+        return;
+      }
+      const lines = [
+        `完成策略预演通过（不落库）：${version.name}（${version.id}）`,
+        `  要求：${requirements.join(' / ')}  原因：${reason}`,
+        `  基准 revision：${state.project.revision} → 预演 revision ${simulation.finalRevision}`,
+        `  影响：${
+          impact.satisfied
+            ? '当前没有未满足的必要条件'
+            : `${impact.unmetTotal} 条必要条件会被卡住`
+        }`,
+      ];
+      for (const entry of impact.requirements) {
+        if (entry.satisfied) continue;
+        for (const unmet of entry.unmet.slice(0, 5)) {
+          lines.push(
+            `    - ${unmet.itemName} · ${unmet.criterionDescription}：${unmet.closeHint}`,
+          );
+        }
+      }
+      lines.push('  去掉 --dry-run 即写入策略。');
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+    const result = await sendCommand(ctx, project.id, command);
+    if (flagBool(args.flags, 'json')) {
+      print({ ok: true, versionId: version.id, requirements, reason, revision: result.revision });
+      return;
+    }
+    process.stdout.write(
+      `已记录完成策略：${version.name}（${version.id}）\n` +
+        `  要求：${requirements.join(' / ')}\n` +
+        `  原因：${reason}\n` +
+        `  读回：rdhub policy ${version.id}\n` +
+        `  revision：${result.revision}\n`,
+    );
+  },
+
   async complete(ctx, args) {
     const ref = args.positionals[0];
     if (!ref) fail('用法：rdhub complete <节点> [--reason <原因>]');
@@ -12370,6 +12548,8 @@ async function main(): Promise<void> {
   if (first === 'experience' && second === 'propose') key = 'experience propose';
   // requirement 默认是单段只读命令（requirement <版本>）；只有 requirement propose 才是写入子命令。
   if (first === 'requirement' && second === 'propose') key = 'requirement propose';
+  // policy 默认是单段只读命令（policy <版本|事项>）；只有 policy record 才是写入子命令。
+  if (first === 'policy' && second === 'record') key = 'policy record';
   // challenge 默认是单段只读命令（challenge <事项>）；challenge record / context / propose 才是子命令。
   if (
     first === 'challenge' &&

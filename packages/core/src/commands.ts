@@ -65,6 +65,13 @@ import {
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
 import { CHECK_OUTPUT_LIMIT } from './checks.js';
 import {
+  COMPLETION_POLICY_REASON_MAX_LENGTH,
+  COMPLETION_POLICY_UNMET_DISPLAY_LIMIT,
+  COMPLETION_REQUIREMENT_CLOSE_HINTS,
+  evaluateCompletionPolicy,
+  normalizeCompletionRequirements,
+} from './completion-policy.js';
+import {
   assertDeliveryShipCurrent,
   DELIVERY_REASON_MAX_LENGTH,
   deliveryDecisionSnapshot,
@@ -170,6 +177,7 @@ import type {
   AlignmentClauseRecord,
   AlignmentSupportGoalRecord,
   ChallengeRecordedPayload,
+  CompletionRequirementCode,
   ConclusionKind,
   ConclusionScope,
   CriterionStatus,
@@ -598,6 +606,15 @@ export type Command =
       reason: string;
       /** 可选证据 id，最多 20 条；每条必须属于该事项，不得重复。 */
       evidenceIds?: string[];
+    }
+  | {
+      type: 'record_completion_policy';
+      /** 必须是存在、未删除、未取消的版本。 */
+      versionId: string;
+      /** 要求码：1–8 条，必须合法且不重复；保存时按固定顺序。 */
+      requirements: CompletionRequirementCode[];
+      /** 去空白后 1–2000 字；人声明这条策略的原因。 */
+      reason: string;
     }
   | {
       type: 'record_decision';
@@ -1174,6 +1191,38 @@ export function execute(
           'ACCEPTANCE_NOT_MET',
           `验收未通过：${acceptance.reasons.join('；')}`,
           { nodeId: entity.id, ...acceptance },
+        );
+      }
+      // 验收通过之后再看人声明的完成策略：默认空策略不改变任何行为。
+      const policy = evaluateCompletionPolicy(state, entity.id);
+      if (!policy.satisfied) {
+        const unmetRequirements = policy.requirements.filter((entry) => !entry.satisfied);
+        const allUnmet = unmetRequirements.flatMap((entry) => entry.unmet);
+        const shown = allUnmet.slice(0, COMPLETION_POLICY_UNMET_DISPLAY_LIMIT);
+        const closeHints = [...new Set(shown.map((entry) => entry.closeHint))];
+        const examples = shown
+          .slice(0, 3)
+          .map((entry) => `${entry.itemName}·${entry.criterionDescription}（${entry.outcome}）`)
+          .join('；');
+        throw new DomainError(
+          'COMPLETION_POLICY_UNMET',
+          `完成策略未满足（来源版本 ${policy.source?.versionId ?? '未知'}）：` +
+            `${allUnmet.length} 条必要条件未通过检查${examples.length === 0 ? '' : `，例如 ${examples}`}。` +
+            `关闭：${closeHints.slice(0, 3).join('；')}`,
+          {
+            nodeId: entity.id,
+            policySource: policy.source,
+            codes: unmetRequirements.map((entry) => entry.code),
+            requirements: unmetRequirements.map((entry) => ({
+              code: entry.code,
+              closeHint: COMPLETION_REQUIREMENT_CLOSE_HINTS[entry.code],
+              unmet: entry.unmet.length,
+            })),
+            unmet: shown,
+            unmetTotal: allUnmet.length,
+            truncated: allUnmet.length > shown.length,
+            closeHints,
+          },
         );
       }
       if (kindOf(state, entity.id) === 'item') {
@@ -4073,6 +4122,52 @@ export function execute(
       return commit(
         state,
         [draftEvent('verification.recorded', item.id, { ...payload }, reason)],
+        ctx,
+      );
+    }
+
+    case 'record_completion_policy': {
+      // 策略是人的约束声明：只追加 completion.policy_recorded，不改实体字段或状态。
+      if (ctx.actor.type === 'agent') {
+        throw new DomainError(
+          'APPROVAL_REQUIRED',
+          'Agent 不能记录完成策略：record_completion_policy 只能由人执行',
+          { actorType: ctx.actor.type, hint: '请由人记录；Agent 可以把建议写成提案' },
+        );
+      }
+      const version = state.versions[command.versionId];
+      if (version === undefined || version.deletedAt !== null) {
+        throw new DomainError(
+          'NODE_NOT_FOUND',
+          `版本不存在或已删除：${command.versionId}`,
+          { versionId: command.versionId },
+        );
+      }
+      if (version.status === 'cancelled') {
+        throw new DomainError('INVALID_ARGUMENT', '已取消版本不能记录完成策略', {
+          versionId: version.id,
+          status: version.status,
+        });
+      }
+      const requirements = normalizeCompletionRequirements(command.requirements);
+      const reason = command.reason.trim();
+      if (reason.length === 0 || reason.length > COMPLETION_POLICY_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `策略原因去空白后必须是 1–${COMPLETION_POLICY_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: COMPLETION_POLICY_REASON_MAX_LENGTH },
+        );
+      }
+      return commit(
+        state,
+        [
+          draftEvent(
+            'completion.policy_recorded',
+            version.id,
+            { versionId: version.id, requirements, reason },
+            reason,
+          ),
+        ],
         ctx,
       );
     }

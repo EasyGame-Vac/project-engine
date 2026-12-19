@@ -294,7 +294,8 @@ export type DomainEventType =
   | 'decision.recorded'
   | 'decision.resolved'
   | 'challenge.recorded'
-  | 'verification.recorded';
+  | 'verification.recorded'
+  | 'completion.policy_recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -665,6 +666,29 @@ export interface VerificationRecordedPayload {
   basisActorId: string | null;
   /** 独立性快照：self | independent | unknown。 */
   independence: ReviewIndependence;
+}
+
+// ---------------------------------------------------------------------------
+// 完成策略：completion.policy_recorded 事件的 payload
+// ---------------------------------------------------------------------------
+
+/**
+ * 完成要求码。首批只有 require_check：
+ * 每条必要验收条件都必须有一次新鲜通过的检查（与 projectChecks 同口径）。
+ * 一旦发布就向后兼容，只能追加。
+ */
+export type CompletionRequirementCode = 'require_check';
+
+/**
+ * completion.policy_recorded 事件 payload。
+ *
+ * 策略记录在版本上；requirements 已去重并按固定顺序保存。
+ * 最新一条策略事件即当前有效策略，完全替换旧策略。
+ */
+export interface CompletionPolicyRecordedPayload {
+  versionId: string;
+  requirements: CompletionRequirementCode[];
+  reason: string;
 }
 
 // ---------------------------------------------------------------------------
