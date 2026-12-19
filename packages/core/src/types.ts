@@ -673,11 +673,21 @@ export interface VerificationRecordedPayload {
 // ---------------------------------------------------------------------------
 
 /**
- * 完成要求码。首批只有 require_check：
- * 每条必要验收条件都必须有一次新鲜通过的检查（与 projectChecks 同口径）。
- * 一旦发布就向后兼容，只能追加。
+ * 完成要求码。固定集合，一旦发布就向后兼容，只能追加：
+ * - require_check：每条必要验收条件都必须有一次新鲜通过的检查（与 projectChecks 同口径）；
+ * - require_independent_review：每个范围内事项的最新审查必须 approve 且独立性快照为 independent；
+ * - require_verification：每条必要验收条件的最新验证必须 survived 且未陈旧；
+ * - require_challenge：每条必要验收条件的最新反证结论必须 survived；
+ * - require_no_open_findings：范围内没有需要处置的未决发现。
+ *
+ * unknown / unrecorded / unattempted / stale 一律不算满足。
  */
-export type CompletionRequirementCode = 'require_check';
+export type CompletionRequirementCode =
+  | 'require_check'
+  | 'require_independent_review'
+  | 'require_verification'
+  | 'require_challenge'
+  | 'require_no_open_findings';
 
 /**
  * completion.policy_recorded 事件 payload。

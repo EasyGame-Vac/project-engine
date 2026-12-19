@@ -38,6 +38,32 @@ describe('policy 参数', () => {
     expect(flagList(args.lists, 'require')).toEqual(['require_check,other']);
   });
 
+  it('--require 接受全部固定要求码并保留原顺序（重复交给 core 收口）', () => {
+    const codes = [
+      'require_check',
+      'require_independent_review',
+      'require_verification',
+      'require_challenge',
+      'require_no_open_findings',
+    ];
+    const args = parseArgv([
+      'policy',
+      'record',
+      'V1.0',
+      ...codes.flatMap((code) => ['--require', code]),
+      '--require',
+      'require_check',
+      '--reason',
+      '全量策略',
+    ]);
+    expect(flagList(args.lists, 'require')).toEqual([...codes, 'require_check']);
+  });
+
+  it('未知要求码原样保留，不在参数层静默丢弃', () => {
+    const args = parseArgv(['policy', 'record', 'V1.0', '--require', 'require_unknown']);
+    expect(flagList(args.lists, 'require')).toEqual(['require_unknown']);
+  });
+
   it('缺值 flag 保持 boolean：处理器据此显式报错而不是静默取默认值', () => {
     const args = parseArgv(['policy', 'record', 'V1.0', '--require', '--reason']);
     expect(flagList(args.lists, 'require')).toEqual([]);

@@ -587,7 +587,7 @@ const baseCommandSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('record_completion_policy'),
     versionId: z.string().min(1),
-    // 与 core 同口径：固定要求码；去重与固定顺序由命令层收口。
+    // 与 core 同口径：固定要求码枚举 + 每版本要求上限；去重与固定顺序由命令层收口。
     requirements: z
       .array(z.enum(COMPLETION_REQUIREMENT_CODES))
       .min(1)

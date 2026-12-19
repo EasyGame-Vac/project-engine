@@ -4,14 +4,23 @@
  * 原则：
  * - 策略只来自 completion.policy_recorded 事件，不进入实体表，也不改任何实体字段或状态；
  * - 策略记录在版本上；事项的有效策略 = 所属版本最近一条策略事件（最新完全替换，不合并）；
- * - 首批只有 require_check：复用 projectChecks 的最新检查与时效口径，
- *   要求每条必要验收条件都有新鲜通过的检查；
+ * - 每个要求码都复用既有投影（projectChecks、projectReviews、验证台账、反证投影、
+ *   openActionableFindings），这里只翻译「有 / 没有、新 / 旧、通过 / 未通过」；
  * - 只检查确定性事实，不做语义判断；每条未满足都给出可执行的关闭命令；
+ * - 未知一律不算满足：unknown / unrecorded / unattempted 都不会通过；
  * - 默认空策略：没有策略事件时行为与今天完全一致。
  */
+import { buildChallenge, type ChallengeCriterionStatus } from './challenge.js';
 import { projectChecks, type CheckOutcome } from './checks.js';
 import { DomainError } from './errors.js';
+import { openActionableFindingsFor } from './findings.js';
 import { entityKind, getItem, getSystem, getVersion, itemParentId } from './graph.js';
+import {
+  projectReviews,
+  type ReviewFindingStatus,
+  type ReviewIndependence,
+} from './review.js';
+import { buildVerification, type VerificationStatus } from './verification.js';
 import type {
   ActorType,
   CompletionPolicyRecordedPayload,
@@ -37,9 +46,33 @@ export const COMPLETION_POLICY_UNMET_DISPLAY_LIMIT = 20;
 
 /**
  * 固定要求码顺序：展示、事件 payload 与错误详情都按这个顺序，不依赖调用方顺序。
- * 首批只有 require_check；新增码只能追加。
+ * 一旦发布只能追加，不能重排或删除。
  */
-export const COMPLETION_REQUIREMENT_CODES: readonly CompletionRequirementCode[] = ['require_check'];
+export const COMPLETION_REQUIREMENT_CODES: readonly CompletionRequirementCode[] = [
+  'require_check',
+  'require_independent_review',
+  'require_verification',
+  'require_challenge',
+  'require_no_open_findings',
+];
+
+/** 每个要求码固定的现状来源：策略层只翻译既有投影，不复制规则。 */
+export type CompletionRequirementSource =
+  | 'check'
+  | 'review'
+  | 'verification'
+  | 'challenge'
+  | 'finding';
+
+export const COMPLETION_REQUIREMENT_SOURCES: Readonly<
+  Record<CompletionRequirementCode, CompletionRequirementSource>
+> = {
+  require_check: 'check',
+  require_independent_review: 'review',
+  require_verification: 'verification',
+  require_challenge: 'challenge',
+  require_no_open_findings: 'finding',
+};
 
 /** 每个要求码固定的总体关闭提示。 */
 export const COMPLETION_REQUIREMENT_CLOSE_HINTS: Readonly<
@@ -47,6 +80,14 @@ export const COMPLETION_REQUIREMENT_CLOSE_HINTS: Readonly<
 > = {
   require_check:
     '为每条必要验收条件补一次新鲜检查：rdhub check <事项> --criterion <条件> -- <命令>',
+  require_independent_review:
+    '由不同操作者审查并批准：rdhub review record <事项> --verdict approve --reason <原因>',
+  require_verification:
+    '为每条必要验收条件记录一次新鲜且结论为 survived 的验证：rdhub verify record <事项> --criterion <条件> --method test --outcome survived --attempt <尝试> --reason <原因>',
+  require_challenge:
+    '为每条必要验收条件记录一次结论为 survived 的反证：rdhub challenge record <事项> --criterion <条件> --method counterexample --outcome survived --attempt <尝试> --reason <原因>',
+  require_no_open_findings:
+    '处置全部未决发现：rdhub finding resolve <发现 id> --resolution fixed|accepted|deferred|invalid --reason <原因>',
 };
 
 /** 要求码是否是已知枚举值；命令层与投影共用同一收口。 */
@@ -134,28 +175,56 @@ export interface CompletionPolicyTarget {
   name: string;
 }
 
+/**
+ * 未满足条目的现状值：固定枚举的并集。
+ *
+ * 各来源保留自己的原始状态，不折算成布尔：pass / survived / independent 才是通过；
+ * fail / refuted / self / unknown / unrecorded / unattempted / stale 都不算满足。
+ */
+export type CompletionPolicyOutcome =
+  | CheckOutcome
+  | ReviewIndependence
+  | VerificationStatus
+  | ChallengeCriterionStatus
+  | ReviewFindingStatus
+  | 'reject';
+
 /** 一条未满足的必要条件及关闭命令。 */
 export interface CompletionPolicyUnmetEntry {
   /** 被检查的事项 id；版本目标下是子树里的具体事项。 */
   itemId: string;
   itemName: string;
+  /** 验收条件 id；审查类要求没有条件时为 ''。 */
   criterionId: string;
   criterionDescription: string;
-  /** 与 projectChecks 同一口径：pass / fail / stale / none。 */
-  outcome: CheckOutcome;
+  /** 现状来源的原始状态，不做二次语义判断。 */
+  outcome: CompletionPolicyOutcome;
   /** 最新检查命令；没有检查时为 null。 */
   command: string | null;
-  /** 固定关闭命令：rdhub check <事项> --criterion <条件> -- <命令>。 */
+  /** 固定关闭命令；已带具体事项 / 条件 / 事实 id 时可直接执行。 */
   closeHint: string;
+  /** 现状来自哪个既有投影。 */
+  source: CompletionRequirementSource;
+  /** 相关事实 id（审查 / 验证 / 反证 / 发现）；检查类为 null。 */
+  factId: string | null;
+  /** 事件里记录的独立性快照；没有独立性字段时为 null。 */
+  independence: ReviewIndependence | null;
+  /**
+   * 独立性来源：固定为 actor_snapshot；null 表示该条目没有独立性概念。
+   * 这里只读事件快照，不按当前事件流重算。
+   */
+  independenceBasis: 'actor_snapshot' | null;
 }
 
 /** 单个要求码的完整评估（不截断，供门禁与投影共用）。 */
 export interface CompletionRequirementEvaluation {
   code: CompletionRequirementCode;
+  /** 该要求码固定的现状来源。 */
+  source: CompletionRequirementSource;
   satisfied: boolean;
-  /** 本次检查的必要条件数。 */
+  /** 本次检查的条目数（条件 / 事项 / 发现，由要求码定义）。 */
   checked: number;
-  /** 未满足条目，按事项 id、条件 id 稳定排序。 */
+  /** 未满足条目，按事项 id、条件 id、事实 id 稳定排序。 */
   unmet: CompletionPolicyUnmetEntry[];
 }
 
@@ -170,6 +239,7 @@ export interface CompletionPolicyEvaluation {
 /** 投影里的单个要求码：评估 + 固定关闭提示 + 展示截断。 */
 export interface CompletionPolicyRequirementView {
   code: CompletionRequirementCode;
+  source: CompletionRequirementSource;
   satisfied: boolean;
   closeHint: string;
   checked: number;
@@ -224,6 +294,15 @@ export function completionPolicyRecordOfEvent(
   const rawRequirements = payload['requirements'];
   if (!Array.isArray(rawRequirements)) {
     throw eventInvalid(event, 'requirements 必须是数组');
+  }
+  if (
+    rawRequirements.length < 1 ||
+    rawRequirements.length > COMPLETION_POLICY_REQUIREMENT_LIMIT
+  ) {
+    throw eventInvalid(
+      event,
+      `requirements 必须是 1–${COMPLETION_POLICY_REQUIREMENT_LIMIT} 条：${rawRequirements.length}`,
+    );
   }
   const requirements: CompletionRequirementCode[] = [];
   const seen = new Set<string>();
@@ -383,6 +462,17 @@ function criteriaOfTarget(state: ProjectState, targetId: string) {
   return [];
 }
 
+function compareUnmet(left: CompletionPolicyUnmetEntry, right: CompletionPolicyUnmetEntry): number {
+  const byItem = left.itemId < right.itemId ? -1 : left.itemId > right.itemId ? 1 : 0;
+  if (byItem !== 0) return byItem;
+  const byCriterion =
+    left.criterionId < right.criterionId ? -1 : left.criterionId > right.criterionId ? 1 : 0;
+  if (byCriterion !== 0) return byCriterion;
+  const leftFact = left.factId ?? '';
+  const rightFact = right.factId ?? '';
+  return leftFact < rightFact ? -1 : leftFact > rightFact ? 1 : 0;
+}
+
 function evaluateRequireCheck(
   state: ProjectState,
   target: CompletionPolicyTarget,
@@ -411,15 +501,264 @@ function evaluateRequireCheck(
         outcome,
         command,
         closeHint: closeHintOf(scope.itemId, criterion.id, command),
+        source: 'check',
+        factId: null,
+        independence: null,
+        independenceBasis: null,
       });
     }
   }
-  unmet.sort(
-    (left, right) =>
-      (left.itemId < right.itemId ? -1 : left.itemId > right.itemId ? 1 : 0) ||
-      (left.criterionId < right.criterionId ? -1 : left.criterionId > right.criterionId ? 1 : 0),
-  );
-  return { code: 'require_check', satisfied: unmet.length === 0, checked, unmet };
+  unmet.sort(compareUnmet);
+  return {
+    code: 'require_check',
+    source: COMPLETION_REQUIREMENT_SOURCES.require_check,
+    satisfied: unmet.length === 0,
+    checked,
+    unmet,
+  };
+}
+
+/**
+ * require_independent_review：每个范围内事项的最新审查必须是 approve，且独立性为 independent。
+ *
+ * 独立性直接读 review.recorded 事件里的 actor 快照（ReviewRecord.independence），
+ * 不按当前事件流重算；快照缺失 / 非法即 unknown，一律不满足。
+ */
+function evaluateRequireIndependentReview(
+  state: ProjectState,
+  target: CompletionPolicyTarget,
+): CompletionRequirementEvaluation {
+  const unmet: CompletionPolicyUnmetEntry[] = [];
+  const reviews = projectReviews(state);
+  let checked = 0;
+  for (const scope of checkTargets(state, target)) {
+    if (state.items[scope.itemId] === undefined) continue;
+    checked += 1;
+    const latest = reviews.find((record) => record.itemId === scope.itemId) ?? null;
+    const closeHint =
+      `由不同操作者执行 rdhub review record ${scope.itemId} ` +
+      '--verdict approve --reason <原因>';
+    if (latest === null) {
+      unmet.push({
+        itemId: scope.itemId,
+        itemName: scope.itemName,
+        criterionId: '',
+        criterionDescription: '尚无审查记录',
+        outcome: 'none',
+        command: null,
+        closeHint,
+        source: 'review',
+        factId: null,
+        independence: null,
+        independenceBasis: null,
+      });
+      continue;
+    }
+    // 只认事件快照：self / unknown / reject 都不满足；unknown 绝不折算成 independent。
+    if (latest.verdict === 'approve' && latest.independence === 'independent') continue;
+    const outcome: CompletionPolicyOutcome =
+      latest.verdict === 'reject'
+        ? 'reject'
+        : latest.verdict === 'approve'
+          ? latest.independence
+          : 'unknown';
+    unmet.push({
+      itemId: scope.itemId,
+      itemName: scope.itemName,
+      criterionId: '',
+      criterionDescription:
+        latest.verdict === null ? '审查结论缺失' : `最新审查结论：${latest.verdict}`,
+      outcome,
+      command: null,
+      closeHint,
+      source: 'review',
+      factId: latest.reviewId ?? latest.eventId,
+      independence: latest.independence,
+      independenceBasis: 'actor_snapshot',
+    });
+  }
+  unmet.sort(compareUnmet);
+  return {
+    code: 'require_independent_review',
+    source: COMPLETION_REQUIREMENT_SOURCES.require_independent_review,
+    satisfied: unmet.length === 0,
+    checked,
+    unmet,
+  };
+}
+
+/**
+ * require_verification：每条必要验收条件的最新验证必须是 survived 且未陈旧。
+ *
+ * 只复用 verification/v1 台账的状态：unattempted / refuted / unknown_outcome /
+ * survived_unknown_actor 都不满足（未知操作者不算已知通过）；self_survived 与
+ * independently_survived 满足。是否需要独立验证由 require_independent_review 表达。
+ */
+function evaluateRequireVerification(
+  state: ProjectState,
+  target: CompletionPolicyTarget,
+): CompletionRequirementEvaluation {
+  const unmet: CompletionPolicyUnmetEntry[] = [];
+  let checked = 0;
+  for (const scope of checkTargets(state, target)) {
+    const item = state.items[scope.itemId];
+    if (item === undefined) continue;
+    const criteria = item.criteria.filter((criterion) => criterion.required);
+    if (criteria.length === 0) continue;
+    const ledger = buildVerification(state, item.id);
+    for (const criterion of criteria) {
+      checked += 1;
+      const entry = ledger.criteria.find((record) => record.criterionId === criterion.id);
+      const status: VerificationStatus = entry?.status ?? 'unattempted';
+      const latest = entry?.latest ?? null;
+      const fresh = latest?.stale !== true;
+      const knownSurvived =
+        status === 'self_survived' || status === 'independently_survived';
+      if (fresh && knownSurvived) continue;
+      unmet.push({
+        itemId: item.id,
+        itemName: item.name,
+        criterionId: criterion.id,
+        criterionDescription: criterion.description,
+        outcome: status,
+        command: null,
+        closeHint:
+          `rdhub verify record ${item.id} --criterion ${criterion.id} ` +
+          '--method test --outcome survived --attempt <尝试> --reason <原因>',
+        source: 'verification',
+        factId: latest?.verificationId ?? null,
+        independence: latest?.independence ?? null,
+        independenceBasis: latest === null ? null : 'actor_snapshot',
+      });
+    }
+  }
+  unmet.sort(compareUnmet);
+  return {
+    code: 'require_verification',
+    source: COMPLETION_REQUIREMENT_SOURCES.require_verification,
+    satisfied: unmet.length === 0,
+    checked,
+    unmet,
+  };
+}
+
+/**
+ * require_challenge：每条必要验收条件的最新反证结论必须是 survived。
+ *
+ * refuted / unknown / unrecorded 都不满足：反证发现反例或无法判断时，
+ * 不能把它当成「已经挑战过所以通过」。
+ */
+function evaluateRequireChallenge(
+  state: ProjectState,
+  target: CompletionPolicyTarget,
+): CompletionRequirementEvaluation {
+  const unmet: CompletionPolicyUnmetEntry[] = [];
+  let checked = 0;
+  for (const scope of checkTargets(state, target)) {
+    const item = state.items[scope.itemId];
+    if (item === undefined) continue;
+    const criteria = item.criteria.filter((criterion) => criterion.required);
+    if (criteria.length === 0) continue;
+    const projection = buildChallenge(state, item.id);
+    for (const criterion of criteria) {
+      checked += 1;
+      const coverage = projection.criteria.find((entry) => entry.criterionId === criterion.id);
+      const status: ChallengeCriterionStatus = coverage?.status ?? 'unrecorded';
+      if (status === 'survived') continue;
+      unmet.push({
+        itemId: item.id,
+        itemName: item.name,
+        criterionId: criterion.id,
+        criterionDescription: criterion.description,
+        outcome: status,
+        command: null,
+        closeHint:
+          `rdhub challenge record ${item.id} --criterion ${criterion.id} ` +
+          '--method counterexample --outcome survived --attempt <尝试> --reason <原因>',
+        source: 'challenge',
+        factId: coverage?.latest?.challengeId ?? null,
+        independence: null,
+        independenceBasis: null,
+      });
+    }
+  }
+  unmet.sort(compareUnmet);
+  return {
+    code: 'require_challenge',
+    source: COMPLETION_REQUIREMENT_SOURCES.require_challenge,
+    satisfied: unmet.length === 0,
+    checked,
+    unmet,
+  };
+}
+
+/**
+ * require_no_open_findings：范围内每个事项都没有需要处置的未决发现。
+ *
+ * 直接复用 openActionableFindingsFor：已处置或 pass 的发现不进入未满足清单。
+ */
+function evaluateRequireNoOpenFindings(
+  state: ProjectState,
+  target: CompletionPolicyTarget,
+): CompletionRequirementEvaluation {
+  const unmet: CompletionPolicyUnmetEntry[] = [];
+  let checked = 0;
+  for (const scope of checkTargets(state, target)) {
+    if (state.items[scope.itemId] === undefined) continue;
+    checked += 1;
+    for (const finding of openActionableFindingsFor(state, scope.itemId)) {
+      unmet.push({
+        itemId: scope.itemId,
+        itemName: scope.itemName,
+        criterionId: finding.criterionId,
+        criterionDescription:
+          finding.note.length > 0 ? finding.note : `未决发现：${finding.findingStatus}`,
+        outcome: finding.findingStatus,
+        command: null,
+        closeHint:
+          `rdhub finding resolve ${finding.findingId} ` +
+          '--resolution fixed|accepted|deferred|invalid --reason <原因>',
+        source: 'finding',
+        factId: finding.findingId,
+        independence: null,
+        independenceBasis: null,
+      });
+    }
+  }
+  unmet.sort(compareUnmet);
+  return {
+    code: 'require_no_open_findings',
+    source: COMPLETION_REQUIREMENT_SOURCES.require_no_open_findings,
+    satisfied: unmet.length === 0,
+    checked,
+    unmet,
+  };
+}
+
+/** 单个要求码的确定性评估；未知码 fail fast，不静默跳过。 */
+function evaluateRequirement(
+  state: ProjectState,
+  target: CompletionPolicyTarget,
+  code: CompletionRequirementCode,
+): CompletionRequirementEvaluation {
+  switch (code) {
+    case 'require_check':
+      return evaluateRequireCheck(state, target);
+    case 'require_independent_review':
+      return evaluateRequireIndependentReview(state, target);
+    case 'require_verification':
+      return evaluateRequireVerification(state, target);
+    case 'require_challenge':
+      return evaluateRequireChallenge(state, target);
+    case 'require_no_open_findings':
+      return evaluateRequireNoOpenFindings(state, target);
+    default: {
+      const exhaustive: never = code;
+      throw new DomainError('INVARIANT_VIOLATION', `没有要求码的评估实现：${String(exhaustive)}`, {
+        code: exhaustive,
+      });
+    }
+  }
 }
 
 /**
@@ -448,11 +787,7 @@ export function evaluateCompletionPolicy(
   };
   const requirements = COMPLETION_REQUIREMENT_CODES.filter((code) =>
     record.requirements.includes(code),
-  ).map((code) => {
-    // 首批只有 require_check；新增码必须在这里给出确定性评估。
-    if (code === 'require_check') return evaluateRequireCheck(state, target);
-    throw new DomainError('INVARIANT_VIOLATION', `没有要求码的评估实现：${code}`, { code });
-  });
+  ).map((code) => evaluateRequirement(state, target, code));
   return {
     target,
     source,
@@ -472,6 +807,7 @@ export function buildCompletionPolicy(
     unmetTotal += entry.unmet.length;
     return {
       code: entry.code,
+      source: entry.source,
       satisfied: entry.satisfied,
       closeHint: COMPLETION_REQUIREMENT_CLOSE_HINTS[entry.code],
       checked: entry.checked,

@@ -528,6 +528,14 @@ const IRREVERSIBLE_COMMANDS: ReadonlySet<Command['type']> = new Set([
   'resolve_decision',
 ]);
 
+/**
+ * 只能由人执行的命令：命令层直接拒绝 Agent actor。
+ * 计划审查按不可逆操作同一严重度提示：策略是治理事实，不能由 Agent 批次顺手带上。
+ */
+export const PERSON_ONLY_COMMANDS: ReadonlySet<Command['type']> = new Set([
+  'record_completion_policy',
+]);
+
 const DETAIL_ENTITY_KEYS = [
   'nodeId',
   'itemId',
@@ -971,13 +979,16 @@ export function checkPlan(
         ),
       );
     }
-    if (IRREVERSIBLE_COMMANDS.has(command.type)) {
+    if (IRREVERSIBLE_COMMANDS.has(command.type) || PERSON_ONLY_COMMANDS.has(command.type)) {
       const entityId = commandEntityId(command);
+      const personOnly = PERSON_ONLY_COMMANDS.has(command.type);
       findings.push(
         makeFinding(
           'irreversible_command',
           'blocking',
-          `第 ${index + 1} 条命令是不可逆操作：${command.type}${entityId ? `（${entityId}）` : ''}`,
+          personOnly
+            ? `第 ${index + 1} 条命令只能由人执行：${command.type}${entityId ? `（${entityId}）` : ''}`
+            : `第 ${index + 1} 条命令是不可逆操作：${command.type}${entityId ? `（${entityId}）` : ''}`,
           index,
           entityId,
         ),

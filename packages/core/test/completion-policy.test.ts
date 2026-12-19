@@ -1,13 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildCompletionPolicy,
+  checkPlan,
+  completionPolicyRecordOfEvent,
+  COMPLETION_REQUIREMENT_CODES,
+  COMPLETION_REQUIREMENT_SOURCES,
+  createSequentialIds,
+  createSteppingClock,
+  createSystemContext,
   evaluateCompletionPolicy,
   latestCompletionPolicyOfVersion,
   normalizeCompletionRequirements,
+  openActionableFindings,
+  reviewIndependenceFor,
   type CompletionRequirementCode,
   type ProjectService,
 } from '../src/index.js';
-import { addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
+import {
+  addNode,
+  catchDomainError,
+  FIXED_START,
+  makeService,
+  submitForReview,
+} from './helpers.js';
 
 const REASON = '本版必须有新鲜检查';
 
@@ -61,6 +76,74 @@ function check(svc: ProjectService, itemId: string, criterionId: string, exitCod
     command: 'pnpm test',
     exitCode,
   });
+}
+
+function recordReview(
+  svc: ProjectService,
+  itemId: string,
+  verdict: 'approve' | 'reject' = 'approve',
+  findings?: Array<{
+    criterionId: string;
+    status: 'pass' | 'fail' | 'blocked' | 'concern';
+    note?: string;
+  }>,
+): void {
+  svc.dispatch({
+    type: 'record_review',
+    itemId,
+    verdict,
+    reason: '审查结论',
+    ...(findings === undefined
+      ? {}
+      : { findings: findings.map((finding) => ({ ...finding, note: finding.note ?? '' })) }),
+  });
+}
+
+/** 测试快照：只需捕获普通 JSON 事实，避免依赖运行时的 structuredClone 类型。 */
+function snapshot<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function recordVerification(
+  svc: ProjectService,
+  itemId: string,
+  criterionId: string,
+  outcome: 'refuted' | 'survived' | 'unknown' = 'survived',
+): void {
+  svc.dispatch({
+    type: 'record_verification',
+    itemId,
+    criterionId,
+    method: 'test',
+    outcome,
+    attempt: `验证 ${outcome}`,
+    reason: '复核条件',
+  });
+}
+
+function recordChallenge(
+  svc: ProjectService,
+  itemId: string,
+  criterionId: string,
+  outcome: 'refuted' | 'survived' | 'unknown' = 'survived',
+): void {
+  svc.dispatch({
+    type: 'record_challenge',
+    itemId,
+    criterionId,
+    method: 'counterexample',
+    outcome,
+    attempt: `反证 ${outcome}`,
+    reason: '尝试反驳',
+  });
+}
+
+function requirementOf(svc: ProjectService, entityId: string, code: CompletionRequirementCode) {
+  const entry = evaluateCompletionPolicy(svc.state, entityId).requirements.find(
+    (requirement) => requirement.code === code,
+  );
+  if (entry === undefined) throw new Error(`要求码未评估：${code}`);
+  return entry;
 }
 
 describe('record_completion_policy', () => {
@@ -121,6 +204,63 @@ describe('record_completion_policy', () => {
     expect(catchDomainError(() => recordPolicy(svc, cancelledId)).code).toBe('INVALID_ARGUMENT');
   });
 
+  it('版本归属：事项 id 不能当作版本记录策略', () => {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    const itemId = addItem(svc, versionId);
+
+    const error = catchDomainError(() => recordPolicy(svc, itemId));
+    expect(error.code).toBe('NODE_NOT_FOUND');
+    expect(error.details['versionId']).toBe(itemId);
+  });
+
+  it('记录策略不改事项状态、进度、验收、证据或版本字段', () => {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    const itemId = addItem(svc, versionId);
+    const criterionId = addCriterion(svc, itemId);
+    markMet(svc, itemId, criterionId);
+    submitForReview(svc, itemId);
+
+    const itemBefore = snapshot(svc.state.items[itemId]!);
+    const versionBefore = snapshot(svc.state.versions[versionId]!);
+    const progressBefore = svc.progress(itemId);
+    const acceptanceBefore = svc.acceptanceOf(itemId);
+    const revision = svc.state.project.revision;
+
+    recordPolicy(svc, versionId, [
+      'require_check',
+      'require_independent_review',
+      'require_verification',
+      'require_challenge',
+      'require_no_open_findings',
+    ]);
+
+    expect(svc.state.items[itemId]).toEqual(itemBefore);
+    expect(svc.state.versions[versionId]).toEqual(versionBefore);
+    expect(svc.progress(itemId)).toEqual(progressBefore);
+    expect(svc.acceptanceOf(itemId)).toEqual(acceptanceBefore);
+    expect(svc.state.project.revision).toBe(revision + 1);
+  });
+
+  it('空 requirements 的策略事件视为损坏，不静默变成无约束策略', () => {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    recordPolicy(svc, versionId);
+    const event = svc.state.events.find(
+      (entry) => entry.type === 'completion.policy_recorded',
+    )!;
+
+    const error = catchDomainError(() =>
+      completionPolicyRecordOfEvent({
+        ...event,
+        payload: { ...event.payload, requirements: [] },
+      }),
+    );
+    expect(error.code).toBe('INVARIANT_VIOLATION');
+    expect(error.message).toContain('requirements 必须是 1–');
+  });
+
   it('要求码必须合法、非空、不重复；原因必填', () => {
     const svc = makeService();
     const versionId = addVersion(svc);
@@ -141,9 +281,33 @@ describe('record_completion_policy', () => {
   });
 
   it('normalizeCompletionRequirements 输出固定顺序且不修改入参', () => {
-    const input = ['require_check'];
-    expect(normalizeCompletionRequirements(input)).toEqual(['require_check']);
-    expect(input).toEqual(['require_check']);
+    const input = [...COMPLETION_REQUIREMENT_CODES].reverse();
+    expect(normalizeCompletionRequirements(input)).toEqual([...COMPLETION_REQUIREMENT_CODES]);
+    expect(input).toEqual([...COMPLETION_REQUIREMENT_CODES].reverse());
+  });
+
+  it('要求码上限：超过上限直接拒绝', () => {
+    const tooMany = Array.from({ length: 9 }, () => 'require_check');
+    expect(catchDomainError(() => normalizeCompletionRequirements(tooMany)).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+  });
+
+  it('固定要求集合每个 code 都有固定顺序与现状来源', () => {
+    expect(COMPLETION_REQUIREMENT_CODES).toEqual([
+      'require_check',
+      'require_independent_review',
+      'require_verification',
+      'require_challenge',
+      'require_no_open_findings',
+    ]);
+    expect(COMPLETION_REQUIREMENT_SOURCES).toEqual({
+      require_check: 'check',
+      require_independent_review: 'review',
+      require_verification: 'verification',
+      require_challenge: 'challenge',
+      require_no_open_findings: 'finding',
+    });
   });
 });
 
@@ -286,5 +450,270 @@ describe('完成策略门禁', () => {
     expect(projection.source?.versionId).toBe(versionId);
     expect(projection.source?.reason).toBe(REASON);
     expect(projection.requirements[0]!.code).toBe('require_check');
+  });
+});
+
+describe('require_independent_review', () => {
+  function setup() {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    recordPolicy(svc, versionId, ['require_independent_review']);
+    const itemId = addItem(svc, versionId);
+    return { svc, versionId, itemId };
+  }
+
+  it('没有审查：未满足', () => {
+    const { svc, itemId } = setup();
+    const entry = requirementOf(svc, itemId, 'require_independent_review');
+    expect(entry.satisfied).toBe(false);
+    expect(entry.unmet[0]!.outcome).toBe('none');
+    expect(entry.unmet[0]!.source).toBe('review');
+  });
+
+  it('自审：未满足', () => {
+    const { svc, itemId } = setup();
+    submitForReview(svc, itemId);
+    recordReview(svc, itemId);
+
+    const entry = requirementOf(svc, itemId, 'require_independent_review');
+    expect(entry.satisfied).toBe(false);
+    expect(entry.unmet[0]!.outcome).toBe('self');
+    expect(entry.unmet[0]!.independence).toBe('self');
+    expect(entry.unmet[0]!.independenceBasis).toBe('actor_snapshot');
+  });
+
+  it('独立性 unknown：未满足，不折算成 independent', () => {
+    const { svc, itemId } = setup();
+    // 没有任何完成性事件：独立性快照为 unknown。
+    recordReview(svc, itemId);
+
+    const entry = requirementOf(svc, itemId, 'require_independent_review');
+    expect(entry.satisfied).toBe(false);
+    expect(entry.unmet[0]!.outcome).toBe('unknown');
+    expect(entry.unmet[0]!.independence).toBe('unknown');
+  });
+
+  it('独立 approve：满足；独立 reject：未满足', () => {
+    const { svc, itemId } = setup();
+    submitForReview(svc, itemId);
+    svc.withActor({ id: 'reviewer', type: 'user' });
+    recordReview(svc, itemId, 'approve');
+    expect(requirementOf(svc, itemId, 'require_independent_review').satisfied).toBe(true);
+
+    recordReview(svc, itemId, 'reject');
+    const entry = requirementOf(svc, itemId, 'require_independent_review');
+    expect(entry.satisfied).toBe(false);
+    expect(entry.unmet[0]!.outcome).toBe('reject');
+  });
+
+  it('只认事件快照：后续事件改变重算独立性也不回写策略结论', () => {
+    const { svc, itemId } = setup();
+    submitForReview(svc, itemId);
+    svc.withActor({ id: 'reviewer', type: 'user' });
+    recordReview(svc, itemId, 'approve');
+    expect(requirementOf(svc, itemId, 'require_independent_review').satisfied).toBe(true);
+
+    // reviewer 又产生一条完成性事件：按当前事件流重算会变成 self。
+    svc.dispatch({ type: 'submit_evidence', nodeId: itemId, uri: 'test://later' });
+    expect(reviewIndependenceFor(svc.state, itemId, 'reviewer').independence).toBe('self');
+    // 策略只读审查事件里的 actor 快照，仍是 independent。
+    expect(requirementOf(svc, itemId, 'require_independent_review').satisfied).toBe(true);
+  });
+});
+
+describe('require_verification', () => {
+  function setup() {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    recordPolicy(svc, versionId, ['require_verification']);
+    const itemId = addItem(svc, versionId);
+    const criterionId = addCriterion(svc, itemId);
+    return { svc, versionId, itemId, criterionId };
+  }
+
+  it('没有尝试：未满足', () => {
+    const { svc, itemId } = setup();
+    const entry = requirementOf(svc, itemId, 'require_verification');
+    expect(entry.satisfied).toBe(false);
+    expect(entry.unmet[0]!.outcome).toBe('unattempted');
+  });
+
+  it('unknown / refuted：未满足', () => {
+    const { svc, itemId, criterionId } = setup();
+    submitForReview(svc, itemId);
+
+    recordVerification(svc, itemId, criterionId, 'unknown');
+    expect(requirementOf(svc, itemId, 'require_verification').unmet[0]!.outcome).toBe(
+      'unknown_outcome',
+    );
+
+    recordVerification(svc, itemId, criterionId, 'refuted');
+    expect(requirementOf(svc, itemId, 'require_verification').unmet[0]!.outcome).toBe('refuted');
+  });
+
+  it('新鲜 survived：满足；主张更新后陈旧：未满足', () => {
+    const { svc, itemId, criterionId } = setup();
+    submitForReview(svc, itemId);
+    recordVerification(svc, itemId, criterionId, 'survived');
+
+    const satisfied = requirementOf(svc, itemId, 'require_verification');
+    expect(satisfied.satisfied).toBe(true);
+    expect(satisfied.unmet).toEqual([]);
+
+    // 新的主张事件让最新验证早于基线：陈旧不算通过。
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: itemId,
+      uri: 'test://new-claim',
+      criterionIds: [criterionId],
+    });
+    const stale = requirementOf(svc, itemId, 'require_verification');
+    expect(stale.satisfied).toBe(false);
+    expect(stale.unmet[0]!.outcome).toBe('self_survived');
+  });
+});
+
+describe('require_challenge', () => {
+  function setup() {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    recordPolicy(svc, versionId, ['require_challenge']);
+    const itemId = addItem(svc, versionId);
+    const criterionId = addCriterion(svc, itemId);
+    return { svc, versionId, itemId, criterionId };
+  }
+
+  it('没有尝试：未满足', () => {
+    const { svc, itemId } = setup();
+    const entry = requirementOf(svc, itemId, 'require_challenge');
+    expect(entry.satisfied).toBe(false);
+    expect(entry.unmet[0]!.outcome).toBe('unrecorded');
+  });
+
+  it('unknown / refuted：未满足', () => {
+    const { svc, itemId, criterionId } = setup();
+    recordChallenge(svc, itemId, criterionId, 'unknown');
+    expect(requirementOf(svc, itemId, 'require_challenge').unmet[0]!.outcome).toBe('unknown');
+
+    recordChallenge(svc, itemId, criterionId, 'refuted');
+    expect(requirementOf(svc, itemId, 'require_challenge').unmet[0]!.outcome).toBe('refuted');
+  });
+
+  it('survived：满足', () => {
+    const { svc, itemId, criterionId } = setup();
+    recordChallenge(svc, itemId, criterionId, 'survived');
+    const entry = requirementOf(svc, itemId, 'require_challenge');
+    expect(entry.satisfied).toBe(true);
+    expect(entry.unmet).toEqual([]);
+  });
+});
+
+describe('require_no_open_findings', () => {
+  function setup() {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    recordPolicy(svc, versionId, ['require_no_open_findings']);
+    const itemId = addItem(svc, versionId);
+    const criterionId = addCriterion(svc, itemId);
+    return { svc, versionId, itemId, criterionId };
+  }
+
+  it('有未决发现：未满足；处置后满足', () => {
+    const { svc, itemId, criterionId } = setup();
+    recordReview(svc, itemId, 'reject', [
+      { criterionId, status: 'fail', note: '缺少边界用例' },
+    ]);
+
+    const entry = requirementOf(svc, itemId, 'require_no_open_findings');
+    expect(entry.satisfied).toBe(false);
+    expect(entry.unmet[0]!.outcome).toBe('fail');
+    expect(entry.unmet[0]!.source).toBe('finding');
+
+    const finding = openActionableFindings(svc.state)[0]!;
+    svc.dispatch({
+      type: 'resolve_finding',
+      findingId: finding.findingId,
+      resolution: 'fixed',
+      reason: '已补边界用例',
+    });
+    expect(requirementOf(svc, itemId, 'require_no_open_findings').satisfied).toBe(true);
+  });
+
+  it('pass 发现不算未决', () => {
+    const { svc, itemId, criterionId } = setup();
+    recordReview(svc, itemId, 'approve', [{ criterionId, status: 'pass' }]);
+    expect(requirementOf(svc, itemId, 'require_no_open_findings').satisfied).toBe(true);
+  });
+});
+
+describe('完成策略门禁：新要求码', () => {
+  it('require_independent_review：自审被拒，补独立审查后放行', () => {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    recordPolicy(svc, versionId, ['require_independent_review']);
+    const itemId = addItem(svc, versionId);
+    const criterionId = addCriterion(svc, itemId);
+    markMet(svc, itemId, criterionId);
+    submitForReview(svc, itemId);
+    recordReview(svc, itemId, 'approve');
+
+    const before = snapshot(svc.state.items[itemId]!);
+    const error = catchDomainError(() =>
+      svc.dispatch({ type: 'complete_node', nodeId: itemId }),
+    );
+    expect(error.code).toBe('COMPLETION_POLICY_UNMET');
+    expect((error.details['codes'] as string[])[0]).toBe('require_independent_review');
+    expect(svc.state.items[itemId]).toEqual(before);
+
+    svc.withActor({ id: 'reviewer', type: 'user' });
+    recordReview(svc, itemId, 'approve');
+    svc.dispatch({ type: 'complete_node', nodeId: itemId });
+    expect(svc.state.items[itemId]!.status).toBe('completed');
+  });
+
+  it('require_challenge：无尝试被拒，补 survived 反证后放行', () => {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    recordPolicy(svc, versionId, ['require_challenge']);
+    const itemId = addItem(svc, versionId);
+    const criterionId = addCriterion(svc, itemId);
+    markMet(svc, itemId, criterionId);
+    submitForReview(svc, itemId);
+
+    const error = catchDomainError(() =>
+      svc.dispatch({ type: 'complete_node', nodeId: itemId }),
+    );
+    expect(error.code).toBe('COMPLETION_POLICY_UNMET');
+    expect((error.details['codes'] as string[])[0]).toBe('require_challenge');
+
+    recordChallenge(svc, itemId, criterionId, 'survived');
+    svc.dispatch({ type: 'complete_node', nodeId: itemId });
+    expect(svc.state.items[itemId]!.status).toBe('completed');
+  });
+});
+
+describe('计划审查：人专属命令', () => {
+  it('record_completion_policy 提示只能由人执行', () => {
+    const svc = makeService();
+    const versionId = addVersion(svc);
+    const findings = checkPlan(
+      svc.state,
+      [
+        {
+          type: 'record_completion_policy',
+          versionId,
+          requirements: ['require_check'],
+          reason: '本轮标准',
+        },
+      ],
+      createSystemContext({
+        ids: createSequentialIds(100),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'planner', type: 'user' },
+      }),
+      { expectedRevision: svc.state.project.revision },
+    );
+    expect(findings.map((finding) => finding.code)).toEqual(['irreversible_command']);
+    expect(findings[0]!.message).toContain('只能由人执行');
   });
 });

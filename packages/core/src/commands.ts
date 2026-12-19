@@ -611,7 +611,7 @@ export type Command =
       type: 'record_completion_policy';
       /** 必须是存在、未删除、未取消的版本。 */
       versionId: string;
-      /** 要求码：1–8 条，必须合法且不重复；保存时按固定顺序。 */
+      /** 要求码：固定集合，1–8 条，必须合法且不重复；保存时按固定顺序。 */
       requirements: CompletionRequirementCode[];
       /** 去空白后 1–2000 字；人声明这条策略的原因。 */
       reason: string;
@@ -1207,7 +1207,7 @@ export function execute(
         throw new DomainError(
           'COMPLETION_POLICY_UNMET',
           `完成策略未满足（来源版本 ${policy.source?.versionId ?? '未知'}）：` +
-            `${allUnmet.length} 条必要条件未通过检查${examples.length === 0 ? '' : `，例如 ${examples}`}。` +
+            `${allUnmet.length} 条必要条件未满足${examples.length === 0 ? '' : `，例如 ${examples}`}。` +
             `关闭：${closeHints.slice(0, 3).join('；')}`,
           {
             nodeId: entity.id,
@@ -1215,6 +1215,7 @@ export function execute(
             codes: unmetRequirements.map((entry) => entry.code),
             requirements: unmetRequirements.map((entry) => ({
               code: entry.code,
+              source: entry.source,
               closeHint: COMPLETION_REQUIREMENT_CLOSE_HINTS[entry.code],
               unmet: entry.unmet.length,
             })),
