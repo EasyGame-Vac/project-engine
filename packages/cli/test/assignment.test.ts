@@ -46,4 +46,26 @@ describe('work assign / submit 参数', () => {
     }
     expect(source).toContain("second === 'assign' || second === 'submit'");
   });
+
+  it('work submit：在同一 state 上重建作业单校验，--dry-run 在落库前返回', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/main.ts', import.meta.url)),
+      'utf8',
+    );
+    const start = source.indexOf("async 'work submit'(");
+    const end = source.indexOf('async thread(ctx, args)', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const handler = source.slice(start, end);
+    // 作业单随提交进入 core 校验（槽位 / 基线 / 上限）。
+    expect(handler).toContain('buildWorkAssignment(state, ref');
+    expect(handler).toContain('assignment }');
+    // 领域拒绝保留固定 code，不包装成 INTERNAL。
+    expect(handler).toContain('failDomain(error)');
+    // --dry-run 分支必须在 commandBatch 之前。
+    const dryRun = handler.indexOf('if (dryRun) {');
+    const write = handler.indexOf('commandBatch(');
+    expect(dryRun).toBeGreaterThan(-1);
+    expect(write).toBeGreaterThan(dryRun);
+  });
 });

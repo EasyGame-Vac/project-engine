@@ -9167,9 +9167,13 @@ const handlers: Record<string, Handler> = {
     const dryRun = flagBool(args.flags, 'dry-run');
     let compiled: ReturnType<typeof compileWorkSubmission>;
     try {
+      // 同一 state 上重建作业单并随提交校验：槽位 / 基线 / 上限都按作业单口径。
+      const assignment = buildWorkAssignment(state, ref, {
+        generatedAt: state.project.updatedAt,
+      });
       compiled = compileWorkSubmission(
         state,
-        { submission, item: ref, proposalId: `proposal:${randomUUID()}` },
+        { submission, item: ref, proposalId: `proposal:${randomUUID()}`, assignment },
         createSystemContext({ actor: { id: 'work-submit', type: 'agent' } }),
       );
     } catch (error) {

@@ -5,6 +5,7 @@ import {
   SUBMISSION_OPERATION_LIMIT,
   SUBMISSION_OPERATION_TYPES,
   SUBMISSION_SCHEMA_VERSION,
+  VERIFICATION_EVIDENCE_LIMIT,
   buildVerification,
   buildWorkAssignment,
   compileWorkSubmission,
@@ -416,5 +417,194 @@ describe('提交 submission/v1', () => {
       ),
     );
     expect(missingProposal.code).toBe('INVALID_ARGUMENT');
+  });
+
+  it('槽位：白名单之外的 type 拒绝，重复槽位报 DUPLICATE，追加型事实允许多条', () => {
+    const unknownType = catchDomainError(() =>
+      parseWorkSubmission({
+        schemaVersion: SUBMISSION_SCHEMA_VERSION,
+        reason: 'x',
+        operations: [{ type: 'complete_node' }],
+      }),
+    );
+    expect(unknownType.code).toBe('INVALID_ARGUMENT');
+    expect(unknownType.message).toContain('type 非法');
+
+    const duplicateProgress = catchDomainError(() =>
+      parseWorkSubmission({
+        schemaVersion: SUBMISSION_SCHEMA_VERSION,
+        reason: 'x',
+        operations: [
+          { type: 'set_progress', value: 0.2 },
+          { type: 'set_progress', value: 0.4 },
+        ],
+      }),
+    );
+    expect(duplicateProgress.code).toBe('DUPLICATE');
+    expect(duplicateProgress.details['slot']).toBe('progress');
+
+    const duplicateCheck = catchDomainError(() =>
+      parseWorkSubmission({
+        schemaVersion: SUBMISSION_SCHEMA_VERSION,
+        reason: 'x',
+        operations: [
+          { type: 'record_check', criterionId: 'c1', command: 'pnpm test', exitCode: 0 },
+          { type: 'record_check', criterionId: 'c1', command: 'pnpm lint', exitCode: 0 },
+        ],
+      }),
+    );
+    expect(duplicateCheck.code).toBe('DUPLICATE');
+    expect(duplicateCheck.details['slot']).toBe('check:c1');
+
+    const duplicateEvidence = catchDomainError(() =>
+      parseWorkSubmission({
+        schemaVersion: SUBMISSION_SCHEMA_VERSION,
+        reason: 'x',
+        operations: [
+          { type: 'submit_evidence', uri: 'artifact://same' },
+          { type: 'submit_evidence', uri: 'artifact://same' },
+        ],
+      }),
+    );
+    expect(duplicateEvidence.code).toBe('DUPLICATE');
+
+    const appended = parseWorkSubmission({
+      schemaVersion: SUBMISSION_SCHEMA_VERSION,
+      reason: 'x',
+      operations: [
+        { type: 'add_progress_record', kind: 'implementation', content: 'a' },
+        { type: 'add_progress_record', kind: 'exploration', content: 'b' },
+      ],
+    });
+    expect(appended.operations).toHaveLength(2);
+  });
+
+  it('上限：操作条数与单条证据引用都按声明上限拒绝', () => {
+    const tooManyEvidence = catchDomainError(() =>
+      parseWorkSubmission({
+        schemaVersion: SUBMISSION_SCHEMA_VERSION,
+        reason: 'x',
+        operations: [
+          {
+            type: 'record_verification',
+            criterionId: 'c1',
+            method: 'test',
+            outcome: 'unknown',
+            attempt: 'x',
+            reason: 'x',
+            evidenceIds: Array.from(
+              { length: VERIFICATION_EVIDENCE_LIMIT + 1 },
+              (_, index) => `evidence-${index}`,
+            ),
+          },
+        ],
+      }),
+    );
+    expect(tooManyEvidence.code).toBe('INVALID_ARGUMENT');
+    expect(tooManyEvidence.details['limit']).toBe(VERIFICATION_EVIDENCE_LIMIT);
+  });
+
+  it('按作业单校验：过期基线、未声明槽位、跨事项引用都在落库前拒绝', () => {
+    const svc = makeService('作业单校验项目');
+    const item = addNode(svc, svc.rootId, '登录事项');
+    const criterion = addCriterion(svc, item, '登录失败有提示');
+    const other = addNode(svc, svc.rootId, '支付事项');
+    const otherCriterion = addCriterion(svc, other, '支付失败有提示');
+
+    const assignment = buildWorkAssignment(svc.state, item, { generatedAt: GENERATED_AT });
+    const before = JSON.stringify(svc.state);
+
+    const stale = catchDomainError(() =>
+      compileWorkSubmission(
+        svc.state,
+        {
+          item,
+          proposalId: 'proposal-assignment-stale',
+          assignment,
+          submission: {
+            schemaVersion: SUBMISSION_SCHEMA_VERSION,
+            reason: 'x',
+            baseRevision: assignment.revision + 1,
+            operations: [
+              { type: 'add_progress_record', kind: 'implementation', content: 'x' },
+            ],
+          },
+        },
+        assignmentContext(),
+      ),
+    );
+    expect(stale.code).toBe('VERSION_CONFLICT');
+    expect(stale.details['code']).toBe('baseline_stale');
+    // 预演失败不落库。
+    expect(JSON.stringify(svc.state)).toBe(before);
+
+    const trimmed = {
+      ...assignment,
+      submission: {
+        ...assignment.submission,
+        operations: assignment.submission.operations.filter(
+          (entry) => entry.type !== 'submit_evidence',
+        ),
+      },
+    };
+    const undeclared = catchDomainError(() =>
+      compileWorkSubmission(
+        svc.state,
+        {
+          item,
+          proposalId: 'proposal-assignment-slot',
+          assignment: trimmed,
+          submission: {
+            schemaVersion: SUBMISSION_SCHEMA_VERSION,
+            reason: 'x',
+            baseRevision: assignment.revision,
+            operations: [{ type: 'submit_evidence', uri: 'artifact://x' }],
+          },
+        },
+        assignmentContext(),
+      ),
+    );
+    expect(undeclared.code).toBe('INVALID_ARGUMENT');
+    expect(undeclared.message).toContain('不在作业单槽位内');
+
+    const foreignCriterion = catchDomainError(() =>
+      compileWorkSubmission(
+        svc.state,
+        {
+          item,
+          proposalId: 'proposal-assignment-ref',
+          submission: {
+            schemaVersion: SUBMISSION_SCHEMA_VERSION,
+            reason: 'x',
+            operations: [
+              { type: 'submit_evidence', uri: 'artifact://x', criterionIds: [otherCriterion] },
+            ],
+          },
+        },
+        assignmentContext(),
+      ),
+    );
+    expect(foreignCriterion.code).toBe('NODE_NOT_FOUND');
+    expect(foreignCriterion.details['criterionId']).toBe(otherCriterion);
+
+    // 合法引用仍然通过。
+    const ok = compileWorkSubmission(
+      svc.state,
+      {
+        item,
+        proposalId: 'proposal-assignment-ok',
+        assignment,
+        submission: {
+          schemaVersion: SUBMISSION_SCHEMA_VERSION,
+          reason: 'x',
+          baseRevision: assignment.revision,
+          operations: [
+            { type: 'submit_evidence', uri: 'artifact://ok', criterionIds: [criterion] },
+          ],
+        },
+      },
+      assignmentContext(),
+    );
+    expect(ok.ok).toBe(true);
   });
 });

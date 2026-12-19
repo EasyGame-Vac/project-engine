@@ -875,10 +875,64 @@ function parseSubmissionOperation(value: unknown, index: number): WorkSubmission
   }
 }
 
+/** 一条操作占用的槽位：同一提交内同一个 key 只能出现一次。 */
+export interface SubmissionSlot {
+  /** 稳定槽位键，进入错误 details。 */
+  key: string;
+  /** 人读标签，进入错误信息。 */
+  label: string;
+}
+
+/**
+ * 一条操作占用的槽位；null 表示天然可重复的事实。
+ *
+ * 只把「同一位置写两次」当作重复，与 verify propose「同一验收条件最多一条操作」
+ * 的既有口径一致：
+ * - 进度只有一个值，第二次写入必然覆盖第一次；
+ * - 同一证据 uri 重复提交只会产生两条无法区分的事实；
+ * - 同一条件的检查 / 验证在同一提案里重复，结论会互相覆盖。
+ * 推进记录是追加型事实，允许多条。
+ */
+export function submissionSlot(operation: WorkSubmissionOperation): SubmissionSlot | null {
+  switch (operation.type) {
+    case 'set_progress':
+      return { key: 'progress', label: '进度' };
+    case 'add_progress_record':
+      return null;
+    case 'submit_evidence':
+      return { key: `evidence:${operation.uri}`, label: `证据 ${operation.uri}` };
+    case 'record_check':
+      return { key: `check:${operation.criterionId}`, label: `检查 ${operation.criterionId}` };
+    case 'record_verification':
+      return {
+        key: `verification:${operation.criterionId}`,
+        label: `验证 ${operation.criterionId}`,
+      };
+  }
+}
+
+/** 重复槽位固定报 DUPLICATE；details 带槽位 key、首次与重复下标。 */
+export function assertSubmissionSlots(operations: readonly WorkSubmissionOperation[]): void {
+  const first = new Map<string, number>();
+  operations.forEach((operation, index) => {
+    const slot = submissionSlot(operation);
+    if (slot === null) return;
+    const previous = first.get(slot.key);
+    if (previous !== undefined) {
+      throw new DomainError(
+        'DUPLICATE',
+        `提交槽位重复：${slot.label}（第 ${previous + 1} 与第 ${index + 1} 条）`,
+        { field: `operations[${index}]`, slot: slot.key, firstIndex: previous, index },
+      );
+    }
+    first.set(slot.key, index);
+  });
+}
+
 /**
  * 解析 submission/v1 的结构。
  *
- * 只做形状 / 类型 / 长度 / 上限校验；事项、条件与证据归属需要 state，
+ * 只做形状 / 类型 / 长度 / 上限 / 槽位重复校验；事项、条件与证据归属需要 state，
  * 见 assertSubmissionReferences；其余领域语义交给命令层提案门禁。
  */
 export function parseWorkSubmission(value: unknown): WorkSubmission {
@@ -922,6 +976,9 @@ export function parseWorkSubmission(value: unknown): WorkSubmission {
     );
   }
 
+  const operations = rawOperations.map(parseSubmissionOperation);
+  assertSubmissionSlots(operations);
+
   return {
     schemaVersion: SUBMISSION_SCHEMA_VERSION,
     ...(item === undefined ? {} : { item }),
@@ -930,7 +987,7 @@ export function parseWorkSubmission(value: unknown): WorkSubmission {
     ...(baseRevision === undefined ? {} : { baseRevision }),
     ...(proposalId === undefined ? {} : { proposalId }),
     ...(planId === undefined ? {} : { planId }),
-    operations: rawOperations.map(parseSubmissionOperation),
+    operations,
   };
 }
 
@@ -1054,6 +1111,89 @@ export function assertSubmissionReferences(
   });
 }
 
+/**
+ * 按作业单校验提交：槽位白名单、基线、上限与重复。
+ *
+ * - 操作类型必须出现在 assignment.submission.operations；
+ * - baseRevision 与作业单 revision 不一致固定报 VERSION_CONFLICT；
+ * - 条数与文本不超作业单声明的上限；
+ * - 同一槽位不重复。
+ *
+ * 条件 / 证据归属需要完整 state，由 assertSubmissionReferences 校验；
+ * 作业单分节会按 limit 截断，因此不拿截断后的列表当引用全集。
+ * change id 不是 submission/v1 的字段：改动归属仍由命令层其它入口负责。
+ */
+export function assertSubmissionAgainstAssignment(
+  assignment: WorkAssignment,
+  submission: WorkSubmission,
+): void {
+  const slots = new Set(assignment.submission.operations.map((entry) => entry.type));
+  submission.operations.forEach((operation, index) => {
+    if (!slots.has(operation.type)) {
+      throw invalid(
+        `operations[${index}].type 不在作业单槽位内：${operation.type}（可用：${[...slots].join(' / ')}）`,
+        { field: `operations[${index}]`, type: operation.type, allowed: [...slots] },
+      );
+    }
+  });
+
+  if (submission.baseRevision !== undefined && submission.baseRevision !== assignment.revision) {
+    throw new DomainError(
+      'VERSION_CONFLICT',
+      `提交 baseRevision ${submission.baseRevision} 已过期：作业单 revision ${assignment.revision}`,
+      {
+        code: 'baseline_stale',
+        field: 'baseRevision',
+        baseRevision: submission.baseRevision,
+        currentRevision: assignment.revision,
+        itemId: assignment.target.id,
+      },
+    );
+  }
+
+  const limits = assignment.submission.limits;
+  if (submission.operations.length > limits.operations) {
+    throw invalid(
+      `operations 不能超过 ${limits.operations} 条：${submission.operations.length}`,
+      {
+        field: 'operations',
+        count: submission.operations.length,
+        limit: limits.operations,
+      },
+    );
+  }
+  if (submission.reason.length > limits.proposalReason) {
+    throw invalid(`reason 不能超过 ${limits.proposalReason} 字：${submission.reason.length}`, {
+      field: 'reason',
+      length: submission.reason.length,
+      limit: limits.proposalReason,
+    });
+  }
+  if (submission.intent !== undefined && submission.intent.length > limits.intent) {
+    throw invalid(`intent 不能超过 ${limits.intent} 字：${submission.intent.length}`, {
+      field: 'intent',
+      length: submission.intent.length,
+      limit: limits.intent,
+    });
+  }
+  submission.operations.forEach((operation, index) => {
+    if (
+      operation.type === 'record_verification' &&
+      (operation.evidenceIds?.length ?? 0) > limits.evidence
+    ) {
+      throw invalid(
+        `operations[${index}].evidenceIds 不能超过 ${limits.evidence} 项：${operation.evidenceIds!.length}`,
+        {
+          field: `operations[${index}].evidenceIds`,
+          count: operation.evidenceIds!.length,
+          limit: limits.evidence,
+        },
+      );
+    }
+  });
+  assertSubmissionSlots(submission.operations);
+}
+
 // ---------------------------------------------------------------------------
 // 提案：复用 buildRecordProposalCommand
 // ---------------------------------------------------------------------------
@@ -1065,6 +1205,8 @@ export interface CompileWorkSubmissionInput {
   item?: string;
   /** submission 没有 proposalId 时使用；两者都没有则拒绝。 */
   proposalId?: string;
+  /** 可选作业单：提供时额外校验槽位、基线与上限。 */
+  assignment?: WorkAssignment;
 }
 
 export interface WorkSubmissionSummary {
@@ -1096,12 +1238,13 @@ export type CompileWorkSubmissionResult =
  * 把 submission/v1 编译成一条 record_proposal。
  *
  * 分工：
- * - 结构由 parseWorkSubmission 校验；
+ * - 结构 / 槽位重复由 parseWorkSubmission 校验；
  * - 事项按 id / 唯一名称解析，CLI 目标与草案 item 不一致时拒绝；
+ * - 传入作业单时，槽位白名单 / 基线 / 上限由 assertSubmissionAgainstAssignment 校验；
  * - 条件 / 证据归属由 assertSubmissionReferences 校验；
  * - 操作只映射白名单既有命令（submissionCommands）；
  * - 领域规则由 buildRecordProposalCommand 的 checkPlan + simulatePlan 复用；
- * - baselineRevision 过期时抛 VERSION_CONFLICT（与其它提案一致）。
+ * - baseRevision 过期时抛 VERSION_CONFLICT（与其它提案一致）。
  *
  * 纯函数：不修改 state、不写事件；批准与应用仍由人完成。
  */
@@ -1131,6 +1274,35 @@ export function compileWorkSubmission(
         { item: submission.item, target: ref, submissionItemId: fromSubmission.id },
       );
     }
+  }
+
+  // 基线先对当前 state 校验：过期上下文不进入引用 / 提案构建，固定报 VERSION_CONFLICT。
+  if (submission.baseRevision !== undefined && submission.baseRevision !== state.project.revision) {
+    throw new DomainError(
+      'VERSION_CONFLICT',
+      `提交 baseRevision ${submission.baseRevision} 已过期：当前 revision ${state.project.revision}，请重新运行 rdhub work assign`,
+      {
+        code: 'baseline_stale',
+        field: 'baseRevision',
+        baseRevision: submission.baseRevision,
+        currentRevision: state.project.revision,
+        itemId: target.id,
+      },
+    );
+  }
+
+  if (input.assignment !== undefined) {
+    if (input.assignment.target.id !== target.id) {
+      throw invalid(
+        `作业单事项与提交事项不一致：${input.assignment.target.id} ≠ ${target.id}`,
+        {
+          field: 'assignment',
+          assignmentItemId: input.assignment.target.id,
+          itemId: target.id,
+        },
+      );
+    }
+    assertSubmissionAgainstAssignment(input.assignment, submission);
   }
 
   assertSubmissionReferences(state, target.id, submission);
