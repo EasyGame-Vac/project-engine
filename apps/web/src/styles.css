@@ -9822,3 +9822,33 @@ input[type='range'] {
     gap: 6px;
   }
 }
+
+/* ---------------- 作业单：摘要、步骤与结果预演 ---------------- */
+.assignment-summary {
+  list-style: none;
+  margin: 12px 0;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+
+.assignment-summary li {
+  overflow-wrap: anywhere;
+}
+
+.assignment-steps {
+  margin: 8px 0 12px;
+}
+
+.assignment-steps ol {
+  margin: 6px 0 0;
+  padding-left: 22px;
+}
+
+.assignment-steps code {
+  overflow-wrap: anywhere;
+}

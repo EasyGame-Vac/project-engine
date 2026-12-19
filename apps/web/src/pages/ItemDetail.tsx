@@ -35,6 +35,7 @@ import {
   type ProposalRecord,
   type VerificationMethod,
   type VerificationOutcome,
+  type WorkAssignment,
 } from '@project-engine/core';
 import { DetailBar } from '../components/DetailBar';
 import { NodeDialog } from '../components/NodeDialog';
@@ -121,6 +122,7 @@ import {
   canWrite,
   checkDetails,
   checkOutputSummary,
+  copyText,
   type PageProps,
 } from './shared';
 import {
@@ -137,6 +139,20 @@ import {
   verificationFormError,
   type VerificationForm,
 } from './verification';
+import {
+  assignmentErrorText,
+  assignmentJsonText,
+  assignmentStaleText,
+  assignmentSummaryLines,
+  assignmentTemplateText,
+  buildItemAssignment,
+  newSubmissionProposalId,
+  parseSubmissionText,
+  previewItemSubmission,
+  submissionPreviewView,
+  submissionTextPreview,
+  type SubmissionPreview,
+} from './assignment';
 
 function flatten(node: ItemReadModel): ItemReadModel[] {
   return [node, ...node.children.flatMap(flatten)];
@@ -938,6 +954,14 @@ export function ItemDetailPage({
   } | null>(null);
   const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
   const [verificationSubmitting, setVerificationSubmitting] = useState(false);
+  const [assignment, setAssignment] = useState<WorkAssignment | null>(null);
+  const [assignmentError, setAssignmentError] = useState<string | null>(null);
+  const [assignmentNotice, setAssignmentNotice] = useState<string | null>(null);
+  const [submissionText, setSubmissionText] = useState('');
+  const [submissionError, setSubmissionError] = useState<string | null>(null);
+  const [submissionPreview, setSubmissionPreview] = useState<SubmissionPreview | null>(null);
+  const [submissionNotice, setSubmissionNotice] = useState<string | null>(null);
+  const [submissionSubmitting, setSubmissionSubmitting] = useState(false);
 
   // 收工归档来自 core 的 capture-context/v1（与 CLI `rdhub capture` 同一函数）；
   // since 只做语法解析，范围是否合法由 core 校验，页面不重算窗口规则。
@@ -1009,6 +1033,14 @@ export function ItemDetailPage({
     setVerificationPreview(null);
     setVerificationNotice(null);
     setVerificationSubmitting(false);
+    setAssignment(null);
+    setAssignmentError(null);
+    setAssignmentNotice(null);
+    setSubmissionText('');
+    setSubmissionError(null);
+    setSubmissionPreview(null);
+    setSubmissionNotice(null);
+    setSubmissionSubmitting(false);
   }, [selectedNodeId]);
 
   if (!node) {
@@ -1264,6 +1296,119 @@ export function ItemDetailPage({
         setVerificationDraftError(verificationErrorText(caught));
       } finally {
         setVerificationSubmitting(false);
+      }
+    })();
+  };
+
+  /**
+   * 生成作业单：直接调用 core 的 buildWorkAssignment（与 CLI `rdhub work assign` 同源）。
+   * 只读投影，不写库；生成结果用于复制与提交模板。
+   */
+  const generateAssignment = () => {
+    try {
+      const next = buildItemAssignment(state, node.id);
+      setAssignment(next);
+      setAssignmentError(null);
+      setAssignmentNotice(`已生成作业单：${next.schemaVersion} · revision ${next.revision}`);
+      setSubmissionError(null);
+      setSubmissionPreview(null);
+      setSubmissionNotice(null);
+    } catch (caught) {
+      setAssignment(null);
+      setAssignmentError(assignmentErrorText(caught));
+      setAssignmentNotice(null);
+    }
+  };
+
+  /** 复制完整作业单 JSON：只写剪贴板，不执行任何命令。 */
+  const copyAssignmentJson = () => {
+    if (assignment === null) return;
+    copyText(assignmentJsonText(assignment));
+    setAssignmentNotice('已复制作业单 JSON。');
+  };
+
+  /** 复制结果模板：operations 留空，需要提交者填写后再预演。 */
+  const copyAssignmentTemplate = () => {
+    if (assignment === null) return;
+    copyText(assignmentTemplateText(assignment));
+    setAssignmentNotice('已复制结果模板：填写 operations 后再预演。');
+  };
+
+  /**
+   * 预演提交结果：文本先由 core 在本地解析 / 校验，再调用 compileWorkSubmission。
+   * 非法文本只显示本地错误，不触发任何请求；预演本身也不写库。
+   */
+  const previewSubmissionProposal = () => {
+    if (assignment === null) {
+      setSubmissionError('先生成作业单。');
+      setSubmissionPreview(null);
+      return;
+    }
+    const stale = assignmentStaleText(assignment, state.project.revision);
+    if (stale !== null) {
+      setSubmissionError(stale);
+      setSubmissionPreview(null);
+      setSubmissionNotice(null);
+      return;
+    }
+    const parsed = parseSubmissionText(submissionText);
+    if (!parsed.ok) {
+      setSubmissionError(parsed.message);
+      setSubmissionPreview(null);
+      setSubmissionNotice(null);
+      return;
+    }
+    try {
+      const preview = previewItemSubmission(
+        state,
+        assignment,
+        parsed.submission,
+        newSubmissionProposalId(),
+        proposalContext,
+      );
+      setSubmissionPreview(preview);
+      setSubmissionError(null);
+      setSubmissionNotice(null);
+    } catch (caught) {
+      setSubmissionPreview(null);
+      setSubmissionError(assignmentErrorText(caught));
+      setSubmissionNotice(null);
+    }
+  };
+
+  /**
+   * 成案：只提交预演得到的 record_proposal，经页面命令入口写入。
+   * 不批准、不应用；批准与应用仍在「预审提案」中进行。
+   */
+  const recordSubmissionProposal = () => {
+    if (
+      submissionPreview === null ||
+      !submissionPreview.result.ok ||
+      !writable ||
+      submissionSubmitting
+    ) {
+      return;
+    }
+    if (submissionPreview.revision !== state.project.revision) {
+      setSubmissionError(
+        `revision 已从 ${submissionPreview.revision} 前进到 ${state.project.revision}，请重新预演`,
+      );
+      return;
+    }
+    const command = submissionPreview.result.command;
+    const proposalId = submissionPreview.result.proposalId;
+    setSubmissionSubmitting(true);
+    setSubmissionError(null);
+    setSubmissionNotice(null);
+    void (async () => {
+      try {
+        await onRunCommands([command]);
+        setSubmissionNotice(`已记录提案 ${proposalId}；批准与应用在「预审提案」中进行。`);
+        setSubmissionPreview(null);
+      } catch (caught) {
+        setSubmissionError(assignmentErrorText(caught));
+      } finally {
+        setSubmissionSubmitting(false);
       }
     })();
   };
@@ -2408,6 +2553,202 @@ export function ItemDetailPage({
     </div>
   );
 
+  const assignmentStale =
+    assignment === null ? null : assignmentStaleText(assignment, state.project.revision);
+  const submissionView =
+    submissionPreview === null ? null : submissionPreviewView(submissionPreview.result);
+  const submissionPlaceholder =
+    assignment === null
+      ? '{"schemaVersion":"submission/v1","reason":"本次提交解决了什么","operations":[...]}'
+      : `{"schemaVersion":"submission/v1","item":"${assignment.submission.item}","reason":"本次提交解决了什么","baseRevision":${assignment.submission.baseRevision},"operations":[{"type":"add_progress_record","kind":"implementation","content":"做了什么"}]}`;
+
+  /**
+   * 作业单分节：生成 / 复制 / 结果文本校验 / 预演与成案 / 提案结果展示。
+   * 作业单与预演全部直接调用 core；成案只提交 record_proposal，
+   * 批准与应用仍走既有「预审提案」路径。
+   */
+  const assignmentPanel = (
+    <div className="panel">
+      <div className="between">
+        <h2>作业单</h2>
+        {assignment === null ? null : (
+          <span className="muted small">
+            {assignment.schemaVersion} · revision {assignment.revision}
+          </span>
+        )}
+      </div>
+      <p className="muted small">
+        与 CLI `rdhub work assign` / `work submit` 同源：作业单是只读投影；
+        结果只编译成提案，批准与应用仍在「预审提案」中进行，不直接写入。
+      </p>
+      <div className="proposal-actions">
+        <button type="button" onClick={generateAssignment}>
+          生成作业单
+        </button>
+        {assignment === null ? null : (
+          <>
+            <button type="button" onClick={copyAssignmentJson}>
+              复制作业单 JSON
+            </button>
+            <button type="button" onClick={copyAssignmentTemplate}>
+              复制结果模板
+            </button>
+          </>
+        )}
+      </div>
+      {assignmentNotice === null ? null : <p className="muted small">{assignmentNotice}</p>}
+      {assignmentError === null ? null : <p className="notice notice-warn">{assignmentError}</p>}
+      {assignmentStale === null ? null : <p className="notice notice-warn">{assignmentStale}</p>}
+      {assignment === null ? null : (
+        <>
+          <ul className="assignment-summary">
+            {assignmentSummaryLines(assignment).map((line) => (
+              <li key={line} className="muted small">
+                {line}
+              </li>
+            ))}
+          </ul>
+          <details className="assignment-steps">
+            <summary className="muted small">
+              提交步骤（{assignment.submission.steps.length}）
+            </summary>
+            <ol>
+              {assignment.submission.steps.map((step) => (
+                <li key={step} className="muted small">
+                  <code>{step}</code>
+                </li>
+              ))}
+            </ol>
+          </details>
+
+          <h4>结果文本</h4>
+          <p className="muted small">
+            粘贴 submission/v1 JSON。结构、槽位、基线与引用先由 core 在本地校验；
+            预演只构建提案，不写库。检查（record_check）只是 Agent 提供的事实，
+            Web 不执行命令，也不构成服务端执行证明。
+          </p>
+          <label className="field">
+            <span>结果 JSON</span>
+            <textarea
+              rows={8}
+              value={submissionText}
+              placeholder={submissionPlaceholder}
+              onChange={(event) => {
+                setSubmissionText(event.target.value);
+                setSubmissionError(null);
+                setSubmissionNotice(null);
+                setSubmissionPreview(null);
+              }}
+            />
+          </label>
+          <p className="muted small">预览：{submissionTextPreview(submissionText)}</p>
+          <div className="proposal-actions">
+            <button
+              type="button"
+              disabled={submissionText.trim().length === 0 || submissionSubmitting}
+              onClick={previewSubmissionProposal}
+            >
+              预演
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={
+                !writable ||
+                submissionSubmitting ||
+                submissionPreview === null ||
+                !submissionPreview.result.ok ||
+                submissionPreview.revision !== state.project.revision
+              }
+              onClick={recordSubmissionProposal}
+            >
+              {submissionSubmitting ? '记录中…' : '记录提案'}
+            </button>
+          </div>
+          {writable ? null : (
+            <p className="muted small">只读成员可以预演，但不能记录提案。</p>
+          )}
+          {submissionError === null ? null : (
+            <p className="notice notice-warn">{submissionError}</p>
+          )}
+          {submissionNotice === null ? null : (
+            <p className="notice notice-ok">{submissionNotice}</p>
+          )}
+          {submissionPreview === null || submissionView === null ? null : (
+            <section className="plan-result">
+              <div className="panel-head">
+                <h3>预演：{submissionView.proposalId}</h3>
+                <span className={`plan-badge${submissionView.ok ? ' is-applied' : ''}`}>
+                  {submissionView.ok ? '可记录' : '未通过'}
+                </span>
+              </div>
+              <p className="muted small">
+                变更集 {submissionView.planId} · 基线 revision{' '}
+                {submissionView.baselineRevision} · 预演时当前 {submissionPreview.revision} ·
+                现在 {state.project.revision} · blocking {submissionView.blocking} / warning{' '}
+                {submissionView.warning}
+                {submissionView.diffText === null ? '' : ` · 差异 ${submissionView.diffText}`}
+              </p>
+              {submissionPreview.revision === state.project.revision ? null : (
+                <p className="notice notice-warn">revision 已变化：重新预演后再记录。</p>
+              )}
+              <p className="muted small">
+                操作 {submissionView.operationLines.length} 条 · 命令{' '}
+                {submissionView.commandCount} 条
+              </p>
+              <ul className="proposal-findings">
+                {submissionView.operationLines.map((line, index) => (
+                  <li key={`operation-${index}`} className="proposal-finding">
+                    <span>{line}</span>
+                  </li>
+                ))}
+              </ul>
+              <h4>内嵌命令</h4>
+              {submissionView.commandLines.length === 0 ? (
+                <p className="muted small">没有编译出命令。</p>
+              ) : (
+                <ul className="proposal-findings">
+                  {submissionView.commandLines.map((line, index) => (
+                    <li key={`command-${index}`} className="proposal-finding">
+                      <span>{line}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {submissionView.commandLinesTruncatedText === null ? null : (
+                <p className="muted small">{submissionView.commandLinesTruncatedText}</p>
+              )}
+              <h4>检查发现</h4>
+              {submissionView.findings.length === 0 ? (
+                <p className="muted small">没有检查发现。</p>
+              ) : (
+                <ul className="proposal-findings">
+                  {submissionView.findings.map((finding, index) => (
+                    <li
+                      key={`${finding.code}-${finding.commandIndex ?? 'plan'}-${index}`}
+                      className={`proposal-finding is-${
+                        finding.severity === 'blocking' ? 'blocking' : 'warning'
+                      }`}
+                    >
+                      <Tag tone={finding.severity === 'blocking' ? 'danger' : 'warn'}>
+                        {finding.severity}
+                      </Tag>
+                      <span>{finding.code}</span>
+                      {finding.commandIndex === null ? null : (
+                        <span className="muted small">第 {finding.commandIndex + 1} 条</span>
+                      )}
+                      <span>{finding.message}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
+        </>
+      )}
+    </div>
+  );
+
   const captureContext = captureBuild.context;
   const captureWindowView =
     captureContext === null ? null : captureWindowSummary(captureContext.window);
@@ -3248,6 +3589,7 @@ export function ItemDetailPage({
         {tab === 'all' || tab === 'reviews' ? auditPanel : null}
         {tab === 'all' || tab === 'reviews' ? challengePanel : null}
         {tab === 'all' || tab === 'reviews' ? verificationPanel : null}
+        {tab === 'all' ? assignmentPanel : null}
         {tab === 'all' ? capturePanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewFindingsPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewPanel : null}
