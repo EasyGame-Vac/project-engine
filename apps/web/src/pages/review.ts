@@ -5,6 +5,8 @@ import {
   REVIEW_FINDING_STATUSES,
   REVIEW_REASON_MAX_LENGTH,
   REVIEW_VERDICTS,
+  type ChallengeCriterionStatus,
+  type ChallengeHintCode,
   type ChangeRecord,
   type CheckOutcome,
   type Command,
@@ -111,6 +113,41 @@ export function reviewFalsificationHintLabel(code: ReviewFalsificationHintCode |
     `未知提示（${String(code)}）`
   );
 }
+
+/** 挑战覆盖状态文案；未知状态不伪造成通过。 */
+export const CHALLENGE_STATUS_LABEL: Record<ChallengeCriterionStatus, string> = {
+  unrecorded: '未挑战（unrecorded）',
+  refuted: '反证成立（refuted）',
+  survived: '幸存（survived）',
+  unknown: '结论未知（unknown）',
+};
+
+export function challengeStatusLabel(status: ChallengeCriterionStatus | string): string {
+  return (
+    CHALLENGE_STATUS_LABEL[status as ChallengeCriterionStatus] ??
+    `未知状态（${String(status)}）`
+  );
+}
+
+/** 挑战提示码文案；启发式提示，不是审查结论。 */
+export const CHALLENGE_HINT_LABEL: Record<ChallengeHintCode, string> = {
+  no_challenge: '未挑战（no_challenge）',
+  challenge_refuted: '反证成立（challenge_refuted）',
+  challenge_unknown: '结论未知（challenge_unknown）',
+  challenge_stale: '挑战可能陈旧（challenge_stale）',
+};
+
+/** 兼容别名：挑战提示文案。 */
+export const REVIEW_CHALLENGE_HINT_LABEL = CHALLENGE_HINT_LABEL;
+
+export function challengeHintLabel(code: ChallengeHintCode | string): string {
+  return (
+    CHALLENGE_HINT_LABEL[code as ChallengeHintCode] ??
+    `未知挑战提示（${String(code)}）`
+  );
+}
+
+export const reviewChallengeHintLabel = challengeHintLabel;
 
 /** 审查独立性文案；只陈述操作者事实，不评价审查质量。 */
 export const REVIEW_INDEPENDENCE_LABEL: Record<ReviewIndependence, string> = {
@@ -322,9 +359,18 @@ function falsificationLines(packet: ReviewPacket): string[] {
             entry.hints.length === 0
               ? NONE
               : entry.hints.map((code) => reviewFalsificationHintLabel(code)).join('、');
+          const challenge = entry.challenge as typeof entry.challenge | undefined;
+          const challengeText =
+            challenge === undefined
+              ? '挑战（未携带）'
+              : `挑战 ${challengeStatusLabel(challenge.status)} · refuted ${challenge.counts.refuted} · survived ${challenge.counts.survived} · unknown ${challenge.counts.unknown} · 挑战提示 ${
+                  challenge.hints.length === 0
+                    ? NONE
+                    : challenge.hints.map((code) => challengeHintLabel(code)).join('、')
+                }${challenge.stale ? ' · 已陈旧' : ''} · 启发式`;
           return `- ${oneLine(entry.claim)}（${entry.criterionId}）· ${evidence} · 检查 ${
             CHECK_OUTCOME_LABEL[entry.check]
-          } · 最近改动 ${change} · 最近审查 ${review} · 提示 ${hints}`;
+          } · 最近改动 ${change} · 最近审查 ${review} · 提示 ${hints} · ${challengeText}`;
         })),
   ];
 }

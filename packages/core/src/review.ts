@@ -1,4 +1,9 @@
 import {
+  buildChallenge,
+  challengeSummaryFor,
+  type ChallengeCriterionSummary,
+} from './challenge.js';
+import {
   changesForItem,
   type ChangeRecord,
   type ChangeStats,
@@ -521,6 +526,8 @@ export interface ReviewPacketFalsification {
   latestReviewRevision: number | null;
   /** 启发式提示，按 REVIEW_FALSIFICATION_HINT_CODES 固定顺序；无提示为空数组。 */
   hints: ReviewFalsificationHintCode[];
+  /** 挑战摘要与固定挑战提示；启发式，不是审查结论。 */
+  challenge: ChallengeCriterionSummary;
 }
 
 /** 未决问题：由当前事实派生，不是领域不变量，不阻止任何命令。 */
@@ -690,10 +697,13 @@ function buildFalsification(
   criteria: readonly ReviewPacketCriterion[],
   changes: readonly ChangeRecord[],
   latestReview: ReviewRecord | null,
+  challengeProjection: ReturnType<typeof buildChallenge>,
 ): ReviewPacketFalsification[] {
   const evidenceById = new Map(item.evidence.map((evidence) => [evidence.id, evidence]));
   const latestChange = changes[0] ?? null;
   const latestChangeAt = timeOf(latestChange?.recordedAt ?? null);
+  const latestChangeRevision = latestChange?.recordedRevision ?? null;
+  const latestReviewEventRevision = latestReview?.projectRevision ?? null;
 
   return criteria
     .filter((criterion) => criterion.required)
@@ -748,6 +758,12 @@ function buildFalsification(
         latestChangeRevision: latestChange?.recordedRevision ?? null,
         latestReviewRevision: latestReview?.reviewedRevision ?? null,
         hints,
+        challenge: challengeSummaryFor(
+          challengeProjection,
+          criterion.id,
+          latestChangeRevision,
+          latestReviewEventRevision,
+        ),
       };
     });
 }
@@ -999,6 +1015,7 @@ export function buildReviewPacket(
 
   // 未处置发现：只读复核线索；先完整排序，再按上限截断，总数与标记覆盖全部。
   const openFindingEntries = buildOpenFindings(state, item, itemChanges, allReviews);
+  const challengeProjection = buildChallenge(state, item.id);
 
   return {
     schemaVersion: REVIEW_SCHEMA_VERSION,
@@ -1036,7 +1053,13 @@ export function buildReviewPacket(
     evidence,
     checks,
     changes,
-    falsification: buildFalsification(item, criteria, itemChanges, latest),
+    falsification: buildFalsification(
+      item,
+      criteria,
+      itemChanges,
+      latest,
+      challengeProjection,
+    ),
     openQuestions: buildOpenQuestions(state, item, criteria, checks, acceptance),
     openFindings: openFindingEntries.slice(0, REVIEW_OPEN_FINDING_LIMIT),
     openFindingsTotal: openFindingEntries.length,

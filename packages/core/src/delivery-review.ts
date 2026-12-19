@@ -1,3 +1,4 @@
+import { buildChallenge } from './challenge.js';
 import type { BriefVersionTarget, BuildWorkBriefOptions } from './brief.js';
 import { changesForItem } from './changes.js';
 import { latestDeliveryDecision } from './delivery.js';
@@ -52,6 +53,7 @@ export type DeliveryRuleCode =
   | 'completed_item_no_independent_approval'
   | 'completed_item_change_after_review'
   | 'completed_item_open_finding'
+  | 'completed_item_refuted_challenge'
   | 'experience_missing'
   | 'experience_failed'
   | 'experience_unknown'
@@ -68,6 +70,7 @@ export const DELIVERY_RULE_CODES: readonly DeliveryRuleCode[] = [
   'completed_item_no_independent_approval',
   'completed_item_change_after_review',
   'completed_item_open_finding',
+  'completed_item_refuted_challenge',
   'experience_missing',
   'experience_failed',
   'experience_unknown',
@@ -622,6 +625,27 @@ export function buildDeliveryReview(
           closeHint: `rdhub finding resolve <findingId> --resolution <fixed|accepted|deferred|invalid> --reason <原因>；或 rdhub review ${item.name} 重新审查`,
         },
         deliveryRank('completed_item_open_finding'),
+      );
+    }
+    // 未解决 refuted 挑战：同一事项合并为一条 warning，只提醒，不改变 blocking / ready / ship。
+    const refutedCriteria = buildChallenge(state, item.id).criteria.filter(
+      (entry) => entry.status === 'refuted',
+    );
+    if (refutedCriteria.length > 0) {
+      const criterionIds = refutedCriteria.slice(0, 5).map((entry) => entry.criterionId);
+      push(
+        {
+          code: 'completed_item_refuted_challenge',
+          severity: 'warning',
+          source: 'delivery',
+          message:
+            `已完成事项「${item.name}」还有 ${refutedCriteria.length} 条未解决的 refuted 挑战：` +
+            `${criterionIds.join('、')}${refutedCriteria.length > criterionIds.length ? ' 等' : ''}` +
+            `；后续 survived 会关闭该提醒`,
+          entityId: item.id,
+          closeHint: `rdhub challenge ${item.name} 查看挑战历史；记录 survived 或补充证据后重新审查（rdhub review ${item.name}）`,
+        },
+        deliveryRank('completed_item_refuted_challenge'),
       );
     }
   }

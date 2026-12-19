@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CHALLENGE_HINT_CODES,
   REVIEW_CHANGE_LIMIT,
   REVIEW_INDEPENDENCE_VALUES,
   REVIEW_OPEN_FINDING_HINT_CODES,
@@ -272,6 +273,111 @@ describe('可证伪性分节', () => {
       files: [{ path: 'src/c.ts', additions: 1, deletions: 1 }],
     });
     expect(packet(svc, item).falsification[0]!.hints).toEqual(['no_review_with_change']);
+  });
+
+  it('挑战摘要：no_challenge → refuted → stale → survived，提示固定顺序且启发式', () => {
+    expect(CHALLENGE_HINT_CODES).toEqual([
+      'no_challenge',
+      'challenge_refuted',
+      'challenge_unknown',
+      'challenge_stale',
+    ]);
+    const svc = makeService();
+    const { item, requiredId } = addItemWithCriteria(svc);
+
+    const initial = packet(svc, item).falsification[0]!.challenge;
+    expect(initial).toMatchObject({
+      criterionId: requiredId,
+      status: 'unrecorded',
+      latest: null,
+      counts: { refuted: 0, survived: 0, unknown: 0 },
+      latestChallengeRevision: null,
+      latestChangeRevision: null,
+      latestReviewRevision: null,
+      stale: false,
+      hints: ['no_challenge'],
+      heuristic: true,
+    });
+    expect(initial.latest).toBeNull();
+
+    // refuted：给 challenge_refuted；没有后续改动 / 审查时不陈旧。
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId: item,
+      criterionId: requiredId,
+      method: 'counterexample',
+      outcome: 'refuted',
+      attempt: '复现失败路径',
+      reason: '存在反例',
+    });
+    const refuted = packet(svc, item).falsification[0]!.challenge;
+    expect(refuted.status).toBe('refuted');
+    expect(refuted.counts).toEqual({ refuted: 1, survived: 0, unknown: 0 });
+    expect(refuted.stale).toBe(false);
+    expect(refuted.hints).toEqual(['challenge_refuted']);
+    expect(refuted.heuristic).toBe(true);
+    expect(refuted.latest?.outcome).toBe('refuted');
+
+    // 最近改动晚于最近挑战：追加 challenge_stale，固定顺序在 refuted 之后。
+    svc.dispatch({
+      type: 'record_change',
+      itemId: item,
+      commit: 'a'.repeat(40),
+      summary: '挑战后改动',
+      files: [{ path: 'src/a.ts', additions: 1, deletions: 0 }],
+    });
+    const staleAfterChange = packet(svc, item).falsification[0]!.challenge;
+    expect(staleAfterChange.stale).toBe(true);
+    expect(staleAfterChange.hints).toEqual(['challenge_refuted', 'challenge_stale']);
+    expect(staleAfterChange.latestChangeRevision).toBeGreaterThan(
+      staleAfterChange.latestChallengeRevision!,
+    );
+
+    // 后续 survived：最新结论变为 survived，计数保留，陈旧与 refuted 提示消失。
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId: item,
+      criterionId: requiredId,
+      method: 'test',
+      outcome: 'survived',
+      attempt: '补跑回归用例',
+      reason: '未复现反例',
+    });
+    const survived = packet(svc, item).falsification[0]!.challenge;
+    expect(survived.status).toBe('survived');
+    expect(survived.counts).toEqual({ refuted: 1, survived: 1, unknown: 0 });
+    expect(survived.stale).toBe(false);
+    expect(survived.hints).toEqual([]);
+
+    // 最近审查晚于最近挑战：同样判定陈旧。
+    svc.dispatch({
+      type: 'record_review',
+      itemId: item,
+      verdict: 'approve',
+      reason: '复核通过',
+    });
+    const staleAfterReview = packet(svc, item).falsification[0]!.challenge;
+    expect(staleAfterReview.stale).toBe(true);
+    expect(staleAfterReview.hints).toEqual(['challenge_stale']);
+    expect(staleAfterReview.latestReviewRevision).toBeGreaterThan(
+      staleAfterReview.latestChallengeRevision!,
+    );
+
+    // unknown 不等于通过：给 challenge_unknown。
+    const other = addItemWithCriteria(svc, '未知挑战事项');
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId: other.item,
+      criterionId: other.requiredId,
+      method: 'inspection',
+      outcome: 'unknown',
+      attempt: '只读了接口代码',
+      reason: '验证不足',
+    });
+    const unknown = packet(svc, other.item).falsification[0]!.challenge;
+    expect(unknown.status).toBe('unknown');
+    expect(unknown.hints).toEqual(['challenge_unknown']);
+    expect(unknown.heuristic).toBe(true);
   });
 
   it('缺数据不猜：旧审查缺 reviewedRevision、时间不可解析时不给出对应提示，也不抛错', () => {

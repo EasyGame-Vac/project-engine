@@ -36,6 +36,7 @@ export const DELIVERY_RULE_LABEL: Record<DeliveryRuleCode, string> = {
   completed_item_no_independent_approval: '缺少独立审查',
   completed_item_change_after_review: '审查后仍有改动',
   completed_item_open_finding: '未处置发现',
+  completed_item_refuted_challenge: '未解决的反证挑战',
   experience_missing: '缺少体验观察',
   experience_failed: '体验失败',
   experience_unknown: '体验结果未知',

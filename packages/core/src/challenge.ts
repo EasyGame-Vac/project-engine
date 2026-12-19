@@ -100,6 +100,124 @@ export interface ChallengeCriterionCoverage {
   counts: ChallengeOutcomeCounts;
 }
 
+/**
+ * 挑战提示码的固定顺序；输出始终按此排序。
+ *
+ * - no_challenge：该条件还没有任何挑战记录；
+ * - challenge_refuted：最新一次挑战结论为 refuted；
+ * - challenge_unknown：最新一次挑战结论为 unknown（未知不算通过）；
+ * - challenge_stale：最新挑战之后又有改动或审查，结论可能已过期。
+ *
+ * 提示是启发式的，不是审查结论，也不进入任何门禁。
+ */
+export const CHALLENGE_HINT_CODES = [
+  'no_challenge',
+  'challenge_refuted',
+  'challenge_unknown',
+  'challenge_stale',
+] as const;
+
+export type ChallengeHintCode = (typeof CHALLENGE_HINT_CODES)[number];
+
+/**
+ * 按条件的挑战摘要：覆盖状态、计数、陈旧判定与固定提示。
+ *
+ * 只读派生数据：heuristic 恒为 true，只是注意力，不改变事项状态或门禁。
+ */
+export interface ChallengeCriterionSummary {
+  criterionId: string;
+  description: string | null;
+  required: boolean | null;
+  status: ChallengeCriterionStatus;
+  latest: ChallengeRecord | null;
+  /** 该条件全部尝试按 outcome 计数，保留历史不回退。 */
+  counts: ChallengeOutcomeCounts;
+  /** 最新一次挑战的事件 revision；没有挑战为 null。 */
+  latestChallengeRevision: number | null;
+  /** 最近改动 revision；调用方未提供或不可知时为 null。 */
+  latestChangeRevision: number | null;
+  /** 最近审查事件 revision；调用方未提供或不可知时为 null。 */
+  latestReviewRevision: number | null;
+  /** 最近改动或最近审查晚于最新挑战。 */
+  stale: boolean;
+  /** 固定顺序的提示码；没有挑战时只有 no_challenge。 */
+  hints: ChallengeHintCode[];
+  /** 恒为 true：启发式提示，不是审查结论。 */
+  heuristic: true;
+}
+
+/** 兼容别名：按条件的挑战摘要。 */
+export type ChallengeSummary = ChallengeCriterionSummary;
+
+export interface ChallengeSummaryInput {
+  coverage: ChallengeCriterionCoverage;
+  latestChangeRevision?: number | null;
+  latestReviewRevision?: number | null;
+}
+
+/**
+ * 由条件覆盖状态与最近改动 / 审查 revision 派生挑战摘要。
+ *
+ * 陈旧只看 revision：最近改动或最近审查严格晚于最新挑战即视为陈旧；
+ * 缺数据时保持 null，绝不猜测先后。提示码始终按 CHALLENGE_HINT_CODES 固定排序。
+ */
+export function challengeSummaryOf(input: ChallengeSummaryInput): ChallengeCriterionSummary {
+  const { coverage } = input;
+  const latestChangeRevision = input.latestChangeRevision ?? null;
+  const latestReviewRevision = input.latestReviewRevision ?? null;
+  const latestChallengeRevision = coverage.latest?.projectRevision ?? null;
+  const stale =
+    latestChallengeRevision !== null &&
+    ((latestChangeRevision !== null && latestChangeRevision > latestChallengeRevision) ||
+      (latestReviewRevision !== null && latestReviewRevision > latestChallengeRevision));
+
+  const hints: ChallengeHintCode[] = [];
+  if (coverage.status === 'unrecorded') hints.push('no_challenge');
+  else if (coverage.status === 'refuted') hints.push('challenge_refuted');
+  else if (coverage.status === 'unknown') hints.push('challenge_unknown');
+  if (stale) hints.push('challenge_stale');
+  hints.sort(
+    (left, right) => CHALLENGE_HINT_CODES.indexOf(left) - CHALLENGE_HINT_CODES.indexOf(right),
+  );
+
+  return {
+    criterionId: coverage.criterionId,
+    description: coverage.description,
+    required: coverage.required,
+    status: coverage.status,
+    latest: coverage.latest,
+    counts: { ...coverage.counts },
+    latestChallengeRevision,
+    latestChangeRevision,
+    latestReviewRevision,
+    stale,
+    hints,
+    heuristic: true,
+  };
+}
+
+/**
+ * 按条件 id 从 challenge/v1 投影取挑战摘要；条件不在事项当前条件里时也按历史给出摘要。
+ * 调用方传入最近改动与最近审查的事件 revision，未知时传 null。
+ */
+export function challengeSummaryFor(
+  projection: ChallengeProjection,
+  criterionId: string,
+  latestChangeRevision: number | null = null,
+  latestReviewRevision: number | null = null,
+): ChallengeCriterionSummary {
+  const coverage = projection.criteria.find((entry) => entry.criterionId === criterionId) ?? {
+    criterionId,
+    description: null,
+    required: null,
+    status: 'unrecorded' as const,
+    latest: null,
+    history: [],
+    counts: { refuted: 0, survived: 0, unknown: 0 },
+  };
+  return challengeSummaryOf({ coverage, latestChangeRevision, latestReviewRevision });
+}
+
 /** 反证投影的全局计数。 */
 export interface ChallengeCounts {
   /** 全部挑战尝试数。 */

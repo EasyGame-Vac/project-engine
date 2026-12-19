@@ -140,6 +140,7 @@ describe('交付审查 delivery/v1', () => {
       'completed_item_no_independent_approval',
       'completed_item_change_after_review',
       'completed_item_open_finding',
+      'completed_item_refuted_challenge',
       'experience_missing',
       'experience_failed',
       'experience_unknown',
@@ -687,6 +688,131 @@ describe('交付审查 delivery/v1', () => {
     expect(after.blocking.map((candidate) => candidate.code)).toEqual(
       before.blocking.map((candidate) => candidate.code),
     );
+  });
+
+  it('已完成事项的未解决 refuted 挑战合并为一条 warning，survived 后消失且裁决不变', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+
+    const item = addNode(svc, version, '有反证完成', { status: 'in_progress' });
+    const criterionA = addCriterion(svc, item, '条件 A');
+    const criterionB = addCriterion(svc, item, '条件 B');
+    svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'docs/refuted-evidence.md',
+      criterionIds: [criterionA, criterionB],
+    });
+    completeLeaf(svc, item);
+    const baseline = delivery(svc.state, version);
+    const baselineJudgment = buildDeliveryJudgment(svc.state, version, {
+      generatedAt: GENERATED_AT,
+    });
+
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId: item,
+      criterionId: criterionA,
+      method: 'counterexample',
+      outcome: 'refuted',
+      attempt: '条件 A 存在反例',
+      reason: '复现反例',
+    });
+    const one = delivery(svc.state, version);
+    const entry = one.warning.find(
+      (candidate) =>
+        candidate.code === 'completed_item_refuted_challenge' && candidate.entityId === item,
+    );
+    expect(entry).toBeDefined();
+    expect(entry).toMatchObject({
+      code: 'completed_item_refuted_challenge',
+      severity: 'warning',
+      source: 'delivery',
+      entityId: item,
+    });
+    expect(entry?.message).toContain('1 条');
+    expect(entry?.message).toContain(criterionA);
+
+    // 同一事项第二条条件也 refuted：仍是同一条合并 warning，计数为 2。
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId: item,
+      criterionId: criterionB,
+      method: 'test',
+      outcome: 'refuted',
+      attempt: '条件 B 测试失败',
+      reason: '测试反例',
+    });
+    const two = delivery(svc.state, version);
+    const merged = two.warning.filter(
+      (candidate) =>
+        candidate.code === 'completed_item_refuted_challenge' && candidate.entityId === item,
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.message).toContain('2 条');
+
+    // 只提醒：blocking / ready / completion 与 baseline 一致，ship 裁决仍可记录。
+    expect(two.blocking).toEqual(baseline.blocking);
+    expect(two.ready).toBe(baseline.ready);
+    expect(two.completion).toEqual(baseline.completion);
+    expect(
+      buildDeliveryJudgment(svc.state, version, { generatedAt: GENERATED_AT }).allowed,
+    ).toEqual(baselineJudgment.allowed);
+    const revision = svc.revision;
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '已知反证未解决，仍然交付',
+    });
+    expect(svc.revision).toBe(revision + 1);
+    expect(delivery(svc.state, version).decision?.decision).toBe('ship');
+
+    // 第一条条件记录 survived：仍未解决的是条件 B，warning 保留且计数降到 1。
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId: item,
+      criterionId: criterionA,
+      method: 'test',
+      outcome: 'survived',
+      attempt: '补跑用例未复现',
+      reason: '反证被幸存取代',
+    });
+    const oneLeft = delivery(svc.state, version);
+    const remaining = oneLeft.warning.find(
+      (candidate) =>
+        candidate.code === 'completed_item_refuted_challenge' && candidate.entityId === item,
+    );
+    expect(remaining?.message).toContain('1 条');
+    expect(remaining?.message).toContain(criterionB);
+    expect(remaining?.message).not.toContain(criterionA);
+
+    // 第二条条件也 survived：warning 消失，blocking / ready 不变。
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId: item,
+      criterionId: criterionB,
+      method: 'test',
+      outcome: 'survived',
+      attempt: '补跑测试通过',
+      reason: '反证已解决',
+    });
+    const cleared = delivery(svc.state, version);
+    expect(
+      cleared.warning.some(
+        (candidate) =>
+          candidate.code === 'completed_item_refuted_challenge' && candidate.entityId === item,
+      ),
+    ).toBe(false);
+    expect(cleared.blocking.map((candidate) => candidate.code)).toEqual(
+      baseline.blocking.map((candidate) => candidate.code),
+    );
+    expect(cleared.ready).toBe(baseline.ready);
   });
 
   it('体验提醒：版本处于 review 且无观察时给 experience_missing，其它状态不提示', () => {
