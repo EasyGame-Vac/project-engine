@@ -13,6 +13,7 @@ import {
   CONVERGE_STAGES,
   CONVERGE_STAGE_LIMIT,
   CONVERGE_STAGE_LIMIT_MAX,
+  DECISION_DRAFT_SCHEMA_VERSION,
   DELEGATION_FORBIDDEN_COMMANDS,
   DELEGATION_GRANT_CODES,
   DomainError,
@@ -34,6 +35,7 @@ import {
   buildCaptureContext,
   buildConverge,
   buildDeliveryJudgment,
+  buildDecisionContext,
   buildExperienceContext,
   buildJudgment,
   buildMemoryReview,
@@ -47,6 +49,7 @@ import {
   createSequentialIds,
   createSteppingClock,
   latestDelegationPolicy,
+  projectDecisions,
   projectProposals,
   type AgentToolBackend,
   type AgentToolDispatchResult,
@@ -332,7 +335,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定四十二个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定四十四个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -386,12 +389,14 @@ describe('MCP stdio 协议帧', () => {
       'work_assignment',
       'propose_submission',
       'delegation_context',
+      'decision_context',
+      'propose_decision',
     ]);
-    // 只有读取 / 提案入口：不暴露完成、批准、应用或提案裁决工具。
+    // 只有读取 / 提案入口：不暴露完成、批准、应用、裁决或删除工具。
     expect(
       tools
         .map((tool) => String(tool['name']))
-        .filter((name) => /complete|approve|apply|resolve/.test(name)),
+        .filter((name) => /complete|approve|apply|resolve|delete/.test(name)),
     ).toEqual([]);
     for (const tool of tools) {
       expect(typeof tool['description']).toBe('string');
@@ -448,6 +453,19 @@ describe('MCP stdio 协议帧', () => {
     ).toEqual(['delegation_context']);
     expect(tools.map((tool) => String(tool['name']))).not.toContain('record_delegation_policy');
     expect(tools.map((tool) => String(tool['name']))).not.toContain('revoke_delegation_policy');
+    const decisionContext = tools.find((tool) => tool['name'] === 'decision_context')!;
+    expect(decisionContext['description']).toContain('只读');
+    expect(decisionContext['description']).toContain('不写库');
+    expect(
+      Object.keys((decisionContext['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['target', 'version', 'limit']);
+    const proposeDecision = tools.find((tool) => tool['name'] === 'propose_decision')!;
+    expect(proposeDecision['description']).toContain('record_proposal');
+    expect(proposeDecision['description']).toContain('不批准');
+    expect(proposeDecision['description']).toContain('不应用');
+    expect(
+      Object.keys((proposeDecision['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['draft', 'dryRun']);
     const challengeContext = tools.find((tool) => tool['name'] === 'challenge_context')!;
     expect(challengeContext['description']).toContain('只读');
     expect(challengeContext['description']).toContain('不写库');
@@ -4666,6 +4684,275 @@ describe('MCP 授权工具', () => {
     expect(dispatch).not.toHaveBeenCalled();
     expect(svc.revision).toBe(revision);
     expect(svc.state.events.length).toBe(eventCount);
+  });
+});
+
+describe('MCP 决策工具', () => {
+  function makeDecisionProject() {
+    const project = makeProject();
+    const { svc, itemId } = project;
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:ctx',
+      title: '选择路径',
+      reason: '需要裁决',
+      options: [
+        { key: 'a', label: '路径 A', commands: [] },
+        { key: 'b', label: '路径 B', commands: [] },
+      ],
+      refs: [`node:${itemId}`],
+    });
+    return { ...project, existingDecisionId: 'decision:ctx' };
+  }
+
+  function decisionDraft(
+    itemId: string,
+    baseRevision: number,
+    overrides: Record<string, unknown> = {},
+  ) {
+    return {
+      schemaVersion: DECISION_DRAFT_SCHEMA_VERSION,
+      decisionId: 'decision:mcp',
+      title: '选择路径',
+      question: '走哪条？',
+      baseRevision,
+      reason: '记录待批决策',
+      options: [
+        { key: 'a', label: '路径 A', commands: [] },
+        { key: 'b', label: '路径 B', commands: [] },
+      ],
+      recommendation: 'a',
+      refs: [`node:${itemId}`],
+      ...overrides,
+    };
+  }
+
+  it('decision_context 与 buildDecisionContext 同源：target / version / limit 生效且只读', async () => {
+    const { svc, backend, dispatch } = makeDecisionProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildDecisionContext(svc.state, {
+          generatedAt: svc.state.project.updatedAt,
+          target: 'decision:decision:ctx',
+        }),
+      ),
+    ) as Record<string, unknown>;
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'decision_context',
+        { target: 'decision:decision:ctx' },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toEqual(expected);
+    expect(payload.parsed['schemaVersion']).toBe('decision-context/v1');
+    expect(payload.parsed['status']).toBe('ready');
+    expect(payload.parsed['target']).toMatchObject({
+      kind: 'decision',
+      id: 'decision:ctx',
+    });
+
+    const limited = toolPayload(
+      await callToolFrame(
+        session,
+        'decision_context',
+        { target: 'decision:decision:ctx', limit: 1 },
+        2,
+      ),
+    );
+    expect(limited.isError).toBe(false);
+    expect(limited.parsed['options']).toHaveLength(1);
+    expect(limited.parsed['counts']).toMatchObject({ options: 1 });
+    expect(limited.parsed['truncation']).toMatchObject({
+      options: { kept: 1, total: 2, truncated: true },
+    });
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('decision_context 参数校验：未知目标 / 非法 target 是工具错误，非法 limit 与缺参数是协议错误', async () => {
+    const { svc, backend, dispatch } = makeDecisionProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const unknown = toolPayload(
+      await callToolFrame(session, 'decision_context', { target: 'decision:missing' }, 1),
+    );
+    expect(unknown.isError).toBe(true);
+    expect(unknown.parsed['code']).toBe('NODE_NOT_FOUND');
+
+    const malformed = toolPayload(
+      await callToolFrame(session, 'decision_context', { target: 'item' }, 2),
+    );
+    expect(malformed.isError).toBe(true);
+    expect(malformed.parsed['code']).toBe('INVALID_ARGUMENT');
+
+    for (const [index, args] of [
+      { limit: 0 },
+      { limit: 1.5 },
+      { target: '' },
+      { target: 'decision:decision:ctx', unknown: true },
+    ].entries()) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id: 10 + index,
+        method: 'tools/call',
+        params: { name: 'decision_context', arguments: args },
+      });
+      expect(response, JSON.stringify(args)).toMatchObject({
+        id: 10 + index,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('propose_decision dryRun 只校验不落库，返回提案摘要', async () => {
+    const { svc, itemId, backend, dispatch } = makeDecisionProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_decision',
+        { draft: decisionDraft(itemId, revision), dryRun: true },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: true,
+      proposalId: 'proposal:decision:mcp',
+      planId: 'proposal:decision:mcp',
+      decisionId: 'decision:mcp',
+      baselineRevision: revision,
+      commands: 1,
+      blocking: 0,
+      warning: 0,
+      diff: { added: 0, updated: 0, removed: 0 },
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  it('propose_decision 只写一条 record_proposal（内含 record_decision）：不裁决、不应用', async () => {
+    const { svc, itemId, backend, dispatch } = makeDecisionProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const beforeDecisions = projectDecisions(svc.state);
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_decision',
+        { draft: decisionDraft(itemId, revision) },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: false,
+      proposalId: 'proposal:decision:mcp',
+      planId: 'proposal:decision:mcp',
+      decisionId: 'decision:mcp',
+      baselineRevision: revision,
+      commands: 1,
+      blocking: 0,
+      warning: 0,
+      revision: revision + 1,
+    });
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands).toHaveLength(1);
+    expect(sent.commands[0]).toMatchObject({
+      type: 'record_decision',
+      decisionId: 'decision:mcp',
+    });
+
+    expect(svc.state.events.filter((event) => event.type === 'plan.proposed')).toHaveLength(1);
+    expect(svc.state.events.filter((event) => event.type === 'decision.recorded')).toHaveLength(1);
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: 'proposal:decision:mcp', status: 'proposed' },
+    ]);
+    // 提案只是待批：rdhub decide 投影里还没有新决策，只有原有用例决策。
+    expect(projectDecisions(svc.state)).toEqual(beforeDecisions);
+    expect(projectDecisions(svc.state).map((entry) => entry.decisionId)).toEqual([
+      'decision:ctx',
+    ]);
+    expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('propose_decision 业务拒绝以 isError:true 文本 JSON 返回且不写库', async () => {
+    const { svc, itemId, backend, dispatch } = makeDecisionProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const cases: Array<{ label: string; draft: Record<string, unknown>; code: string }> = [
+      {
+        label: '结构非法',
+        draft: { decisionId: 'decision:bad' },
+        code: 'INVALID_ARGUMENT',
+      },
+      {
+        label: '基线过期',
+        draft: decisionDraft(itemId, revision, {
+          decisionId: 'decision:stale',
+          baseRevision: revision - 1,
+        }),
+        code: 'VERSION_CONFLICT',
+      },
+      {
+        label: 'TODO 占位',
+        draft: decisionDraft(itemId, revision, {
+          decisionId: 'decision:todo',
+          options: [{ key: 'a', label: 'TODO: 补齐选项', commands: [] }],
+          recommendation: 'a',
+        }),
+        code: 'PLAN_CHECK_BLOCKED',
+      },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'propose_decision', { draft: entry.draft }, index + 1),
+      );
+      expect(payload.isError, entry.label).toBe(true);
+      expect(payload.parsed['code'], entry.label).toBe(entry.code);
+      expect(typeof payload.parsed['message'], entry.label).toBe('string');
+      expect(payload.parsed['details'], entry.label).toBeTruthy();
+      expect(svc.revision, entry.label).toBe(revision);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const missingDraft = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'propose_decision', arguments: {} },
+    });
+    expect(missingDraft).toMatchObject({
+      id: 10,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
   });
 });
 

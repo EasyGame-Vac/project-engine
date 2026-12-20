@@ -28,7 +28,9 @@ import {
   buildDelegationContext,
   buildScope,
   buildWorkAssignment,
+  decisionProposalCommand,
   buildJudgment,
+  buildDecisionContext,
   buildDeliveryJudgment,
   buildExperienceContext,
   buildExperienceProposalCommand,
@@ -65,6 +67,7 @@ import {
   type ConvergePlan,
   type ConvergeSkippedEntry,
   type ConvergeStage,
+  type DecisionContext,
   type DelegationContextOutput,
   type DeliveryJudgment,
   type ErrorCode,
@@ -991,6 +994,65 @@ const DELEGATION_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const DECISION_CONTEXT_NAME = 'decision_context';
+const PROPOSE_DECISION_NAME = 'propose_decision';
+
+/**
+ * 决定工具：读只调用 core 的 buildDecisionContext（decision-context/v1），
+ * 写只把 decision-draft/v1 经 core 的 decisionProposalCommand 落成一条
+ * record_proposal（内嵌 record_decision）；MCP 不复制规则，也不提供裁决 /
+ * 批准 / 应用 / 完成 / 删除入口。
+ */
+const DECISION_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: DECISION_CONTEXT_NAME,
+    description:
+      '读取决定简报 decision-context/v1：目标 / 问题 / 事实（稳定引用）/ 选项（含命令与可逆性）/ 推荐 / 历史决策 / 未答问询 / 待批提案 / 草案合同 / 启发式提示。只读；与 CLI `rdhub decide context` 同源，复用 core buildDecisionContext；不新增门禁，不写库、不产生事件、不改 revision。limit 按节截断并显式标注，不改变事实。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          minLength: 1,
+          description: '可选目标 <kind:id>，例如 item:<id>、decision:<id>、proposal:<id>。',
+        },
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '可选版本 id 或唯一名称；与议程同口径。',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description: '可选每节条数上限（正整数）；省略时使用核心默认上限。',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: PROPOSE_DECISION_NAME,
+    description:
+      '把决策草案落成提案：decision-draft/v1 结构、引用与基线由 core 的 decisionProposalCommand 校验，只构造一条 record_proposal（内嵌一条 record_decision）并交给命令层写入。只记录提案，不执行内嵌命令，不批准、不应用、不裁决；不暴露 resolve / complete / delete 入口。dryRun 时只校验并返回摘要，不写入。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        draft: {
+          type: 'object',
+          description:
+            '决策草案对象（decision-draft/v1：{ schemaVersion, decisionId?, title?, question?, baseRevision?, reason, options, recommendation?, refs?, supersedes?, revisitWhen? }）。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '可选：只校验并返回提案摘要，不写入。',
+        },
+      },
+      required: ['draft'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -1009,6 +1071,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...REALITY_TOOL_DEFINITIONS,
     ...WORK_TOOL_DEFINITIONS,
     ...DELEGATION_TOOL_DEFINITIONS,
+    ...DECISION_TOOL_DEFINITIONS,
   ];
 }
 
@@ -2489,6 +2552,118 @@ async function proposeSubmission(
   };
 }
 
+/**
+ * 决定简报：只读 getState 后调用 core 的 buildDecisionContext，与 CLI `rdhub decide context` 同源。
+ * generatedAt 注入 project.updatedAt，同一 revision 输出稳定；不写库、不产生事件、不改 revision。
+ */
+async function decisionContext(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<DecisionContext> {
+  const tool = DECISION_CONTEXT_NAME;
+  const args = input as Record<string, unknown>;
+  const target =
+    args['target'] === undefined
+      ? undefined
+      : requireScopeString(args['target'], 'target', tool);
+  const version =
+    args['version'] === undefined
+      ? undefined
+      : requireScopeString(args['version'], 'version', tool);
+  const limit = optionalScopeLimit(args['limit'], tool);
+
+  const state = await backend.getState();
+  return buildDecisionContext(state, {
+    generatedAt: state.project.updatedAt,
+    ...(target === undefined ? {} : { target }),
+    ...(version === undefined ? {} : { version }),
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+interface ProposeDecisionOutput {
+  ok: true;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  decisionId: string;
+  baselineRevision: number;
+  commands: number;
+  blocking: number;
+  warning: number;
+  diff: ProposalDiffSummary;
+  /** 写入后的 revision；dryRun 时为 null。 */
+  revision: number | null;
+  eventIds: string[];
+}
+
+/**
+ * 决策提案：只构造并（可选）写入 record_proposal（内嵌 record_decision），不执行内嵌命令。
+ * 草案解析、引用校验与 plan 检查复用 core 的 decisionProposalCommand；
+ * MCP 不新增规则或门禁，不批准、不应用、不裁决。
+ */
+async function proposeDecision(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeDecisionOutput> {
+  const tool = PROPOSE_DECISION_NAME;
+  const args = input as Record<string, unknown>;
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', { tool, field: 'dryRun' });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+  const built = decisionProposalCommand(state, { draft: args['draft'] }, context);
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        decisionId: built.decisionId,
+        baselineRevision: built.baselineRevision,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  const summary = {
+    ok: true as const,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    decisionId: built.decisionId,
+    baselineRevision: built.baselineRevision,
+    commands: built.commands.length,
+    blocking: built.blocking,
+    warning: built.warning,
+    diff: built.diff,
+  };
+
+  if (dryRun) {
+    return { ...summary, dryRun: true, revision: null, eventIds: [] };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ...summary,
+    dryRun: false,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -2563,6 +2738,10 @@ async function callTool(
       output = await proposeSubmission(backend, args);
     } else if (name === DELEGATION_CONTEXT_NAME) {
       output = await delegationContext(backend);
+    } else if (name === DECISION_CONTEXT_NAME) {
+      output = await decisionContext(backend, args);
+    } else if (name === PROPOSE_DECISION_NAME) {
+      output = await proposeDecision(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }
