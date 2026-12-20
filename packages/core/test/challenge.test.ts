@@ -6,6 +6,8 @@ import {
   CHALLENGE_DRAFT_OPERATION_LIMIT,
   CHALLENGE_DRAFT_SCHEMA_VERSION,
   CHALLENGE_EVIDENCE_LIMIT,
+  CHALLENGE_PLAN_DEFAULT_LIMIT,
+  CHALLENGE_PLAN_SCHEMA_VERSION,
   CHALLENGE_REASON_MAX_LENGTH,
   CHALLENGE_SCHEMA_VERSION,
   PROPOSAL_COMMAND_LIMIT,
@@ -14,7 +16,9 @@ import {
   assertChallengeDraftReferences,
   buildChallenge,
   buildChallengeContext,
+  buildChallengePlan,
   buildChallengeProposalCommand,
+  buildWorkReconcile,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
@@ -856,5 +860,282 @@ describe('challenge-context/v1 与 challenge-draft/v1', () => {
       'refuted',
       'survived',
     ]);
+  });
+});
+
+describe('challenge-plan/v1', () => {
+  it('只为必要条件生成探针：无证据 / 无见证时 command 为 null 并说明原因，不写 outcome / met', () => {
+    const svc = makeService('探针项目');
+    const itemId = addNode(svc, svc.state.project.rootId, '登录事项');
+    const criterionA = addCriterion(svc, itemId, '登录失败有错误提示');
+    const criterionB = addCriterion(svc, itemId, '登录成功跳转首页');
+    addEvidence(svc, itemId, criterionB, 'artifact://login-ok');
+    const criterionC = addCriterion(svc, itemId, '可选：记住我', false);
+
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const plan = buildChallengePlan(svc.state, itemId);
+
+    expect(plan).toMatchObject({
+      schemaVersion: CHALLENGE_PLAN_SCHEMA_VERSION,
+      projectId: svc.state.project.id,
+      itemId,
+      revision,
+      limit: CHALLENGE_PLAN_DEFAULT_LIMIT,
+      truncated: false,
+      boundary: { readOnly: true, writes: [], kind: 'suggestion' },
+    });
+    // 可选条件不生成探针；固定按事项条件顺序。
+    expect(plan.probes.map((probe) => probe.criterionId)).toEqual([criterionA, criterionB]);
+    expect(plan.counts).toEqual({
+      criteria: 3,
+      required: 2,
+      optional: 1,
+      probes: 2,
+      totalProbes: 2,
+      truncated: 0,
+      byMethod: { counterexample: 0, test: 0, inspection: 1, question: 1 },
+      withCommand: 0,
+      withoutCommand: 2,
+    });
+    const probeA = plan.probes[0]!;
+    expect(probeA.method).toBe('inspection');
+    expect(probeA.question).toContain('证据');
+    expect(probeA.command).toBeNull();
+    expect(probeA.commandReason).toContain('没有绑定见证');
+    expect(probeA.heuristic).toBe(true);
+    const probeB = plan.probes[1]!;
+    expect(probeB.method).toBe('question');
+    expect(probeB.command).toBeNull();
+    expect(probeB.commandReason).not.toBeNull();
+    // 每条只有 method / question / 可选命令（+ id / 原因 / heuristic）。
+    for (const probe of plan.probes) {
+      expect(Object.keys(probe).sort()).toEqual([
+        'command',
+        'commandReason',
+        'criterionId',
+        'heuristic',
+        'method',
+        'question',
+      ]);
+      expect('outcome' in probe).toBe(false);
+      expect('met' in probe).toBe(false);
+    }
+
+    // 只读：不写 state、不产生事件、不改 revision。
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+    // 同一 revision 输出完全一致。
+    expect(buildChallengePlan(svc.state, itemId)).toEqual(plan);
+    expect(buildChallengePlan(svc.state, '登录事项')).toEqual(plan);
+    expect(plan.probes.some((probe) => probe.criterionId === criterionC)).toBe(false);
+  });
+
+  it('绑定见证时给出可运行命令；检查过期时提示重跑', () => {
+    const svc = makeService('探针项目');
+    const itemId = addNode(svc, svc.state.project.rootId, '事项');
+    const witnessed = addCriterion(svc, itemId, '有见证的条件');
+    addEvidence(svc, itemId, witnessed, 'artifact://witnessed');
+    svc.dispatch({
+      type: 'set_criterion_witness',
+      nodeId: itemId,
+      criterionId: witnessed,
+      command: 'pnpm test',
+    });
+
+    const checked = addCriterion(svc, itemId, '检查会过期的条件');
+    addEvidence(svc, itemId, checked, 'artifact://checked');
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: itemId,
+      criterionId: checked,
+      command: 'pnpm lint',
+      exitCode: 0,
+    });
+    // 条件描述变化 → resetStatus → 旧检查过期。
+    svc.dispatch({
+      type: 'update_criterion',
+      nodeId: itemId,
+      criterionId: checked,
+      description: '检查会过期的条件（口径已变）',
+    });
+
+    const plan = buildChallengePlan(svc.state, itemId);
+    const witnessProbe = plan.probes.find((probe) => probe.criterionId === witnessed)!;
+    expect(witnessProbe).toMatchObject({
+      method: 'test',
+      command: 'pnpm test',
+      commandReason: null,
+      heuristic: true,
+    });
+    expect(witnessProbe.question).toContain('见证');
+    const staleProbe = plan.probes.find((probe) => probe.criterionId === checked)!;
+    expect(staleProbe.method).toBe('test');
+    expect(staleProbe.question).toContain('过期');
+    expect(staleProbe.command).toBeNull();
+    expect(staleProbe.commandReason).not.toBeNull();
+    expect(plan.counts.withCommand).toBe(1);
+    expect(plan.counts.withoutCommand).toBe(1);
+  });
+
+  it('已有未解决 refuted 时优先给出反证探针；survived 后回到复核问题', () => {
+    const svc = makeService('探针项目');
+    const itemId = addNode(svc, svc.state.project.rootId, '事项');
+    const criterionId = addCriterion(svc, itemId, '条件');
+    addEvidence(svc, itemId, criterionId, 'artifact://evidence');
+
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId,
+      criterionId,
+      method: 'test',
+      outcome: 'refuted',
+      attempt: '复现失败路径',
+      reason: '存在反例',
+    });
+    const refuted = buildChallengePlan(svc.state, itemId);
+    expect(refuted.probes[0]).toMatchObject({
+      criterionId,
+      method: 'counterexample',
+      command: null,
+      heuristic: true,
+    });
+    expect(refuted.probes[0]!.question).toContain('未解决的反证');
+    expect(refuted.counts.byMethod.counterexample).toBe(1);
+
+    // unknown 不解决 refuted：仍是反证探针。
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId,
+      criterionId,
+      method: 'inspection',
+      outcome: 'unknown',
+      attempt: '只读了代码',
+      reason: '证据不足',
+    });
+    expect(buildChallengePlan(svc.state, itemId).probes[0]!.method).toBe('counterexample');
+
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId,
+      criterionId,
+      method: 'test',
+      outcome: 'survived',
+      attempt: '回归通过',
+      reason: '未复现反例',
+    });
+    const survived = buildChallengePlan(svc.state, itemId);
+    expect(survived.probes[0]!.method).toBe('question');
+    expect(survived.probes[0]!.question).toContain('survived');
+  });
+
+  it('按 limit 截断：固定顺序、计数完整、非法 limit 与未知事项 Fail Fast', () => {
+    const svc = makeService('探针项目');
+    const itemId = addNode(svc, svc.state.project.rootId, '事项');
+    const ids = [
+      addCriterion(svc, itemId, '条件一'),
+      addCriterion(svc, itemId, '条件二'),
+      addCriterion(svc, itemId, '条件三'),
+    ];
+
+    const full = buildChallengePlan(svc.state, itemId);
+    expect(full.probes.map((probe) => probe.criterionId)).toEqual(ids);
+    expect(full.counts.truncated).toBe(0);
+
+    const limited = buildChallengePlan(svc.state, itemId, { limit: 2 });
+    expect(limited.probes.map((probe) => probe.criterionId)).toEqual(ids.slice(0, 2));
+    expect(limited).toMatchObject({
+      limit: 2,
+      truncated: true,
+      counts: { probes: 2, totalProbes: 3, truncated: 1 },
+    });
+    expect(limited.probes).toEqual(full.probes.slice(0, 2));
+    expect(buildChallengePlan(svc.state, itemId, { limit: 2 })).toEqual(limited);
+
+    expect(
+      catchDomainError(() => buildChallengePlan(svc.state, itemId, { limit: 0 })).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(catchDomainError(() => buildChallengePlan(svc.state, '不存在')).code).toBe(
+      'NODE_NOT_FOUND',
+    );
+  });
+
+  it('Demo：plan → record refuted → work 出现 challenge_refuted blocking → ack 后不再阻断；事项不变', () => {
+    const svc = makeService('Demo 项目');
+    const itemId = addNode(svc, svc.state.project.rootId, 'Demo 事项');
+    const criterionId = addCriterion(svc, itemId, '条件');
+    addEvidence(svc, itemId, criterionId, 'artifact://demo');
+    svc.dispatch({
+      type: 'record_check',
+      nodeId: itemId,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+    svc.dispatch({ type: 'set_progress', nodeId: itemId, value: 0.5, reason: '已有进度' });
+    svc.dispatch({ type: 'change_status', nodeId: itemId, to: 'in_progress' });
+    svc.dispatch({
+      type: 'record_work_contract',
+      itemId,
+      criteriaIds: [criterionId],
+      intent: '完成这一回合',
+      stopConditions: ['验收通过'],
+      reason: '记录回合契约',
+    });
+
+    const beforeItem = JSON.parse(JSON.stringify(svc.state.items[itemId]!)) as unknown;
+    const beforeProgress = new ProjectCalculator(svc.state).progress(itemId);
+    const beforeAcceptance = new ProjectCalculator(svc.state).acceptance(itemId);
+    const beforeRevision = svc.revision;
+    const beforeEvents = svc.state.events.length;
+
+    const planned = buildChallengePlan(svc.state, itemId);
+    expect(planned.probes[0]!.criterionId).toBe(criterionId);
+    // 无见证、无挑战：只给问题型探针。
+    expect(planned.probes[0]!.method).toBe('question');
+    // 计划本身不写任何东西。
+    expect(svc.revision).toBe(beforeRevision);
+    expect(svc.state.events.length).toBe(beforeEvents);
+
+    svc.dispatch({
+      type: 'record_challenge',
+      itemId,
+      criterionId,
+      method: 'counterexample',
+      outcome: 'refuted',
+      attempt: '复现反例',
+      reason: '存在反例',
+    });
+    const afterRefute = buildChallengePlan(svc.state, itemId);
+    expect(afterRefute.probes[0]!.method).toBe('counterexample');
+
+    const reconcile = buildWorkReconcile(svc.state, itemId);
+    const deviation = reconcile.deviations.find((entry) => entry.code === 'challenge_refuted')!;
+    expect(deviation).toMatchObject({
+      code: 'challenge_refuted',
+      severity: 'blocking',
+      entityId: criterionId,
+      acknowledged: false,
+    });
+    expect(reconcile.ready).toBe(false);
+
+    svc.dispatch({
+      type: 'acknowledge_work_deviation',
+      itemId,
+      code: 'challenge_refuted',
+      entityId: criterionId,
+      reason: '已复核，接受该反证',
+    });
+    const acked = buildWorkReconcile(svc.state, itemId);
+    expect(acked.deviations.find((entry) => entry.code === 'challenge_refuted')).toMatchObject({
+      acknowledged: true,
+      ackReason: '已复核，接受该反证',
+    });
+    expect(acked.ready).toBe(true);
+
+    // 事项状态、验收条件、证据与进度不变。
+    expect(svc.state.items[itemId]).toEqual(beforeItem);
+    expect(new ProjectCalculator(svc.state).progress(itemId)).toEqual(beforeProgress);
+    expect(new ProjectCalculator(svc.state).acceptance(itemId)).toEqual(beforeAcceptance);
   });
 });

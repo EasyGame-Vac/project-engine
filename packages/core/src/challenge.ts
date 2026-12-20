@@ -10,9 +10,17 @@
  *   人可以 ack 留下接受理由，新的 survived 会让偏差消失；
  * - 坏 payload 跳过，不伪造默认值。
  */
+import { projectChecks, projectWitnesses } from './checks.js';
+import type { CriterionCheck, CriterionWitness } from './checks.js';
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
-import type { ActorType, DomainEvent, LifecycleStatus, ProjectState } from './types.js';
+import type {
+  ActorType,
+  Criterion,
+  DomainEvent,
+  LifecycleStatus,
+  ProjectState,
+} from './types.js';
 
 /** 反证投影的协议版本；字段一旦发布就向后兼容，只能新增。 */
 export const CHALLENGE_SCHEMA_VERSION = 'challenge/v1' as const;
@@ -693,6 +701,287 @@ export function buildChallengeContext(
     hints,
     draft: challengeDraftContractOf(),
     boundary: challengeContextBoundaryOf(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// challenge-plan/v1：按必要验收条件生成的只读红队探针计划
+// ---------------------------------------------------------------------------
+
+/** 探针计划的协议版本；字段一旦发布就向后兼容，只能新增。 */
+export const CHALLENGE_PLAN_SCHEMA_VERSION = 'challenge-plan/v1' as const;
+
+/** 默认最多返回的探针数。 */
+export const CHALLENGE_PLAN_DEFAULT_LIMIT = 20;
+
+/**
+ * 一条红队探针：只给下一步建议，不写 outcome，也不写 met。
+ *
+ * - method：建议的反证方法；
+ * - question：该怀疑什么；
+ * - command：已绑定见证时的可运行命令，否则为 null；
+ * - commandReason：command 为 null 时说明原因，否则为 null；
+ * - heuristic 恒为 true：计划不是尝试，更不是通过。
+ */
+export interface ChallengePlanProbe {
+  criterionId: string;
+  method: ChallengeMethod;
+  question: string;
+  command: string | null;
+  commandReason: string | null;
+  heuristic: true;
+}
+
+/** 计划的固定计数：全部条件、必要 / 可选、发出的探针与截断。 */
+export interface ChallengePlanCounts {
+  /** 当前事项的全部验收条件数。 */
+  criteria: number;
+  /** 其中必要（required）的条件数，也是探针总数上限。 */
+  required: number;
+  /** 其中可选的条件数；可选条件不生成探针。 */
+  optional: number;
+  /** 实际发出的探针数（截断后）。 */
+  probes: number;
+  /** 截断前的探针数。 */
+  totalProbes: number;
+  /** 被截断的探针数。 */
+  truncated: number;
+  /** 实际发出的探针按 method 计数。 */
+  byMethod: Record<ChallengeMethod, number>;
+  /** 实际发出的探针里带命令的数量。 */
+  withCommand: number;
+  /** 实际发出的探针里没有命令的数量。 */
+  withoutCommand: number;
+}
+
+/** 边界声明：计划只读、只给建议。 */
+export interface ChallengePlanBoundary {
+  readOnly: true;
+  writes: readonly [];
+  kind: 'suggestion';
+  facts: string;
+  heuristic: string;
+  context: string;
+  apply: string;
+}
+
+/** challenge-plan/v1 固定输出；同一 revision 完全一致（不含时钟）。 */
+export interface ChallengePlan {
+  schemaVersion: typeof CHALLENGE_PLAN_SCHEMA_VERSION;
+  projectId: string;
+  itemId: string;
+  revision: number;
+  limit: number;
+  /** 按事项当前条件顺序，截断后。 */
+  probes: ChallengePlanProbe[];
+  counts: ChallengePlanCounts;
+  truncated: boolean;
+  boundary: ChallengePlanBoundary;
+}
+
+export interface BuildChallengePlanOptions {
+  /** 探针条数上限；必须是正整数，默认 CHALLENGE_PLAN_DEFAULT_LIMIT。 */
+  limit?: number;
+}
+
+function challengePlanBoundaryOf(): ChallengePlanBoundary {
+  return {
+    readOnly: true,
+    writes: [],
+    kind: 'suggestion',
+    facts:
+      '条件、证据、检查、见证与反证覆盖来自现有只读投影：item.criteria / criterion.evidenceIds / projectChecks / projectWitnesses / challenge/v1。',
+    heuristic:
+      '每条探针都标 heuristic: true：计划不是尝试，更不是通过；不写 outcome，也不写 met。',
+    context:
+      'challenge context 是事实（覆盖状态、最近挑战、hints）；challenge plan 是下一步建议（该怀疑什么、可运行什么命令）。',
+    apply:
+      '计划不落库、不产生事件；执行探针仍需 challenge record / witness run，并各自留下事实。',
+  };
+}
+
+interface ChallengeProbeFacts {
+  criterion: Criterion;
+  coverage: ChallengeCriterionCoverage;
+  summary: ChallengeCriterionSummary;
+  check: CriterionCheck;
+  witness: CriterionWitness;
+}
+
+/**
+ * 单条条件的探针规则：固定优先级，先命中先返回。
+ *
+ * 顺序：未解决 refuted → unknown → 反证陈旧 → 检查过期 → 检查失败 →
+ * 无证据 → 已绑定见证 → 尚未反证 → survived 复核。
+ * 只描述「该怀疑什么」，不给 outcome，也不判断条件是否满足。
+ */
+function challengeProbeOf(itemId: string, facts: ChallengeProbeFacts): ChallengePlanProbe {
+  const { criterion, coverage, summary, check, witness } = facts;
+  const command = witness.command;
+  const base = {
+    criterionId: criterion.id,
+    command,
+    commandReason:
+      command === null
+        ? `该条件没有绑定见证命令：先用 rdhub witness bind ${itemId} --criterion ${criterion.id} -- <命令> 绑定可复现命令`
+        : null,
+    heuristic: true as const,
+  };
+
+  if (challengeRefutedUnresolved(coverage)) {
+    return {
+      ...base,
+      method: 'counterexample',
+      question: '已有未解决的反证：最后一次 survived 之后仍有 refuted；现在还能复现吗？',
+    };
+  }
+  if (summary.status === 'unknown') {
+    return {
+      ...base,
+      method: 'inspection',
+      question: '最近一次反证是 unknown：未知不算通过，还缺什么证据才能判定？',
+    };
+  }
+  if (summary.stale) {
+    return {
+      ...base,
+      method: 'test',
+      question: '最近反证之后又有改动或审查：旧结论还适用于当前 revision 吗？',
+    };
+  }
+  if (check.outcome === 'stale') {
+    return {
+      ...base,
+      method: 'test',
+      question: `最近检查已过期${check.command === null ? '' : `（${check.command}）`}：过期结论还能证明当前实现吗？`,
+    };
+  }
+  if (check.outcome === 'fail') {
+    return {
+      ...base,
+      method: 'test',
+      question: `最近检查失败${check.command === null ? '' : `（${check.command}）`}：失败是否真的覆盖了这条条件？`,
+    };
+  }
+  if (criterion.evidenceIds.length === 0) {
+    return {
+      ...base,
+      method: 'inspection',
+      question: '这条条件没有任何证据：凭什么相信它成立？',
+    };
+  }
+  if (command !== null) {
+    return {
+      ...base,
+      method: 'test',
+      question: `见证命令已绑定：它真的覆盖这条条件，并会在当前 revision 通过吗？（rdhub witness run ${itemId} --criterion ${criterion.id}）`,
+    };
+  }
+  if (summary.status === 'unrecorded') {
+    return {
+      ...base,
+      method: 'question',
+      question: '还没有反证尝试：最容易让这条条件不成立的情形是什么？',
+    };
+  }
+  return {
+    ...base,
+    method: 'question',
+    question: '最近一次反证为 survived：它是否只是因为尝试太弱才没被推翻？',
+  };
+}
+
+/**
+ * 构建 challenge-plan/v1。
+ *
+ * 纯函数、只读：
+ * - 只读事项、事件流与现有投影，不修改 state、不产生事件、不改 revision；
+ * - 只为必要（required）条件生成探针，按事项当前条件顺序，固定排序后按 limit 截断；
+ * - 每条探针只有 method / question / 可选 command，标 heuristic: true；
+ * - command 只复用已绑定见证命令；没有见证时为 null 并给出原因；
+ * - 不读时钟，同一 revision 输出完全一致；事项不存在 / 重名 / 已删除或 limit 非法都 Fail Fast。
+ */
+export function buildChallengePlan(
+  state: ProjectState,
+  target: string,
+  options: BuildChallengePlanOptions = {},
+): ChallengePlan {
+  if (
+    options.limit !== undefined &&
+    (typeof options.limit !== 'number' ||
+      !Number.isInteger(options.limit) ||
+      options.limit < 1)
+  ) {
+    throw new DomainError('INVALID_ARGUMENT', 'limit 必须是正整数', {
+      limit: options.limit,
+    });
+  }
+  const limit = options.limit ?? CHALLENGE_PLAN_DEFAULT_LIMIT;
+  const item = resolveChallengeItem(state, target);
+  const projection = buildChallenge(state, item.id);
+  const checks = new Map(projectChecks(state, item.id).map((entry) => [entry.criterionId, entry]));
+  const witnesses = new Map(
+    projectWitnesses(state, item.id).map((entry) => [entry.criterionId, entry]),
+  );
+  const latestChangeRevision = latestEventRevisionForItem(state, item.id, 'change.recorded');
+  const latestReviewRevision = latestEventRevisionForItem(state, item.id, 'review.recorded');
+  const coverageById = new Map(
+    projection.criteria.map((entry) => [entry.criterionId, entry]),
+  );
+
+  const allProbes: ChallengePlanProbe[] = [];
+  let required = 0;
+  let optional = 0;
+  for (const criterion of item.criteria) {
+    if (!criterion.required) {
+      optional += 1;
+      continue;
+    }
+    required += 1;
+    // buildChallenge / projectChecks / projectWitnesses 都覆盖事项全部条件。
+    const coverage = coverageById.get(criterion.id)!;
+    const check = checks.get(criterion.id)!;
+    const witness = witnesses.get(criterion.id)!;
+    const summary = challengeSummaryOf({
+      coverage,
+      latestChangeRevision,
+      latestReviewRevision,
+    });
+    allProbes.push(
+      challengeProbeOf(item.id, { criterion, coverage, summary, check, witness }),
+    );
+  }
+
+  const probes = allProbes.slice(0, limit);
+  const byMethod: Record<ChallengeMethod, number> = {
+    counterexample: 0,
+    test: 0,
+    inspection: 0,
+    question: 0,
+  };
+  for (const probe of probes) byMethod[probe.method] += 1;
+  const withCommand = probes.filter((probe) => probe.command !== null).length;
+
+  return {
+    schemaVersion: CHALLENGE_PLAN_SCHEMA_VERSION,
+    projectId: state.project.id,
+    itemId: item.id,
+    revision: state.project.revision,
+    limit,
+    probes,
+    counts: {
+      criteria: item.criteria.length,
+      required,
+      optional,
+      probes: probes.length,
+      totalProbes: allProbes.length,
+      truncated: allProbes.length - probes.length,
+      byMethod,
+      withCommand,
+      withoutCommand: probes.length - withCommand,
+    },
+    truncated: allProbes.length > probes.length,
+    boundary: challengePlanBoundaryOf(),
   };
 }
 

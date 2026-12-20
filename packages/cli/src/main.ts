@@ -52,6 +52,7 @@ import {
   buildCaptureProposalCommand,
   buildChallenge,
   buildChallengeContext,
+  buildChallengePlan,
   buildChallengeProposalCommand,
   buildCompletionPolicy,
   assertVerificationDraft,
@@ -201,6 +202,7 @@ import {
   type BriefVersionQa,
   type ChallengeProjection,
   type ChallengeContext,
+  type ChallengePlan,
   type VerificationContext,
   type VerificationDraft,
   type VerificationProjection,
@@ -472,6 +474,10 @@ const HELP = `研发中台 CLI（rdhub）
   challenge context <事项> [--limit N] [--json]
                                        反证上下文 challenge-context/v1：条件与现有覆盖、最近挑战、
                                        hints 与 challenge-draft/v1 草案合同（只读，不产生事件）
+  challenge plan <事项> [--limit N] [--json]
+                                       红队探针计划 challenge-plan/v1：按必要验收条件给出下一步该怀疑
+                                       什么、可选见证命令与截断（只读；计划不是尝试，更不是通过；
+                                       context 是事实，plan 是建议）
   challenge propose --from <文件> [--dry-run] [--json]
                                        把 challenge-draft/v1 草案落成一条 record_proposal（内嵌
                                        record_challenge）；校验结构与引用并逐条预演，不批准、不应用
@@ -4435,6 +4441,44 @@ function renderChallengeContext(context: ChallengeContext): string {
   lines.push(`  提示：${context.boundary.hints}`);
   lines.push(`  草案：${context.boundary.draft}`);
   lines.push(`  应用：${context.boundary.apply}`);
+  return lines.join('\n');
+}
+
+/** 反证探针计划的人读输出：每条必要条件的下一步建议；明确不是尝试、不是通过。 */
+function renderChallengePlan(plan: ChallengePlan, itemName?: string): string {
+  const lines: string[] = [];
+  const title = itemName === undefined ? plan.itemId : `${itemName}（${plan.itemId}）`;
+  lines.push(`反证探针计划：${title}  (${plan.schemaVersion})`);
+  lines.push(
+    `  revision：${plan.revision}  条件：${plan.counts.criteria} 条（必要 ${plan.counts.required} / 可选 ${plan.counts.optional}）  探针：${plan.counts.probes}/${plan.counts.totalProbes}${
+      plan.truncated ? `（截断 ${plan.counts.truncated} 条，limit ${plan.limit}）` : ''
+    }`,
+  );
+  lines.push(
+    `  方法计数：${CHALLENGE_METHODS.map(
+      (method) => `${method} ${plan.counts.byMethod[method]}`,
+    ).join(' · ')}  带命令 ${plan.counts.withCommand} / 无命令 ${plan.counts.withoutCommand}`,
+  );
+  if (plan.probes.length === 0) {
+    lines.push('  （没有必要的验收条件，或没有可生成的探针）');
+  }
+  for (const probe of plan.probes) {
+    lines.push(`  - ${probe.criterionId} · ${probe.method}`);
+    lines.push(`      问题：${probe.question}`);
+    lines.push(
+      probe.command === null
+        ? `      命令：（无）${probe.commandReason === null ? '' : ` · ${probe.commandReason}`}`
+        : `      命令：${probe.command}`,
+    );
+  }
+  lines.push('边界：');
+  lines.push(
+    `  只读：${plan.boundary.readOnly ? '是' : '否'} · 类型：${plan.boundary.kind}（建议，不是事实）`,
+  );
+  lines.push(`  事实：${plan.boundary.facts}`);
+  lines.push(`  启发式：${plan.boundary.heuristic}`);
+  lines.push(`  与 context 的差异：${plan.boundary.context}`);
+  lines.push(`  执行：${plan.boundary.apply}`);
   return lines.join('\n');
 }
 
@@ -8846,6 +8890,34 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderChallengeContext(context)}\n`);
+  },
+
+  /**
+   * 反证探针计划：只读 challenge-plan/v1，不产生事件。
+   * 同一 revision 输出完全一致；计划只是建议，不是尝试，更不是通过。
+   */
+  async 'challenge plan'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub challenge plan <事项> [--limit N] [--json]');
+    const rawLimit = flagString(args.flags, 'limit');
+    let limit: number | undefined;
+    if (rawLimit !== undefined) {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1) fail('--limit 必须是正整数');
+      limit = parsed;
+    }
+    const { state } = await loadModel(ctx, args);
+    let plan: ChallengePlan;
+    try {
+      plan = buildChallengePlan(state, ref, limit === undefined ? {} : { limit });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(plan);
+      return;
+    }
+    process.stdout.write(`${renderChallengePlan(plan, state.items[plan.itemId]?.name)}\n`);
   },
 
   /**
@@ -13626,10 +13698,10 @@ async function main(): Promise<void> {
   ) {
     key = `authority ${second}`;
   }
-  // challenge 默认是单段只读命令（challenge <事项>）；challenge record / context / propose 才是子命令。
+  // challenge 默认是单段只读命令（challenge <事项>）；challenge record / context / plan / propose 才是子命令。
   if (
     first === 'challenge' &&
-    (second === 'record' || second === 'context' || second === 'propose')
+    (second === 'record' || second === 'context' || second === 'plan' || second === 'propose')
   ) {
     key = `challenge ${second}`;
   }
