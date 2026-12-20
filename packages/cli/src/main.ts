@@ -119,6 +119,7 @@ import {
   buildWorkContract,
   buildWorkAssignment,
   buildWorkEpisode,
+  buildWorkParallel,
   buildWorkThread,
   changesForItem,
   checkPlan,
@@ -271,6 +272,7 @@ import {
   type WorkContract,
   type WorkEpisode,
   type WorkLeaseProjection,
+  type WorkParallelProjection,
   type WorkReconcile,
   type WorkReconcileCode,
   type WorkThread,
@@ -442,6 +444,10 @@ const HELP = `研发中台 CLI（rdhub）
   agenda [--version <版本>] [--limit N] [--json]
                                        判断议程：把判断队列按目标合并成决定 bundle，固定优先级、
                                        原生选项、推荐与理由、上限与截断（只读）
+  parallel <版本> [--limit N] [--json]
+                                       并行建议 work-parallel/v1：依赖分层后按声明路径冲突与未知足迹串行；
+                                       review 单列待判断，租约 / 开放回合单列 occupied
+                                       （只读；并行是建议不是锁，路径声明是意图不是覆盖证明，租约不是门禁）
   case [<提案>] [--version <版本>] [--narrative <文件>] [--json]
                                        判断案件：下一条待判断提案（或指定提案）的最小充分案件：
                                        提案事实、按序命令与不可逆标记、检查、diff、判断台严重度与
@@ -3674,6 +3680,104 @@ function renderAgenda(agenda: Agenda): string {
       );
     }
   }
+  return lines.join('\n');
+}
+
+/** 并行建议的人读分节：波次与各分节的顺序都来自 core，这里只排版。 */
+function renderParallel(projection: WorkParallelProjection): string {
+  const lines: string[] = [];
+  lines.push(
+    `并行建议：${projection.schemaVersion} · 版本 ${projection.version.name}（${projection.version.id}） · revision ${projection.revision} · 生成于 ${projection.generatedAt}`,
+  );
+  lines.push(`租约判断时间：${projection.now}`);
+  lines.push(
+    `边界：${projection.boundary.statement}（advisory=${projection.boundary.advisory} · lock=${projection.boundary.lock} · gate=${projection.boundary.gate}）`,
+  );
+  const counts = projection.counts;
+  lines.push(
+    `计数：叶子 ${counts.leaves} · 排除 ${counts.excluded}（完成 ${counts.completed} / 取消 ${counts.cancelled}） · review ${counts.review} · occupied ${counts.occupied} · blocked ${counts.blocked} · 可开工 ${counts.assignable} · 有冲突 ${counts.conflicted} · 未声明路径 ${counts.undeclared} · 波次 ${counts.waves}`,
+  );
+
+  if (projection.waves.length === 0) {
+    lines.push('');
+    lines.push('波次：无（没有可开工事项）');
+  }
+  for (const wave of projection.waves) {
+    lines.push('');
+    lines.push(
+      `波次 ${wave.wave}（${wave.items.length}/${wave.total}${wave.truncated ? '，已截断' : ''}）`,
+    );
+    for (const item of wave.items) {
+      const paths = item.pathsDeclared
+        ? item.paths.length === 0
+          ? '已声明但为空'
+          : item.paths.join(', ')
+        : '未声明';
+      lines.push(`  - ${item.itemName}（${item.itemId}） · ${item.status} · 路径：${paths}`);
+      if (item.dependsOn.length > 0) lines.push(`      依赖：${item.dependsOn.join(', ')}`);
+      if (item.conflicts.length > 0) lines.push(`      冲突：${item.conflicts.join(', ')}`);
+      for (const reason of item.reasons) {
+        if (
+          reason.code === 'path_conflict' ||
+          reason.code === 'unknown_footprint' ||
+          reason.code === 'unknown_footprint_cross_system' ||
+          reason.code === 'empty_paths'
+        ) {
+          lines.push(`      说明：${reason.message}`);
+        }
+      }
+    }
+  }
+
+  function pushSection<T>(
+    title: string,
+    section: { entries: T[]; total: number; truncated: boolean },
+    render: (entry: T) => string[],
+  ): void {
+    if (section.total === 0) return;
+    lines.push('');
+    lines.push(
+      `${title}（${section.entries.length}/${section.total}${section.truncated ? '，已截断' : ''}）`,
+    );
+    for (const entry of section.entries) lines.push(...render(entry));
+  }
+
+  pushSection('冲突', projection.conflicts, (conflict) => {
+    const shared = conflict.paths.length > 0 ? ` · 共享路径：${conflict.paths.join(', ')}` : '';
+    const systems =
+      conflict.systemIds.length > 0 ? ` · 系统：${conflict.systemIds.join(', ')}` : '';
+    return [
+      `  - [${conflict.kind}] ${conflict.itemIds[0]} ↔ ${conflict.itemIds[1]}${shared}${systems}`,
+    ];
+  });
+  pushSection('occupied', projection.occupied, (item) => {
+    const facts: string[] = [];
+    if (item.lease !== null) {
+      facts.push(
+        `租约 ${item.lease.leaseId} · 持有人 ${item.lease.holder}（${item.lease.holderType}） · 会话 ${item.lease.session} · 到期 ${item.lease.expiresAt}`,
+      );
+    }
+    if (item.openRound !== null) {
+      facts.push(`回合 ${item.openRound.roundId} · ${item.openRound.intent}`);
+    }
+    return [
+      `  - ${item.itemName}（${item.itemId}） · ${item.status}`,
+      `      ${facts.join('；')}`,
+    ];
+  });
+  pushSection('review 待判断', projection.review, (item) => [
+    `  - ${item.itemName}（${item.itemId}）`,
+  ]);
+  pushSection('blocked', projection.blocked, (item) => [
+    `  - ${item.itemName}（${item.itemId}）`,
+    ...item.reasons.map((reason) => `      ${reason.message}`),
+  ]);
+  pushSection('excluded', projection.excluded, (item) => [
+    `  - ${item.itemName}（${item.itemId}） · ${item.status}`,
+  ]);
+  pushSection('warnings', projection.warnings, (warning) => [
+    `  - [${warning.code}] ${warning.message}`,
+  ]);
   return lines.join('\n');
 }
 
@@ -8428,6 +8532,46 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderAgenda(agenda)}\n`);
+  },
+
+  /**
+   * 并行建议：只读 work-parallel/v1。
+   * generatedAt 注入 project.updatedAt；租约过期判断用当前时间（只影响 occupied 归类）。
+   * 不写事件、不改 revision，也不是锁或门禁。
+   */
+  async parallel(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub parallel <版本> [--limit N] [--json]');
+    if (args.positionals.length > 1) {
+      fail(`多余参数：${args.positionals.slice(1).join(' ')}`);
+    }
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    let limit: number | undefined;
+    if (limitRaw !== undefined) {
+      const parsed = Number(limitRaw);
+      if (!Number.isInteger(parsed) || parsed < 1) fail(`--limit 必须是正整数：${limitRaw}`);
+      limit = parsed;
+    }
+
+    const { state } = await loadModel(ctx, args);
+    let projection: WorkParallelProjection;
+    try {
+      projection = buildWorkParallel(state, ref, {
+        generatedAt: state.project.updatedAt,
+        now: new Date().toISOString(),
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(projection);
+      return;
+    }
+    process.stdout.write(`${renderParallel(projection)}\n`);
   },
 
   /**

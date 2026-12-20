@@ -39,6 +39,7 @@ export * from './work.js';
 export * from './assignment.js';
 export * from './thread.js';
 export * from './round.js';
+export * from './parallel.js';
 export * from './mission.js';
 export * from './delivery-review.js';
 export * from './inbox.js';

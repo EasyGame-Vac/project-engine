@@ -1,0 +1,346 @@
+import { describe, expect, it } from 'vitest';
+import {
+  WORK_PARALLEL_BOUNDARY_STATEMENT,
+  WORK_PARALLEL_LIMIT,
+  WORK_PARALLEL_LIMIT_MAX,
+  WORK_PARALLEL_REASON_CODES,
+  WORK_PARALLEL_SCHEMA_VERSION,
+  buildWorkParallel,
+  type BuildWorkParallelOptions,
+  type ProjectService,
+} from '../src/index.js';
+import {
+  FIXED_START,
+  addNode,
+  catchDomainError,
+  completeLeaf,
+  makeService,
+  submitForReview,
+} from './helpers.js';
+
+function setup(name = '并行项目') {
+  const svc = makeService(name);
+  const version = addNode(svc, svc.rootId, 'V0.3', { type: 'version' });
+  return { svc, version };
+}
+
+function build(
+  svc: ProjectService,
+  ref = 'V0.3',
+  options: Partial<BuildWorkParallelOptions> = {},
+) {
+  return buildWorkParallel(svc.state, ref, {
+    generatedAt: FIXED_START,
+    now: FIXED_START,
+    ...options,
+  });
+}
+
+function declare(svc: ProjectService, itemId: string, paths: string[]): void {
+  svc.dispatch({ type: 'declare_item_paths', itemId, paths, reason: '路径声明' });
+}
+
+function itemOf(projection: ReturnType<typeof build>, itemId: string) {
+  const all = [
+    ...projection.waves.flatMap((wave) => wave.items),
+    ...projection.review.entries,
+    ...projection.occupied.entries,
+    ...projection.blocked.entries,
+    ...projection.excluded.entries,
+  ];
+  return all.find((entry) => entry.itemId === itemId);
+}
+
+describe('并行建议 work-parallel/v1', () => {
+  it('协议版本与边界固定：只是建议，不是锁，也不是门禁', () => {
+    const { svc, version } = setup();
+    addNode(svc, version, '事项 A');
+    const projection = build(svc);
+
+    expect(projection.schemaVersion).toBe(WORK_PARALLEL_SCHEMA_VERSION);
+    expect(WORK_PARALLEL_SCHEMA_VERSION).toBe('work-parallel/v1');
+    expect(projection.boundary).toEqual({
+      advisory: true,
+      lock: false,
+      gate: false,
+      statement: WORK_PARALLEL_BOUNDARY_STATEMENT,
+    });
+    expect(WORK_PARALLEL_BOUNDARY_STATEMENT).toContain('不是锁');
+    expect(WORK_PARALLEL_BOUNDARY_STATEMENT).toContain('不是覆盖证明');
+    expect(WORK_PARALLEL_BOUNDARY_STATEMENT).toContain('不是门禁');
+    expect(projection.generatedAt).toBe(FIXED_START);
+    expect(projection.now).toBe(FIXED_START);
+    expect(projection.limit).toBe(WORK_PARALLEL_LIMIT);
+  });
+
+  it('版本不存在 / 不唯一：固定错误码，不静默选一个；按 id 可精确解析', () => {
+    const svc = makeService('版本解析');
+    addNode(svc, svc.rootId, '同名版本', { type: 'version' });
+    addNode(svc, svc.rootId, '同名版本', { type: 'version' });
+
+    expect(catchDomainError(() => build(svc, '不存在')).code).toBe('NODE_NOT_FOUND');
+    const duplicate = catchDomainError(() => build(svc, '同名版本'));
+    expect(duplicate.code).toBe('DUPLICATE');
+    expect(duplicate.details['candidates']).toHaveLength(2);
+
+    const version = addNode(svc, svc.rootId, '唯一版本', { type: 'version' });
+    expect(build(svc, version).version.id).toBe(version);
+    expect(build(svc, '唯一版本').version.id).toBe(version);
+  });
+
+  it('只取版本子树叶子：容器不计数，completed / cancelled 显式排除，review 单列', () => {
+    const { svc, version } = setup();
+    const container = addNode(svc, version, '容器');
+    const leafUnderContainer = addNode(svc, container, '容器下的叶子');
+    const completed = addNode(svc, version, '已完成');
+    completeLeaf(svc, completed);
+    const cancelled = addNode(svc, version, '已取消');
+    svc.dispatch({ type: 'cancel_node', nodeId: cancelled, reason: '不做' });
+    const review = addNode(svc, version, '待审查');
+    submitForReview(svc, review);
+    const plain = addNode(svc, version, '普通');
+
+    const projection = build(svc);
+    expect(projection.counts).toMatchObject({
+      leaves: 5,
+      excluded: 2,
+      completed: 1,
+      cancelled: 1,
+      review: 1,
+      occupied: 0,
+      blocked: 0,
+      assignable: 2,
+      waves: 1,
+    });
+    expect(projection.counts.leaves).toBe(
+      projection.counts.completed +
+        projection.counts.cancelled +
+        projection.counts.occupied +
+        projection.counts.review +
+        projection.counts.blocked +
+        projection.counts.assignable,
+    );
+    expect(projection.review.entries.map((entry) => entry.itemId)).toEqual([review]);
+    expect(projection.review.entries[0]!.reasons.map((reason) => reason.code)).toContain(
+      'review_pending',
+    );
+    expect(itemOf(projection, review)?.wave).toBeNull();
+    expect(itemOf(projection, container)).toBeUndefined();
+    expect(itemOf(projection, leafUnderContainer)?.wave).toBe(1);
+    expect(itemOf(projection, plain)?.wave).toBe(1);
+    const excludedIds = projection.excluded.entries.map((entry) => entry.itemId);
+    expect(excludedIds).toEqual(expect.arrayContaining([completed, cancelled]));
+  });
+
+  it('依赖分层：未完成前置在更早波次，dependsOn 保留前置 id', () => {
+    const { svc, version } = setup();
+    const prerequisite = addNode(svc, version, '前置');
+    const dependent = addNode(svc, version, '后继');
+    svc.dispatch({
+      type: 'add_dependency',
+      prerequisiteId: prerequisite,
+      dependentId: dependent,
+    });
+
+    const projection = build(svc);
+    const prerequisiteEntry = itemOf(projection, prerequisite)!;
+    const dependentEntry = itemOf(projection, dependent)!;
+    expect(prerequisiteEntry.wave).toBe(1);
+    expect(dependentEntry.wave).toBe(2);
+    expect(dependentEntry.dependsOn).toEqual([prerequisite]);
+    expect(prerequisiteEntry.assignable).toBe(true);
+  });
+
+  it('前置在版本子树之外且未完成：标 blocked_external，不混入可开工波次', () => {
+    const { svc, version } = setup();
+    const outside = addNode(svc, svc.rootId, '外部前置');
+    const inside = addNode(svc, version, '内部事项');
+    svc.dispatch({ type: 'add_dependency', prerequisiteId: outside, dependentId: inside });
+
+    const projection = build(svc);
+    const entry = projection.blocked.entries.find((candidate) => candidate.itemId === inside)!;
+    expect(entry.blockedExternal).toEqual([outside]);
+    expect(entry.assignable).toBe(false);
+    expect(entry.wave).toBeNull();
+    expect(entry.reasons.map((reason) => reason.code)).toContain('blocked_external');
+    expect(projection.waves.flatMap((wave) => wave.items).map((item) => item.itemId)).not.toContain(
+      inside,
+    );
+    expect(projection.counts.blocked).toBe(1);
+    expect(projection.counts.assignable).toBe(0);
+  });
+
+  it('版本子树内的前置不可开工（cancelled）时标 blocked_internal，不进入波次', () => {
+    const { svc, version } = setup();
+    const cancelled = addNode(svc, version, '取消的前置');
+    svc.dispatch({ type: 'cancel_node', nodeId: cancelled, reason: '不做' });
+    const dependent = addNode(svc, version, '后继');
+    svc.dispatch({ type: 'add_dependency', prerequisiteId: cancelled, dependentId: dependent });
+
+    const projection = build(svc);
+    const entry = projection.blocked.entries.find((candidate) => candidate.itemId === dependent)!;
+    expect(entry.blockedInternal).toEqual([cancelled]);
+    expect(entry.blockedExternal).toEqual([]);
+    expect(projection.counts.completed + projection.counts.cancelled).toBe(1);
+  });
+
+  it('路径冲突：相等或目录前缀重叠不同波，冲突保留共享路径与双方 id', () => {
+    const { svc, version } = setup();
+    const first = addNode(svc, version, '核心目录');
+    const second = addNode(svc, version, '并行文件');
+    declare(svc, first, ['packages/core/src']);
+    declare(svc, second, ['packages/core/src/parallel.ts']);
+
+    const projection = build(svc);
+    expect(itemOf(projection, first)!.wave).toBe(1);
+    expect(itemOf(projection, second)!.wave).toBe(2);
+    expect(projection.conflicts.entries).toHaveLength(1);
+    const conflict = projection.conflicts.entries[0]!;
+    expect(conflict.itemIds).toEqual([first, second]);
+    expect(conflict.kind).toBe('path_overlap');
+    expect(conflict.paths).toEqual(['packages/core/src']);
+    expect(itemOf(projection, first)!.conflicts).toEqual([second]);
+    expect(itemOf(projection, second)!.conflicts).toEqual([first]);
+  });
+
+  it('未声明路径：pathsDeclared=false；同系统内保守串行', () => {
+    const { svc, version } = setup();
+    const system = addNode(svc, version, '系统', { type: 'system' });
+    const first = addNode(svc, version, '同系统 A');
+    const second = addNode(svc, version, '同系统 B');
+    svc.dispatch({ type: 'link_system', nodeId: first, systemId: system });
+    svc.dispatch({ type: 'link_system', nodeId: second, systemId: system });
+
+    const projection = build(svc);
+    expect(itemOf(projection, first)!.pathsDeclared).toBe(false);
+    expect(itemOf(projection, first)!.paths).toEqual([]);
+    expect(itemOf(projection, first)!.wave).toBe(1);
+    expect(itemOf(projection, second)!.wave).toBe(2);
+    expect(projection.conflicts.entries[0]!.kind).toBe('unknown_footprint');
+    expect(projection.conflicts.entries[0]!.systemIds).toEqual([system]);
+  });
+
+  it('未声明路径：跨系统不串行，只给 warning，绝不声称安全', () => {
+    const { svc, version } = setup();
+    const systemA = addNode(svc, version, '系统 A', { type: 'system' });
+    const systemB = addNode(svc, version, '系统 B', { type: 'system' });
+    const crossA = addNode(svc, version, '跨系统 A');
+    const crossB = addNode(svc, version, '跨系统 B');
+    svc.dispatch({ type: 'link_system', nodeId: crossA, systemId: systemA });
+    svc.dispatch({ type: 'link_system', nodeId: crossB, systemId: systemB });
+
+    const projection = build(svc);
+    const warnings = projection.warnings.entries.filter(
+      (warning) =>
+        warning.code === 'unknown_footprint_cross_system' &&
+        warning.itemIds.includes(crossA) &&
+        warning.itemIds.includes(crossB),
+    );
+    expect(warnings).toHaveLength(1);
+    expect(itemOf(projection, crossA)!.wave).toBe(1);
+    expect(itemOf(projection, crossB)!.wave).toBe(1);
+    expect(
+      itemOf(projection, crossA)!.reasons.map((reason) => reason.code),
+    ).toContain('unknown_footprint_cross_system');
+  });
+
+  it('已租 / 有开放回合的事项进入 occupied，含持有人、到期时间与回合 id', () => {
+    const { svc, version } = setup();
+    const leased = addNode(svc, version, '已租事项');
+    const roundItem = addNode(svc, version, '开放回合');
+    const free = addNode(svc, version, '空闲事项');
+    svc.dispatch({ type: 'claim_work', nodeId: leased, session: '会话-1', reason: '开始' });
+    svc.dispatch({ type: 'open_round', itemId: roundItem, intent: '排查', reason: '开始' });
+
+    const projection = build(svc);
+    expect(projection.counts.occupied).toBe(2);
+    expect(projection.counts.assignable).toBe(1);
+    const leasedEntry = projection.occupied.entries.find((entry) => entry.itemId === leased)!;
+    expect(leasedEntry.lease).toMatchObject({
+      holder: 'tester',
+      holderType: 'user',
+      session: '会话-1',
+    });
+    expect(Date.parse(leasedEntry.lease!.expiresAt)).toBeGreaterThan(Date.parse(FIXED_START));
+    expect(leasedEntry.assignable).toBe(false);
+    const roundEntry = projection.occupied.entries.find((entry) => entry.itemId === roundItem)!;
+    expect(roundEntry.openRound?.roundId).toBeTruthy();
+    expect(roundEntry.openRound?.intent).toBe('排查');
+    const waveIds = projection.waves.flatMap((wave) => wave.items.map((item) => item.itemId));
+    expect(waveIds).toEqual([free]);
+  });
+
+  it('逐节上限与显式截断：limit 只截断分节，counts 仍是全量', () => {
+    const { svc, version } = setup();
+    for (const name of ['A', 'B', 'C']) addNode(svc, version, name);
+    const projection = build(svc, 'V0.3', { limit: 1 });
+
+    expect(projection.limit).toBe(1);
+    expect(projection.waves).toHaveLength(1);
+    const wave = projection.waves[0]!;
+    expect(wave.items).toHaveLength(1);
+    expect(wave.total).toBe(3);
+    expect(wave.truncated).toBe(true);
+    expect(projection.counts.assignable).toBe(3);
+    expect(() => build(svc, 'V0.3', { limit: 0 })).toThrowError();
+    expect(() =>
+      build(svc, 'V0.3', { limit: WORK_PARALLEL_LIMIT_MAX + 1 }),
+    ).toThrowError();
+  });
+
+  it('同一 revision 输出稳定；不写 state、不产生事件、不改 revision', () => {
+    const { svc, version } = setup();
+    const item = addNode(svc, version, '事项');
+    declare(svc, item, ['packages/core/src']);
+    const before = JSON.stringify(svc.state);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const first = build(svc);
+    const second = build(svc);
+    expect(second).toEqual(first);
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('Demo：8 个事项（2 个共享路径、1 个依赖、1 个已租）输出 3 个波次与一条冲突解释', () => {
+    const { svc, version } = setup('Demo 项目');
+    const a = addNode(svc, version, 'A 核心目录');
+    const b = addNode(svc, version, 'B 并行模块');
+    const c = addNode(svc, version, 'C 依赖 B');
+    const d = addNode(svc, version, 'D 已租');
+    const e = addNode(svc, version, 'E 协议');
+    const f = addNode(svc, version, 'F 文档');
+    const g = addNode(svc, version, 'G 脚本');
+    const h = addNode(svc, version, 'H API');
+    declare(svc, a, ['packages/core/src']);
+    declare(svc, b, ['packages/core/src/parallel.ts']);
+    declare(svc, c, ['packages/cli/src']);
+    declare(svc, d, ['apps/web']);
+    declare(svc, e, ['packages/schema/src']);
+    declare(svc, f, ['docs']);
+    declare(svc, g, ['scripts']);
+    declare(svc, h, ['packages/api/src']);
+    svc.dispatch({ type: 'add_dependency', prerequisiteId: b, dependentId: c });
+    svc.dispatch({ type: 'claim_work', nodeId: d, reason: '开始' });
+
+    const projection = build(svc);
+    expect(projection.waves.map((wave) => wave.wave)).toEqual([1, 2, 3]);
+    expect(projection.waves.map((wave) => wave.items.length)).toEqual([5, 1, 1]);
+    expect(projection.waves[1]!.items[0]!.itemId).toBe(b);
+    expect(projection.waves[2]!.items[0]!.itemId).toBe(c);
+    expect(projection.occupied.entries.map((entry) => entry.itemId)).toEqual([d]);
+    expect(projection.conflicts.entries).toHaveLength(1);
+    expect(projection.conflicts.entries[0]!.itemIds).toEqual([a, b]);
+    expect(projection.conflicts.entries[0]!.paths).toEqual(['packages/core/src']);
+    expect(projection.counts).toMatchObject({
+      leaves: 8,
+      occupied: 1,
+      assignable: 7,
+      conflicted: 2,
+      waves: 3,
+    });
+    expect(WORK_PARALLEL_REASON_CODES).toContain('path_conflict');
+  });
+});
