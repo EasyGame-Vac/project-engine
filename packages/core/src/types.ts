@@ -314,6 +314,7 @@ export type DomainEventType =
   | 'requirement.recorded'
   | 'decision.recorded'
   | 'decision.resolved'
+  | 'decision.revisited'
   | 'challenge.recorded'
   | 'verification.recorded'
   | 'completion.policy_recorded'
@@ -911,6 +912,17 @@ export interface DecisionResolvedPayload {
   reason: string;
   /** 所选选项声明的命令数；实际执行命令数由投影按同一 planId 核验。 */
   optionCommandCount: number;
+}
+
+/**
+ * decision.revisited 事件 payload。
+ *
+ * 回访只是注意力事实：不重开、不重新裁决、不取代任何决定。
+ * 原因必填，用于审计这次回访为什么发生。
+ */
+export interface DecisionRevisitedPayload {
+  decisionId: string;
+  reason: string;
 }
 
 // ---------------------------------------------------------------------------

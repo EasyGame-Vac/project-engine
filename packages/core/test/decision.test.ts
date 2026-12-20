@@ -4,6 +4,7 @@ import {
   DECISION_OPTION_COMMAND_LIMIT,
   DECISION_SCHEMA_VERSION,
   assertDecisionResolution,
+  assertDecisionRevisit,
   buildDecisions,
   createSystemContext,
   findDecision,
@@ -375,5 +376,126 @@ describe('decision/v1 与 record_decision / resolve_decision', () => {
     expect(error.message).toContain('提案');
     expect(findDecision(svc.state, 'decision:irreversible').status).toBe('open');
     expect(svc.state.items[itemId]!.deletedAt).toBeNull();
+  });
+
+  it('回访只追加 decision.revisited：候选按已记录事件先后派生，回访后消失、后续再有事件才重新出现', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '待推进事项');
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:revisit',
+      title: '是否继续推进',
+      reason: '需要裁决',
+      revisitWhen: '一周后复核',
+      options: [
+        { key: 'go', label: '继续推进', commands: [] },
+        { key: 'stop', label: '停止', commands: [] },
+      ],
+      recommendation: 'go',
+    });
+    svc.dispatch({
+      type: 'resolve_decision',
+      decisionId: 'decision:revisit',
+      optionKey: 'go',
+      reason: '先继续推进',
+    });
+    const resolvedRevision = findDecision(svc.state, 'decision:revisit').resolution!.projectRevision;
+
+    // 裁决后尚无后续项目事件：不是回访候选。
+    expect(findDecision(svc.state, 'decision:revisit').revisitCandidate).toBeNull();
+
+    svc.dispatch({ type: 'change_status', nodeId: itemId, to: 'in_progress' });
+    const afterWrite = findDecision(svc.state, 'decision:revisit');
+    expect(afterWrite.revisits).toEqual([]);
+    expect(afterWrite.lastRevisit).toBeNull();
+    expect(afterWrite.revisitCandidate).toEqual({
+      revisitWhen: '一周后复核',
+      sinceRevision: resolvedRevision,
+      eventCount: 1,
+    });
+
+    const events = svc.dispatch({
+      type: 'revisit_decision',
+      decisionId: 'decision:revisit',
+      reason: '复核仍有效',
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0]!.type).toBe('decision.revisited');
+    expect(events[0]!.payload).toEqual({
+      decisionId: 'decision:revisit',
+      reason: '复核仍有效',
+    });
+
+    const afterRevisit = findDecision(svc.state, 'decision:revisit');
+    expect(afterRevisit.status).toBe('resolved');
+    expect(afterRevisit.revisits).toHaveLength(1);
+    expect(afterRevisit.lastRevisit).toMatchObject({
+      reason: '复核仍有效',
+      projectRevision: events[0]!.projectRevision,
+      eventId: events[0]!.eventId,
+    });
+    expect(afterRevisit.revisitCandidate).toBeNull();
+
+    // 回访之后又有写入：重新成为回访候选，起点是最近一次回访。
+    svc.dispatch({ type: 'set_weight', nodeId: itemId, weight: 2 });
+    expect(findDecision(svc.state, 'decision:revisit').revisitCandidate).toEqual({
+      revisitWhen: '一周后复核',
+      sinceRevision: events[0]!.projectRevision,
+      eventCount: 1,
+    });
+
+    // 新决定取代旧决定后，旧决定不再进入回访候选，也不能再回访。
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:replacement',
+      title: '改为停止',
+      reason: '情况变化',
+      options: [{ key: 'stop', label: '停止', commands: [] }],
+      supersedes: ['decision:revisit'],
+    });
+    const superseded = findDecision(svc.state, 'decision:revisit');
+    expect(superseded.status).toBe('superseded');
+    expect(superseded.supersededBy).toBe('decision:replacement');
+    expect(superseded.revisitCandidate).toBeNull();
+    expect(
+      catchDomainError(() =>
+        svc.dispatch({
+          type: 'revisit_decision',
+          decisionId: 'decision:revisit',
+          reason: '不应允许',
+        }),
+      ).code,
+    ).toBe('INVALID_TRANSITION');
+  });
+
+  it('revisit_decision 校验决定存在与原因必填，非法输入不追加事件', () => {
+    const svc = makeService();
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:check',
+      title: '校验回访',
+      reason: '需要裁决',
+      options: [{ key: 'a', label: '选项 A', commands: [] }],
+    });
+    const revisionBefore = svc.revision;
+    const eventCountBefore = svc.state.events.length;
+
+    expect(
+      catchDomainError(() =>
+        svc.dispatch({ type: 'revisit_decision', decisionId: 'decision:missing', reason: '原因' }),
+      ).code,
+    ).toBe('NODE_NOT_FOUND');
+    expect(
+      catchDomainError(() =>
+        svc.dispatch({ type: 'revisit_decision', decisionId: 'decision:check', reason: '   ' }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() =>
+        assertDecisionRevisit(svc.state, { decisionId: 'decision:check', reason: '' }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(svc.revision).toBe(revisionBefore);
+    expect(svc.state.events).toHaveLength(eventCountBefore);
   });
 });

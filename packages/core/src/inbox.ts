@@ -84,7 +84,7 @@ export const INBOX_PROJECT_SCOPE_NAME = '项目级' as const;
  *   未确认 warning → warning；contract_missing 只是提示，不进入队列）；
  * - scope_drift：对账漂移的范围决定状态（只有未解释漂移 → warning；
  *   失效决定 → warning 并提示重新决定；已解释漂移不进入队列）；
- * - decision：未裁决的开放决定（固定 info，只提示知晓，不阻断）。
+ * - decision：未裁决的开放决定与满足条件的已裁决回访候选（固定 info，只提示知晓，不阻断）。
  */
 export type InboxEntryType =
   | 'finding'
@@ -837,6 +837,36 @@ function decisionEntry(decision: DecisionRecord, generatedAt: string): InboxEntr
     }`,
     closeHint: `rdhub decide resolve ${decision.decisionId} --option <key> --reason <原因>；查看简报：rdhub decide context --target decision:${decision.decisionId}`,
     since: decision.recordedAt,
+    ageDays: age,
+  };
+}
+
+/**
+ * 回访条目：已裁决、带 revisitWhen 且其后确有项目事件的决定。
+ *
+ * 仍复用 decision 类型（同一决定不会同时是 open 与回访候选），固定 info；
+ * 消息只报回访条件与已记录后续事件数，不判断条件语义，也不阻断任何命令。
+ */
+function decisionRevisitEntry(decision: DecisionRecord, generatedAt: string): InboxEntry | null {
+  const candidate = decision.revisitCandidate;
+  if (candidate === null) return null;
+  const heading = decision.title ?? decision.question ?? decision.decisionId;
+  const since =
+    decision.lastRevisit?.revisitedAt ?? decision.resolution?.resolvedAt ?? decision.recordedAt;
+  const age = ageDaysOf(since, generatedAt);
+  return {
+    entityId: decision.decisionId,
+    target: { kind: 'decision', id: decision.decisionId },
+    type: 'decision',
+    severity: 'info',
+    versionId: null,
+    versionName: INBOX_PROJECT_SCOPE_NAME,
+    sourceId: 'decision_revisit',
+    message: `已裁决决定「${heading}」可回访：条件「${candidate.revisitWhen}」，其后 ${candidate.eventCount} 条事件（自 revision ${candidate.sinceRevision} 起），${
+      age === null ? '时间未知' : `已过 ${age} 天`
+    }`,
+    closeHint: `rdhub decide revisit ${decision.decisionId} --reason <原因>；查看简报：rdhub decide context --target decision:${decision.decisionId}`,
+    since,
     ageDays: age,
   };
 }
@@ -1638,11 +1668,17 @@ export function buildInbox(state: ProjectState, options: BuildInboxOptions): Inb
     entries.push(inquiryEntry(state, inquiry, options.generatedAt));
   }
 
-  // 未裁决决定独立于版本任务台收集一次：只收 open 决定，已裁决 / 被取代不进入。
+  // 决定独立于版本任务台收集一次：open 决定进入未裁决条目；
+  // resolved 且满足回访候选的进入回访条目；被取代的决定两者都不进入。
   const decisions = projectDecisions(state);
   for (const decision of decisions) {
-    if (decision.status !== 'open') continue;
-    entries.push(decisionEntry(decision, options.generatedAt));
+    if (decision.status === 'open') {
+      entries.push(decisionEntry(decision, options.generatedAt));
+      continue;
+    }
+    if (decision.status !== 'resolved') continue;
+    const revisitEntry = decisionRevisitEntry(decision, options.generatedAt);
+    if (revisitEntry !== null) entries.push(revisitEntry);
   }
 
   const deduped = dedupeByEntity(entries.sort(compareEntries));

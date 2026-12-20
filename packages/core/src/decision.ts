@@ -22,6 +22,7 @@ import type {
   DecisionOptionRecord,
   DecisionRecordedPayload,
   DecisionResolvedPayload,
+  DecisionRevisitedPayload,
   DomainEvent,
   ProjectState,
   ProposalDiffSummary,
@@ -38,6 +39,9 @@ export const DECISION_RECORDED_EVENT_TYPE = 'decision.recorded' as const;
 
 /** decision.resolved 事件类型；与 DomainEventType 保持一致。 */
 export const DECISION_RESOLVED_EVENT_TYPE = 'decision.resolved' as const;
+
+/** decision.revisited 事件类型；与 DomainEventType 保持一致。 */
+export const DECISION_REVISITED_EVENT_TYPE = 'decision.revisited' as const;
 
 /** 单份决策的选项数上限（至少 1 条）。 */
 export const DECISION_OPTION_LIMIT = 5;
@@ -69,6 +73,7 @@ export const DECISION_REVISIT_WHEN_MAX_LENGTH = 500;
 export const DECISION_FORBIDDEN_NESTED_COMMANDS: ReadonlySet<Command['type']> = new Set([
   'record_decision',
   'resolve_decision',
+  'revisit_decision',
   'record_proposal',
   'resolve_proposal',
 ]);
@@ -82,6 +87,7 @@ export const DECISION_IRREVERSIBLE_COMMANDS: ReadonlySet<Command['type']> = new 
   'cancel_node',
   'delete_node',
   'resolve_decision',
+  'revisit_decision',
   'record_decision',
   'record_proposal',
   'resolve_proposal',
@@ -899,6 +905,54 @@ export function assertDecisionResolution(
   };
 }
 
+export interface DecisionRevisitInput {
+  decisionId: string;
+  reason: string;
+}
+
+export interface DecisionRevisitResult {
+  payload: DecisionRevisitedPayload;
+  decision: DecisionRecord;
+}
+
+/**
+ * revisit 命令层的唯一校验入口：
+ * - 决策必须存在；
+ * - 已被取代的决策不能回访（回访不重开、不取代、不改变状态）；
+ * - 原因必填，只追加 decision.revisited 事件。
+ */
+export function assertDecisionRevisit(
+  state: ProjectState,
+  input: DecisionRevisitInput,
+): DecisionRevisitResult {
+  const record = input as unknown as Record<string, unknown>;
+  const decisionId = requiredId(
+    record,
+    'decisionId',
+    'revisit_decision.decisionId',
+    DECISION_ID_MAX_LENGTH,
+    DECISION_ID_PATTERN,
+  );
+  const reason = requiredText(
+    record,
+    'reason',
+    'revisit_decision.reason',
+    DECISION_REASON_MAX_LENGTH,
+  );
+  const decision = findDecision(state, decisionId);
+  if (decision.status === 'superseded' || decision.supersededBy !== null) {
+    throw new DomainError(
+      'INVALID_TRANSITION',
+      `决策已被取代，不能回访：${decisionId}（被 ${decision.supersededBy ?? '未知决策'} 取代）`,
+      { decisionId, status: decision.status, supersededBy: decision.supersededBy },
+    );
+  }
+  return {
+    payload: { decisionId: decision.decisionId, reason },
+    decision,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // decision/v1：只读投影
 // ---------------------------------------------------------------------------
@@ -924,6 +978,30 @@ export interface DecisionResolution {
   commandCountMatches: boolean | null;
 }
 
+/** 一次已记录的回访：只追加事实，不改变决定状态或裁决。 */
+export interface DecisionRevisit {
+  reason: string;
+  eventId: string;
+  projectRevision: number;
+  revisitedAt: string;
+  actorId: string;
+  actorType: ActorType;
+}
+
+/**
+ * 回访候选：已裁决、带 revisitWhen、且在其后确有项目事件。
+ *
+ * 只看已记录事件的先后与数量，不判断回访条件的语义；
+ * 已有回访时，起点为最近一次回访（之后又有新事件才重新进入候选）。
+ */
+export interface DecisionRevisitCandidate {
+  revisitWhen: string;
+  /** 计数起点 revision：最近一次回访，否则为裁决事件。 */
+  sinceRevision: number;
+  /** 起点之后的项目事件数（严格大于 0 才成为候选）。 */
+  eventCount: number;
+}
+
 export interface DecisionRecord extends DecisionRecordedPayload {
   projectId: string;
   eventId: string;
@@ -934,6 +1012,12 @@ export interface DecisionRecord extends DecisionRecordedPayload {
   status: DecisionStatus;
   resolution: DecisionResolution | null;
   supersededBy: string | null;
+  /** 该决定的回访事件，按 revision / eventId 升序。 */
+  revisits: DecisionRevisit[];
+  /** 最近一次回访；没有时为 null。 */
+  lastRevisit: DecisionRevisit | null;
+  /** 回访候选；不满足条件时为 null。 */
+  revisitCandidate: DecisionRevisitCandidate | null;
 }
 
 export interface DecisionCounts {
@@ -1071,6 +1155,34 @@ function parsedResolvedPayload(event: DomainEvent): ParsedResolved {
   }
 }
 
+function parsedRevisitedPayload(event: DomainEvent): DecisionRevisitedPayload {
+  try {
+    const payload = event.payload;
+    const decisionId = requiredId(
+      payload,
+      'decisionId',
+      'payload.decisionId',
+      DECISION_ID_MAX_LENGTH,
+      DECISION_ID_PATTERN,
+    );
+    const reason = requiredText(
+      payload,
+      'reason',
+      'payload.reason',
+      DECISION_REASON_MAX_LENGTH,
+    );
+    return { decisionId, reason };
+  } catch (error) {
+    if (error instanceof DomainError) throw eventInvalid(event, error.message);
+    throw error;
+  }
+}
+
+function eventAfter(a: DomainEvent, revision: number, eventId: string): boolean {
+  if (a.projectRevision !== revision) return a.projectRevision > revision;
+  return a.eventId > eventId;
+}
+
 function executedCommandCount(
   events: readonly DomainEvent[],
   resolution: DecisionResolution,
@@ -1114,9 +1226,28 @@ export function projectDecisions(state: ProjectState): DecisionRecord[] {
         status: 'open',
         resolution: null,
         supersededBy: null,
+        revisits: [],
+        lastRevisit: null,
+        revisitCandidate: null,
       };
       drafts.push(draft);
       byId.set(payload.decisionId, draft);
+      continue;
+    }
+    if (event.type === DECISION_REVISITED_EVENT_TYPE) {
+      const payload = parsedRevisitedPayload(event);
+      const draft = byId.get(payload.decisionId);
+      if (draft === undefined) {
+        throw eventInvalid(event, `回访引用了不存在的决策：${payload.decisionId}`);
+      }
+      draft.revisits.push({
+        reason: payload.reason,
+        eventId: event.eventId,
+        projectRevision: event.projectRevision,
+        revisitedAt: event.occurredAt,
+        actorId: event.actorId,
+        actorType: event.actorType,
+      });
       continue;
     }
     if (event.type !== DECISION_RESOLVED_EVENT_TYPE) continue;
@@ -1200,7 +1331,30 @@ export function projectDecisions(state: ProjectState): DecisionRecord[] {
         : resolution !== null
           ? 'resolved'
           : 'open';
-    return { ...draft, status, resolution };
+    const revisits = [...draft.revisits].sort(
+      (left, right) =>
+        left.projectRevision - right.projectRevision || left.eventId.localeCompare(right.eventId),
+    );
+    const lastRevisit = revisits.at(-1) ?? null;
+    let revisitCandidate: DecisionRevisitCandidate | null = null;
+    if (status === 'resolved' && resolution !== null && draft.revisitWhen !== null) {
+      const anchorRevision = lastRevisit?.projectRevision ?? resolution.projectRevision;
+      const anchorEventId = lastRevisit?.eventId ?? resolution.eventId;
+      let eventCount = 0;
+      for (const event of state.events) {
+        if (event.projectId !== state.project.id) continue;
+        if (!eventAfter(event, anchorRevision, anchorEventId)) continue;
+        eventCount += 1;
+      }
+      if (eventCount > 0) {
+        revisitCandidate = {
+          revisitWhen: draft.revisitWhen,
+          sinceRevision: anchorRevision,
+          eventCount,
+        };
+      }
+    }
+    return { ...draft, status, resolution, revisits, lastRevisit, revisitCandidate };
   });
 
   return records.sort(

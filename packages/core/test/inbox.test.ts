@@ -7,6 +7,7 @@ import {
   buildHandoff,
   buildInbox,
   buildMissionBoard,
+  buildProjectMemory,
   buildWorkBrief,
   buildWorkReconcile,
   createSequentialIds,
@@ -1894,5 +1895,90 @@ describe('判断队列：未裁决决定 decision', () => {
     expect(resolved?.message).toContain('路径 A');
     expect(resolved?.message).toContain('选择路径 A');
     expectConsistent(result);
+  });
+
+  it('回访条目：已裁决且带 revisitWhen 的决定在后续写入后出现，回访后消失，被取代后不再出现', () => {
+    const svc = makeService();
+    const itemId = addNode(svc, svc.rootId, '待推进事项');
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:revisit',
+      title: '选择推进路径',
+      reason: '需要人裁决',
+      revisitWhen: '一周后复核',
+      options: [
+        { key: 'a', label: '路径 A', commands: [] },
+        { key: 'b', label: '路径 B', commands: [] },
+      ],
+    });
+    svc.dispatch({
+      type: 'resolve_decision',
+      decisionId: 'decision:revisit',
+      optionKey: 'a',
+      reason: '选择路径 A',
+    });
+
+    // 裁决后尚无后续事件：不产生回访条目。
+    expect(inbox(svc.state).entries.some((entry) => entry.entityId === 'decision:revisit')).toBe(
+      false,
+    );
+
+    svc.dispatch({ type: 'change_status', nodeId: itemId, to: 'in_progress' });
+    const appeared = inbox(svc.state);
+    const entry = appeared.entries.find((candidate) => candidate.entityId === 'decision:revisit');
+    expect(entry).toMatchObject({
+      target: { kind: 'decision', id: 'decision:revisit' },
+      type: 'decision',
+      severity: 'info',
+      versionId: null,
+      versionName: INBOX_PROJECT_SCOPE_NAME,
+      sourceId: 'decision_revisit',
+    });
+    expect(entry?.message).toContain('一周后复核');
+    expect(entry?.message).toContain('其后 1 条事件');
+    expect(entry?.closeHint).toContain(
+      'rdhub decide revisit decision:revisit --reason <原因>',
+    );
+    expectConsistent(appeared);
+
+    svc.dispatch({
+      type: 'revisit_decision',
+      decisionId: 'decision:revisit',
+      reason: '复核仍有效',
+    });
+    expect(inbox(svc.state).entries.some((entry) => entry.entityId === 'decision:revisit')).toBe(
+      false,
+    );
+
+    svc.dispatch({ type: 'set_weight', nodeId: itemId, weight: 2 });
+    expect(inbox(svc.state).entries.some((entry) => entry.entityId === 'decision:revisit')).toBe(
+      true,
+    );
+
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:replacement',
+      title: '改为路径 B',
+      reason: '情况变化',
+      options: [{ key: 'b', label: '路径 B', commands: [] }],
+      supersedes: ['decision:revisit'],
+    });
+    const afterSupersede = inbox(svc.state);
+    expect(
+      afterSupersede.entries.some((entry) => entry.entityId === 'decision:revisit'),
+    ).toBe(false);
+
+    const allMemory = buildProjectMemory(svc.state, {
+      generatedAt: GENERATED_AT,
+      status: 'all',
+    });
+    const oldMemory = allMemory.entries.find(
+      (entry) => entry.source.type === 'decision_record' && entry.source.id === 'decision:revisit',
+    );
+    const newMemory = allMemory.entries.find(
+      (entry) => entry.source.type === 'decision_record' && entry.source.id === 'decision:replacement',
+    );
+    expect(oldMemory?.status).toBe('superseded');
+    expect(oldMemory?.supersededBy).toBe(newMemory?.id);
   });
 });

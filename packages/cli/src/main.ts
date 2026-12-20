@@ -36,6 +36,7 @@ import {
   WORK_RECONCILE_CODES,
   ProjectCalculator,
   assertDecisionResolution,
+  assertDecisionRevisit,
   assertProposalApplicable,
   buildAcceptanceContext,
   buildAcceptanceProposalCommand,
@@ -308,6 +309,8 @@ const HELP = `研发中台 CLI（rdhub）
   decide resolve <决策> --option <key> --reason <原因> [--dry-run] [--json]
                                        裁决并同批执行所选选项的可逆命令（整批原子）；
                                        含不可逆命令的选项只能转提案；--dry-run 先展示将执行的命令
+  decide revisit <决策> --reason <原因> [--json]
+                                       回访已裁决决定：只追加 decision.revisited，不重开 / 不裁决 / 不取代
   decide context [--target <kind:id>] [--version <版本>] [--limit N] [--json]
                                        决定简报 decision-context/v1：目标 / 问题 / 事实（稳定引用）/
                                        可逆与不可逆选项 / 推荐 / 既有决定 / 开放问询与提案 /
@@ -759,7 +762,7 @@ function decisionCommandLabel(command: Command): string {
 }
 
 /** 决策变更集 id：常规情况下稳定可读；超长时退回随机 id，避免超过 planId 协议上限。 */
-function decisionPlanId(kind: 'record' | 'resolve', decisionId: string): string {
+function decisionPlanId(kind: 'record' | 'resolve' | 'revisit', decisionId: string): string {
   const candidate = `decide:${decisionId}:${kind}`;
   return candidate.length <= 128 ? candidate : `decide:${kind}:${randomUUID()}`;
 }
@@ -829,6 +832,16 @@ function renderDecisionProjection(projection: DecisionProjection): string {
       } else {
         lines.push('  选项命令：无（仅记录裁决）');
       }
+    }
+    if (decision.lastRevisit !== null) {
+      lines.push(
+        `  最近回访：r${decision.lastRevisit.projectRevision} · ${decision.lastRevisit.actorId}（${decision.lastRevisit.actorType}）· ${decision.lastRevisit.revisitedAt} · 原因：${decision.lastRevisit.reason}`,
+      );
+    }
+    if (decision.revisitCandidate !== null) {
+      lines.push(
+        `  回访候选：条件「${decision.revisitCandidate.revisitWhen}」· 其后 ${decision.revisitCandidate.eventCount} 条事件`,
+      );
     }
     if (decision.supersededBy !== null) {
       lines.push(`  被取代：${decision.supersededBy}`);
@@ -5868,6 +5881,58 @@ const handlers: Record<string, Handler> = {
       );
     }
     lines.push(`  变更集：${planId}`, '  读回：rdhub decide');
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 回访决策：本地校验存在 / 未被取代 / 原因必填后，只追加一条 decision.revisited。
+   * 不重开、不重新裁决、不取代任何决定；回访候选由 core 投影按事件先后派生。
+   */
+  async 'decide revisit'(ctx, args) {
+    const ref = args.positionals[0];
+    const reason = flagString(args.flags, 'reason');
+    if (!ref || reason === undefined) {
+      fail('用法：rdhub decide revisit <决策> --reason <原因> [--json]');
+    }
+    const { project, state } = await loadModel(ctx, args);
+    let revisited: ReturnType<typeof assertDecisionRevisit>;
+    try {
+      revisited = assertDecisionRevisit(state, { decisionId: ref, reason });
+    } catch (error) {
+      return failDomain(error);
+    }
+    const command: Command = {
+      type: 'revisit_decision',
+      decisionId: revisited.payload.decisionId,
+      reason: revisited.payload.reason,
+    };
+    const planId = decisionPlanId('revisit', revisited.payload.decisionId);
+    const request = {
+      commands: [command],
+      expectedRevision: state.project.revision,
+      planId,
+      reason: revisited.payload.reason,
+    };
+    const result = await ctx.client.commandBatch(project.id, request);
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        decisionId: revisited.payload.decisionId,
+        reason: revisited.payload.reason,
+        planId,
+        startRevision: result.startRevision,
+        revision: result.revision,
+        commands: result.commands,
+      });
+      return;
+    }
+    const lines = [
+      `已记录回访：${revisited.payload.decisionId}`,
+      `  原因：${revisited.payload.reason}`,
+      `  revision：${result.startRevision} → ${result.revision}`,
+      `  变更集：${planId}`,
+      '  读回：rdhub decide',
+    ];
     process.stdout.write(`${lines.join('\n')}\n`);
   },
 

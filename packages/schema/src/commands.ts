@@ -749,6 +749,12 @@ const resolveDecisionSchema = z.object({
   reason: z.string().trim().min(1).max(500),
 });
 
+const revisitDecisionSchema = z.object({
+  type: z.literal('revisit_decision'),
+  decisionId: decisionIdSchema,
+  reason: z.string().trim().min(1).max(500),
+});
+
 function addDuplicateIssues(
   values: readonly string[] | undefined,
   path: string,
@@ -775,6 +781,7 @@ export const commandSchema = z
     resolveProposalSchema,
     recordDecisionSchema,
     resolveDecisionSchema,
+    revisitDecisionSchema,
   ])
   .superRefine((value, ctx) => {
     if (

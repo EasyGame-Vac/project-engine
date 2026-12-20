@@ -136,7 +136,11 @@ import {
   itemParentId,
   tryGetItem,
 } from './graph.js';
-import { assertDecisionDraft, assertDecisionResolution } from './decision.js';
+import {
+  assertDecisionDraft,
+  assertDecisionResolution,
+  assertDecisionRevisit,
+} from './decision.js';
 import { assertProposalDraft, assertProposalResolution } from './proposal.js';
 import { projectMemoryEntries } from './memory.js';
 import {
@@ -711,6 +715,13 @@ export type Command =
       decisionId: string;
       /** 必须命中该决策的选项 key。 */
       optionKey: string;
+      /** 去空白后 1–500 字。 */
+      reason: string;
+    }
+  | {
+      type: 'revisit_decision';
+      /** 必须命中已存在且未被取代的决策。 */
+      decisionId: string;
       /** 去空白后 1–500 字。 */
       reason: string;
     };
@@ -4619,6 +4630,16 @@ export function execute(
       return commit(
         state,
         [draftEvent('decision.resolved', null, { ...resolved.payload }, resolved.payload.reason)],
+        ctx,
+      );
+    }
+
+    case 'revisit_decision': {
+      // 回访只是注意力事实：只追加 decision.revisited，不重开 / 不裁决 / 不取代。
+      const revisited = assertDecisionRevisit(state, command);
+      return commit(
+        state,
+        [draftEvent('decision.revisited', null, { ...revisited.payload }, revisited.payload.reason)],
         ctx,
       );
     }
