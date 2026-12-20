@@ -28,6 +28,7 @@ import {
   INQUIRY_REASON_MAX_LENGTH,
   INQUIRY_SCOPES,
   INTAKE_ENTITY_KINDS,
+  OUTCOME_STATUSES,
   PROPOSAL_COMMAND_LIMIT,
   PROMISE_PROOF_LIMIT_MAX,
   REALITY_REASON_MAX_LENGTH,
@@ -106,6 +107,7 @@ import {
   buildMissionBoard,
   buildParallelContext,
   buildParallelProposalCommand,
+  buildPlanOutcome,
   buildProjectMemory,
   buildPromiseProof,
   buildPromiseProposalCommand,
@@ -220,6 +222,7 @@ import {
   type AssumptionEntry,
   type AssumptionStatus,
   type ItemReadModel,
+  type PlanOutcome,
   type ProposalRecord,
   type VersionDraft,
   type VersionDraftGap,
@@ -697,6 +700,9 @@ const HELP = `研发中台 CLI（rdhub）
                                        应用已批准且未应用的提案（整批原子；--dry-run 只预演）
   plan proposals [--json]               列出提案状态（只读投影，最新在前）
   plan log [--limit N]                  按变更集 id 聚合事件流（只读审计，不支持回滚）
+  outcome <提案> [--json]              提案回执 plan-outcome/v1：已应用提案写下的引用现状
+                                        （closed / open / unknown、closedBy、依据 revision）与
+                                        不可复核命令计数（只读，不写库）
   move <节点> <新父节点>                移动节点到新父节点（保留历史与验收条件）
   progress <节点> <0-100>               人工进度（仅叶节点）
   status <节点> <状态>                  状态：not_started/in_progress/review/paused
@@ -6371,6 +6377,40 @@ function renderPromiseProof(proof: PromiseProof): string {
 }
 
 type Handler = (ctx: Ctx, args: ParsedArgs) => Promise<void>;
+
+/** 提案回执的人读输出：提案头 → 状态分组 → 计数 → 固定边界声明。 */
+function renderPlanOutcome(outcome: PlanOutcome): string {
+  const { proposal } = outcome;
+  const lines: string[] = [
+    `提案回执 ${outcome.schemaVersion}：${proposal.proposalId}（变更集 ${proposal.planId}）`,
+    `  状态：${PROPOSAL_STATUS_LABEL[proposal.status]}  revision ${outcome.revision}  基线 ${proposal.baselineRevision}` +
+      (proposal.appliedRevision === null ? '' : `  应用 revision ${proposal.appliedRevision}`),
+    `  原因：${proposal.reason}`,
+    `  命令：${proposal.commandCount} 条`,
+  ];
+  if (outcome.state === 'not_applied') {
+    lines.push(`  未应用：${outcome.notAppliedReason ?? '提案未应用'}；不构建回执。`);
+    lines.push(`  边界：${outcome.boundary}`);
+    return lines.join('\n');
+  }
+  for (const status of OUTCOME_STATUSES) {
+    const targets = outcome.targets.filter((target) => target.status === status);
+    lines.push(`[${status}] ${targets.length}`);
+    for (const target of targets) {
+      lines.push(`  ${target.ref}  ${target.label}`);
+      lines.push(
+        `    ${target.status}${target.closedBy === null ? '' : `/${target.closedBy}`}` +
+          `  revision ${target.basisRevision ?? '-'}  ${target.detail}`,
+      );
+    }
+  }
+  lines.push(
+    `  计数：targets ${outcome.counts.targets} / closed ${outcome.counts.closed} / open ${outcome.counts.open}` +
+      ` / unknown ${outcome.counts.unknown} / 不可复核命令 ${outcome.unobservableCommands}`,
+  );
+  lines.push(`  边界：${outcome.boundary}`);
+  return lines.join('\n');
+}
 
 const handlers: Record<string, Handler> = {
   async login(ctx, args) {
@@ -14670,6 +14710,27 @@ const handlers: Record<string, Handler> = {
       .map(({ types, ...group }) => ({ ...group, types: [...types].sort() }))
       .sort((a, b) => b.endRevision - a.endRevision);
     print(output);
+  },
+
+  /**
+   * 提案回执：只读投影，回答「这份提案写下的引用现在是什么状态」。
+   * generatedAt 注入 project.updatedAt，today 由其日期部分派生，保证同一 revision 输出稳定。
+   */
+  async outcome(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub outcome <提案> [--json]');
+    const { state } = await loadModel(ctx, args);
+    let outcome: PlanOutcome;
+    try {
+      outcome = buildPlanOutcome(state, ref, { generatedAt: state.project.updatedAt });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(outcome);
+      return;
+    }
+    process.stdout.write(`${renderPlanOutcome(outcome)}\n`);
   },
 
   async move(ctx, args) {

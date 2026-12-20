@@ -34,6 +34,7 @@ export * from './experience.js';
 export * from './experience-cover.js';
 export * from './capture.js';
 export * from './proposal.js';
+export * from './outcome.js';
 export * from './brief.js';
 export * from './work.js';
 export * from './assignment.js';
