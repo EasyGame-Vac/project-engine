@@ -8,13 +8,18 @@ import {
   agendaBundleId,
   buildAgenda,
   buildInbox,
+  createSequentialIds,
+  createSystemContext,
+  execute,
   isIrreversibleAgendaCommand,
+  simulatePlan,
   type Agenda,
   type BuildAgendaOptions,
+  type Command,
   type InboxTargetKind,
   type ProjectState,
 } from '../src/index.js';
-import { addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
+import { FIXED_START, addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
@@ -473,5 +478,121 @@ describe('判断议程 agenda/v1', () => {
 
     const nextDay = agenda(svc.state, { generatedAt: '2026-12-02T00:00:00.000Z' });
     expect(bundleOf(nextDay, 'risk', risk)?.severity).toBe('blocking');
+  });
+});
+
+describe('判断议程 outcome_repeated', () => {
+  let agendaSeq = 0;
+  let clockMs = Date.parse(FIXED_START);
+
+  /** 单调时钟：检查之后的改动必须严格更新，时效锚点才能生效。 */
+  function tick(): string {
+    clockMs += 60_000;
+    return new Date(clockMs).toISOString();
+  }
+
+  function agendaContext(state: ProjectState, plan?: { id: string; reason: string }) {
+    agendaSeq += 1;
+    return createSystemContext({
+      ids: createSequentialIds(agendaSeq * 10_000),
+      clock: tick,
+      actor: { id: 'tester', type: 'user' },
+      ...(plan === undefined ? {} : { plan }),
+    });
+  }
+
+  function runAgenda(
+    state: ProjectState,
+    command: Command,
+    plan?: { id: string; reason: string },
+  ): ProjectState {
+    return execute(state, command, agendaContext(state, plan)).state;
+  }
+
+  function applyAgendaProposal(
+    state: ProjectState,
+    commands: Command[],
+    seq: number,
+  ): ProjectState {
+    const proposalId = `proposal-agenda-${seq}`;
+    const planId = `plan-agenda-${seq}`;
+    let next = runAgenda(state, {
+      type: 'record_proposal',
+      proposalId,
+      planId,
+      baselineRevision: state.project.revision,
+      reason: '重复推进',
+      commands,
+      check: { blocking: 0, warning: 0, findings: [] },
+      diff: { added: commands.length, updated: 0, removed: 0 },
+    });
+    next = runAgenda(next, {
+      type: 'resolve_proposal',
+      proposalId,
+      decision: 'approve',
+      reason: '同意',
+    });
+    const simulation = simulatePlan(
+      next,
+      commands,
+      agendaContext(next, { id: planId, reason: '重复推进' }),
+    );
+    if (!simulation.ok) {
+      const failure = simulation.failure!;
+      throw new Error(`应用失败：${failure.type}（${failure.code}）${failure.message}`);
+    }
+    return simulation.state;
+  }
+
+  it('重复推进：target 为版本，TYPE_LABEL 固定，原生选项打开可逆台账并被推荐', () => {
+    const svc = makeService('议程重复');
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    svc.dispatch({ type: 'set_progress', nodeId: item, value: 0 });
+    mount(svc, version, [item]);
+    const criterion = addCriterion(svc, item);
+    const command: Command = {
+      type: 'record_check',
+      nodeId: item,
+      criterionId: criterion,
+      command: 'pnpm test',
+      exitCode: 0,
+    };
+    let state = applyAgendaProposal(svc.state, [command], 1);
+    state = applyAgendaProposal(state, [command], 2);
+    state = runAgenda(state, {
+      type: 'update_criterion',
+      nodeId: item,
+      criterionId: criterion,
+      description: '测试通过（新）',
+    });
+    const ref = `check:${item}:${criterion}`;
+
+    // 最后才定义预期：避免「预期之后仍有变更」的 finding 抢走版本 bundle 的主类型。
+    state = runAgenda(state, {
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: '预期',
+    });
+
+    const result = agenda(state);
+    const bundle = bundleOf(result, 'version', version)!;
+    expect(bundle.type).toBe('outcome_repeated');
+    expect(bundle.severity).toBe('warning');
+    expect(bundle.title).toBe('V0.1 · 推进回执重复');
+
+    const option = bundle.options.find((candidate) => candidate.label === '打开推进回执')!;
+    expect(option).toMatchObject({
+      type: 'outcome_repeated',
+      command: `rdhub outcome --version ${version} --ref ${ref}`,
+      irreversible: false,
+      note: null,
+    });
+    expect(isIrreversibleAgendaCommand(option.command!)).toBe(false);
+    expect(bundle.recommended).toEqual({
+      entityId: option.entityId,
+      label: '打开推进回执',
+      command: `rdhub outcome --version ${version} --ref ${ref}`,
+    });
   });
 });

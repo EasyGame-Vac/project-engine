@@ -18,6 +18,11 @@ import {
   type MissionFinding,
   type MissionRound,
 } from './mission.js';
+import {
+  OUTCOME_REPEAT_THRESHOLD,
+  buildOutcomeLedger,
+  type OutcomeLedgerEntry,
+} from './outcome.js';
 import { planMetaOfEvent } from './plan.js';
 import { projectProposals } from './proposal.js';
 import {
@@ -85,6 +90,8 @@ export const INBOX_PROJECT_SCOPE_NAME = '项目级' as const;
  * - scope_drift：对账漂移的范围决定状态（只有未解释漂移 → warning；
  *   失效决定 → warning 并提示重新决定；已解释漂移不进入队列）；
  * - decision：未裁决的开放决定与满足条件的已裁决回访候选（固定 info，只提示知晓，不阻断）。
+ * - outcome_repeated：同一引用在已应用提案里被反复尝试且最近连续未关闭
+ *   （连续 2 次 warning，≥3 次 blocking；只是注意力，不阻断任何命令）。
  */
 export type InboxEntryType =
   | 'finding'
@@ -98,7 +105,8 @@ export type InboxEntryType =
   | 'inquiry'
   | 'contract_deviation'
   | 'scope_drift'
-  | 'decision';
+  | 'decision'
+  | 'outcome_repeated';
 
 /** 固定类型顺序。 */
 export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
@@ -114,6 +122,7 @@ export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
   'contract_deviation',
   'scope_drift',
   'decision',
+  'outcome_repeated',
 ];
 
 /**
@@ -871,6 +880,33 @@ function decisionRevisitEntry(decision: DecisionRecord, generatedAt: string): In
   };
 }
 
+/**
+ * 重复推进条目：同一引用被多次尝试且最近连续未关闭。
+ *
+ * 只消费 outcome-ledger/v1 的聚合（attemptCount / consecutiveOpen / lastStatus…），
+ * 不重算检查、审查或验收状态；严重度只是注意力级别：
+ * 连续 2 次未关闭为 warning，超过阈值（≥3）为 blocking，但不阻断任何命令。
+ */
+function outcomeRepeatedEntry(
+  version: { id: string; name: string },
+  entry: OutcomeLedgerEntry,
+): InboxEntry {
+  const closedBy = entry.lastClosedBy === null ? '' : `/${entry.lastClosedBy}`;
+  return {
+    entityId: `outcome_repeated:${version.id}:${entry.ref}`,
+    target: { kind: 'version', id: version.id },
+    type: 'outcome_repeated',
+    severity: entry.consecutiveOpen > OUTCOME_REPEAT_THRESHOLD ? 'blocking' : 'warning',
+    versionId: version.id,
+    versionName: version.name,
+    sourceId: entry.ref,
+    message: `同一引用「${entry.ref}」已有 ${entry.attemptCount} 次已应用尝试，最近连续 ${entry.consecutiveOpen} 次未关闭（最新 ${entry.lastStatus}${closedBy} · ${entry.lastPlanId}）`,
+    closeHint: `rdhub outcome --version ${version.id} --ref ${entry.ref} 查看推进回执`,
+    since: null,
+    ageDays: null,
+  };
+}
+
 /** 全部未回答问询；limit 用事件数 + 1，保证不因列表上限漏掉范围过滤前的条目。 */
 function openInquiriesOf(state: ProjectState): InquiryEntry[] {
   const eventCount = Array.isArray(state.events) ? state.events.length : 0;
@@ -1440,6 +1476,15 @@ function entriesOfBoard(
   // 对账漂移与范围决定：与 alignment / brief 共用 effectiveScope，不重算匹配规则。
   entries.push(...scopeDriftEntries(state, board, options.generatedAt));
 
+  // 重复推进：只消费台账聚合，不重算任何状态；上限取最大整数，避免默认截断吞掉条目。
+  for (const ledgerEntry of buildOutcomeLedger(state, board.contract.target.id, {
+    generatedAt: board.generatedAt,
+    limit: Number.MAX_SAFE_INTEGER,
+  }).entries) {
+    if (!ledgerEntry.repeated) continue;
+    entries.push(outcomeRepeatedEntry(board.contract.target, ledgerEntry));
+  }
+
   for (const qa of options.versionQa ?? []) {
     const entry = qaEntry(state, board, qa);
     if (entry !== null) entries.push(entry);
@@ -1578,6 +1623,7 @@ function countEntries(entries: readonly InboxEntry[]): InboxCounts {
     contract_deviation: 0,
     scope_drift: 0,
     decision: 0,
+    outcome_repeated: 0,
   };
   for (const entry of entries) {
     bySeverity[entry.severity] += 1;

@@ -164,6 +164,7 @@ const TYPE_LABEL: Record<InboxEntryType, string> = {
   contract_deviation: '契约偏差',
   scope_drift: '范围漂移',
   decision: '决定',
+  outcome_repeated: '推进回执重复',
 };
 
 const IRREVERSIBLE_COMMAND_WORDS: ReadonlySet<string> = new Set([
@@ -402,6 +403,15 @@ function optionsOfEntry(entry: InboxEntry): AgendaOption[] {
           null,
           `缺选项与原因且不可逆：rdhub decide resolve ${id} --option <key> --reason <原因>`,
           true,
+        ),
+      ];
+    case 'outcome_repeated':
+      return [
+        optionOf(
+          entry,
+          '打开推进回执',
+          `rdhub outcome --version ${entry.versionId ?? id} --ref ${entry.sourceId}`,
+          null,
         ),
       ];
   }

@@ -108,6 +108,7 @@ import {
   buildParallelContext,
   buildParallelProposalCommand,
   buildPlanOutcome,
+  buildOutcomeLedger,
   buildProjectMemory,
   buildPromiseProof,
   buildPromiseProposalCommand,
@@ -223,6 +224,7 @@ import {
   type AssumptionStatus,
   type ItemReadModel,
   type PlanOutcome,
+  type OutcomeLedger,
   type ProposalRecord,
   type VersionDraft,
   type VersionDraftGap,
@@ -703,6 +705,9 @@ const HELP = `研发中台 CLI（rdhub）
   outcome <提案> [--json]              提案回执 plan-outcome/v1：已应用提案写下的引用现状
                                         （closed / open / unknown、closedBy、依据 revision）与
                                         不可复核命令计数（只读，不写库）
+  outcome --version <版本> [--ref <引用>] [--limit N] [--json]
+                                        推进回执台账 outcome-ledger/v1：按引用聚合已应用提案的
+                                        尝试次数 / 连续未关闭 / 最新状态（只读，默认 limit 50）
   move <节点> <新父节点>                移动节点到新父节点（保留历史与验收条件）
   progress <节点> <0-100>               人工进度（仅叶节点）
   status <节点> <状态>                  状态：not_started/in_progress/review/paused
@@ -6409,6 +6414,37 @@ function renderPlanOutcome(outcome: PlanOutcome): string {
       ` / unknown ${outcome.counts.unknown} / 不可复核命令 ${outcome.unobservableCommands}`,
   );
   lines.push(`  边界：${outcome.boundary}`);
+  return lines.join('\n');
+}
+
+/** 推进回执台账的人读输出：版本头 → 每引用聚合 → 全量计数 → 显式截断说明。 */
+function renderOutcomeLedger(ledger: OutcomeLedger): string {
+  const lines: string[] = [
+    `推进回执台账 ${ledger.schemaVersion}：${ledger.versionName}（${ledger.versionId}）`,
+    `  revision ${ledger.revision}  引用：${ledger.ref ?? '全部'}  条目：${ledger.total}${
+      ledger.truncated ? `（显示 ${ledger.entries.length}，limit ${ledger.limit}）` : ''
+    }`,
+  ];
+  if (ledger.entries.length === 0) {
+    lines.push('  - 没有已应用的推进尝试');
+  }
+  for (const entry of ledger.entries) {
+    lines.push(
+      `  ${entry.repeated ? '[重复]' : '[历史]'} ${entry.ref}  ${entry.label}`,
+      `    尝试 ${entry.attemptCount} 次  连续未关闭 ${entry.consecutiveOpen} 次` +
+        `  最新 ${entry.lastStatus}${entry.lastClosedBy === null ? '' : `/${entry.lastClosedBy}`}` +
+        `  变更集 ${entry.lastPlanId}  revision ${entry.lastRevision}`,
+    );
+  }
+  lines.push(
+    `  计数：refs ${ledger.counts.refs} / attempts ${ledger.counts.attempts} / repeated ${ledger.counts.repeated}` +
+      ` / closed ${ledger.counts.closed} / open ${ledger.counts.open} / unknown ${ledger.counts.unknown}`,
+  );
+  if (ledger.truncated) {
+    lines.push(
+      `  已截断：仅显示 ${ledger.entries.length}/${ledger.total} 条（limit ${ledger.limit}）；计数为截断前全量。`,
+    );
+  }
   return lines.join('\n');
 }
 
@@ -14713,13 +14749,48 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
-   * 提案回执：只读投影，回答「这份提案写下的引用现在是什么状态」。
+   * 提案回执 / 推进回执台账：只读投影。
+   *
+   * - `outcome <提案>`：plan-outcome/v1，回答「这份提案写下的引用现在是什么状态」；
+   * - `outcome --version <版本> [--ref <引用>] [--limit N]`：outcome-ledger/v1，
+   *   按 ref 聚合已应用提案的尝试，不做失败判决。
    * generatedAt 注入 project.updatedAt，today 由其日期部分派生，保证同一 revision 输出稳定。
    */
   async outcome(ctx, args) {
-    const ref = args.positionals[0];
-    if (!ref) fail('用法：rdhub outcome <提案> [--json]');
     const { state } = await loadModel(ctx, args);
+    const versionRef = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && versionRef === undefined) {
+      fail('用法：rdhub outcome --version <版本> [--ref <引用>] [--limit N] [--json]');
+    }
+    if (versionRef !== undefined) {
+      const ref = flagString(args.flags, 'ref');
+      if (args.flags['ref'] !== undefined && ref === undefined) {
+        fail('--ref 需要一个引用值');
+      }
+      const limit = flagNumber(args.flags, 'limit');
+      if (args.flags['limit'] !== undefined && limit === undefined) {
+        fail('--limit 必须是正整数');
+      }
+      let ledger: OutcomeLedger;
+      try {
+        ledger = buildOutcomeLedger(state, versionRef, {
+          generatedAt: state.project.updatedAt,
+          ...(ref === undefined ? {} : { ref }),
+          ...(limit === undefined ? {} : { limit }),
+        });
+      } catch (error) {
+        return failDomain(error);
+      }
+      if (flagBool(args.flags, 'json')) {
+        print(ledger);
+        return;
+      }
+      process.stdout.write(`${renderOutcomeLedger(ledger)}\n`);
+      return;
+    }
+
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub outcome <提案> [--json] 或 rdhub outcome --version <版本> [--ref <引用>] [--limit N] [--json]');
     let outcome: PlanOutcome;
     try {
       outcome = buildPlanOutcome(state, ref, { generatedAt: state.project.updatedAt });

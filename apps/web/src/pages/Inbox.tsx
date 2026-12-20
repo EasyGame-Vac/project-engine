@@ -98,6 +98,7 @@ const TYPE_LABEL: Record<InboxEntryType, string> = {
   contract_deviation: '契约偏差',
   scope_drift: '范围漂移',
   decision: '决定',
+  outcome_repeated: '重复推进',
 };
 
 const RESOLVED_LABEL: Record<InboxResolvedKind, string> = {

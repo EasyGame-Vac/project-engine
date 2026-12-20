@@ -1,11 +1,12 @@
 import { buildAlignment } from './alignment.js';
+import { containingVersionId } from './brief.js';
 import { projectChecks } from './checks.js';
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
 import { findFinding } from './findings.js';
 import { findInquiry } from './inquiry.js';
 import { planMetaOfEvent } from './plan.js';
-import { findProposal } from './proposal.js';
+import { findProposal, projectProposals } from './proposal.js';
 import {
   isRiskReviewDate,
   latestRiskDisposition,
@@ -694,5 +695,325 @@ export function buildPlanOutcome(
     counts,
     targets,
     unobservableCommands,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 推进回执台账 outcome-ledger/v1：同一缺口被试过几次
+// ---------------------------------------------------------------------------
+
+/**
+ * 台账协议版本；字段一旦发布就向后兼容，只能新增。
+ *
+ * 台账只聚合 plan-outcome/v1 已有的 target，不新增事实、不改门禁：
+ * 同一 ref 的 attempts 全部来自已应用提案的回执，没有手工写入入口。
+ */
+export const OUTCOME_LEDGER_SCHEMA_VERSION = 'outcome-ledger/v1' as const;
+
+/**
+ * 重复阈值：同一引用最近连续未关闭达到该次数即为 repeated。
+ *
+ * repeated 只是注意力标记，不是失败判决，也不阻断任何命令。
+ */
+export const OUTCOME_REPEAT_THRESHOLD = 2 as const;
+
+/** 默认条目上限：跨提案聚合可能很多，默认显式截断；--limit 可调整。 */
+export const OUTCOME_LEDGER_ENTRY_LIMIT = 50;
+
+/** 一次已应用提案留下的尝试：只来自 plan-outcome/v1 的 target。 */
+export interface OutcomeLedgerAttempt {
+  proposalId: string;
+  planId: string;
+  /** 应用事实所在 revision；排序与「最近一次」都以它为准。 */
+  revision: number;
+  status: OutcomeStatus;
+  closedBy: OutcomeClosedBy | null;
+  basisRevision: number | null;
+}
+
+/** 同一 ref 的聚合：历史尝试 + 最近连续未关闭 + 最新一次回执。 */
+export interface OutcomeLedgerEntry {
+  ref: string;
+  source: OutcomeSource;
+  label: string;
+  attemptCount: number;
+  /**
+   * 从最近一次尝试往前数，连续 status 不为 closed 的次数。
+   *
+   * 遇到一次 closed 归零；unknown 只表示无法判定，仍算未关闭，绝不当成通过。
+   */
+  consecutiveOpen: number;
+  lastStatus: OutcomeStatus;
+  lastClosedBy: OutcomeClosedBy | null;
+  lastPlanId: string;
+  lastRevision: number;
+  /** consecutiveOpen 达到 OUTCOME_REPEAT_THRESHOLD；只是注意力，不是判决。 */
+  repeated: boolean;
+}
+
+/** 截断前的全量计数；status 按每个 ref 的最新状态计。 */
+export interface OutcomeLedgerCounts {
+  refs: number;
+  attempts: number;
+  repeated: number;
+  closed: number;
+  open: number;
+  unknown: number;
+}
+
+/** outcome-ledger/v1 固定输出。 */
+export interface OutcomeLedger {
+  schemaVersion: typeof OUTCOME_LEDGER_SCHEMA_VERSION;
+  generatedAt: string;
+  projectId: string;
+  revision: number;
+  versionId: string;
+  versionName: string;
+  /** 只看该引用时为引用本身；未过滤为 null。 */
+  ref: string | null;
+  limit: number;
+  /** 过滤后、截断前的条目数。 */
+  total: number;
+  truncated: boolean;
+  entries: OutcomeLedgerEntry[];
+  /** 截断前全量计数，与 entries 是否截断无关。 */
+  counts: OutcomeLedgerCounts;
+}
+
+export interface BuildOutcomeLedgerOptions {
+  /** 由调用方注入，保证纯函数不读系统时钟、同 revision 可复现。 */
+  generatedAt: string;
+  /** 由调用方注入的当天日期（YYYY-MM-DD）；省略时取 generatedAt 的日期部分。 */
+  today?: string;
+  /** 只看该稳定引用（精确匹配）；省略表示全部。 */
+  ref?: string;
+  /** 条目上限；必须是正整数，默认 OUTCOME_LEDGER_ENTRY_LIMIT。 */
+  limit?: number;
+}
+
+/** 版本解析与 brief / mission 同口径：先 id，再唯一名称；从不猜。 */
+function resolveLedgerVersion(
+  state: ProjectState,
+  target: string,
+): { id: string; name: string } {
+  const byId = state.versions[target];
+  if (byId !== undefined) {
+    if (byId.deletedAt === null) return { id: byId.id, name: byId.name };
+    throw new DomainError('NODE_NOT_FOUND', `版本已删除：${target}`, { target, deleted: true });
+  }
+  const matches = Object.values(state.versions)
+    .filter((version) => version.deletedAt === null && version.name === target)
+    .sort((left, right) => left.id.localeCompare(right.id));
+  if (matches.length === 1) return { id: matches[0]!.id, name: matches[0]!.name };
+  if (matches.length > 1) {
+    throw new DomainError(
+      'DUPLICATE',
+      `有 ${matches.length} 个版本叫「${target}」，请用 id 指定`,
+      {
+        target,
+        candidates: matches.map((version) => ({ id: version.id, name: version.name })),
+      },
+    );
+  }
+  throw new DomainError('NODE_NOT_FOUND', `版本不存在：${target}`, { target });
+}
+
+/** 引用冒号后的第一段；ref 由本模块自己生成，各段不含转义。 */
+function firstSegment(value: string): string {
+  const index = value.indexOf(':');
+  return index === -1 ? value : value.slice(0, index);
+}
+
+/** 问询归属的版本：与 inbox / brief 的范围口径一致，只按实体归属解析。 */
+function inquiryVersionOf(state: ProjectState, inquiryId: string): string | null {
+  const inquiry = findInquiry(state, inquiryId);
+  if (inquiry === null) return null;
+  switch (inquiry.scope) {
+    case 'version':
+      return inquiry.scopeId;
+    case 'item':
+      return inquiry.scopeId === null ? null : containingVersionId(state, inquiry.scopeId);
+    case 'goal': {
+      const goal = inquiry.scopeId === null ? undefined : state.goals[inquiry.scopeId];
+      return goal !== undefined && goal.scope === 'version' ? goal.versionId : null;
+    }
+    case 'project':
+    case 'system':
+      return null;
+  }
+}
+
+/**
+ * target 归属的版本：只按 ref 里的稳定 id 和现有实体归属解析。
+ *
+ * 无法归属（实体不存在 / 已删除 / 项目级）一律 null：宁可不出现在台账里，
+ * 也不把未知事实塞进某个版本。
+ */
+function targetVersionOf(state: ProjectState, target: PlanOutcomeTarget): string | null {
+  const tail = target.ref.slice(target.ref.indexOf(':') + 1);
+  switch (target.source) {
+    case 'alignment':
+      return tail.length === 0 || tail === '?' ? null : tail;
+    case 'scope':
+    case 'experience': {
+      const versionId = firstSegment(tail);
+      return versionId.length === 0 || versionId === '?' ? null : versionId;
+    }
+    case 'check': {
+      const nodeId = firstSegment(tail);
+      if (nodeId.length === 0 || nodeId === '?') return null;
+      const version = state.versions[nodeId];
+      if (version !== undefined) return version.deletedAt === null ? nodeId : null;
+      return containingVersionId(state, nodeId);
+    }
+    case 'finding': {
+      const finding = findFinding(state, tail);
+      return finding === null || finding.itemId === null
+        ? null
+        : containingVersionId(state, finding.itemId);
+    }
+    case 'inquiry':
+      return inquiryVersionOf(state, tail);
+    case 'risk':
+      return state.items[tail] === undefined ? null : containingVersionId(state, tail);
+  }
+}
+
+function ledgerLimit(value: number | undefined): number {
+  if (value === undefined) return OUTCOME_LEDGER_ENTRY_LIMIT;
+  if (!Number.isInteger(value) || value < 1) {
+    throw invalid(`limit 必须是正整数：${value}`, { limit: value });
+  }
+  return value;
+}
+
+/**
+ * 构建 outcome-ledger/v1。
+ *
+ * 纯函数、只读：
+ * - 版本按 id / 唯一名称解析，错误与 brief / mission 同口径；
+ * - 只扫描已应用提案，每个提案对同一 ref 最多贡献一次 attempt；
+ * - attempt 的状态直接复用 buildPlanOutcome，不在这里重算检查 / 审查 / 验收；
+ * - 版本归属只按 target ref 的实体归属确定，无法归属的不进入任何版本台账；
+ * - consecutiveOpen 从最近一次往前数，遇到 closed 归零；unknown 仍算未关闭；
+ * - fixed 排序：repeated → consecutiveOpen 倒序 → 最近 revision 倒序 → ref；
+ * - limit 显式截断，counts 始终是截断前的全量；
+ * - 不修改 state、不产生事件、不改 revision；相同输入输出完全一致。
+ */
+export function buildOutcomeLedger(
+  state: ProjectState,
+  versionRef: string,
+  options: BuildOutcomeLedgerOptions,
+): OutcomeLedger {
+  if (typeof options.generatedAt !== 'string' || options.generatedAt.trim().length === 0) {
+    throw invalid('generatedAt 必须由调用方注入', { field: 'generatedAt' });
+  }
+  if (options.today !== undefined && !isRiskReviewDate(options.today)) {
+    throw invalid(`today 必须是 YYYY-MM-DD 的真实日期：${options.today}`, {
+      field: 'today',
+      today: options.today,
+    });
+  }
+  const limit = ledgerLimit(options.limit);
+  const ref = options.ref === undefined ? null : options.ref.trim();
+  if (ref !== null && ref.length === 0) {
+    throw invalid('ref 不能为空', { field: 'ref' });
+  }
+  const version = resolveLedgerVersion(state, versionRef);
+
+  const applied = projectProposals(state)
+    .filter((proposal) => proposal.status === 'applied' && proposal.appliedRevision !== null)
+    .sort(
+      (left, right) =>
+        (left.appliedRevision ?? 0) - (right.appliedRevision ?? 0) ||
+        left.proposalId.localeCompare(right.proposalId),
+    );
+
+  interface Group {
+    target: PlanOutcomeTarget;
+    attempts: OutcomeLedgerAttempt[];
+  }
+  const groups = new Map<string, Group>();
+  for (const proposal of applied) {
+    const outcome = buildPlanOutcome(state, proposal.proposalId, {
+      generatedAt: options.generatedAt,
+      ...(options.today === undefined ? {} : { today: options.today }),
+    });
+    if (outcome.state !== 'applied') continue;
+    for (const target of outcome.targets) {
+      if (targetVersionOf(state, target) !== version.id) continue;
+      const attempt: OutcomeLedgerAttempt = {
+        proposalId: proposal.proposalId,
+        planId: proposal.planId,
+        revision: proposal.appliedRevision ?? 0,
+        status: target.status,
+        closedBy: target.closedBy,
+        basisRevision: target.basisRevision,
+      };
+      const group = groups.get(target.ref);
+      if (group === undefined) groups.set(target.ref, { target, attempts: [attempt] });
+      else group.attempts.push(attempt);
+    }
+  }
+
+  const all: OutcomeLedgerEntry[] = [];
+  for (const [entryRef, group] of groups) {
+    if (ref !== null && entryRef !== ref) continue;
+    const attempts = group.attempts.sort(
+      (left, right) =>
+        left.revision - right.revision ||
+        left.planId.localeCompare(right.planId) ||
+        left.proposalId.localeCompare(right.proposalId),
+    );
+    const last = attempts[attempts.length - 1]!;
+    let consecutiveOpen = 0;
+    for (let index = attempts.length - 1; index >= 0; index -= 1) {
+      if (attempts[index]!.status === 'closed') break;
+      consecutiveOpen += 1;
+    }
+    all.push({
+      ref: entryRef,
+      source: group.target.source,
+      label: group.target.label,
+      attemptCount: attempts.length,
+      consecutiveOpen,
+      lastStatus: last.status,
+      lastClosedBy: last.closedBy,
+      lastPlanId: last.planId,
+      lastRevision: last.revision,
+      repeated: consecutiveOpen >= OUTCOME_REPEAT_THRESHOLD,
+    });
+  }
+
+  all.sort(
+    (left, right) =>
+      (left.repeated === right.repeated ? 0 : left.repeated ? -1 : 1) ||
+      right.consecutiveOpen - left.consecutiveOpen ||
+      right.lastRevision - left.lastRevision ||
+      left.ref.localeCompare(right.ref),
+  );
+
+  const counts: OutcomeLedgerCounts = {
+    refs: all.length,
+    attempts: all.reduce((sum, entry) => sum + entry.attemptCount, 0),
+    repeated: all.filter((entry) => entry.repeated).length,
+    closed: all.filter((entry) => entry.lastStatus === 'closed').length,
+    open: all.filter((entry) => entry.lastStatus === 'open').length,
+    unknown: all.filter((entry) => entry.lastStatus === 'unknown').length,
+  };
+  const entries = all.slice(0, limit);
+  return {
+    schemaVersion: OUTCOME_LEDGER_SCHEMA_VERSION,
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    versionId: version.id,
+    versionName: version.name,
+    ref,
+    limit,
+    total: all.length,
+    truncated: entries.length < all.length,
+    entries,
+    counts,
   };
 }

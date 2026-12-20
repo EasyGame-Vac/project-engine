@@ -14,6 +14,7 @@ import {
   createSystemContext,
   draftMissionHandoff,
   draftWorkVerdictPlan,
+  execute,
   missionHandoffPlanId,
   projectFindings,
   simulatePlan,
@@ -22,7 +23,7 @@ import {
   type Inbox,
   type ProjectState,
 } from '../src/index.js';
-import { addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
+import { FIXED_START, addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
@@ -104,6 +105,7 @@ function expectConsistent(result: Inbox): void {
     contract_deviation: 0,
     scope_drift: 0,
     decision: 0,
+    outcome_repeated: 0,
   };
   for (const entry of result.entries) {
     expect(entry.closeHint.trim().length).toBeGreaterThan(0);
@@ -141,6 +143,7 @@ describe('判断队列 inbox/v1', () => {
         contract_deviation: 0,
         scope_drift: 0,
         decision: 0,
+        outcome_repeated: 0,
       },
     });
     // 没有可归类的闭环事件时是显式空数组。
@@ -1980,5 +1983,140 @@ describe('判断队列：未裁决决定 decision', () => {
     );
     expect(oldMemory?.status).toBe('superseded');
     expect(oldMemory?.supersededBy).toBe(newMemory?.id);
+  });
+});
+
+describe('判断队列 outcome_repeated', () => {
+  let outcomeSeq = 0;
+  let clockMs = Date.parse(FIXED_START);
+
+  /** 单调时钟：检查之后的改动必须严格更新，时效锚点才能生效。 */
+  function tick(): string {
+    clockMs += 60_000;
+    return new Date(clockMs).toISOString();
+  }
+
+  function outcomeContext(state: ProjectState, plan?: { id: string; reason: string }) {
+    outcomeSeq += 1;
+    return createSystemContext({
+      ids: createSequentialIds(outcomeSeq * 10_000),
+      clock: tick,
+      actor: { id: 'tester', type: 'user' },
+      ...(plan === undefined ? {} : { plan }),
+    });
+  }
+
+  function runOutcome(
+    state: ProjectState,
+    command: Command,
+    plan?: { id: string; reason: string },
+  ): ProjectState {
+    return execute(state, command, outcomeContext(state, plan)).state;
+  }
+
+  /** 记录 → 批准 → 应用一份提案，保证尝试来自真实已应用提案。 */
+  function applyOutcomeProposal(
+    state: ProjectState,
+    commands: Command[],
+    seq: number,
+  ): ProjectState {
+    const proposalId = `proposal-outcome-${seq}`;
+    const planId = `plan-outcome-${seq}`;
+    let next = runOutcome(state, {
+      type: 'record_proposal',
+      proposalId,
+      planId,
+      baselineRevision: state.project.revision,
+      reason: '重复推进',
+      commands,
+      check: { blocking: 0, warning: 0, findings: [] },
+      diff: { added: commands.length, updated: 0, removed: 0 },
+    });
+    next = runOutcome(next, {
+      type: 'resolve_proposal',
+      proposalId,
+      decision: 'approve',
+      reason: '同意',
+    });
+    const simulation = simulatePlan(
+      next,
+      commands,
+      outcomeContext(next, { id: planId, reason: '重复推进' }),
+    );
+    if (!simulation.ok) {
+      const failure = simulation.failure!;
+      throw new Error(`应用失败：${failure.type}（${failure.code}）${failure.message}`);
+    }
+    return simulation.state;
+  }
+
+  interface RepeatedFixture {
+    state: ProjectState;
+    version: string;
+    item: string;
+    criterion: string;
+    ref: string;
+  }
+
+  function repeatedCheck(attempts: number): RepeatedFixture {
+    const svc = makeService('重复推进');
+    const version = addVersion(svc, 'V0.1');
+    const item = addNode(svc, version, '事项', { status: 'in_progress' });
+    mount(svc, version, [item]);
+    const criterion = addCriterion(svc, item);
+    const command: Command = {
+      type: 'record_check',
+      nodeId: item,
+      criterionId: criterion,
+      command: 'pnpm test',
+      exitCode: 0,
+    };
+    let state = svc.state;
+    for (let seq = 1; seq <= attempts; seq += 1) {
+      state = applyOutcomeProposal(state, [command], seq);
+    }
+    // 最后一次检查之后条件又变化：检查过期，最近连续尝试都未关闭。
+    state = runOutcome(state, {
+      type: 'update_criterion',
+      nodeId: item,
+      criterionId: criterion,
+      description: '测试通过（新）',
+    });
+    return { state, version, item, criterion, ref: `check:${item}:${criterion}` };
+  }
+
+  it('连续 2 次未关闭为 warning：target 为版本、sourceId 为引用，只读且可关闭', () => {
+    const fixture = repeatedCheck(2);
+    const result = inbox(fixture.state);
+    const entry = result.entries.find((candidate) => candidate.type === 'outcome_repeated');
+
+    expect(entry).toMatchObject({
+      target: { kind: 'version', id: fixture.version },
+      severity: 'warning',
+      versionId: fixture.version,
+      versionName: 'V0.1',
+      sourceId: fixture.ref,
+      since: null,
+      ageDays: null,
+    });
+    expect(entry?.message).toContain(`同一引用「${fixture.ref}」`);
+    expect(entry?.message).toContain('2 次已应用尝试');
+    expect(entry?.message).toContain('连续 2 次未关闭');
+    expect(entry?.closeHint).toContain(`rdhub outcome --version ${fixture.version} --ref ${fixture.ref}`);
+    expectConsistent(result);
+  });
+
+  it('连续 3 次未关闭升为 blocking：只是注意力，不产生领域事件', () => {
+    const fixture = repeatedCheck(3);
+    const revision = fixture.state.project.revision;
+    const eventCount = fixture.state.events.length;
+    const result = inbox(fixture.state);
+
+    expect(
+      result.entries.find((candidate) => candidate.type === 'outcome_repeated')?.severity,
+    ).toBe('blocking');
+    expect(fixture.state.project.revision).toBe(revision);
+    expect(fixture.state.events).toHaveLength(eventCount);
+    expectConsistent(result);
   });
 });

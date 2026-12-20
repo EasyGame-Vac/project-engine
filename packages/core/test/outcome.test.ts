@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   OUTCOME_BOUNDARY_STATEMENT,
+  OUTCOME_LEDGER_SCHEMA_VERSION,
+  OUTCOME_REPEAT_THRESHOLD,
   OUTCOME_SOURCES,
   OUTCOME_STATUSES,
   PLAN_OUTCOME_SCHEMA_VERSION,
+  buildOutcomeLedger,
   buildPlanOutcome,
   buildRecordProposalCommand,
   createSequentialIds,
@@ -687,5 +690,246 @@ describe('plan-outcome/v1', () => {
     expect(state.project.revision).toBe(revision);
     expect(state.events).toHaveLength(eventCount);
     expect(state).toEqual(snapshot);
+  });
+});
+
+describe('outcome-ledger/v1', () => {
+  interface Applied {
+    state: ProjectState;
+    proposalId: string;
+    planId: string;
+  }
+
+  function applyNewProposal(state: ProjectState, commands: Command[]): Applied {
+    const proposed = propose(state, commands);
+    const approved = approve(proposed.state, proposed.proposalId);
+    return {
+      state: applyProposal(approved, proposed.proposalId),
+      proposalId: proposed.proposalId,
+      planId: proposed.planId,
+    };
+  }
+
+  function ledger(state: ProjectState, version: string, options: Record<string, unknown> = {}) {
+    return buildOutcomeLedger(state, version, { generatedAt: GENERATED_AT, ...options });
+  }
+
+  it('Demo：同一检查被两份提案处理后再过期 → 2 次尝试、连续 2 次未关闭、repeated', () => {
+    const fixture = setup();
+    const command: Command = {
+      type: 'record_check',
+      nodeId: fixture.itemId,
+      criterionId: fixture.criterionId,
+      command: 'pnpm test',
+      exitCode: 0,
+    };
+    const ref = `check:${fixture.itemId}:${fixture.criterionId}`;
+
+    const first = applyNewProposal(fixture.state, [command]);
+    const second = applyNewProposal(first.state, [command]);
+    // 第二次检查之后条件又变化：检查过期，回到 open。
+    let state = run(second.state, {
+      type: 'update_criterion',
+      nodeId: fixture.itemId,
+      criterionId: fixture.criterionId,
+      description: '测试通过（新）',
+    });
+
+    const before = JSON.stringify(state);
+    const revision = state.project.revision;
+    const result = ledger(state, fixture.versionId);
+    expect(result).toEqual(ledger(state, fixture.versionId));
+
+    expect(result.schemaVersion).toBe(OUTCOME_LEDGER_SCHEMA_VERSION);
+    expect(result.versionId).toBe(fixture.versionId);
+    expect(result.versionName).toBe('V1.0');
+    expect(result.ref).toBeNull();
+    expect(result.total).toBe(1);
+    expect(result.truncated).toBe(false);
+    const entry = result.entries.find((candidate) => candidate.ref === ref)!;
+    expect(entry).toMatchObject({
+      source: 'check',
+      attemptCount: 2,
+      consecutiveOpen: 2,
+      lastStatus: 'open',
+      lastClosedBy: null,
+      lastPlanId: second.planId,
+      repeated: true,
+    });
+    expect(entry.consecutiveOpen).toBeGreaterThanOrEqual(OUTCOME_REPEAT_THRESHOLD);
+    expect(result.counts).toEqual({
+      refs: 1,
+      attempts: 2,
+      repeated: 1,
+      closed: 0,
+      open: 1,
+      unknown: 0,
+    });
+
+    // 只读：不改 state、不产生事件、不改 revision。
+    expect(JSON.stringify(state)).toBe(before);
+    expect(state.project.revision).toBe(revision);
+  });
+
+  it('遇到 closed 归零；未应用 / 已驳回提案不产生 attempt', () => {
+    const fixture = setup();
+    const command: Command = {
+      type: 'record_check',
+      nodeId: fixture.itemId,
+      criterionId: fixture.criterionId,
+      command: 'pnpm test',
+      exitCode: 0,
+    };
+    const ref = `check:${fixture.itemId}:${fixture.criterionId}`;
+    const first = applyNewProposal(fixture.state, [command]);
+    const second = applyNewProposal(first.state, [command]);
+
+    // 未应用的提案和已驳回的提案都不能算尝试。
+    const pending = propose(second.state, [command]);
+    const rejectedProposal = propose(pending.state, [command]);
+    const state = reject(rejectedProposal.state, rejectedProposal.proposalId, '不需要');
+    const result = ledger(state, fixture.versionId);
+    const entry = result.entries.find((candidate) => candidate.ref === ref)!;
+
+    expect(entry.attemptCount).toBe(2);
+    expect(entry.consecutiveOpen).toBe(0);
+    expect(entry.lastStatus).toBe('closed');
+    expect(entry.lastClosedBy).toBe('plan');
+    expect(entry.lastPlanId).toBe(second.planId);
+    expect(entry.repeated).toBe(false);
+    expect(result.counts).toMatchObject({ refs: 1, attempts: 2, repeated: 0, closed: 1 });
+  });
+
+  it('unknown 不是通过：实体删除后仍算未关闭，状态明确为 unknown', () => {
+    const svc = makeService('未知台账');
+    const version = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+    const item = addNode(svc, version, '临时事项');
+    svc.dispatch({ type: 'add_criterion', nodeId: item, description: '检查项', required: true });
+    const criterion = svc.state.items[item]!.criteria[0]!.id;
+    const command: Command = {
+      type: 'record_check',
+      nodeId: item,
+      criterionId: criterion,
+      command: 'pnpm test',
+      exitCode: 0,
+    };
+    const ref = `check:${item}:${criterion}`;
+    const first = applyNewProposal(svc.state, [command]);
+    const second = applyNewProposal(first.state, [command]);
+    const state = run(second.state, {
+      type: 'delete_node',
+      nodeId: item,
+      reason: '清理',
+    });
+
+    const entry = ledger(state, version).entries.find((candidate) => candidate.ref === ref)!;
+    expect(entry).toMatchObject({
+      attemptCount: 2,
+      consecutiveOpen: 2,
+      lastStatus: 'unknown',
+      lastClosedBy: null,
+      repeated: true,
+    });
+  });
+
+  it('固定排序与显式截断：repeated → 连续次数 → 最近 revision；counts 保留全量', () => {
+    const fixture = setup();
+    let state = run(fixture.state, {
+      type: 'add_criterion',
+      nodeId: fixture.itemId,
+      description: '第二个条件',
+      required: true,
+    });
+    const criteria = state.items[fixture.itemId]!.criteria;
+    const criterionA = fixture.criterionId;
+    const criterionB = criteria[criteria.length - 1]!.id;
+    const refA = `check:${fixture.itemId}:${criterionA}`;
+    const refB = `check:${fixture.itemId}:${criterionB}`;
+    const check = (criterionId: string): Command => ({
+      type: 'record_check',
+      nodeId: fixture.itemId,
+      criterionId,
+      command: 'pnpm test',
+      exitCode: 0,
+    });
+
+    state = applyNewProposal(state, [check(criterionA)]).state;
+    state = applyNewProposal(state, [check(criterionA)]).state;
+    // B 的尝试更晚，但只有一次：repeated 的 A 仍排在前面。
+    state = applyNewProposal(state, [check(criterionB)]).state;
+    state = run(state, {
+      type: 'update_criterion',
+      nodeId: fixture.itemId,
+      criterionId: criterionA,
+      description: '条件 A 变化',
+    });
+    state = run(state, {
+      type: 'update_criterion',
+      nodeId: fixture.itemId,
+      criterionId: criterionB,
+      description: '条件 B 变化',
+    });
+
+    const full = ledger(state, fixture.versionId);
+    expect(full.entries.map((entry) => entry.ref)).toEqual([refA, refB]);
+    expect(full.entries.map((entry) => entry.consecutiveOpen)).toEqual([2, 1]);
+    expect(full.counts).toEqual({
+      refs: 2,
+      attempts: 3,
+      repeated: 1,
+      closed: 0,
+      open: 2,
+      unknown: 0,
+    });
+
+    const limited = ledger(state, fixture.versionId, { limit: 1 });
+    expect(limited.entries.map((entry) => entry.ref)).toEqual([refA]);
+    expect(limited.total).toBe(2);
+    expect(limited.truncated).toBe(true);
+    expect(limited.limit).toBe(1);
+    expect(limited.counts).toEqual(full.counts);
+
+    const filtered = ledger(state, fixture.versionId, { ref: refB });
+    expect(filtered.entries.map((entry) => entry.ref)).toEqual([refB]);
+    expect(filtered.total).toBe(1);
+    expect(filtered.counts).toMatchObject({ refs: 1, attempts: 1, repeated: 0 });
+
+    const missing = ledger(state, fixture.versionId, { ref: 'check:missing:missing' });
+    expect(missing.entries).toEqual([]);
+    expect(missing.total).toBe(0);
+    expect(missing.counts.refs).toBe(0);
+  });
+
+  it('版本范围：只聚合该版本下的 target；版本解析与 brief 同口径', () => {
+    const svc = makeService('台账版本范围');
+    const v1 = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+    const v2 = addNode(svc, svc.rootId, 'V2', { type: 'version' });
+    const item1 = addNode(svc, v1, '事项一', { status: 'in_progress' });
+    const item2 = addNode(svc, v2, '事项二', { status: 'in_progress' });
+    svc.dispatch({ type: 'add_criterion', nodeId: item1, description: '条件一', required: true });
+    svc.dispatch({ type: 'add_criterion', nodeId: item2, description: '条件二', required: true });
+    const criterion1 = svc.state.items[item1]!.criteria[0]!.id;
+    const criterion2 = svc.state.items[item2]!.criteria[0]!.id;
+
+    let state = applyNewProposal(svc.state, [
+      { type: 'record_check', nodeId: item1, criterionId: criterion1, command: 'true', exitCode: 0 },
+    ]).state;
+    state = applyNewProposal(state, [
+      { type: 'record_check', nodeId: item2, criterionId: criterion2, command: 'true', exitCode: 0 },
+    ]).state;
+
+    const first = ledger(state, v1);
+    expect(first.entries.map((entry) => entry.ref)).toEqual([`check:${item1}:${criterion1}`]);
+    expect(first.counts.attempts).toBe(1);
+    const second = ledger(state, 'V2');
+    expect(second.entries.map((entry) => entry.ref)).toEqual([`check:${item2}:${criterion2}`]);
+    expect(second.counts.attempts).toBe(1);
+
+    expect(
+      catchDomainError(() => ledger(state, '不存在的版本')).code,
+    ).toBe('NODE_NOT_FOUND');
+    expect(
+      catchDomainError(() => ledger(state, '   ')).code,
+    ).toBe('NODE_NOT_FOUND');
   });
 });
