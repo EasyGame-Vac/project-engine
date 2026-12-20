@@ -2,9 +2,14 @@ import { describe, expect, it } from 'vitest';
 import {
   DECISION_CONTEXT_SCHEMA_VERSION,
   DECISION_CONTEXT_SECTION_LIMITS,
+  DECISION_DRAFT_SCHEMA_VERSION,
   buildDecisionContext,
+  buildDecisionDraft,
+  createSystemContext,
   decisionContextTargetRef,
+  decisionProposalCommand,
   parseDecisionContextTarget,
+  parseDecisionDraft,
   projectDecisions,
   type DecisionContext,
   type DecisionContextSection,
@@ -301,5 +306,147 @@ describe('决定简报 decision-context/v1', () => {
     expect(JSON.stringify(svc.state)).toBe(before);
     expect(svc.state.events.length).toBe(eventsBefore);
     expect(svc.state.project.revision).toBe(revisionBefore);
+  });
+});
+
+describe('决定草案 decision-draft/v1 与提案', () => {
+  it('buildDecisionDraft 只搬运简报已有事实与引用：选项 TODO 占位且不带命令', () => {
+    const { svc, item } = reviewRejectedProject();
+    const briefing = context(svc.state, { target: `item:${item}` });
+    const before = JSON.stringify(svc.state);
+
+    const draft = buildDecisionDraft(svc.state, {
+      target: `item:${item}`,
+      generatedAt: GENERATED_AT,
+    });
+
+    expect(draft.schemaVersion).toBe(DECISION_DRAFT_SCHEMA_VERSION);
+    expect(draft.title).toBe(briefing.target!.name);
+    expect(draft.question).toBe(briefing.question);
+    expect(draft.refs).toEqual(briefing.draftContract.references);
+    expect(draft.baseRevision).toBe(svc.revision);
+    expect(draft.reason.startsWith('TODO:')).toBe(true);
+    expect(draft.options.length).toBeGreaterThan(0);
+    expect(draft.options.length).toBeLessThanOrEqual(5);
+    expect(new Set(draft.options.map((option) => option.key)).size).toBe(
+      draft.options.length,
+    );
+    expect(new Set(draft.options.map((option) => option.label)).size).toBe(
+      draft.options.length,
+    );
+    for (const option of draft.options) {
+      expect(option.label.startsWith('TODO:')).toBe(true);
+      expect(option.commands).toEqual([]);
+    }
+    expect(draft.recommendation).toBeUndefined();
+    expect(parseDecisionDraft(draft)).toEqual(draft);
+    expect(buildDecisionDraft(briefing)).toEqual(draft);
+    expect(JSON.stringify(svc.state)).toBe(before);
+
+    const empty = makeService();
+    expect(catchDomainError(() => buildDecisionDraft(empty.state)).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+  });
+
+  it('decisionProposalCommand 稳定编译 record_proposal：只成案，不批准不应用', () => {
+    const { svc, item } = reviewRejectedProject();
+    const skeleton = buildDecisionDraft(svc.state, { target: `item:${item}` });
+    const proposalContext = () =>
+      createSystemContext({ actor: { id: 'decide-propose', type: 'agent' } });
+    const draft = {
+      ...skeleton,
+      reason: '补齐证据后继续推进',
+      options: [
+        {
+          key: 'fix',
+          label: '补齐证据',
+          tradeoff: '需要额外时间',
+          commands: [{ type: 'change_status' as const, nodeId: item, to: 'in_progress' as const }],
+        },
+        { key: 'pause', label: '暂缓', commands: [] },
+      ],
+      recommendation: 'fix',
+    };
+
+    const unfilled = decisionProposalCommand(svc.state, { draft: skeleton }, proposalContext());
+    expect(unfilled.ok).toBe(false);
+    expect(unfilled.findings.some((finding) => finding.code === 'todo_placeholder')).toBe(true);
+
+    const before = JSON.stringify(svc.state);
+    const first = decisionProposalCommand(svc.state, { draft }, proposalContext());
+    const second = decisionProposalCommand(svc.state, draft, proposalContext());
+    if (!first.ok || !second.ok) throw new Error('期望草案可落成提案');
+
+    expect(first.proposalId).toBe(second.proposalId);
+    expect(first.planId).toBe(second.planId);
+    expect(first.decisionId).toBe(second.decisionId);
+    expect(first.command.type).toBe('record_proposal');
+    expect(first.command.proposalId).toBe(first.proposalId);
+    expect(first.command.planId).toBe(first.planId);
+    expect(first.command.baselineRevision).toBe(draft.baseRevision);
+    expect(first.command.reason).toBe(draft.reason);
+    expect(first.command.commands).toHaveLength(1);
+    expect(first.command.commands[0]).toMatchObject({
+      type: 'record_decision',
+      decisionId: first.decisionId,
+      title: draft.title,
+      question: draft.question,
+      baseRevision: draft.baseRevision,
+      reason: draft.reason,
+      recommendation: 'fix',
+      refs: draft.refs,
+    });
+    expect(first.decisionCommand.options[0]!.commands).toEqual(draft.options[0]!.commands);
+    expect(first.diff).toEqual({ added: 0, updated: 0, removed: 0 });
+    expect(JSON.stringify(svc.state)).toBe(before);
+
+    const events = svc.dispatch(first.command);
+    expect(events.map((event) => event.type)).toEqual(['plan.proposed']);
+    expect(projectDecisions(svc.state)).toEqual([]);
+    expect(catchDomainError(() => svc.dispatch(first.command)).code).toBe('DUPLICATE');
+
+    const stale = catchDomainError(() =>
+      decisionProposalCommand(
+        svc.state,
+        { draft: { ...draft, baseRevision: draft.baseRevision! - 1 } },
+        proposalContext(),
+      ),
+    );
+    expect(stale.code).toBe('VERSION_CONFLICT');
+  });
+
+  it('不可逆命令可留在草案选项里，但生成提案时不自动推荐', () => {
+    const { svc, item } = reviewRejectedProject();
+    const draft = {
+      ...buildDecisionDraft(svc.state, { target: `item:${item}` }),
+      reason: '决定是否删除',
+      options: [
+        {
+          key: 'delete',
+          label: '删除事项',
+          commands: [{ type: 'delete_node' as const, nodeId: item, reason: '不再需要' }],
+        },
+        { key: 'keep', label: '保留', commands: [] },
+      ],
+    };
+    const built = decisionProposalCommand(
+      svc.state,
+      { draft },
+      createSystemContext({ actor: { id: 'decide-propose', type: 'agent' } }),
+    );
+    if (!built.ok) throw new Error('期望草案可落成提案');
+    expect(built.command.commands[0]).toMatchObject({
+      type: 'record_decision',
+      options: [
+        {
+          key: 'delete',
+          commands: [{ type: 'delete_node', nodeId: item, reason: '不再需要' }],
+        },
+        { key: 'keep', commands: [] },
+      ],
+    });
+    expect(built.decisionCommand.recommendation).toBeUndefined();
+    expect(projectDecisions(svc.state)).toEqual([]);
   });
 });

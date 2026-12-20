@@ -10,6 +10,12 @@
  */
 import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
+import type { PlanCheckFinding } from './plan.js';
+import {
+  PROPOSAL_ID_LIMIT,
+  buildRecordProposalCommand,
+} from './proposal.js';
+import { createSystemContext, type CommandContext } from './runtime.js';
 import type {
   ActorType,
   DecisionOptionInput,
@@ -18,6 +24,7 @@ import type {
   DecisionResolvedPayload,
   DomainEvent,
   ProjectState,
+  ProposalDiffSummary,
 } from './types.js';
 
 /** 决策投影协议版本；字段一旦发布就向后兼容，只能新增。 */
@@ -545,6 +552,232 @@ export function assertDecisionDraft(
     refs: fields.refs,
     supersedes: fields.supersedes,
     revisitWhen: fields.revisitWhen,
+  };
+}
+
+/** 决策草案落成提案的输入；也接受直接传草案。 */
+export interface DecisionProposalInput {
+  draft: unknown;
+  /** 草案未提供决策 id 时使用稳定派生 id；调用方可显式覆盖提案 id。 */
+  proposalId?: string;
+  planId?: string;
+  intent?: string;
+  expectedRevision?: number;
+}
+
+export interface DecisionProposalSummary {
+  proposalId: string;
+  planId: string;
+  decisionId: string;
+  baselineRevision: number;
+  blocking: number;
+  warning: number;
+  findings: PlanCheckFinding[];
+}
+
+export type BuildDecisionProposalResult =
+  | (DecisionProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** record_proposal 内嵌的唯一命令：record_decision。 */
+      decisionCommand: Extract<Command, { type: 'record_decision' }>;
+      /** 与 decisionCommand 相同，便于与其它提案结果统一读取。 */
+      commands: Command[];
+      diff: ProposalDiffSummary;
+    })
+  | (DecisionProposalSummary & { ok: false });
+
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => canonicalValue(entry === undefined ? null : entry));
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const ordered: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      const entry = record[key];
+      if (entry !== undefined) ordered[key] = canonicalValue(entry);
+    }
+    return ordered;
+  }
+  return value;
+}
+
+function stableDigest(text: string): string {
+  let left = 0x811c9dc5;
+  let right = 0x9e3779b9;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    left = Math.imul(left ^ code, 0x01000193);
+    right = Math.imul(
+      right ^ (code + 0x9e3779b9 + (index << 6) + (index >>> 2)),
+      0x85ebca6b,
+    );
+  }
+  const hex = (value: number): string => (value >>> 0).toString(16).padStart(8, '0');
+  return `${hex(left)}${hex(right)}`;
+}
+
+/**
+ * 把 decision-draft/v1 落成一条 record_proposal（内嵌 record_decision）。
+ *
+ * - 结构与上限由 parseDecisionDraft 校验；
+ * - decisionId / baseRevision / supersedes 等由 assertDecisionDraft 复用命令层规则；
+ * - record_decision 的领域校验与 diff 摘要由 buildRecordProposalCommand 的命令层预演完成；
+ * - proposalId / planId / 缺省 decisionId 均由草案内容稳定派生，可重试且不会随机漂移；
+ * - 只成案，不批准、不应用；不可逆选项可以保留在草案里，生成时绝不自动推荐。
+ *
+ * 纯函数：不修改 state、不写事件；最终落库仍由 record_proposal 命令层把关。
+ */
+export function decisionProposalCommand(
+  state: ProjectState,
+  input: DecisionProposalInput,
+  context?: CommandContext,
+): BuildDecisionProposalResult;
+export function decisionProposalCommand(
+  state: ProjectState,
+  draft: DecisionDraft | unknown,
+  context?: CommandContext,
+): BuildDecisionProposalResult;
+export function decisionProposalCommand(
+  state: ProjectState,
+  input: unknown,
+  context?: CommandContext,
+): BuildDecisionProposalResult {
+  const wrapper: DecisionProposalInput =
+    input !== null &&
+    typeof input === 'object' &&
+    !Array.isArray(input) &&
+    'draft' in (input as Record<string, unknown>)
+      ? (input as DecisionProposalInput)
+      : { draft: input };
+  const draft = parseDecisionDraft(wrapper.draft);
+  const baseRevision = draft.baseRevision ?? wrapper.expectedRevision ?? state.project.revision;
+  const canonical = canonicalValue({
+    schemaVersion: draft.schemaVersion,
+    decisionId: draft.decisionId ?? null,
+    title: draft.title ?? null,
+    question: draft.question ?? null,
+    baseRevision,
+    reason: draft.reason,
+    options: draft.options,
+    recommendation: draft.recommendation ?? null,
+    refs: draft.refs ?? [],
+    supersedes: draft.supersedes ?? [],
+    revisitWhen: draft.revisitWhen ?? null,
+  });
+  const digest = stableDigest(JSON.stringify(canonical));
+  const decisionId = draft.decisionId ?? `decision:${digest}`;
+
+  const explicitProposalId = wrapper.proposalId?.trim();
+  const proposalCandidate =
+    explicitProposalId && explicitProposalId.length > 0
+      ? explicitProposalId
+      : draft.decisionId === undefined
+        ? `proposal:decision:${digest}`
+        : `proposal:${draft.decisionId}`;
+  const proposalId =
+    proposalCandidate.length <= PROPOSAL_ID_LIMIT
+      ? proposalCandidate
+      : `proposal:decision:${stableDigest(proposalCandidate)}`;
+  const planId = wrapper.planId?.trim() || proposalId;
+
+  const payload = assertDecisionDraft(
+    {
+      decisionId,
+      ...(draft.title === undefined ? {} : { title: draft.title }),
+      ...(draft.question === undefined ? {} : { question: draft.question }),
+      baseRevision,
+      reason: draft.reason,
+      options: draft.options.map((option) => ({
+        key: option.key,
+        label: option.label,
+        ...(option.tradeoff === null ? {} : { tradeoff: option.tradeoff }),
+        commands: option.commands,
+      })),
+      ...(draft.recommendation === undefined ? {} : { recommendation: draft.recommendation }),
+      ...(draft.refs === undefined ? {} : { refs: draft.refs }),
+      ...(draft.supersedes === undefined ? {} : { supersedes: draft.supersedes }),
+      ...(draft.revisitWhen === undefined ? {} : { revisitWhen: draft.revisitWhen }),
+    },
+    state.events,
+    { decisionId, baseRevision },
+  );
+
+  const decisionCommand: Extract<Command, { type: 'record_decision' }> = {
+    type: 'record_decision',
+    decisionId: payload.decisionId,
+    ...(payload.title === null ? {} : { title: payload.title }),
+    ...(payload.question === null ? {} : { question: payload.question }),
+    baseRevision: payload.baseRevision,
+    reason: payload.reason,
+    options: payload.options.map((option) => ({
+      key: option.key,
+      label: option.label,
+      ...(option.tradeoff === null ? {} : { tradeoff: option.tradeoff }),
+      commands: option.commands,
+    })),
+    ...(payload.recommendation === null ? {} : { recommendation: payload.recommendation }),
+    refs: payload.refs,
+    ...(payload.supersedes.length === 0 ? {} : { supersedes: payload.supersedes }),
+    ...(payload.revisitWhen === null ? {} : { revisitWhen: payload.revisitWhen }),
+  };
+
+  const effectiveContext =
+    context ??
+    createSystemContext({
+      actor: { id: 'decision-propose', type: 'agent' },
+    });
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason: payload.reason,
+      ...(wrapper.intent === undefined ? {} : { intent: wrapper.intent }),
+      commands: [decisionCommand],
+      expectedRevision: baseRevision,
+    },
+    effectiveContext,
+  );
+
+  if (!built.ok) {
+    const stale = built.findings.find((finding) => finding.code === 'baseline_stale');
+    if (stale !== undefined) {
+      throw new DomainError('VERSION_CONFLICT', stale.message, {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        decisionId: payload.decisionId,
+        baselineRevision: built.baselineRevision,
+        currentRevision: state.project.revision,
+      });
+    }
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      decisionId: payload.decisionId,
+      baselineRevision: built.baselineRevision,
+      blocking: built.blocking,
+      warning: built.warning,
+      findings: built.findings,
+    };
+  }
+
+  return {
+    ok: true,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    decisionId: payload.decisionId,
+    baselineRevision: built.baselineRevision,
+    blocking: built.blocking,
+    warning: built.warning,
+    findings: built.findings,
+    command: built.command,
+    decisionCommand,
+    commands: [decisionCommand],
+    diff: built.diff,
   };
 }
 

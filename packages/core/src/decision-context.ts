@@ -20,8 +20,11 @@ import {
   DECISION_DRAFT_SCHEMA_VERSION,
   DECISION_OPTION_COMMAND_LIMIT,
   DECISION_OPTION_LIMIT,
+  DECISION_QUESTION_MAX_LENGTH,
   DECISION_REFS_LIMIT,
+  DECISION_TITLE_MAX_LENGTH,
   projectDecisions,
+  type DecisionDraft,
   type DecisionRecord,
   type DecisionStatus,
 } from './decision.js';
@@ -641,4 +644,74 @@ export function buildDecisionContext(
       hints: hintSection.meta,
     },
   };
+}
+
+function isDecisionContext(value: ProjectState | DecisionContext): value is DecisionContext {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    (value as Partial<DecisionContext>).schemaVersion === DECISION_CONTEXT_SCHEMA_VERSION &&
+    'draftContract' in value
+  );
+}
+
+/**
+ * 从决定简报生成 decision-draft/v1 骨架。
+ *
+ * 约束：
+ * - 只搬运简报已有字段：title 取目标名，question 取简报问题，refs 取草案合同引用；
+ * - baseRevision 取当前 revision；
+ * - reason 与选项都是 TODO: 占位，选项不带任何命令、不给推荐；
+ * - 不裁决、不预演、不写 state；没有可展开的 bundle 时 fail fast。
+ */
+function decisionDraftFromContext(context: DecisionContext): DecisionDraft {
+  if (context.target === null || context.status !== 'ready') {
+    throw invalid('没有可起草的决定 bundle：请先指定存在的 --target <kind:id> 并查看 decide context', {
+      target:
+        context.target === null
+          ? null
+          : `${context.target.kind}:${context.target.id}`,
+      status: context.status,
+    });
+  }
+  const title =
+    context.target.name.trim().slice(0, DECISION_TITLE_MAX_LENGTH) || context.target.id;
+  const question = context.question?.trim().slice(0, DECISION_QUESTION_MAX_LENGTH);
+  const refs = context.draftContract.references.slice(0, DECISION_REFS_LIMIT);
+  return {
+    schemaVersion: DECISION_DRAFT_SCHEMA_VERSION,
+    title,
+    ...(question === undefined || question.length === 0 ? {} : { question }),
+    baseRevision: context.revision,
+    reason: 'TODO: 为什么现在需要做这个决定',
+    options: [
+      {
+        key: 'option-a',
+        label: 'TODO: 选项 A（说明做法、取舍与后果）',
+        tradeoff: 'TODO: 权衡与风险',
+        commands: [],
+      },
+      {
+        key: 'option-b',
+        label: 'TODO: 选项 B（说明做法、取舍与后果）',
+        tradeoff: 'TODO: 权衡与风险',
+        commands: [],
+      },
+    ],
+    refs,
+  };
+}
+
+/** 从 state + 简报参数或现成 DecisionContext 生成可填写的决策草案骨架。 */
+export function buildDecisionDraft(context: DecisionContext): DecisionDraft;
+export function buildDecisionDraft(
+  state: ProjectState,
+  options?: BuildDecisionContextOptions,
+): DecisionDraft;
+export function buildDecisionDraft(
+  input: ProjectState | DecisionContext,
+  options: BuildDecisionContextOptions = {},
+): DecisionDraft {
+  const context = isDecisionContext(input) ? input : buildDecisionContext(input, options);
+  return decisionDraftFromContext(context);
 }

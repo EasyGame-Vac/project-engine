@@ -65,6 +65,8 @@ import {
   buildDelegationLedger,
   buildDelegationPolicy,
   buildDecisionContext,
+  buildDecisionDraft,
+  decisionProposalCommand,
   buildDeliveryReview,
   buildDeliveryJudgment,
   buildDeliveryProposalCommand,
@@ -207,6 +209,7 @@ import {
   type Agenda,
   type AgendaOverflowReason,
   type DecisionContext,
+  type DecisionDraft,
   type Inbox,
   type InboxResolvedKind,
   type InquiryBoard,
@@ -309,6 +312,13 @@ const HELP = `研发中台 CLI（rdhub）
                                        决定简报 decision-context/v1：目标 / 问题 / 事实（稳定引用）/
                                        可逆与不可逆选项 / 推荐 / 既有决定 / 开放问询与提案 /
                                        草案合同 / 截断（只读，不写事件）
+  decide draft --target <kind:id> [--version <版本>] [--out <文件>] [--json]
+                                       决策草案 decision-draft/v1 骨架：title / question / refs 来自简报，
+                                       基线为当前 revision；选项为 TODO 占位且不带命令（只读）
+  decide propose --from <文件> [--dry-run] [--json]
+                                       把 decision-draft/v1 落成一条 record_proposal（内嵌 record_decision）：
+                                       复用 assertDecisionDraft 与命令层预演，只成案，不批准、不应用；
+                                       proposalId / planId 稳定可重试；--dry-run 不落库
   risk dispose <风险> accept|mitigate|watch --reason <原因> [--review-at YYYY-MM-DD] [--json]
                                        记录风险处置（接受/缓解/观察）：只追加 risk.disposition_recorded；处置 ≠ 关闭
   risk dispositions [--risk <风险>] [--json]
@@ -5903,6 +5913,173 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderDecisionContext(context)}\n`);
+  },
+
+  /**
+   * 决策草案：从决定简报导出可填写的 decision-draft/v1 骨架。
+   * 只搬运简报已有事实与引用；默认 stdout，--out 写本地文件，不写项目。
+   */
+  async 'decide draft'(ctx, args) {
+    const target = flagString(args.flags, 'target');
+    if (args.flags['target'] !== undefined && target === undefined) {
+      fail('--target 需要 <kind:id>');
+    }
+    if (target === undefined) {
+      fail('用法：rdhub decide draft --target <kind:id> [--version <版本>] [--out <文件>] [--json]');
+    }
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+    const out = flagString(args.flags, 'out');
+    if (args.flags['out'] !== undefined && out === undefined) {
+      fail('--out 需要文件路径');
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    let draft: DecisionDraft;
+    try {
+      draft = buildDecisionDraft(state, {
+        target,
+        versionQa,
+        ...(version === undefined ? {} : { version }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    const text = `${JSON.stringify(draft, null, 2)}\n`;
+    if (out !== undefined) {
+      writeFileSync(out, text, 'utf8');
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: true,
+          out,
+          target,
+          baseRevision: draft.baseRevision,
+          options: draft.options.length,
+        });
+      } else {
+        process.stdout.write(
+          `决策草案已导出：${out}（目标 ${target}，基线 revision ${draft.baseRevision}，占位选项 ${draft.options.length} 条）\n`,
+        );
+      }
+      return;
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(draft);
+      return;
+    }
+    process.stdout.write(text);
+  },
+
+  /**
+   * 决策提案：decision-draft/v1 → 一条 record_proposal（内嵌 record_decision）。
+   * proposalId / planId 由 core 按草案内容稳定派生；只成案，不批准、不应用。
+   */
+  async 'decide propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (args.flags['from'] !== undefined && file === undefined) {
+      fail('--from 需要文件路径');
+    }
+    if (file === undefined) {
+      fail('用法：rdhub decide propose --from <文件> [--dry-run] [--json]');
+    }
+    let draftValue: unknown;
+    try {
+      draftValue = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取决策草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof decisionProposalCommand>;
+    try {
+      built = decisionProposalCommand(
+        state,
+        { draft: draftValue },
+        createSystemContext({ actor: { id: 'decide-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          decisionId: built.decisionId,
+          baselineRevision: built.baselineRevision,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `决策提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 decide propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      decisionId: built.decisionId,
+      baselineRevision: built.baselineRevision,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '决策草案可落成提案（未写入）：',
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  决策：${built.decisionId}`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  变更集：${built.planId}`,
+      `  决策：${built.decisionId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+      `  读回：rdhub decide`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
   },
 
   /**
@@ -13328,10 +13505,14 @@ async function main(): Promise<void> {
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }
-  // decide 默认是单段只读命令；只有 decide record / decide resolve / decide context 才是子命令。
+  // decide 默认是单段只读命令；decide record / resolve / context / draft / propose 才是子命令。
   if (
     first === 'decide' &&
-    (second === 'record' || second === 'resolve' || second === 'context')
+    (second === 'record' ||
+      second === 'resolve' ||
+      second === 'context' ||
+      second === 'draft' ||
+      second === 'propose')
   ) {
     key = `decide ${second}`;
   }
