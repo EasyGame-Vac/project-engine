@@ -10,15 +10,32 @@
  * - 坏 payload 跳过，不伪造默认值；事件序列自相矛盾时 Fail Fast。
  *
  * 与 thread/v1 的边界：thread 的回合是从工作事件派生的审计轨迹；
- * 这里是显式声明的工作会话。两者不合并、不互相替代。
+ * 这里是显式声明的工作会话。两者不合并、不互相替代：只有事项完全没有
+ * round/v1 回合时，投影才用 thread/v1 的历史回合回填 legacy 分节。
  */
+import { buildWorkAssignment } from './assignment.js';
+import { buildCaptureContext, type CaptureContextHint } from './capture.js';
+import {
+  buildWorkContract,
+  type WorkContractStatus,
+  type WorkReconcileDeviation,
+} from './contract.js';
+import type { DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
+import type { InquiryEntry } from './inquiry.js';
+import { buildThreadRounds, type ThreadRound } from './thread.js';
 import type {
   DomainEvent,
   ProjectState,
   RoundClosedPayload,
   RoundOpenedPayload,
 } from './types.js';
+import { buildWorkEpisode, type WorkOpenQuestion, type WorkVerdictId } from './work.js';
+import {
+  projectWorkLeases,
+  type WorkLeaseCounts,
+  type WorkLeaseRecord,
+} from './work-lease.js';
 
 /** 回合投影的协议版本；字段一旦发布就向后兼容，只能新增。 */
 export const ROUND_SCHEMA_VERSION = 'round/v1' as const;
@@ -98,6 +115,81 @@ export interface RoundRecord {
   window: RoundWindow;
 }
 
+/** 回合组合视图每节的默认上限：只做摘要，避免变成第二个开工包。 */
+export const ROUND_SECTION_LIMIT = 5;
+
+/** 一节固定上限的列表；total 是截断前的数量。 */
+export interface RoundSection<T> {
+  entries: T[];
+  total: number;
+  truncated: boolean;
+}
+
+/**
+ * 租约分节：work-lease/v1 的定长切片。
+ *
+ * active 只是固定排序后的第一条有效租约；没有有效租约时为 null，人读显示「无」。
+ */
+export interface RoundLeaseSection {
+  /** 判断过期使用的注入时间（归一化为 ISO）。 */
+  now: string;
+  active: WorkLeaseRecord | null;
+  entries: WorkLeaseRecord[];
+  counts: WorkLeaseCounts;
+  total: number;
+  truncated: boolean;
+}
+
+/**
+ * 契约分节：work-contract/v1 的最新契约 + reconcile/v1 的 blocking 偏差。
+ *
+ * 没有契约时 status='none'、intent=null、blocking 为空，不伪造契约内容。
+ */
+export interface RoundContractSection {
+  status: WorkContractStatus;
+  contractId: string | null;
+  revision: number | null;
+  recordedAt: string | null;
+  intent: string | null;
+  stopConditions: string[];
+  assumptions: string[];
+  /** severity=blocking 的偏差（含已确认），按 reconcile/v1 固定顺序截断。 */
+  blocking: RoundSection<WorkReconcileDeviation>;
+  /** 没有未确认的 blocking 偏差；与 reconcile/v1.ready 同口径。 */
+  ready: boolean;
+}
+
+/** 作业单摘要：只放裁决结论、阻断原因与未决问题，不复制整份 assignment/v1。 */
+export interface RoundAssignmentSection {
+  verdict: WorkVerdictId;
+  verdictReason: string;
+  readyToComplete: boolean;
+  blockingReasons: RoundSection<string>;
+  openQuestions: RoundSection<WorkOpenQuestion>;
+  /** 各来源截断前的条数。 */
+  criteria: number;
+  gaps: number;
+  checks: number;
+  /** 提交合同允许的操作类型数。 */
+  submissionOperations: number;
+}
+
+/** 收尾上下文分节：capture-context/v1 的启发式提示与未答问询切片。 */
+export interface RoundCaptureSection {
+  hints: RoundSection<CaptureContextHint>;
+  inquiries: RoundSection<InquiryEntry>;
+}
+
+/**
+ * 旧项目回填：thread/v1 的历史工作回合。
+ *
+ * 只在事项没有任何 round/v1 回合时回填；两种回合不合并、不互相替代。
+ */
+export interface RoundLegacySection {
+  backfilled: boolean;
+  rounds: RoundSection<ThreadRound>;
+}
+
 /** 单个事项的回合投影：当前开放回合、最近关闭回合与关闭总数。 */
 export interface RoundProjection {
   schemaVersion: 'round/v1';
@@ -107,6 +199,30 @@ export interface RoundProjection {
   open: RoundRecord | null;
   latestClosed: RoundRecord | null;
   closedCount: number;
+  /** 本节上限；所有分节共用同一预算。 */
+  limit: number;
+  /** 租约：谁在占用、到什么时候。 */
+  leases: RoundLeaseSection;
+  /** 契约：意图与 blocking 偏差。 */
+  contract: RoundContractSection;
+  /** 作业单摘要：裁决、阻断原因与未决问题。 */
+  assignment: RoundAssignmentSection;
+  /** 收尾上下文：提示与未答问询。 */
+  capture: RoundCaptureSection;
+  /** 旧项目回填：thread/v1 历史回合。 */
+  legacy: RoundLegacySection;
+}
+
+/** 组合投影的可选输入；全部有确定性缺省，CLI 只额外注入当前时间。 */
+export interface BuildRoundOptions {
+  /** 租约过期判断时间；缺省用 project.updatedAt 保持可复现，CLI 注入当前时间。 */
+  now?: string;
+  /** 各节上限；必须是正整数，默认 ROUND_SECTION_LIMIT。 */
+  limit?: number;
+  /** 组合投影的生成时间；缺省用 project.updatedAt。 */
+  generatedAt?: string;
+  /** 与 ProjectCalculator 相同的派生策略，透传给作业单 / 工作投影。 */
+  derived?: DerivedOptions;
 }
 
 interface MutableRound {
@@ -281,14 +397,63 @@ export function openRoundOf(state: ProjectState, itemId: string): RoundRecord | 
   return projectRounds(state, itemId).find((round) => round.close === null) ?? null;
 }
 
-/** 单个事项的回合投影；事项不存在或已删除时抛 NODE_NOT_FOUND。 */
-export function buildRound(state: ProjectState, itemId: string): RoundProjection {
+/** 定长切片：不重排、不去重，只按既有顺序保留前 limit 条。 */
+function sectionOf<T>(
+  entries: readonly T[],
+  limit: number,
+  total = entries.length,
+): RoundSection<T> {
+  const kept = entries.slice(0, limit);
+  return { entries: kept, total, truncated: total > kept.length };
+}
+
+function normalizeLimit(limit: number | undefined): number {
+  if (limit === undefined) return ROUND_SECTION_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new DomainError('INVALID_ARGUMENT', `limit 必须是正整数：${limit}`, { limit });
+  }
+  return limit;
+}
+
+/**
+ * 单个事项的回合投影：round/v1 回合 + 各来源的定长只读切片。
+ *
+ * 纯函数、只读：
+ * - 回合、租约、契约、作业单、收尾上下文全部复用既有投影，这里不重算规则；
+ * - 每节固定顺序并截断到 limit，total / truncated 标明省略；
+ * - 没有租约 / 契约时显式给 null / 'none'，不伪造；
+ * - 没有任何 round/v1 回合时，用 thread/v1 的历史回合回填 legacy；
+ * - 不写库、不产生事件、不改 revision。
+ */
+export function buildRound(
+  state: ProjectState,
+  itemId: string,
+  options: BuildRoundOptions = {},
+): RoundProjection {
   const item = state.items[itemId];
   if (item === undefined || item.deletedAt !== null) {
     throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${itemId}`, { itemId });
   }
+  const limit = normalizeLimit(options.limit);
+  const generatedAt = options.generatedAt ?? state.project.updatedAt;
+  const now = options.now ?? state.project.updatedAt;
+  const derived = options.derived === undefined ? {} : { derived: options.derived };
+
   const rounds = projectRounds(state, itemId);
   const closed = rounds.filter((round) => round.close !== null);
+
+  // 各来源都是既有只读投影；round 只切片，不重新判定。
+  const episode = buildWorkEpisode(state, itemId, { generatedAt, limit, ...derived });
+  const assignment = buildWorkAssignment(state, itemId, { generatedAt, limit, ...derived });
+  const leases = projectWorkLeases(state, now, { itemId, limit });
+  const capture = buildCaptureContext(state, itemId, { generatedAt, limit, memoryLimit: limit });
+  const contract = buildWorkContract(state, itemId);
+  const threadRounds = buildThreadRounds(state, new Set([itemId])).get(itemId) ?? [];
+
+  const blockingDeviations = episode.reconcile.deviations.filter(
+    (deviation) => deviation.severity === 'blocking',
+  );
+
   return {
     schemaVersion: ROUND_SCHEMA_VERSION,
     itemId,
@@ -297,5 +462,56 @@ export function buildRound(state: ProjectState, itemId: string): RoundProjection
     open: rounds.find((round) => round.close === null) ?? null,
     latestClosed: closed.at(-1) ?? null,
     closedCount: closed.length,
+    limit,
+    leases: {
+      now: leases.now,
+      // 状态排序固定 active 在前：有有效租约时一定落在切片里。
+      active: leases.leases.find((lease) => lease.status === 'active') ?? null,
+      entries: leases.leases,
+      counts: leases.counts,
+      total: leases.counts.total,
+      truncated: leases.truncated,
+    },
+    contract: {
+      status: contract.status,
+      contractId: contract.latest?.contractId ?? null,
+      revision: contract.latest?.revision ?? null,
+      recordedAt: contract.latest?.recordedAt ?? null,
+      intent: contract.latest?.intent ?? null,
+      stopConditions: contract.latest?.stopConditions ?? [],
+      assumptions: contract.latest?.assumptions ?? [],
+      blocking: sectionOf(blockingDeviations, limit),
+      ready: episode.reconcile.ready,
+    },
+    assignment: {
+      verdict: assignment.work.verdict,
+      verdictReason: assignment.work.verdictReason,
+      readyToComplete: assignment.work.readyToComplete,
+      blockingReasons: sectionOf(
+        assignment.work.blockingReasons.entries,
+        limit,
+        assignment.work.blockingReasons.total,
+      ),
+      openQuestions: sectionOf(
+        assignment.work.openQuestions.entries,
+        limit,
+        assignment.work.openQuestions.total,
+      ),
+      criteria: assignment.brief.criteria.total,
+      gaps: assignment.brief.gaps.total,
+      checks: assignment.work.checks.total,
+      submissionOperations: assignment.submission.operations.length,
+    },
+    capture: {
+      hints: sectionOf(capture.hints, limit),
+      inquiries: sectionOf(capture.inquiries.entries, limit, capture.inquiries.total),
+    },
+    legacy: {
+      backfilled: rounds.length === 0 && threadRounds.length > 0,
+      rounds:
+        rounds.length === 0
+          ? sectionOf(threadRounds, limit)
+          : { entries: [], total: 0, truncated: false },
+    },
   };
 }

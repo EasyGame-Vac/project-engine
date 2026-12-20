@@ -518,8 +518,9 @@ const HELP = `研发中台 CLI（rdhub）
                                        同一事项已有开放回合时明确拒绝（DUPLICATE）
   round close <事项> --summary <文本> --reason <原因> [--json]
                                        结束当前回合：只追加 round.closed；没有开放回合时拒绝
-  round show <事项> [--json]          回合投影 round/v1：当前开放回合、最近关闭回合与
-                                       窗口内固定事实计数（只读；不改事项状态 / 条件 / 证据 / 进度）
+  round show <事项> [--json]          回合上下文 round/v1：当前开放回合、最近关闭回合与窗口计数，
+                                       外加租约 / 契约 / 作业单摘要 / 收尾上下文 / 旧项目历史回填
+                                       （每节定长并标注截断；只读，不改事项状态 / 条件 / 证据 / 进度）
   capture <事项> [--since <revision>] [--json]
                                        收工上下文：事项身份 / 状态 / 进度 / 验收摘要、所属版本承诺与预期、
                                        since 窗口内的改动与回合、最近推进记录、有效记忆与未答问询、固定提示（只读）
@@ -1726,8 +1727,9 @@ function renderThread(thread: WorkThread): string {
 }
 
 /**
- * 回合投影的人读分节：当前开放回合、最近关闭回合与窗口内固定事实计数。
- * 不在这里重算事实，全部来自核心 round/v1。
+ * 回合投影的人读分节：当前开放回合、最近关闭回合、窗口内固定事实计数，
+ * 以及租约 / 契约 / 作业单摘要 / 收尾上下文 / 旧项目回填。
+ * 不在这里重算事实，全部来自核心 round/v1；每节定长并标注截断。
  */
 function renderRound(projection: RoundProjection): string {
   const lines: string[] = [
@@ -1755,11 +1757,144 @@ function renderRound(projection: RoundProjection): string {
     for (const fact of round.window.facts) lines.push(`    ${fact.type} ×${fact.count}`);
   };
 
+  const renderSection = <T>(
+    label: string,
+    section: { entries: T[]; total: number; truncated: boolean },
+    line: (entry: T) => string,
+  ): void => {
+    lines.push(`  ${label}（最多 ${projection.limit} 条）：`);
+    if (section.entries.length === 0) {
+      lines.push('    无');
+    } else {
+      for (const entry of section.entries) lines.push(`    ${line(entry)}`);
+    }
+    if (section.truncated) {
+      lines.push(`    （已截断：显示 ${section.entries.length} / 共 ${section.total} 条）`);
+    }
+  };
+
   if (projection.open === null) lines.push('当前开放：无');
   else renderOne('当前开放', projection.open);
   if (projection.latestClosed === null) lines.push('最近关闭：无');
   else renderOne('最近关闭', projection.latestClosed);
   lines.push(`已关闭回合：${projection.closedCount}`);
+
+  // 租约：谁在占用、到什么时候。
+  lines.push('');
+  lines.push('租约（work-lease/v1）：');
+  const activeLease = projection.leases.active;
+  lines.push(
+    activeLease === null
+      ? '  有效：无'
+      : `  有效：${activeLease.actorId}（${activeLease.actorType}） · 会话 ${activeLease.session} · 过期 ${activeLease.expiresAt}`,
+  );
+  if (projection.leases.entries.length === 0) {
+    lines.push('  台账：无');
+  } else {
+    lines.push(`  台账（判断时间 ${projection.leases.now}，最多 ${projection.limit} 条）：`);
+    for (const lease of projection.leases.entries) {
+      lines.push(
+        `    - ${lease.leaseId} [${lease.status}] ${lease.actorId}（${lease.actorType}） · 会话 ${lease.session} · 过期 ${lease.expiresAt}`,
+      );
+    }
+    if (projection.leases.truncated) {
+      lines.push(
+        `    （已截断：显示 ${projection.leases.entries.length} / 共 ${projection.leases.total} 条）`,
+      );
+    }
+  }
+  const leaseCounts = projection.leases.counts;
+  lines.push(
+    `  计数：active ${leaseCounts.active} · expired ${leaseCounts.expired} · released ${leaseCounts.released} · superseded ${leaseCounts.superseded} · item_closed ${leaseCounts.item_closed} · 共 ${leaseCounts.total}`,
+  );
+
+  // 契约：意图 + blocking 偏差。
+  lines.push('');
+  lines.push('契约（work-contract/v1）：');
+  const contract = projection.contract;
+  if (contract.status === 'none' || contract.intent === null) {
+    lines.push('  意图：无（尚未记录回合契约）');
+  } else {
+    lines.push(`  意图：${contract.intent}`);
+    lines.push(
+      `  契约：${contract.contractId ?? '（未知）'} · revision ${contract.revision ?? '?'}${
+        contract.recordedAt === null ? '' : `（${contract.recordedAt}）`
+      }`,
+    );
+    lines.push(
+      `  停止条件：${contract.stopConditions.length === 0 ? '无' : contract.stopConditions.join('、')}`,
+    );
+    lines.push(
+      `  假设：${contract.assumptions.length === 0 ? '无' : contract.assumptions.join('、')}`,
+    );
+  }
+  lines.push(
+    `  blocking 偏差（最多 ${projection.limit} 条）：${
+      contract.blocking.total === 0
+        ? '无'
+        : `${contract.blocking.total} 条（${contract.ready ? '均已确认' : '存在未确认'}）`
+    }`,
+  );
+  if (contract.blocking.entries.length > 0) {
+    for (const deviation of contract.blocking.entries) {
+      lines.push(
+        `    - [${deviation.code}] ${deviation.message}${
+          deviation.acknowledged ? `（已确认：${deviation.ackReason ?? '无理由'}）` : '（未确认）'
+        }`,
+      );
+    }
+    if (contract.blocking.truncated) {
+      lines.push(
+        `    （已截断：显示 ${contract.blocking.entries.length} / 共 ${contract.blocking.total} 条）`,
+      );
+    }
+  }
+
+  // 作业单摘要 + 未决问题。
+  lines.push('');
+  const assignment = projection.assignment;
+  lines.push(`作业单摘要（assignment/v1 · 裁决 ${assignment.verdict}）：`);
+  lines.push(`  理由：${assignment.verdictReason}`);
+  lines.push(
+    `  可完成：${assignment.readyToComplete ? '是' : '否'} · 条件 ${assignment.criteria} · 缺口 ${assignment.gaps} · 检查 ${assignment.checks} · 提交操作 ${assignment.submissionOperations}`,
+  );
+  renderSection('阻断原因', assignment.blockingReasons, (reason) => reason);
+  renderSection(
+    '未决问题',
+    assignment.openQuestions,
+    (question) => `[${question.source}] ${question.question}（entity=${question.entityId}）`,
+  );
+
+  // 收尾上下文：提示与未答问询。
+  lines.push('');
+  lines.push('收尾上下文（capture-context/v1）：');
+  renderSection(
+    '提示',
+    projection.capture.hints,
+    (hint) => `[${hint.severity}] ${hint.code}：${hint.message}`,
+  );
+  renderSection(
+    '未答问询',
+    projection.capture.inquiries,
+    (entry) => `${entry.blocking ? '[blocking] ' : ''}${entry.question}（${entry.id}）`,
+  );
+
+  // 旧项目回填：只在没有 round/v1 回合时出现。
+  lines.push('');
+  if (!projection.legacy.backfilled) {
+    lines.push('历史回填（thread/v1）：无（已有 round/v1 回合或没有历史回合）');
+  } else {
+    lines.push('历史回填（thread/v1 · 旧项目没有 round/v1 回合）：');
+    renderSection(
+      '历史回合',
+      projection.legacy.rounds,
+      (round) =>
+        `revision ${round.revision} · 裁决 ${round.verdict} · 回流 ${
+          round.handoff === 'applied' ? '已处理' : '待处理'
+        } · ${round.workPlanId}`,
+    );
+  }
+
   return lines.join('\n');
 }
 
@@ -10055,8 +10190,8 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
-   * 回合投影：只读 round/v1，不产生事件。
-   * 当前开放回合、最近关闭回合与窗口计数全部由 core 保证。
+   * 回合上下文：只读 round/v1，不产生事件。
+   * 回合、租约、契约、作业单与收尾上下文全部由 core 组合，CLI 只注入当前时间用于租约过期判断。
    */
   async 'round show'(ctx, args) {
     const ref = args.positionals[0];
@@ -10066,7 +10201,7 @@ const handlers: Record<string, Handler> = {
     if (state.items[target.id] === undefined) fail(`round 只支持事项：${target.name}`);
     let projection: RoundProjection;
     try {
-      projection = buildRound(state, target.id);
+      projection = buildRound(state, target.id, { now: new Date().toISOString() });
     } catch (error) {
       return failDomain(error);
     }

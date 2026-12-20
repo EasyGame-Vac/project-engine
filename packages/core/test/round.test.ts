@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ROUND_FACT_EVENT_TYPES,
   ROUND_SCHEMA_VERSION,
+  ROUND_SECTION_LIMIT,
   buildRound,
   openRoundOf,
   projectRounds,
@@ -261,6 +262,134 @@ describe('open_round / close_round 与 round/v1', () => {
     const svc = makeService('回合项目');
     expect(catchDomainError(() => buildRound(svc.state, 'item-missing')).code).toBe(
       'NODE_NOT_FOUND',
+    );
+  });
+
+  it('组合租约 / 契约 / 作业单 / 收尾上下文：有事实时逐节带出，且只读', () => {
+    const svc = makeService('回合项目');
+    const itemId = addNode(svc, svc.rootId, '登录事项', {
+      criteria: [{ description: '能登录' }],
+    });
+    const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+
+    open(svc, itemId, '排查登录', '开始');
+    const claimed = svc
+      .dispatch({ type: 'claim_work', nodeId: itemId, session: '会话-1', reason: '开始工作' })
+      .find((event) => event.type === 'work.claimed')!;
+    const expiresAt = claimed.payload['expiresAt'] as string;
+    svc.dispatch({
+      type: 'record_work_contract',
+      itemId,
+      criteriaIds: [criterionId],
+      intent: '把登录修好',
+      stopConditions: ['验收通过'],
+      reason: '记录契约',
+    });
+
+    const revision = svc.state.project.revision;
+    const eventCount = svc.state.events.length;
+    const projection = buildRound(svc.state, itemId, { now: FIXED_START });
+
+    // 只读：不写库、不产生事件、不改 revision。
+    expect(projection.revision).toBe(revision);
+    expect(svc.state.project.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+    expect(projection.open).not.toBeNull();
+    expect(projection.limit).toBe(ROUND_SECTION_LIMIT);
+
+    // 租约：持有人、会话、过期时间。
+    expect(projection.leases.active).not.toBeNull();
+    expect(projection.leases.active!.actorId).toBe('tester');
+    expect(projection.leases.active!.session).toBe('会话-1');
+    expect(projection.leases.active!.expiresAt).toBe(expiresAt);
+    expect(projection.leases.counts.active).toBe(1);
+
+    // 契约：意图与 blocking 偏差。
+    expect(projection.contract.status).toBe('open');
+    expect(projection.contract.intent).toBe('把登录修好');
+    expect(projection.contract.contractId).not.toBeNull();
+    expect(projection.contract.stopConditions).toEqual(['验收通过']);
+    expect(
+      projection.contract.blocking.entries.some(
+        (deviation) => deviation.code === 'criterion_unmet',
+      ),
+    ).toBe(true);
+    expect(projection.contract.ready).toBe(false);
+
+    // 作业单摘要与未决问题。
+    expect(projection.assignment.criteria).toBe(1);
+    expect(projection.assignment.openQuestions.total).toBeGreaterThan(0);
+    expect(projection.assignment.openQuestions.entries.length).toBeLessThanOrEqual(
+      projection.limit,
+    );
+
+    // 收尾上下文：每节不超过预算。
+    expect(projection.capture.hints.entries.length).toBeLessThanOrEqual(projection.limit);
+    expect(projection.capture.inquiries.entries.length).toBeLessThanOrEqual(projection.limit);
+
+    // 有 round/v1 回合时不回填旧线程回合。
+    expect(projection.legacy.backfilled).toBe(false);
+  });
+
+  it('没有租约 / 契约时显式给 null 与 none，不伪造', () => {
+    const svc = makeService('回合项目');
+    const itemId = addNode(svc, svc.rootId, '空事项');
+
+    const projection = buildRound(svc.state, itemId, { now: FIXED_START });
+
+    expect(projection.leases.entries).toEqual([]);
+    expect(projection.leases.active).toBeNull();
+    expect(projection.leases.counts.total).toBe(0);
+    expect(projection.leases.truncated).toBe(false);
+
+    expect(projection.contract.status).toBe('none');
+    expect(projection.contract.contractId).toBeNull();
+    expect(projection.contract.intent).toBeNull();
+    expect(projection.contract.stopConditions).toEqual([]);
+    expect(projection.contract.assumptions).toEqual([]);
+    expect(projection.contract.blocking.entries).toEqual([]);
+  });
+
+  it('旧项目回填：没有 round/v1 回合时用 thread/v1 历史回合，按 limit 截断', () => {
+    const svc = makeService('回合项目');
+    const itemId = addNode(svc, svc.rootId, '旧事项');
+    const projectId = svc.state.project.id;
+    const withLegacy = withEvents(svc.state, [
+      eventOf(
+        'item.status_changed',
+        { plan: { id: `work:${itemId}:3` }, to: 'in_progress' },
+        { nodeId: itemId, projectId, projectRevision: 3 },
+      ),
+      eventOf(
+        'progress_record.added',
+        { plan: { id: `work:${itemId}:5` } },
+        { nodeId: itemId, projectId, projectRevision: 5 },
+      ),
+    ]);
+
+    const projection = buildRound(withLegacy, itemId, { now: FIXED_START, limit: 1 });
+    expect(projection.legacy.backfilled).toBe(true);
+    expect(projection.legacy.rounds.total).toBe(2);
+    expect(projection.legacy.rounds.entries).toHaveLength(1);
+    expect(projection.legacy.rounds.truncated).toBe(true);
+    // thread/v1 固定 revision 倒序：较新的回合在前。
+    expect(projection.legacy.rounds.entries[0]!.revision).toBe(5);
+
+    // 一旦有 round/v1 回合，就不再回填。
+    open(svc, itemId);
+    const afterOpen = buildRound(svc.state, itemId, { now: FIXED_START });
+    expect(afterOpen.legacy.backfilled).toBe(false);
+    expect(afterOpen.legacy.rounds.entries).toEqual([]);
+  });
+
+  it('buildRound 校验 limit：非正整数抛 INVALID_ARGUMENT', () => {
+    const svc = makeService('回合项目');
+    const itemId = addNode(svc, svc.rootId, '事项');
+    expect(catchDomainError(() => buildRound(svc.state, itemId, { limit: 0 })).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(catchDomainError(() => buildRound(svc.state, itemId, { limit: 1.5 })).code).toBe(
+      'INVALID_ARGUMENT',
     );
   });
 });
