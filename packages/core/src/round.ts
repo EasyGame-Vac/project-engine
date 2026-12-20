@@ -23,6 +23,11 @@ import {
 import { buildCaptureContext, type CaptureContextHint } from './capture.js';
 import type { Command } from './commands.js';
 import {
+  WORK_CONTRACT_ASSUMPTION_LIMIT,
+  WORK_CONTRACT_CRITERIA_LIMIT,
+  WORK_CONTRACT_INTENT_MAX_LENGTH,
+  WORK_CONTRACT_STOP_LIMIT,
+  WORK_CONTRACT_TEXT_MAX_LENGTH,
   buildWorkContract,
   type WorkContractStatus,
   type WorkReconcileDeviation,
@@ -730,14 +735,25 @@ export function resolveRoundItem(state: ProjectState, ref: string): ItemRecord {
 /** 回合开局包版本；与 round/v1 分开，避免被当成完整回合投影。 */
 export const ROUND_START_SCHEMA_VERSION = 'round-start/v1' as const;
 
-/** roundStart 输入：事项引用 + 开轮意图 / 原因；其余与 buildRound 同口径。 */
+/** roundStart 输入：事项引用 + 开轮意图 / 原因 + 可选契约；其余与 buildRound 同口径。 */
 export interface RoundStartInput {
   /** 事项 id 或唯一名称。 */
   item: string;
-  /** 无开放回合时必填：这一轮要做什么。 */
+  /** 无开放回合时必填：这一轮要做什么。带契约时同时作为契约意图（work-contract/v1 上限更严）。 */
   intent?: string;
-  /** 无开放回合时必填：为什么开启这一轮。 */
+  /** 无开放回合时必填：为什么开启这一轮。带契约时同时作为契约原因。 */
   reason?: string;
+  /**
+   * 契约验收条件 id（1–20 条，必须属于该事项）。
+   *
+   * 与 stopConditions / assumptions 任一出现即视为「开局带契约」：
+   * 在 open_round 之后同批追加一条 record_work_contract。
+   */
+  criteriaIds?: string[];
+  /** 契约停止条件（1–5 条）。 */
+  stopConditions?: string[];
+  /** 契约假设（0–5 条）。 */
+  assumptions?: string[];
   /** 各节上限；与 buildRound 同口径。 */
   limit?: number;
   /** 租约过期判断时间；与 buildRound 同口径。 */
@@ -768,8 +784,22 @@ export interface RoundStart {
   intentMismatch: boolean;
   /** 无开放回合时要落库的唯一命令；已有开放回合时为 null。 */
   command: Extract<Command, { type: 'open_round' }> | null;
+  /**
+   * 与 open_round 同批的契约命令；没有契约参数或已有开放回合时为 null。
+   *
+   * 契约是事项级最新事实，不属于某个回合：不按 roundId 归属，也不随回合关闭消失。
+   */
+  contractCommand: Extract<Command, { type: 'record_work_contract' }> | null;
+  /**
+   * 同批原子写入的命令，按顺序：[open_round, record_work_contract?]。
+   *
+   * 已有开放回合时为空数组（不写事件，与 T1 一致）。
+   */
+  commands: Command[];
   /** 契约状态（work-contract/v1）。 */
   contractStatus: WorkContractStatus;
+  /** 事项级最新契约 id（不是回合专属）；没有契约时为 null。 */
+  contractId: string | null;
   /** 契约是否没有未确认的 blocking 偏差。 */
   contractReady: boolean;
   /** 作业单裁决（assignment/v1）。 */
@@ -787,12 +817,145 @@ export interface RoundStart {
 }
 
 /**
- * 回合开局：解析事项、检查开放回合，并在需要时给出 open_round 命令。
+ * 契约验收条件：去空白、非空、不重复，且必须属于该事项。
+ *
+ * 与 record_work_contract 命令层同口径，但在这里提前拒绝，
+ * 避免把注定失败的批次发到服务端；真正写入仍由命令层再次校验。
+ */
+function roundStartCriteriaIds(item: ItemRecord, raw: readonly string[] | undefined): string[] {
+  if (
+    !Array.isArray(raw) ||
+    raw.length < 1 ||
+    raw.length > WORK_CONTRACT_CRITERIA_LIMIT
+  ) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `契约验收条件必须是 1–${WORK_CONTRACT_CRITERIA_LIMIT} 条：${
+        Array.isArray(raw) ? raw.length : '非数组'
+      }`,
+      {
+        itemId: item.id,
+        count: Array.isArray(raw) ? raw.length : null,
+        limit: WORK_CONTRACT_CRITERIA_LIMIT,
+      },
+    );
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    const criterionId = typeof entry === 'string' ? entry.trim() : '';
+    if (criterionId.length === 0) {
+      throw new DomainError('INVALID_ARGUMENT', '契约验收条件不能包含空 id', {
+        itemId: item.id,
+      });
+    }
+    if (seen.has(criterionId)) {
+      throw new DomainError('DUPLICATE', `契约验收条件重复：${criterionId}`, {
+        itemId: item.id,
+        criterionId,
+      });
+    }
+    if (!item.criteria.some((criterion) => criterion.id === criterionId)) {
+      throw new DomainError(
+        'NODE_NOT_FOUND',
+        `验收条件不属于该事项：${criterionId}（事项 ${item.id}）`,
+        { itemId: item.id, criterionId },
+      );
+    }
+    seen.add(criterionId);
+    result.push(criterionId);
+  }
+  return result;
+}
+
+/**
+ * 契约文本列表：去空白、限长、去重；min 决定缺省是否合法。
+ * 与 record_work_contract 命令层同口径，额外把重复文本当作明确错误。
+ */
+function roundStartContractTexts(
+  label: string,
+  raw: readonly string[] | undefined,
+  limit: number,
+  min: number,
+): string[] {
+  if (raw === undefined) {
+    if (min === 0) return [];
+    throw new DomainError('INVALID_ARGUMENT', `${label}至少需要 ${min} 条`, { min });
+  }
+  if (!Array.isArray(raw) || raw.length < min || raw.length > limit) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `${label}必须是 ${min}–${limit} 条：${Array.isArray(raw) ? raw.length : '非数组'}`,
+      { count: Array.isArray(raw) ? raw.length : null, limit },
+    );
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, entry] of raw.entries()) {
+    const text = typeof entry === 'string' ? entry.trim() : '';
+    if (text.length === 0 || text.length > WORK_CONTRACT_TEXT_MAX_LENGTH) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `第 ${index} 条${label}去空白后必须是 1–${WORK_CONTRACT_TEXT_MAX_LENGTH} 字：${text.length}`,
+        { index, length: text.length, limit: WORK_CONTRACT_TEXT_MAX_LENGTH },
+      );
+    }
+    if (seen.has(text)) {
+      throw new DomainError('DUPLICATE', `${label}重复：${text}`, { index, text });
+    }
+    seen.add(text);
+    result.push(text);
+  }
+  return result;
+}
+
+/** 构造与 open_round 同批的契约命令；所有字段先本地校验，写入仍走命令层。 */
+function roundStartContractCommand(
+  item: ItemRecord,
+  input: RoundStartInput,
+  intent: string,
+  reason: string,
+): Extract<Command, { type: 'record_work_contract' }> {
+  if (intent.length > WORK_CONTRACT_INTENT_MAX_LENGTH) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `契约意图复用 --intent，去空白后不能超过 ${WORK_CONTRACT_INTENT_MAX_LENGTH} 字：${intent.length}`,
+      { itemId: item.id, length: intent.length, limit: WORK_CONTRACT_INTENT_MAX_LENGTH },
+    );
+  }
+  const criteriaIds = roundStartCriteriaIds(item, input.criteriaIds);
+  const stopConditions = roundStartContractTexts(
+    '停止条件',
+    input.stopConditions,
+    WORK_CONTRACT_STOP_LIMIT,
+    1,
+  );
+  const assumptions = roundStartContractTexts(
+    '假设',
+    input.assumptions,
+    WORK_CONTRACT_ASSUMPTION_LIMIT,
+    0,
+  );
+  return {
+    type: 'record_work_contract',
+    itemId: item.id,
+    criteriaIds,
+    intent,
+    stopConditions,
+    ...(assumptions.length === 0 ? {} : { assumptions }),
+    reason,
+  };
+}
+
+/**
+ * 回合开局：解析事项、检查开放回合，并在需要时给出同批的 open_round + 契约命令。
  *
  * 纯函数、只读：
  * - 无开放回合：返回一条 open_round（roundId 由命令层生成），并要求
- *   intent / reason 非空；调用方落库后重新读取即可得到回合 id。
+ *   intent / reason 非空；带契约参数时再追加一条 record_work_contract。
  * - 已有开放回合：不生成命令；意图不同只标记 intentMismatch，不拒绝、不覆盖。
+ *   此时再带契约参数直接拒绝（INVALID_TRANSITION），因为契约不是回合专属账本，
+ *   应改用 rdhub work contract 单独记录。
  * - 非事项、不存在或已删除事项由 resolveRoundItem 统一 Fail Fast。
  */
 export function roundStart(state: ProjectState, input: RoundStartInput): RoundStart {
@@ -806,6 +969,10 @@ export function roundStart(state: ProjectState, input: RoundStartInput): RoundSt
     ...(input.derived === undefined ? {} : { derived: input.derived }),
   });
   const open = projection.open;
+  const contractRequested =
+    input.criteriaIds !== undefined ||
+    input.stopConditions !== undefined ||
+    input.assumptions !== undefined;
 
   if (open === null) {
     if (intent.length === 0) {
@@ -818,7 +985,23 @@ export function roundStart(state: ProjectState, input: RoundStartInput): RoundSt
         itemId: item.id,
       });
     }
+  } else if (contractRequested) {
+    throw new DomainError(
+      'INVALID_TRANSITION',
+      `事项已有开放回合：${open.roundId}；契约是事项级最新事实，不属于某个回合，请用 rdhub work contract 单独记录`,
+      { itemId: item.id, roundId: open.roundId },
+    );
   }
+
+  const command: Extract<Command, { type: 'open_round' }> | null =
+    open === null ? { type: 'open_round', itemId: item.id, intent, reason } : null;
+  const contractCommand =
+    open === null && contractRequested
+      ? roundStartContractCommand(item, input, intent, reason)
+      : null;
+  // 同批顺序固定：先开回合，再记契约；已有开放回合时为空。
+  const commands: Command[] = command === null ? [] : [command];
+  if (contractCommand !== null) commands.push(contractCommand);
 
   return {
     schemaVersion: ROUND_START_SCHEMA_VERSION,
@@ -828,8 +1011,11 @@ export function roundStart(state: ProjectState, input: RoundStartInput): RoundSt
     roundId: open?.roundId ?? null,
     alreadyOpen: open !== null,
     intentMismatch: open !== null && intent.length > 0 && intent !== open.intent,
-    command: open === null ? { type: 'open_round', itemId: item.id, intent, reason } : null,
+    command,
+    contractCommand,
+    commands,
     contractStatus: projection.contract.status,
+    contractId: projection.contract.contractId,
     contractReady: projection.contract.ready,
     verdict: projection.assignment.verdict,
     verdictReason: projection.assignment.verdictReason,

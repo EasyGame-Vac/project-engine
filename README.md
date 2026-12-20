@@ -1193,6 +1193,12 @@ node packages/cli/bin/rdhub.mjs decide revisit decision:login-session --reason "
 # 1. 开启回合：只追加 round.opened，不改事项状态 / 条件 / 证据 / 进度
 node packages/cli/bin/rdhub.mjs round open <事项> --intent "排查登录失败" --reason "用户反馈"
 
+# 1b. 开局带契约：round.opened 与 work.contract_recorded 同批原子写入
+#     （契约是事项级最新契约，不属于这个回合；条件必须属于该事项）
+node packages/cli/bin/rdhub.mjs round start <事项> --intent "排查登录失败" --reason "用户反馈" \
+  --criterion <条件 id> --stop "验收通过"
+# 可选：--assumption "没有并发改动"
+
 # 2. 读回合上下文（只读）：当前开放 / 最近关闭、窗口事实计数，以及租约 / 契约 /
 #    作业单摘要 / 收尾上下文 / 旧线程回填的定长切片
 node packages/cli/bin/rdhub.mjs round show <事项>
@@ -1214,8 +1220,12 @@ node packages/cli/bin/rdhub.mjs round close <事项> --summary "登录已修复"
   命令 / 产出），仍是 Inbox、议程、任务板与收工窗口等消费方的来源；两种回合不合并、不互相
   替代。只有事项完全没有 `round/v1` 回合时，`round show` 才用 `thread/v1` 回填 `legacy`。
 - **与契约 / 收工 / 作业单的边界**：`round show` 的 `contract` / `assignment` / `capture` 分节
-  是事项级既有投影的定长切片，不按回合窗口过滤。契约与 `ack`、收工草案、作业单 / 提交合同
-  仍各自独立：开 / 关回合不写契约、不生成收工草案、不完成事项，也不产生 `work` 裁决或 handoff。
+  是事项级既有投影的定长切片，不按回合窗口过滤。`round start --criterion ... --stop ...`
+  只是把一条 `record_work_contract` 与 `round.opened` 同批写入，写下的仍是**事项级最新契约**，
+  不是回合专属账本：契约不带 `roundId`，不随回合关闭消失，`round show` 的 `contract` 分节
+  始终显示该事项的最新契约。已有开放回合时再带契约参数会被明确拒绝，改用 `rdhub work contract`。
+  契约与 `ack`、收工草案、作业单 / 提交合同仍各自独立：`round open` / `round close` 不写契约、
+  不生成收工草案、不完成事项，也不产生 `work` 裁决或 handoff。
   `handoff/v1` 与 `assignment/v1` 的 `round` 分节只是读取 `round/v1` 的当前 / 上一回合与遗留项。
 - **Agent 面**：MCP 回合工具只有 `round_context`（只读，与 `round show` 同源）与
   `propose_round_close`（只写一条 `record_proposal`，内嵌 `close_round`；不批准、不应用、

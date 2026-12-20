@@ -827,6 +827,9 @@ describe('roundStart：回合开局薄切片', () => {
       intent: '排查登录',
       reason: '用户反馈',
     });
+    // 不带契约参数：与 T1 完全一致，只有 open_round。
+    expect(pending.contractCommand).toBeNull();
+    expect(pending.commands).toEqual([pending.command]);
     expect(pending.next[0]).toContain('rdhub round start');
     // 纯函数：不写事件、不改事项。
     expect(svc.state.events).toHaveLength(eventsBefore);
@@ -844,6 +847,8 @@ describe('roundStart：回合开局薄切片', () => {
     });
     expect(started.alreadyOpen).toBe(true);
     expect(started.command).toBeNull();
+    expect(started.contractCommand).toBeNull();
+    expect(started.commands).toEqual([]);
     expect(started.intentMismatch).toBe(false);
     expect(started.roundId).toBe(events[0]!.payload['roundId']);
     expect(started.contractStatus).toBe('none');
@@ -931,5 +936,162 @@ describe('roundStart：回合开局薄切片', () => {
     );
     expect(deleted.code).toBe('NODE_NOT_FOUND');
     expect(deleted.details['deleted']).toBe(true);
+  });
+
+  it('带契约：open_round + record_work_contract 同批；落库后契约分节显示新 contractId，且不改事项', () => {
+    const svc = makeService('开局项目');
+    const itemId = addNode(svc, svc.rootId, '登录事项', {
+      criteria: [{ description: '能登录' }, { description: '能退出' }],
+    });
+    const criteria = svc.state.items[itemId]!.criteria;
+    const before = JSON.stringify(svc.state.items[itemId]);
+    const eventsBefore = svc.state.events.length;
+
+    const pending = roundStart(svc.state, {
+      item: itemId,
+      intent: '  排查登录  ',
+      reason: '  用户反馈  ',
+      criteriaIds: [criteria[0]!.id, criteria[1]!.id],
+      stopConditions: ['验收通过', '需要人决策'],
+      assumptions: ['没有并发改动'],
+      now: FIXED_START,
+    });
+
+    expect(pending.commands).toHaveLength(2);
+    expect(pending.commands[0]).toEqual(pending.command);
+    expect(pending.command).toEqual({
+      type: 'open_round',
+      itemId,
+      intent: '排查登录',
+      reason: '用户反馈',
+    });
+    expect(pending.contractCommand).toEqual({
+      type: 'record_work_contract',
+      itemId,
+      criteriaIds: [criteria[0]!.id, criteria[1]!.id],
+      intent: '排查登录',
+      stopConditions: ['验收通过', '需要人决策'],
+      assumptions: ['没有并发改动'],
+      reason: '用户反馈',
+    });
+    expect(pending.commands[1]).toEqual(pending.contractCommand);
+    // 纯函数：不写事件、不改事项。
+    expect(svc.state.events).toHaveLength(eventsBefore);
+    expect(JSON.stringify(svc.state.items[itemId])).toBe(before);
+
+    // 与 API 批量端点同一语义：整体预演，全部成功才得到最终状态。
+    const applied = simulatePlan(
+      svc.state,
+      pending.commands,
+      createSystemContext({
+        ids: createSequentialIds(2000),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'tester', type: 'user' },
+      }),
+    );
+    expect(applied.ok).toBe(true);
+    const opened = applied.state.events.filter((event) => event.type === 'round.opened');
+    const contract = applied.state.events.filter(
+      (event) => event.type === 'work.contract_recorded',
+    );
+    expect(opened).toHaveLength(1);
+    expect(contract).toHaveLength(1);
+    const contractId = contract[0]!.payload['contractId'];
+
+    // round show 的契约分节读同一条事项级最新契约。
+    const shown = buildRound(applied.state, itemId, { now: FIXED_START });
+    expect(shown.open).not.toBeNull();
+    expect(shown.contract.status).toBe('open');
+    expect(shown.contract.contractId).toBe(contractId);
+    expect(shown.contract.intent).toBe('排查登录');
+    expect(shown.contract.stopConditions).toEqual(['验收通过', '需要人决策']);
+    expect(shown.contract.assumptions).toEqual(['没有并发改动']);
+    // 只写回合与契约事件：不写验收条件、不改状态 / 进度。
+    expect(JSON.stringify(applied.state.items[itemId])).toBe(before);
+  });
+
+  it('契约是事项级最新事实：回合关闭后契约分节仍显示，且不是回合专属账本', () => {
+    const svc = makeService('开局项目');
+    const itemId = addNode(svc, svc.rootId, '登录事项', {
+      criteria: [{ description: '能登录' }],
+    });
+    const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+    const pending = roundStart(svc.state, {
+      item: itemId,
+      intent: '排查登录',
+      reason: '用户反馈',
+      criteriaIds: [criterionId],
+      stopConditions: ['验收通过'],
+      now: FIXED_START,
+    });
+    for (const command of pending.commands) svc.dispatch(command);
+    const contractId = buildRound(svc.state, itemId).contract.contractId;
+    expect(contractId).not.toBeNull();
+
+    svc.dispatch({
+      type: 'close_round',
+      itemId,
+      summary: '本轮结束',
+      reason: '收工',
+    });
+    const afterClose = buildRound(svc.state, itemId, { now: FIXED_START });
+    expect(afterClose.open).toBeNull();
+    // 契约没有 roundId，也不随回合关闭消失：它是最新事实，不是回合账本。
+    expect(afterClose.contract.contractId).toBe(contractId);
+    expect(afterClose.contract.status).toBe('open');
+  });
+
+  it('带契约时空参数 / 重复参数 / 不属于该事项的条件全部明确拒绝，且不生成命令', () => {
+    const svc = makeService('开局项目');
+    const itemId = addNode(svc, svc.rootId, '登录事项', {
+      criteria: [{ description: '能登录' }],
+    });
+    const otherId = addNode(svc, svc.rootId, '别的项目', {
+      criteria: [{ description: '别的条件' }],
+    });
+    const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+    const foreignCriterionId = svc.state.items[otherId]!.criteria[0]!.id;
+    const base = { item: itemId, intent: '意图', reason: '原因', now: FIXED_START };
+    const eventsBefore = svc.state.events.length;
+
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ criteriaIds: [] }, 'INVALID_ARGUMENT'],
+      [{ criteriaIds: ['  '] }, 'INVALID_ARGUMENT'],
+      [{ criteriaIds: [criterionId, criterionId] }, 'DUPLICATE'],
+      [{ criteriaIds: [foreignCriterionId] }, 'NODE_NOT_FOUND'],
+      [{ criteriaIds: [criterionId], stopConditions: [] }, 'INVALID_ARGUMENT'],
+      [{ criteriaIds: [criterionId], stopConditions: ['  '] }, 'INVALID_ARGUMENT'],
+      [{ criteriaIds: [criterionId], stopConditions: ['验收通过', '验收通过'] }, 'DUPLICATE'],
+      [{ criteriaIds: [criterionId], stopConditions: ['验收通过'], assumptions: [''] }, 'INVALID_ARGUMENT'],
+      [{ criteriaIds: [criterionId], stopConditions: ['验收通过'], assumptions: ['假设', '假设'] }, 'DUPLICATE'],
+    ];
+    for (const [extra, code] of cases) {
+      expect(catchDomainError(() => roundStart(svc.state, { ...base, ...extra })).code).toBe(code);
+    }
+    expect(svc.state.events).toHaveLength(eventsBefore);
+  });
+
+  it('已有开放回合时再带契约参数：明确拒绝（契约不是回合专属，改用 work contract）', () => {
+    const svc = makeService('开局项目');
+    const itemId = addNode(svc, svc.rootId, '登录事项', {
+      criteria: [{ description: '能登录' }],
+    });
+    const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+    open(svc, itemId, '原意图', '原原因');
+    const eventsBefore = svc.state.events.length;
+
+    const rejected = catchDomainError(() =>
+      roundStart(svc.state, {
+        item: itemId,
+        intent: '原意图',
+        reason: '原原因',
+        criteriaIds: [criterionId],
+        stopConditions: ['验收通过'],
+        now: FIXED_START,
+      }),
+    );
+    expect(rejected.code).toBe('INVALID_TRANSITION');
+    expect(rejected.message).toContain('事项级');
+    expect(svc.state.events).toHaveLength(eventsBefore);
   });
 });

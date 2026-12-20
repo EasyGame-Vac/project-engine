@@ -516,9 +516,11 @@ const HELP = `研发中台 CLI（rdhub）
                                        无审查或审查已过期不阻断；这是回合裁决规则，不改变 complete 的验收门禁；
                                        --handoff 额外生成并应用可逆的版本意图回流建议（独立变更集）
   thread <事项> [--json]               工作线程：全部回合（裁决/回流/命令/产出）+ 未决清单（只读）
-  round start <事项> --intent <文本> --reason <原因> [--json]
+  round start <事项> --intent <文本> --reason <原因> [--criterion <条件 id>...] [--stop <文本>...] [--assumption <文本>...] [--json]
                                        回合开局：无开放回合时追加 round.opened 并输出回合包
                                        （回合 id / 契约 / 裁决 / 阻断 / 提交操作数 / 下一步）；
+                                       --criterion / --stop / --assumption 同批原子追加一条
+                                       record_work_contract（契约是事项级最新事实，不属于本回合）；
                                        已有开放回合时不写事件，意图不同只提示、不覆盖
   round open <事项> --intent <文本> --reason <原因> [--json]
                                        开启一轮显式工作会话：只追加 round.opened；
@@ -1956,7 +1958,9 @@ function renderRoundStart(start: RoundStart): string {
     lines.push('  提示：开放回合的意图与你给的不同；不拒绝、不覆盖，继续沿用原回合。');
   }
   lines.push(
-    `  契约：${start.contractStatus}${start.contractReady ? ' · 无未确认 blocking' : ' · 存在未确认 blocking'}`,
+    `  契约（事项级最新，不属于本回合）：${start.contractStatus} · ${
+      start.contractId ?? '无'
+    }${start.contractReady ? ' · 无未确认 blocking' : ' · 存在未确认 blocking'}`,
   );
   lines.push(`  作业单裁决：${start.verdict} · ${start.verdictReason}`);
   lines.push(
@@ -10328,36 +10332,71 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
-   * 回合开局：一条命令进入一轮。
+   * 回合开局：一条命令进入一轮，可同时记录契约。
    *
-   * 无开放回合时落一条 round.opened，然后重新读取并输出回合包；
+   * 无开放回合时落 round.opened；带 --criterion / --stop / --assumption 时
+   * 同批原子追加一条 record_work_contract（先开回合，再记契约），然后重新读取并输出回合包。
    * 已有开放回合时不写事件，直接输出同一个包（意图不同只提示）。
+   * 契约是事项级最新事实，不属于某个回合：已有开放回合时再带契约参数由 core 明确拒绝。
    * 领域判断全部在 core 的 roundStart，CLI 只做参数校验与接线。
    */
   async 'round start'(ctx, args) {
     const ref = args.positionals[0];
     if (!ref) {
-      fail('用法：rdhub round start <事项> --intent <文本> --reason <原因> [--json]');
+      fail(
+        '用法：rdhub round start <事项> --intent <文本> --reason <原因> [--criterion <条件 id>...] [--stop <文本>...] [--assumption <文本>...] [--json]',
+      );
     }
     const intent = flagString(args.flags, 'intent')?.trim();
     const reason = flagString(args.flags, 'reason')?.trim();
+    const criteriaIds = flagList(args.lists, 'criterion');
+    if (args.flags['criterion'] !== undefined && criteriaIds.length === 0) {
+      fail('--criterion 需要验收条件 id');
+    }
+    const stopConditions = flagList(args.lists, 'stop');
+    if (args.flags['stop'] !== undefined && stopConditions.length === 0) {
+      fail('--stop 需要停止条件文本');
+    }
+    const assumptions = flagList(args.lists, 'assumption');
+    if (args.flags['assumption'] !== undefined && assumptions.length === 0) {
+      fail('--assumption 需要假设文本');
+    }
+    const contractRequested =
+      args.flags['criterion'] !== undefined ||
+      args.flags['stop'] !== undefined ||
+      args.flags['assumption'] !== undefined;
     const { project, state, model } = await loadModel(ctx, args);
     const target = resolveNode(model, ref);
     if (state.items[target.id] === undefined) fail(`round start 只支持事项：${target.name}`);
 
     const now = new Date().toISOString();
+    const startInput = {
+      item: target.id,
+      intent,
+      reason,
+      now,
+      ...(contractRequested ? { criteriaIds, stopConditions, assumptions } : {}),
+    };
     let started: RoundStart;
     try {
-      started = roundStart(state, { item: target.id, intent, reason, now });
+      started = roundStart(state, startInput);
     } catch (error) {
       return failDomain(error);
     }
 
-    // 有命令时才落库；回合 id 由命令层生成，落库后重新读取同一投影。
-    if (started.command !== null) {
-      await sendCommand(ctx, project.id, started.command);
+    // 有命令时才落库：单条走单命令端点（与 T1 一致），带契约时两条同批原子写入。
+    if (started.commands.length > 0) {
+      if (started.commands.length === 1) {
+        await sendCommand(ctx, project.id, started.commands[0]!);
+      } else {
+        await ctx.client.commandBatch(project.id, {
+          commands: started.commands,
+          expectedRevision: state.project.revision,
+        });
+      }
       const reread = await loadModel(ctx, args);
       try {
+        // 回合 id 由命令层生成，落库后重新读取；契约已写入，这里不再重复提交参数。
         started = roundStart(reread.state, { item: target.id, intent, reason, now });
       } catch (error) {
         return failDomain(error);
