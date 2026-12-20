@@ -54,6 +54,7 @@ import {
   openRoundOf,
   projectDecisions,
   projectProposals,
+  roundStart,
   type AgentToolBackend,
   type AgentToolDispatchResult,
   type Command,
@@ -127,6 +128,16 @@ function makeRoundProject() {
   });
   const roundId = opened[0]!.payload['roundId'] as string;
   return { ...project, roundId };
+}
+
+/** 最小 submission/v1：一条实现进度记录。 */
+function makeSubmission(overrides: Record<string, unknown> = {}) {
+  return {
+    schemaVersion: 'submission/v1',
+    reason: '提交结果',
+    operations: [{ type: 'add_progress_record', kind: 'implementation', content: '修复登录' }],
+    ...overrides,
+  };
 }
 
 function makeScopeProject() {
@@ -354,7 +365,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定四十六个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定四十八个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -411,7 +422,9 @@ describe('MCP stdio 协议帧', () => {
       'decision_context',
       'propose_decision',
       'round_context',
+      'round_start',
       'propose_round_close',
+      'propose_round_finish',
     ]);
     // 只有读取 / 提案入口：不暴露完成、批准、应用、裁决或删除工具。
     expect(
@@ -502,6 +515,30 @@ describe('MCP stdio 协议帧', () => {
       Object.keys((proposeRoundClose['inputSchema'] as { properties: object }).properties),
     ).toEqual([
       'item',
+      'summary',
+      'reason',
+      'proposalId',
+      'planId',
+      'intent',
+      'expectedRevision',
+      'dryRun',
+    ]);
+    const roundStartTool = tools.find((tool) => tool['name'] === 'round_start')!;
+    expect(roundStartTool['description']).toContain('open_round');
+    expect(roundStartTool['description']).toContain('intentMismatch');
+    expect(
+      Object.keys((roundStartTool['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['item', 'intent', 'reason', 'limit']);
+    const proposeRoundFinish = tools.find((tool) => tool['name'] === 'propose_round_finish')!;
+    expect(proposeRoundFinish['description']).toContain('record_proposal');
+    expect(proposeRoundFinish['description']).toContain('不批准');
+    expect(proposeRoundFinish['description']).toContain('不应用');
+    expect(proposeRoundFinish['description']).toContain('round.closed');
+    expect(
+      Object.keys((proposeRoundFinish['inputSchema'] as { properties: object }).properties),
+    ).toEqual([
+      'item',
+      'submission',
       'summary',
       'reason',
       'proposalId',
@@ -5061,6 +5098,286 @@ describe('MCP 回合工具', () => {
     expect(svc.revision).toBe(revision);
   });
 
+  it('round_start 无开放回合时要求 intent / reason 并写入 open_round；已有开放回合时只读返回', async () => {
+    const { svc, itemId, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    for (const [index, args] of [
+      { item: itemId },
+      { item: itemId, intent: '修复登录' },
+      { item: itemId, reason: '开始一轮' },
+      { item: itemId, intent: '   ', reason: '开始一轮' },
+    ].entries()) {
+      const payload = toolPayload(await callToolFrame(session, 'round_start', args, index + 1));
+      expect(payload.isError, JSON.stringify(args)).toBe(true);
+      expect(payload.parsed['code'], JSON.stringify(args)).toBe('INVALID_ARGUMENT');
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+
+    const started = toolPayload(
+      await callToolFrame(
+        session,
+        'round_start',
+        { item: itemId, intent: ' 修复登录 ', reason: ' 开始一轮 ' },
+        10,
+      ),
+    );
+    expect(started.isError).toBe(false);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0]?.[0]).toEqual({
+      type: 'open_round',
+      itemId,
+      intent: '修复登录',
+      reason: '开始一轮',
+    });
+    expect(dispatch.mock.calls[0]?.[1]).toBe(revision);
+    // 输出与 CLI 同源：落库后重新调用 core 的 roundStart。
+    expect(started.parsed).toEqual(
+      JSON.parse(
+        JSON.stringify(
+          roundStart(svc.state, {
+            item: itemId,
+            intent: '修复登录',
+            reason: '开始一轮',
+            now: FIXED_NOW,
+          }),
+        ),
+      ) as Record<string, unknown>,
+    );
+    expect(started.parsed['alreadyOpen']).toBe(true);
+    expect(typeof started.parsed['roundId']).toBe('string');
+    expect(svc.state.events.filter((event) => event.type === 'round.opened')).toHaveLength(1);
+
+    const again = toolPayload(
+      await callToolFrame(session, 'round_start', { item: '实现登录', intent: '别的意图' }, 11),
+    );
+    expect(again.isError).toBe(false);
+    expect(again.parsed['alreadyOpen']).toBe(true);
+    expect(again.parsed['intentMismatch']).toBe(true);
+    expect(again.parsed['commands']).toEqual([]);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('round_start 参数错误是 JSON-RPC error，未知事项是工具错误', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    for (const [index, args] of [
+      {},
+      { item: '' },
+      { item: '实现登录', limit: 0 },
+      { item: '实现登录', limit: 1.5 },
+      { item: '实现登录', unknown: true },
+    ].entries()) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id: index + 1,
+        method: 'tools/call',
+        params: { name: 'round_start', arguments: args },
+      });
+      expect(response, JSON.stringify(args)).toMatchObject({
+        id: index + 1,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+
+    const unknown = toolPayload(
+      await callToolFrame(
+        session,
+        'round_start',
+        { item: '不存在的事项', intent: '意图', reason: '原因' },
+        20,
+      ),
+    );
+    expect(unknown.isError).toBe(true);
+    expect(unknown.parsed['code']).toBe('NODE_NOT_FOUND');
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('propose_round_finish dryRun 只校验不落库，返回提案摘要', async () => {
+    const { svc, itemId, roundId, backend, dispatch } = makeRoundProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_round_finish',
+        { item: itemId, submission: makeSubmission(), summary: '收口摘要', dryRun: true },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: true,
+      proposalId: `proposal:round-finish:${roundId}`,
+      planId: `proposal:round-finish:${roundId}`,
+      itemId,
+      roundId,
+      baselineRevision: revision,
+      commands: 2,
+      blocking: 0,
+      warning: 0,
+      diff: { added: 0, updated: 0, removed: 0 },
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  it('propose_round_finish 只写一条 record_proposal（提交命令 + close_round）：不批准、不应用', async () => {
+    const { svc, itemId, roundId, backend, dispatch } = makeRoundProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const payload = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_round_finish',
+        {
+          item: itemId,
+          submission: makeSubmission({
+            proposalId: 'proposal:finish:mcp',
+            planId: 'plan:finish:mcp',
+          }),
+          summary: '收口摘要',
+          reason: '收口原因',
+        },
+        1,
+      ),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toMatchObject({
+      ok: true,
+      dryRun: false,
+      proposalId: 'proposal:finish:mcp',
+      planId: 'plan:finish:mcp',
+      itemId,
+      roundId,
+      baselineRevision: revision,
+      commands: 2,
+      blocking: 0,
+      warning: 0,
+      revision: revision + 1,
+    });
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.map((command) => command.type)).toEqual([
+      'add_progress_record',
+      'close_round',
+    ]);
+    expect(sent.commands.at(-1)).toMatchObject({
+      type: 'close_round',
+      itemId,
+      summary: '收口摘要',
+      reason: '收口原因',
+    });
+
+    expect(svc.state.events.filter((event) => event.type === 'round.closed')).toHaveLength(0);
+    expect(svc.state.events.filter((event) => event.type === 'progress_record.added')).toHaveLength(
+      0,
+    );
+    expect(openRoundOf(svc.state, itemId)).not.toBeNull();
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: 'proposal:finish:mcp', status: 'proposed' },
+    ]);
+
+    // 批准与应用都不在 MCP 工具里；只有应用内嵌命令后才出现提交事实与 round.closed。
+    svc.dispatch({
+      type: 'resolve_proposal',
+      proposalId: 'proposal:finish:mcp',
+      decision: 'approve',
+      reason: '同意收口',
+    });
+    expect(svc.state.events.filter((event) => event.type === 'round.closed')).toHaveLength(0);
+    for (const command of sent.commands) svc.dispatch(command);
+    const closed = svc.state.events.filter((event) => event.type === 'round.closed');
+    expect(closed).toHaveLength(1);
+    expect(closed[0]!.payload['roundId']).toBe(roundId);
+    expect(openRoundOf(svc.state, itemId)).toBeNull();
+  });
+
+  it('propose_round_finish 业务拒绝以 isError:true 文本 JSON 返回且不写库', async () => {
+    const { svc, itemId, backend, dispatch } = makeRoundProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const stale = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_round_finish',
+        {
+          item: itemId,
+          submission: makeSubmission({ baseRevision: revision - 1 }),
+          summary: '收口',
+        },
+        1,
+      ),
+    );
+    expect(stale.isError).toBe(true);
+    expect(stale.parsed['code']).toBe('VERSION_CONFLICT');
+
+    const invalid = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_round_finish',
+        { item: itemId, submission: { reason: '缺结构' }, summary: '收口' },
+        2,
+      ),
+    );
+    expect(invalid.isError).toBe(true);
+    expect(invalid.parsed['code']).toBe('INVALID_ARGUMENT');
+
+    // dryRun 类型由工具 schema 先拒绝，属于协议错误。
+    const badDryRun = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'propose_round_finish',
+        arguments: {
+          item: itemId,
+          submission: makeSubmission(),
+          summary: '收口',
+          dryRun: 'yes',
+        },
+      },
+    });
+    expect(badDryRun).toMatchObject({
+      id: 3,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const noOpen = makeProject();
+    const noOpenSession = createMcpSession(noOpen.backend);
+    const rejected = toolPayload(
+      await callToolFrame(
+        noOpenSession,
+        'propose_round_finish',
+        { item: noOpen.itemId, submission: makeSubmission(), summary: '收口' },
+        4,
+      ),
+    );
+    expect(rejected.isError).toBe(true);
+    expect(rejected.parsed['code']).toBe('INVALID_TRANSITION');
+    expect(noOpen.dispatch).not.toHaveBeenCalled();
+  });
+
   it('propose_round_close dryRun 只校验不落库，返回提案摘要', async () => {
     const { svc, itemId, roundId, backend, dispatch } = makeRoundProject();
     const session = createMcpSession(backend);
@@ -5335,6 +5652,136 @@ describe('MCP 回合工具（真实 HTTP 写入路径）', () => {
       expect(closed).toHaveLength(1);
       expect(closed[0]!.payload['roundId']).toBe(roundId);
       expect(openRoundOf(svc.state, itemId)).toBeNull();
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
+
+  it('round_start / propose_round_finish 经 HubClient / node:http 写入：提案 → 批准 → 应用 → round.closed', async () => {
+    const { svc, itemId } = makeProject();
+    const projectId = svc.state.project.id;
+
+    const server = createServer((req, res) => {
+      void (async () => {
+        const url = req.url ?? '';
+        if (req.method === 'GET' && url === `/v1/projects/${projectId}/state`) {
+          respondJson(res, 200, svc.state);
+          return;
+        }
+        if (req.method === 'POST' && url === `/v1/projects/${projectId}/commands`) {
+          let body: unknown;
+          try {
+            body = await readJson(req);
+          } catch {
+            respondJson(res, 400, {
+              error: { code: 'BAD_REQUEST', message: '请求体不是 JSON' },
+            });
+            return;
+          }
+          const parsed = commandRequestSchema.safeParse(body);
+          if (!parsed.success) {
+            respondJson(res, 400, {
+              error: { code: 'INVALID_ARGUMENT', message: parsed.error.message },
+            });
+            return;
+          }
+          if (
+            parsed.data.expectedRevision !== undefined &&
+            parsed.data.expectedRevision !== svc.revision
+          ) {
+            respondJson(res, 409, {
+              error: { code: 'VERSION_CONFLICT', message: '修订号冲突' },
+            });
+            return;
+          }
+          try {
+            const events = svc.dispatch(parsed.data.command);
+            respondJson(res, 200, { revision: svc.revision, events });
+          } catch (error) {
+            respondJson(res, 400, {
+              error: {
+                code: error instanceof DomainError ? error.code : 'INTERNAL',
+                message: error instanceof Error ? error.message : String(error),
+              },
+            });
+          }
+          return;
+        }
+        respondJson(res, 404, { error: { code: 'NOT_FOUND', message: url } });
+      })();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const client = new HubClient({ apiUrl: `http://127.0.0.1:${port}` });
+    const backend = createHubAgentBackend(client, projectId, () => FIXED_NOW);
+    const session = createMcpSession(backend);
+
+    try {
+      const started = toolPayload(
+        await callToolFrame(
+          session,
+          'round_start',
+          { item: itemId, intent: '修复登录', reason: '开始一轮' },
+          1,
+        ),
+      );
+      expect(started.isError).toBe(false);
+      expect(started.parsed['alreadyOpen']).toBe(true);
+      const roundId = started.parsed['roundId'];
+      expect(typeof roundId).toBe('string');
+      expect(svc.state.events.filter((event) => event.type === 'round.opened')).toHaveLength(1);
+      expect(openRoundOf(svc.state, itemId)?.roundId).toBe(roundId);
+
+      const proposed = toolPayload(
+        await callToolFrame(
+          session,
+          'propose_round_finish',
+          { item: itemId, submission: makeSubmission(), summary: 'HTTP 收口' },
+          2,
+        ),
+      );
+      expect(proposed.isError).toBe(false);
+      expect(proposed.parsed).toMatchObject({
+        ok: true,
+        dryRun: false,
+        itemId,
+        roundId,
+        commands: 2,
+        blocking: 0,
+      });
+      expect(svc.state.events.filter((event) => event.type === 'round.closed')).toHaveLength(0);
+      expect(svc.state.events.filter((event) => event.type === 'progress_record.added')).toHaveLength(
+        0,
+      );
+      expect(openRoundOf(svc.state, itemId)).not.toBeNull();
+
+      const proposal = findProposal(svc.state, proposed.parsed['proposalId'] as string);
+      expect(proposal.status).toBe('proposed');
+
+      // 批准与应用：MCP 不提供入口，人通过同一 HTTP 客户端完成。
+      await client.command(projectId, {
+        type: 'resolve_proposal',
+        proposalId: proposal.proposalId,
+        decision: 'approve',
+        reason: '同意收口',
+      });
+      expect(svc.state.events.filter((event) => event.type === 'round.closed')).toHaveLength(0);
+      for (const command of proposal.commands) {
+        await client.command(projectId, command);
+      }
+      const closed = svc.state.events.filter((event) => event.type === 'round.closed');
+      expect(closed).toHaveLength(1);
+      expect(closed[0]!.payload['roundId']).toBe(roundId);
+      expect(openRoundOf(svc.state, itemId)).toBeNull();
+      const progressIndex = svc.state.events.findIndex(
+        (event) => event.type === 'progress_record.added',
+      );
+      const closedIndex = svc.state.events.findIndex((event) => event.type === 'round.closed');
+      expect(progressIndex).toBeGreaterThan(-1);
+      expect(closedIndex).toBeGreaterThan(progressIndex);
     } finally {
       await new Promise<void>((resolve, reject) =>
         server.close((error) => (error ? reject(error) : resolve())),
