@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  SHIFT_CONTEXT_SCHEMA_VERSION,
+  SHIFT_DRAFT_OPERATION_LIMIT,
+  SHIFT_DRAFT_OPERATIONS,
+  SHIFT_DRAFT_SCHEMA_VERSION,
+  SHIFT_FACT_KINDS,
   WORK_SHIFT_BOUNDARY_STATEMENT,
   WORK_SHIFT_DECISION_CODES,
   WORK_SHIFT_LIMIT,
@@ -7,7 +12,15 @@ import {
   WORK_SHIFT_REASON_CODES,
   WORK_SHIFT_SCHEMA_VERSION,
   WORK_SHIFT_STOP_CODES,
+  assertShiftDraftReferences,
+  buildShiftContext,
   buildShiftPlan,
+  createSequentialIds,
+  createSteppingClock,
+  createSystemContext,
+  parseShiftDraft,
+  shiftDraftCommands,
+  simulatePlan,
   type BuildWorkShiftOptions,
   type ProjectService,
 } from '../src/index.js';
@@ -271,5 +284,423 @@ describe('班次建议 work-shift/v1', () => {
     expect(expired.now).toBe(later);
     expect(expired.occupied.total).toBe(0);
     expect(expired.waves[0]?.items.map((item) => item.itemId)).toContain(leased);
+  });
+});
+
+function addCriterion(
+  svc: ProjectService,
+  itemId: string,
+  description = '测试通过',
+): string {
+  svc.dispatch({ type: 'add_criterion', nodeId: itemId, description, required: true });
+  return svc.state.items[itemId]!.criteria.at(-1)!.id;
+}
+
+function checkContext() {
+  return createSystemContext({
+    ids: createSequentialIds(),
+    clock: createSteppingClock(FIXED_START),
+    actor: { id: 'shift-test', type: 'agent' },
+  });
+}
+
+function draftOf(
+  svc: ProjectService,
+  version: string,
+  operations: unknown[],
+  baseRevision = svc.revision,
+) {
+  return parseShiftDraft({
+    schemaVersion: SHIFT_DRAFT_SCHEMA_VERSION,
+    version,
+    baseRevision,
+    wave: 1,
+    operations,
+  });
+}
+
+describe('班次上下文 shift-context/v1', () => {
+  it('事实 ref 稳定、去重、按 kind 截断并显式标注；草案合同固定', () => {
+    const { svc, version } = setup();
+    const first = addNode(svc, version, 'A 核心');
+    const second = addNode(svc, version, 'B 并行');
+    const leased = addNode(svc, version, 'C 已租');
+    const criterion = addCriterion(svc, first);
+    declare(svc, first, ['packages/core/src']);
+    declare(svc, second, ['packages/core/src']);
+    svc.dispatch({
+      type: 'claim_work',
+      nodeId: leased,
+      session: '会话-1',
+      reason: '开始',
+    });
+    const before = JSON.stringify(svc.state);
+
+    const context = buildShiftContext(svc.state, 'V0.3', {
+      generatedAt: FIXED_START,
+      now: FIXED_START,
+      wave: 1,
+    });
+    expect(context.schemaVersion).toBe(SHIFT_CONTEXT_SCHEMA_VERSION);
+    expect(context.baseRevision).toBe(svc.revision);
+    expect(context.revision).toBe(svc.revision);
+    expect(context.wave).toBe(1);
+    expect(context.boundary).toMatchObject({
+      advisory: true,
+      lock: false,
+      gate: false,
+      readOnly: true,
+      writes: [],
+    });
+
+    const refs = context.facts.map((fact) => fact.ref);
+    expect(refs).toContain(`version:${version}`);
+    expect(refs).toContain('wave:1');
+    expect(refs).toContain(`item:${first}`);
+    expect(refs).toContain(`item:${second}`);
+    expect(refs).toContain(`criterion:${first}:${criterion}`);
+    expect(refs).toContain(`path:${first}:packages/core/src`);
+    expect(refs).toContain(`conflict:${[first, second].sort().join(':')}`);
+    expect(refs.some((ref) => ref.startsWith('lease:'))).toBe(true);
+    expect(new Set(refs).size).toBe(refs.length);
+
+    // 固定 kind 顺序：只出现存在的种类，但相对顺序不变。
+    const kinds = [...new Set(context.facts.map((fact) => fact.kind))];
+    expect(kinds).toEqual(SHIFT_FACT_KINDS.filter((kind) => kinds.includes(kind)));
+    expect(context.factCounts.total).toBe(refs.length);
+    expect(context.factCounts.byKind.item.total).toBeGreaterThanOrEqual(3);
+    expect(context.factTruncation.truncated).toBe(false);
+
+    expect(context.draft.schemaVersion).toBe(SHIFT_DRAFT_SCHEMA_VERSION);
+    expect(context.draft.operations).toEqual([...SHIFT_DRAFT_OPERATIONS]);
+    expect(context.draft.limits.operations).toBe(SHIFT_DRAFT_OPERATION_LIMIT);
+
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(
+      buildShiftContext(svc.state, 'V0.3', {
+        generatedAt: FIXED_START,
+        now: FIXED_START,
+        wave: 1,
+      }),
+    ).toEqual(context);
+
+    const limited = buildShiftContext(svc.state, 'V0.3', {
+      generatedAt: FIXED_START,
+      now: FIXED_START,
+      wave: 1,
+      factLimit: 1,
+    });
+    expect(limited.factTruncation.limit).toBe(1);
+    expect(limited.factCounts.byKind.item).toEqual({
+      total: context.factCounts.byKind.item.total,
+      kept: 1,
+    });
+    expect(
+      limited.factTruncation.sections.find((section) => section.kind === 'item'),
+    ).toMatchObject({ limit: 1, kept: 1, truncated: true });
+  });
+
+  it('版本不存在 / 重名与非法 factLimit 都 Fail Fast', () => {
+    const { svc } = setup();
+    expect(catchDomainError(() => buildShiftContext(svc.state, '不存在', {
+      generatedAt: FIXED_START,
+    })).code).toBe('NODE_NOT_FOUND');
+    expect(catchDomainError(() => buildShiftContext(svc.state, 'V0.3', {
+      generatedAt: FIXED_START,
+      factLimit: 0,
+    })).code).toBe('INVALID_ARGUMENT');
+
+    addNode(svc, svc.rootId, '同名', { type: 'version' });
+    addNode(svc, svc.rootId, '同名', { type: 'version' });
+    expect(catchDomainError(() => buildShiftContext(svc.state, '同名', {
+      generatedAt: FIXED_START,
+    })).code).toBe('DUPLICATE');
+  });
+});
+
+describe('班次草案 shift-draft/v1', () => {
+  it('白名单固定：只允许四类操作，上限 49', () => {
+    expect(SHIFT_DRAFT_OPERATIONS).toEqual([
+      'claim_work',
+      'open_round',
+      'record_work_contract',
+      'record_inquiry',
+    ]);
+    expect(SHIFT_DRAFT_OPERATION_LIMIT).toBe(49);
+  });
+
+  it('结构：未知字段、非法操作、超限整份拒绝', () => {
+    const { svc, version } = setup();
+    const item = addNode(svc, version, '事项');
+    const base = {
+      schemaVersion: SHIFT_DRAFT_SCHEMA_VERSION,
+      version,
+      baseRevision: svc.revision,
+      wave: 1,
+      operations: [{ type: 'claim_work', item, reason: '开工' }],
+    };
+
+    expect(() => parseShiftDraft({ ...base, extra: 1 })).toThrowError(/未知字段/);
+    expect(() => parseShiftDraft({ ...base, schemaVersion: 'shift-draft/v2' })).toThrowError(
+      /schemaVersion/,
+    );
+    expect(() => parseShiftDraft({ ...base, wave: 0 })).toThrowError(/wave/);
+    for (const type of [
+      'complete_node',
+      'cancel_node',
+      'delete_node',
+      'release_work',
+      'resolve_proposal',
+    ]) {
+      expect(() =>
+        parseShiftDraft({ ...base, operations: [{ type, item }] }),
+      ).toThrowError(/type 非法/);
+    }
+    expect(() =>
+      parseShiftDraft({
+        ...base,
+        operations: Array.from({ length: SHIFT_DRAFT_OPERATION_LIMIT + 1 }, () => ({
+          type: 'claim_work',
+          item,
+          reason: '开工',
+        })),
+      }),
+    ).toThrowError(/不能超过/);
+    expect(() =>
+      parseShiftDraft({
+        ...base,
+        operations: [{ type: 'claim_work', item, reason: '开工', ttlMinutes: 1 }],
+      }),
+    ).toThrowError(/ttlMinutes/);
+    expect(() =>
+      parseShiftDraft({
+        ...base,
+        operations: [
+          {
+            type: 'record_work_contract',
+            item,
+            criteriaIds: ['c-1'],
+            intent: '意图',
+            stopConditions: [],
+            reason: '契约',
+          },
+        ],
+      }),
+    ).toThrowError(/stopConditions/);
+  });
+
+  it('引用校验：过期基线 VERSION_CONFLICT；跨波次、重复事项、借用条件都拒绝', () => {
+    const { svc, version } = setup();
+    const first = addNode(svc, version, 'A');
+    const second = addNode(svc, version, 'B');
+    const secondCriterion = addCriterion(svc, second);
+
+    const stale = catchDomainError(() =>
+      assertShiftDraftReferences(
+        svc.state,
+        draftOf(
+          svc,
+          version,
+          [{ type: 'claim_work', item: first, reason: '开工' }],
+          svc.revision - 1,
+        ),
+      ),
+    );
+    expect(stale.code).toBe('VERSION_CONFLICT');
+
+    const duplicate = catchDomainError(() =>
+      assertShiftDraftReferences(
+        svc.state,
+        draftOf(svc, version, [
+          { type: 'claim_work', item: first, reason: '开工' },
+          { type: 'claim_work', item: first, reason: '再开工' },
+        ]),
+      ),
+    );
+    expect(duplicate.code).toBe('DUPLICATE');
+
+    const borrowed = catchDomainError(() =>
+      assertShiftDraftReferences(
+        svc.state,
+        draftOf(svc, version, [
+          {
+            type: 'record_work_contract',
+            item: first,
+            criteriaIds: [secondCriterion],
+            intent: '完成',
+            stopConditions: ['测试通过'],
+            reason: '契约',
+          },
+        ]),
+      ),
+    );
+    expect(borrowed.code).toBe('INVALID_ARGUMENT');
+    expect(borrowed.message).toContain('不属于该事项');
+
+    const later = addNode(svc, version, 'C 后继');
+    svc.dispatch({
+      type: 'add_dependency',
+      prerequisiteId: first,
+      dependentId: later,
+    });
+    const crossWave = catchDomainError(() =>
+      assertShiftDraftReferences(
+        svc.state,
+        draftOf(svc, version, [{ type: 'claim_work', item: later, reason: '开工' }]),
+      ),
+    );
+    expect(crossWave.code).toBe('INVALID_ARGUMENT');
+    expect(crossWave.message).toContain('不在选中波次');
+  });
+
+  it('refs 只能引用 facts[].ref：删除被引用事项后给出固定错误', () => {
+    const { svc, version } = setup();
+    const first = addNode(svc, version, 'A');
+    const second = addNode(svc, version, 'B');
+    const draft = draftOf(svc, version, [
+      {
+        type: 'claim_work',
+        item: first,
+        reason: '开工',
+        refs: [`item:${second}`],
+      },
+    ]);
+    expect(() => assertShiftDraftReferences(svc.state, draft)).not.toThrow();
+
+    svc.dispatch({ type: 'delete_node', nodeId: second });
+    const refreshed = parseShiftDraft({ ...draft, baseRevision: svc.revision });
+    const error = catchDomainError(() =>
+      assertShiftDraftReferences(svc.state, refreshed),
+    );
+    expect(error.code).toBe('INVALID_ARGUMENT');
+    expect(error.message).toContain('未命中班次事实索引');
+    expect(error.details['ref']).toBe(`item:${second}`);
+  });
+
+  it('Demo：2 个事项、1 条契约、1 条问询编译成 6 条命令并通过预演', () => {
+    const { svc, version } = setup();
+    const first = addNode(svc, version, 'A');
+    const second = addNode(svc, version, 'B');
+    const criterion = addCriterion(svc, first);
+
+    const draft = draftOf(svc, version, [
+      {
+        type: 'claim_work',
+        item: first,
+        session: '班次-1',
+        reason: '开工 A',
+        refs: [`item:${first}`],
+      },
+      {
+        type: 'open_round',
+        item: first,
+        intent: '实现 A',
+        reason: '开工 A',
+        refs: [`item:${first}`],
+      },
+      {
+        type: 'claim_work',
+        item: second,
+        session: '班次-1',
+        reason: '开工 B',
+        refs: [`item:${second}`],
+      },
+      {
+        type: 'open_round',
+        item: second,
+        intent: '实现 B',
+        reason: '开工 B',
+        refs: [`item:${second}`],
+      },
+      {
+        type: 'record_work_contract',
+        item: first,
+        criteriaIds: [criterion],
+        intent: '完成 A',
+        stopConditions: ['测试通过'],
+        reason: '记录契约',
+        refs: [`criterion:${first}:${criterion}`],
+      },
+      {
+        type: 'record_inquiry',
+        scope: 'version',
+        scopeId: version,
+        question: 'A 与 B 是否可以并行？',
+        options: [{ label: '并行' }, { label: '串行', tradeoff: '更慢但安全' }],
+        blocking: true,
+        refs: [`item:${first}`],
+      },
+    ]);
+
+    const context = assertShiftDraftReferences(svc.state, draft);
+    expect(context.wave).toBe(1);
+    const commands = shiftDraftCommands(svc.state, draft);
+    expect(commands.map((command) => command.type)).toEqual([
+      'claim_work',
+      'claim_work',
+      'open_round',
+      'open_round',
+      'record_work_contract',
+      'record_inquiry',
+    ]);
+
+    const simulation = simulatePlan(svc.state, commands, checkContext());
+    expect(simulation.ok).toBe(true);
+    expect(simulation.steps).toHaveLength(6);
+    const eventTypes = new Set(
+      simulation.state.events
+        .slice(svc.state.events.length)
+        .map((event) => event.type),
+    );
+    expect(eventTypes).toEqual(
+      new Set([
+        'work.claimed',
+        'round.opened',
+        'work.contract_recorded',
+        'inquiry.recorded',
+      ]),
+    );
+    // 预演不修改原 state。
+    expect(svc.state.events).toHaveLength(
+      simulation.state.events.length - 6,
+    );
+  });
+
+  it('编译顺序固定：认领 → 开回合 → 契约 → 问询；组内保持草案顺序', () => {
+    const { svc, version } = setup();
+    const first = addNode(svc, version, 'A');
+    const second = addNode(svc, version, 'B');
+    const criterion = addCriterion(svc, first);
+    const draft = draftOf(svc, version, [
+      {
+        type: 'record_inquiry',
+        scope: 'project',
+        question: '是否需要拆分？',
+        options: [{ label: '是' }, { label: '否' }],
+        blocking: false,
+      },
+      {
+        type: 'record_work_contract',
+        item: first,
+        criteriaIds: [criterion],
+        intent: '完成 A',
+        stopConditions: ['测试通过'],
+        reason: '契约',
+      },
+      { type: 'open_round', item: first, intent: '实现 A', reason: '开工' },
+      { type: 'claim_work', item: second, reason: '开工 B' },
+      { type: 'claim_work', item: first, reason: '开工 A' },
+    ]);
+
+    const commands = shiftDraftCommands(svc.state, draft);
+    expect(commands.map((command) => command.type)).toEqual([
+      'claim_work',
+      'claim_work',
+      'open_round',
+      'record_work_contract',
+      'record_inquiry',
+    ]);
+    expect(commands[0]).toMatchObject({ type: 'claim_work', nodeId: second });
+    expect(commands[1]).toMatchObject({ type: 'claim_work', nodeId: first });
   });
 });

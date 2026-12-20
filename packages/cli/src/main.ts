@@ -125,7 +125,11 @@ import {
   buildWorkAssignment,
   buildWorkEpisode,
   buildWorkParallel,
+  buildShiftContext,
   buildShiftPlan,
+  parseShiftDraft,
+  assertShiftDraftReferences,
+  shiftDraftCommands,
   buildWorkThread,
   changesForItem,
   checkPlan,
@@ -280,6 +284,7 @@ import {
   type WorkEpisode,
   type WorkLeaseProjection,
   type WorkParallelProjection,
+  type ShiftContext,
   type WorkShiftProjection,
   type WorkReconcile,
   type WorkReconcileCode,
@@ -476,6 +481,13 @@ const HELP = `研发中台 CLI（rdhub）
                                        波次 / 冲突 / occupied / review / blocked / excluded 复用并行建议；
                                        --wave 指定波次（默认第一波），逐事项给验收门禁摘要、开放回合、
                                        租约、契约状态与预期的人判断（只读；班次是建议，不是锁）
+  shift context <版本> [--wave N] [--json]
+                                       班次上下文 shift-context/v1：在 work-shift/v1 之上追加基线 revision、
+                                       稳定事实索引（版本 / 波次 / 事项 / 条件 / 冲突 / 路径 / 租约 / 回合 / 问询）、
+                                       计数与截断、shift-draft/v1 合同（只读；不自动生成草案、不调用 LLM）
+  shift check --from <文件> [--json]
+                                       校验并预演 shift-draft/v1：只解析、校验、编译成既有命令并 simulatePlan，
+                                       不落库；有 blocking 预演结论时退出码非 0 并显示原因
   case [<提案>] [--version <版本>] [--narrative <文件>] [--json]
                                        判断案件：下一条待判断提案（或指定提案）的最小充分案件：
                                        提案事实、按序命令与不可逆标记、检查、diff、判断台严重度与
@@ -3937,6 +3949,51 @@ function renderShift(plan: WorkShiftProjection): string {
   pushSection('warnings', plan.warnings, (warning) => [
     `  - [${warning.code}] ${warning.message}`,
   ]);
+  return lines.join('\n');
+}
+
+/** 班次上下文的人读摘要；--json 时才输出完整协议。 */
+function renderShiftContext(context: ShiftContext): string {
+  const lines: string[] = [];
+  lines.push(
+    `班次上下文：${context.version.name}（${context.version.id}）  (${context.schemaVersion})`,
+  );
+  lines.push(
+    `  revision：${context.revision}（草案基线必须是 ${context.baseRevision}）  生成：${context.generatedAt}`,
+  );
+  lines.push(
+    `  班次：${context.shiftId ?? '无（empty）'} · 波次 ${context.wave ?? '无'} · 状态 ${context.status}`,
+  );
+  lines.push(`  边界：${context.boundary.statement}`);
+  lines.push(`  只读：${context.boundary.readOnly} · 写入 ${context.boundary.writes.length}`);
+  const counts = context.counts;
+  lines.push(
+    `  计数：成员 ${counts.members} · 有冲突 ${counts.memberConflicted} · 租约 ${counts.leased} · 开放回合 ${counts.roundOpen} · 契约 ${counts.contracted} · 需人判断 ${counts.decisions}`,
+  );
+  lines.push(
+    `  事实 ref：${context.factCounts.kept}/${context.factCounts.total}${
+      context.factTruncation.truncated ? '（已截断）' : ''
+    }`,
+  );
+  for (const section of context.factTruncation.sections) {
+    if (!section.truncated && section.sourceCapped !== true) continue;
+    lines.push(
+      `    ${section.kind}：${section.kept}/${section.total}（上限 ${section.limit}${
+        section.sourceCapped === true ? ' · 上游已封顶' : ''
+      }）`,
+    );
+  }
+  for (const fact of context.facts) {
+    lines.push(
+      `    - ${fact.ref}  ${fact.label}${fact.detail === null ? '' : ` · ${fact.detail}`}`,
+    );
+  }
+  lines.push(
+    `  草案合同：${context.draft.schemaVersion} · 只允许 ${context.draft.operations.join(' / ')}`,
+  );
+  lines.push(`  禁止：${context.draft.forbidden.join(' / ')}`);
+  lines.push(`  顺序：${context.draft.ordering}`);
+  lines.push(`  预演：${context.draft.check}`);
   return lines.join('\n');
 }
 
@@ -8842,6 +8899,122 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderShift(plan)}\n`);
+  },
+
+  /**
+   * 班次上下文：只读 shift-context/v1，不产生事件。
+   * generatedAt / now 注入 project.updatedAt，同一 revision 输出稳定。
+   */
+  async 'shift context'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub shift context <版本> [--wave N] [--json]');
+    if (args.positionals.length > 1) {
+      fail(`多余参数：${args.positionals.slice(1).join(' ')}`);
+    }
+    const waveRaw = flagString(args.flags, 'wave');
+    if (args.flags['wave'] !== undefined && waveRaw === undefined) {
+      fail('--wave 需要正整数');
+    }
+    let wave: number | undefined;
+    if (waveRaw !== undefined) {
+      const parsed = Number(waveRaw);
+      if (!Number.isInteger(parsed) || parsed < 1) fail(`--wave 必须是正整数：${waveRaw}`);
+      wave = parsed;
+    }
+    const { state } = await loadModel(ctx, args);
+    let context: ShiftContext;
+    try {
+      context = buildShiftContext(state, ref, {
+        generatedAt: state.project.updatedAt,
+        now: state.project.updatedAt,
+        ...(wave === undefined ? {} : { wave }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderShiftContext(context)}\n`);
+  },
+
+  /**
+   * 班次草案检查：解析 → 引用校验 → 编译既有命令 → simulatePlan。
+   * 只预演、不落库；有 blocking 预演结论时退出码 1 并显示原因。
+   */
+  async 'shift check'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub shift check --from <文件> [--json]');
+    }
+    if (args.positionals.length > 0) {
+      fail(`多余参数：${args.positionals.join(' ')}`);
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取班次草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { state } = await loadModel(ctx, args);
+    const checked = (() => {
+      try {
+        const draft = parseShiftDraft(raw);
+        const context = assertShiftDraftReferences(state, draft);
+        const commands = shiftDraftCommands(state, draft);
+        const simulation = simulatePlan(
+          state,
+          commands,
+          createSystemContext({ actor: { id: 'shift-check', type: 'agent' } }),
+        );
+        return { draft, context, commands, simulation };
+      } catch (error) {
+        return failDomain(error);
+      }
+    })();
+    const { draft, context, commands, simulation } = checked;
+
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: simulation.ok,
+        schemaVersion: draft.schemaVersion,
+        versionId: context.version.id,
+        wave: context.wave,
+        baseRevision: draft.baseRevision,
+        currentRevision: state.project.revision,
+        operations: draft.operations.length,
+        commands: commands.map((command, index) => ({ index, type: command.type })),
+        simulation: {
+          ok: simulation.ok,
+          startRevision: simulation.startRevision,
+          finalRevision: simulation.finalRevision,
+          failure: simulation.failure,
+        },
+      });
+    } else {
+      const lines = [
+        `班次草案检查：${draft.schemaVersion} · 版本 ${context.version.name}（${context.version.id}） · 波次 ${context.wave}`,
+        `  基线 revision：${draft.baseRevision}（当前 ${state.project.revision}）`,
+        `  操作：${draft.operations.length} 个 → 命令 ${commands.length} 条`,
+      ];
+      for (const [index, command] of commands.entries()) {
+        lines.push(`    ${index + 1}. ${command.type}`);
+      }
+      if (simulation.ok) {
+        lines.push(
+          `  预演：通过（revision ${simulation.startRevision} → ${simulation.finalRevision}，未落库）`,
+        );
+      } else {
+        const failure = simulation.failure!;
+        lines.push(
+          `  预演：blocking · 第 ${failure.index + 1} 条命令 ${failure.type} · ${failure.code}`,
+        );
+        lines.push(`    ${failure.message}`);
+      }
+      process.stdout.write(`${lines.join('\n')}\n`);
+    }
+    if (!simulation.ok) process.exitCode = 1;
   },
 
   /**
@@ -15764,6 +15937,10 @@ async function main(): Promise<void> {
   // parallel context 只读，parallel propose 只记录提案；都不直接改领域状态。
   if (first === 'parallel' && (second === 'context' || second === 'propose')) {
     key = `parallel ${second}`;
+  }
+  // shift context 只读，shift check 只预演；都不写领域状态。
+  if (first === 'shift' && (second === 'context' || second === 'check')) {
+    key = `shift ${second}`;
   }
   // capture 默认是单段只读命令（capture <事项>）；只有 capture propose 才是写入子命令。
   if (first === 'capture' && second === 'propose') key = 'capture propose';

@@ -13,9 +13,27 @@
  *
  * 边界：班次是建议，不是锁；提案不是执行；报告不是裁决。
  */
+import type { Command } from './commands.js';
 import { latestWorkContract } from './contract.js';
 import { ProjectCalculator } from './derived.js';
 import { DomainError } from './errors.js';
+import { descendantItemIds } from './graph.js';
+import {
+  INQUIRY_OPTION_LABEL_MAX_LENGTH,
+  INQUIRY_OPTION_LIMIT,
+  INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
+  INQUIRY_QUESTION_MAX_LENGTH,
+  INQUIRY_ENTRY_LIMIT,
+  INQUIRY_SCOPES,
+  buildInquiries,
+} from './inquiry.js';
+import {
+  assertDraftFields,
+  draftIdArray,
+  optionalDraftText,
+  parseDraftObject,
+  requiredDraftText,
+} from './memory-review.js';
 import {
   WORK_PARALLEL_LIMIT,
   WORK_PARALLEL_LIMIT_MAX,
@@ -29,8 +47,14 @@ import {
   type WorkParallelSection,
   type WorkParallelWave,
 } from './parallel.js';
+import { resolveRealityItem } from './reality.js';
 import { openRoundOf } from './round.js';
-import type { LifecycleStatus, ProjectState } from './types.js';
+import type {
+  InquiryOptionInput,
+  InquiryScope,
+  LifecycleStatus,
+  ProjectState,
+} from './types.js';
 import { activeWorkLease } from './work-lease.js';
 
 /** 班次建议的协议版本；字段一旦发布就向后兼容，只能新增。 */
@@ -557,4 +581,1195 @@ export function buildShiftPlan(
     warnings: relimitSection(full.warnings, limit),
     limit,
   };
+}
+
+// ---------------------------------------------------------------------------
+// AI 写班次意图：shift-context/v1、shift-draft/v1 与命令编译
+// ---------------------------------------------------------------------------
+
+/** 班次上下文的协议版本；字段一旦发布就向后兼容，只能新增。 */
+export const SHIFT_CONTEXT_SCHEMA_VERSION = 'shift-context/v1' as const;
+
+/** 班次草案的协议版本；上下文合同与解析共用同一个常量。 */
+export const SHIFT_DRAFT_SCHEMA_VERSION = 'shift-draft/v1' as const;
+
+/**
+ * 一份草案最多多少个操作：与提案命令上限（PROPOSAL_COMMAND_LIMIT = 49）一致。
+ * 这里不 import proposal 的常量，避免 commands.ts 的依赖环。
+ */
+export const SHIFT_DRAFT_OPERATION_LIMIT = 49;
+
+/** 草案只允许这四类操作；顺序即编译分组顺序，问询永远最后。 */
+export const SHIFT_DRAFT_OPERATIONS = [
+  'claim_work',
+  'open_round',
+  'record_work_contract',
+  'record_inquiry',
+] as const;
+
+export type ShiftDraftOperationType = (typeof SHIFT_DRAFT_OPERATIONS)[number];
+
+/** 草案明确不包含的决定：只允许认领，不允许交还租约或裁决提案。 */
+export const SHIFT_DRAFT_FORBIDDEN = [
+  'completion',
+  'cancellation',
+  'deletion',
+  'status_transition',
+  'lease_release',
+  'proposal_resolution',
+] as const;
+
+export type ShiftDraftForbidden = (typeof SHIFT_DRAFT_FORBIDDEN)[number];
+
+/** 事实索引的固定种类顺序；新增种类只能追加到末尾。 */
+export const SHIFT_FACT_KINDS = [
+  'version',
+  'wave',
+  'item',
+  'criterion',
+  'conflict',
+  'path',
+  'lease',
+  'round',
+  'inquiry',
+] as const;
+
+export type ShiftFactKind = (typeof SHIFT_FACT_KINDS)[number];
+
+/** 每种事实默认最多保留多少条；上下文的 factLimit 可以收紧。 */
+export const SHIFT_FACT_KIND_LIMIT = 100;
+
+/** 单个操作最多引用多少条上下文事实。 */
+export const SHIFT_DRAFT_REFS_LIMIT = 20;
+
+/** 单条事实 ref 的长度上限。 */
+export const SHIFT_DRAFT_REF_MAX_LENGTH = 200;
+
+/** 草案里事项引用的长度上限。 */
+export const SHIFT_DRAFT_ITEM_REF_MAX_LENGTH = 200;
+
+/** 一条契约最多引用多少条验收条件。 */
+export const SHIFT_DRAFT_CRITERIA_LIMIT = 20;
+
+/** 一份契约最多多少条停止条件 / 假设。 */
+export const SHIFT_DRAFT_STOP_CONDITION_LIMIT = 5;
+export const SHIFT_DRAFT_ASSUMPTION_LIMIT = 5;
+
+/** 契约文本单条长度上限（停止条件 / 假设）。 */
+export const SHIFT_DRAFT_TEXT_MAX_LENGTH = 200;
+
+/** 契约意图长度上限。 */
+export const SHIFT_DRAFT_CONTRACT_INTENT_MAX_LENGTH = 500;
+
+/** 认领原因长度上限。 */
+export const SHIFT_DRAFT_CLAIM_REASON_MAX_LENGTH = 500;
+
+/** 回合意图 / 原因长度上限。 */
+export const SHIFT_DRAFT_ROUND_TEXT_MAX_LENGTH = 2000;
+
+/** 契约原因长度上限。 */
+export const SHIFT_DRAFT_CONTRACT_REASON_MAX_LENGTH = 2000;
+
+/** 会话标签长度上限。 */
+export const SHIFT_DRAFT_SESSION_MAX_LENGTH = 64;
+
+/** 认领租约时长范围（分钟）；与 claim_work 一致。 */
+export const SHIFT_DRAFT_TTL_MIN_MINUTES = 5;
+export const SHIFT_DRAFT_TTL_MAX_MINUTES = 1440;
+
+/** 一条稳定事实：ref 是草案 refs 唯一可引用的字符串。 */
+export interface ShiftFact {
+  ref: string;
+  kind: ShiftFactKind;
+  id: string;
+  label: string;
+  detail: string | null;
+}
+
+/** 单种事实的计数：total 是截断前全量，kept 是实际输出。 */
+export interface ShiftFactKindCount {
+  total: number;
+  kept: number;
+}
+
+export interface ShiftFactCounts {
+  total: number;
+  kept: number;
+  byKind: Record<ShiftFactKind, ShiftFactKindCount>;
+}
+
+/** 单种事实的显式截断：不静默丢。 */
+export interface ShiftFactSectionTruncation {
+  kind: ShiftFactKind;
+  total: number;
+  kept: number;
+  limit: number;
+  truncated: boolean;
+  /** 上游投影本身到达固定上限：total 可能不是全量。 */
+  sourceCapped?: boolean;
+}
+
+export interface ShiftFactTruncation {
+  limit: number;
+  truncated: boolean;
+  /** 固定 SHIFT_FACT_KINDS 顺序。 */
+  sections: ShiftFactSectionTruncation[];
+}
+
+/** 草案合同：给 Agent 的同一份约定，不随项目变化。 */
+export interface ShiftDraftContract {
+  schemaVersion: typeof SHIFT_DRAFT_SCHEMA_VERSION;
+  operations: readonly ShiftDraftOperationType[];
+  forbidden: readonly ShiftDraftForbidden[];
+  limits: {
+    operations: number;
+    refs: number;
+    ref: number;
+    criteria: number;
+    stopConditions: number;
+    assumptions: number;
+    text: number;
+    intent: number;
+    claimReason: number;
+    roundText: number;
+    contractReason: number;
+    session: number;
+    ttlMinutes: number;
+    question: number;
+    inquiryOptions: number;
+  };
+  envelope: string;
+  reference: string;
+  ordering: string;
+  check: string;
+  readBack: string;
+}
+
+/** 上下文边界：仍是建议不是锁；额外说明只读、事实只是索引、草案只成案。 */
+export interface ShiftContextBoundary extends WorkShiftBoundary {
+  readOnly: true;
+  writes: readonly [];
+  facts: string;
+  draft: string;
+}
+
+/**
+ * shift-context/v1：work-shift/v1 的全部字段 + 基线 revision、事实索引与草案合同。
+ *
+ * 只是只读输入：不自动生成草案、不调用 LLM、不写 state。
+ */
+export interface ShiftContext
+  extends Omit<WorkShiftProjection, 'schemaVersion' | 'boundary'> {
+  schemaVersion: typeof SHIFT_CONTEXT_SCHEMA_VERSION;
+  /** 生成上下文时的项目 revision；草案 baseRevision 必须等于它。 */
+  baseRevision: number;
+  boundary: ShiftContextBoundary;
+  /** 稳定事实索引：草案 refs 只能引用这里的 ref。 */
+  facts: ShiftFact[];
+  factCounts: ShiftFactCounts;
+  factTruncation: ShiftFactTruncation;
+  draft: ShiftDraftContract;
+}
+
+export interface BuildShiftContextOptions extends BuildWorkShiftOptions {
+  /** 每种事实的保留上限；默认 SHIFT_FACT_KIND_LIMIT。 */
+  factLimit?: number;
+}
+
+interface ShiftFactBuckets {
+  byKind: Record<ShiftFactKind, ShiftFact[]>;
+  /** 上游问询投影已到上限：inquiry 计数可能不是全量。 */
+  inquirySourceCapped: boolean;
+}
+
+function emptyShiftFactBuckets(): ShiftFactBuckets {
+  return {
+    byKind: {
+      version: [],
+      wave: [],
+      item: [],
+      criterion: [],
+      conflict: [],
+      path: [],
+      lease: [],
+      round: [],
+      inquiry: [],
+    },
+    inquirySourceCapped: false,
+  };
+}
+
+/** 问询范围是否属于这个版本视野：project、版本本身或版本子树内的事项。 */
+function inquiryInVersionScope(
+  scope: InquiryScope,
+  scopeId: string | null,
+  versionId: string,
+  subtree: ReadonlySet<string>,
+): boolean {
+  if (scope === 'project') return true;
+  if (scopeId === null) return false;
+  if (scopeId === versionId) return true;
+  return scope === 'item' && subtree.has(scopeId);
+}
+
+/** 从班次投影收集事实候选：只搬运已存在的字段，不重算任何规则。 */
+function shiftFactBuckets(
+  state: ProjectState,
+  projection: WorkShiftProjection,
+): ShiftFactBuckets {
+  const buckets = emptyShiftFactBuckets();
+  const seen = new Set<string>();
+  const push = (
+    kind: ShiftFactKind,
+    id: string,
+    label: string,
+    detail: string | null = null,
+  ): void => {
+    const ref = `${kind}:${id}`;
+    if (seen.has(ref)) return;
+    seen.add(ref);
+    buckets.byKind[kind].push({ ref, kind, id, label, detail });
+  };
+
+  const version = state.versions[projection.version.id];
+  push(
+    'version',
+    projection.version.id,
+    projection.version.name,
+    version === undefined
+      ? '版本缺失'
+      : `版本 · ${version.status} · revision ${projection.revision} · ${
+          version.description.length === 0 ? '交付为空' : version.description
+        }`,
+  );
+
+  const items: WorkParallelItem[] = [];
+  for (const wave of projection.waves) {
+    push(
+      'wave',
+      String(wave.wave),
+      `波次 ${wave.wave}`,
+      `可开工 ${wave.total} 个${wave.truncated ? '（上下文已截断）' : ''}`,
+    );
+    items.push(...wave.items);
+  }
+  items.push(
+    ...projection.review.entries,
+    ...projection.occupied.entries,
+    ...projection.blocked.entries,
+    ...projection.excluded.entries,
+  );
+  for (const item of items) {
+    const goal = state.items[item.itemId]?.goal ?? '';
+    const paths = item.pathsDeclared
+      ? item.paths.length === 0
+        ? '已声明但为空'
+        : item.paths.join(', ')
+      : '未声明';
+    push(
+      'item',
+      item.itemId,
+      item.itemName,
+      `事项 · ${item.status} · 波次 ${item.wave ?? '无'} · 路径 ${paths} · 系统 ${
+        item.systems.length === 0 ? '无' : item.systems.join(', ')
+      }${goal.length === 0 ? '' : ` · 目标 ${goal}`}`,
+    );
+    for (const path of item.paths) {
+      push(
+        'path',
+        `${item.itemId}:${path}`,
+        path,
+        `事项 ${item.itemId} 的声明路径（意图，不是覆盖证明）`,
+      );
+    }
+    if (item.lease !== null) {
+      push(
+        'lease',
+        item.lease.leaseId,
+        `${item.itemId} 的租约`,
+        `持有人 ${item.lease.holder}（${item.lease.holderType}） · 会话 ${item.lease.session} · 到期 ${item.lease.expiresAt} · 不是门禁`,
+      );
+    }
+    if (item.openRound !== null) {
+      push(
+        'round',
+        item.openRound.roundId,
+        `${item.itemId} 的开放回合`,
+        `${item.openRound.intent} · 开启于 ${item.openRound.openedAt}`,
+      );
+    }
+  }
+  for (const conflict of projection.conflicts.entries) {
+    const overlap =
+      conflict.kind === 'path_overlap'
+        ? `共享路径 ${conflict.paths.join(', ')}`
+        : '未知足迹';
+    // ref 用排序后的双方 id：与树内顺序无关，跨 revision 保持稳定。
+    push(
+      'conflict',
+      [...conflict.itemIds].sort(compareText).join(':'),
+      `${conflict.itemIds[0]} ↔ ${conflict.itemIds[1]}`,
+      `${conflict.kind} · ${overlap}${
+        conflict.systemIds.length === 0 ? '' : ` · 系统 ${conflict.systemIds.join(', ')}`
+      } · 需要人确认是否重叠`,
+    );
+  }
+
+  // 条件只列选中波次的事项：草案只能对选中波次的事项写契约。
+  for (const item of projection.shift.entries) {
+    const record = state.items[item.itemId];
+    for (const criterion of record?.criteria ?? []) {
+      push(
+        'criterion',
+        `${item.itemId}:${criterion.id}`,
+        criterion.description,
+        `事项 ${item.itemId} · ${criterion.status} · ${
+          criterion.required ? '必要' : '可选'
+        } · 证据 ${criterion.evidenceIds.length}`,
+      );
+    }
+  }
+
+  const subtree = new Set(descendantItemIds(state, projection.version.id));
+  const inquiries = buildInquiries(state, {
+    status: 'open',
+    limit: INQUIRY_ENTRY_LIMIT,
+  });
+  buckets.inquirySourceCapped = inquiries.truncated;
+  for (const inquiry of inquiries.entries) {
+    if (inquiry.staleScope) continue;
+    if (
+      !inquiryInVersionScope(
+        inquiry.scope,
+        inquiry.scopeId,
+        projection.version.id,
+        subtree,
+      )
+    ) {
+      continue;
+    }
+    push(
+      'inquiry',
+      inquiry.id,
+      inquiry.question,
+      `问询 · ${inquiry.scope}${
+        inquiry.scopeId === null ? '' : ` ${inquiry.scopeId}`
+      } · ${inquiry.blocking ? 'blocking' : '非 blocking'} · 仍开放`,
+    );
+  }
+
+  return buckets;
+}
+
+function buildShiftFacts(
+  state: ProjectState,
+  projection: WorkShiftProjection,
+  limit: number,
+): { facts: ShiftFact[]; counts: ShiftFactCounts; truncation: ShiftFactTruncation } {
+  const buckets = shiftFactBuckets(state, projection);
+  const facts: ShiftFact[] = [];
+  const byKind = {} as Record<ShiftFactKind, ShiftFactKindCount>;
+  const sections: ShiftFactSectionTruncation[] = [];
+  let total = 0;
+  for (const kind of SHIFT_FACT_KINDS) {
+    const all = buckets.byKind[kind];
+    const kept = all.slice(0, limit);
+    total += all.length;
+    byKind[kind] = { total: all.length, kept: kept.length };
+    sections.push({
+      kind,
+      total: all.length,
+      kept: kept.length,
+      limit,
+      truncated: all.length > kept.length,
+      ...(kind === 'inquiry' && buckets.inquirySourceCapped ? { sourceCapped: true } : {}),
+    });
+    facts.push(...kept);
+  }
+  return {
+    facts,
+    counts: { total, kept: facts.length, byKind },
+    truncation: {
+      limit,
+      truncated: sections.some((section) => section.truncated),
+      sections,
+    },
+  };
+}
+
+function shiftDraftContractOf(): ShiftDraftContract {
+  return {
+    schemaVersion: SHIFT_DRAFT_SCHEMA_VERSION,
+    operations: [...SHIFT_DRAFT_OPERATIONS],
+    forbidden: [...SHIFT_DRAFT_FORBIDDEN],
+    limits: {
+      operations: SHIFT_DRAFT_OPERATION_LIMIT,
+      refs: SHIFT_DRAFT_REFS_LIMIT,
+      ref: SHIFT_DRAFT_REF_MAX_LENGTH,
+      criteria: SHIFT_DRAFT_CRITERIA_LIMIT,
+      stopConditions: SHIFT_DRAFT_STOP_CONDITION_LIMIT,
+      assumptions: SHIFT_DRAFT_ASSUMPTION_LIMIT,
+      text: SHIFT_DRAFT_TEXT_MAX_LENGTH,
+      intent: SHIFT_DRAFT_CONTRACT_INTENT_MAX_LENGTH,
+      claimReason: SHIFT_DRAFT_CLAIM_REASON_MAX_LENGTH,
+      roundText: SHIFT_DRAFT_ROUND_TEXT_MAX_LENGTH,
+      contractReason: SHIFT_DRAFT_CONTRACT_REASON_MAX_LENGTH,
+      session: SHIFT_DRAFT_SESSION_MAX_LENGTH,
+      ttlMinutes: SHIFT_DRAFT_TTL_MAX_MINUTES,
+      question: INQUIRY_QUESTION_MAX_LENGTH,
+      inquiryOptions: INQUIRY_OPTION_LIMIT,
+    },
+    envelope:
+      '信封：schemaVersion / version / baseRevision / wave / operations（1–49）；未知字段直接拒绝。',
+    reference:
+      '每个操作的 refs（可选）只能引用本上下文 facts[].ref（version / wave / item / criterion / conflict / path / lease / round / inquiry 固定顺序）；未知 ref 直接拒绝。',
+    ordering:
+      '编译顺序固定：claim_work → open_round → record_work_contract → record_inquiry；组内保持草案顺序。',
+    check:
+      'rdhub shift check --from <文件>：解析、校验并编译成既有命令后 simulatePlan，不落库；blocking 时退出码非 0。',
+    readBack: 'rdhub shift context <版本> [--wave N]：预演后读回波次、租约、回合与契约事实。',
+  };
+}
+
+function normalizeFactLimit(limit: number | undefined): number {
+  if (limit === undefined) return SHIFT_FACT_KIND_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new DomainError('INVALID_ARGUMENT', `factLimit 必须是正整数：${limit}`, { limit });
+  }
+  return limit;
+}
+
+/**
+ * 构建 shift-context/v1。
+ *
+ * 纯函数、只读：在 work-shift/v1 之上追加基线 revision、稳定事实索引与
+ * shift-draft/v1 合同；不自动生成草案，也不调用 LLM。
+ * 投影使用最大分节上限，避免 AI 只看到前 10 个事项；事实按 factLimit 独立截断。
+ */
+export function buildShiftContext(
+  state: ProjectState,
+  versionRef: string,
+  options: BuildShiftContextOptions,
+): ShiftContext {
+  const { factLimit, ...shiftOptions } = options;
+  const projection = buildShiftPlan(state, versionRef, {
+    ...shiftOptions,
+    limit: WORK_SHIFT_LIMIT_MAX,
+  });
+  const built = buildShiftFacts(state, projection, normalizeFactLimit(factLimit));
+  return {
+    ...projection,
+    schemaVersion: SHIFT_CONTEXT_SCHEMA_VERSION,
+    baseRevision: state.project.revision,
+    boundary: {
+      ...projection.boundary,
+      readOnly: true,
+      writes: [],
+      facts:
+        '事实 ref 只用现有实体 id 与确定组合（kind:id），不生成随机 id；草案 refs 只能引用 facts[].ref。',
+      draft:
+        '草案只允许 claim_work / open_round / record_work_contract / record_inquiry；不自动生成草案，也不调用 LLM。',
+    },
+    facts: built.facts,
+    factCounts: built.counts,
+    factTruncation: built.truncation,
+    draft: shiftDraftContractOf(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// shift-draft/v1：结构校验 + 引用校验 + 命令编译
+// ---------------------------------------------------------------------------
+
+/** 一条认领操作：字段与 claim_work 命令同名同义；refs 只是草案引用。 */
+export interface ShiftClaimWorkOperation {
+  type: 'claim_work';
+  item: string;
+  ttlMinutes?: number;
+  session?: string;
+  reason: string;
+  refs?: string[];
+}
+
+/** 一条开回合操作：字段与 open_round 命令同名同义。 */
+export interface ShiftOpenRoundOperation {
+  type: 'open_round';
+  item: string;
+  intent: string;
+  reason: string;
+  refs?: string[];
+}
+
+/** 一条契约操作：字段与 record_work_contract 命令同名同义。 */
+export interface ShiftWorkContractOperation {
+  type: 'record_work_contract';
+  item: string;
+  criteriaIds: string[];
+  intent: string;
+  stopConditions: string[];
+  assumptions?: string[];
+  reason: string;
+  refs?: string[];
+}
+
+/** 一条问询操作：字段与 record_inquiry 命令同名同义。 */
+export interface ShiftInquiryOperation {
+  type: 'record_inquiry';
+  scope: InquiryScope;
+  scopeId?: string;
+  question: string;
+  options: InquiryOptionInput[];
+  recommendationIndex?: number;
+  blocking: boolean;
+  refs?: string[];
+}
+
+export type ShiftDraftOperation =
+  | ShiftClaimWorkOperation
+  | ShiftOpenRoundOperation
+  | ShiftWorkContractOperation
+  | ShiftInquiryOperation;
+
+/** 草案信封 + 操作列表；baseRevision 必填且必须等于上下文。 */
+export interface ShiftDraft {
+  schemaVersion: typeof SHIFT_DRAFT_SCHEMA_VERSION;
+  version: string;
+  baseRevision: number;
+  wave: number;
+  operations: ShiftDraftOperation[];
+}
+
+const SHIFT_DRAFT_FIELDS = [
+  'schemaVersion',
+  'version',
+  'baseRevision',
+  'wave',
+  'operations',
+] as const;
+
+const SHIFT_CLAIM_FIELDS = ['type', 'item', 'ttlMinutes', 'session', 'reason', 'refs'] as const;
+
+const SHIFT_ROUND_FIELDS = ['type', 'item', 'intent', 'reason', 'refs'] as const;
+
+const SHIFT_CONTRACT_FIELDS = [
+  'type',
+  'item',
+  'criteriaIds',
+  'intent',
+  'stopConditions',
+  'assumptions',
+  'reason',
+  'refs',
+] as const;
+
+const SHIFT_INQUIRY_FIELDS = [
+  'type',
+  'scope',
+  'scopeId',
+  'question',
+  'options',
+  'recommendationIndex',
+  'blocking',
+  'refs',
+] as const;
+
+function shiftInvalid(message: string, details: Record<string, unknown> = {}): DomainError {
+  return new DomainError('INVALID_ARGUMENT', message, details);
+}
+
+/** refs：去空白、拒绝空值与重复、固定条数与单条长度上限。 */
+function shiftDraftRefs(value: unknown, field: string): string[] | undefined {
+  if (value === undefined) return undefined;
+  const refs = draftIdArray(value, field, SHIFT_DRAFT_REFS_LIMIT, true);
+  for (const ref of refs) {
+    if (ref.length > SHIFT_DRAFT_REF_MAX_LENGTH) {
+      throw shiftInvalid(
+        `${field} 单条 ref 不能超过 ${SHIFT_DRAFT_REF_MAX_LENGTH} 字：${ref.length}`,
+        { field, ref, length: ref.length, limit: SHIFT_DRAFT_REF_MAX_LENGTH },
+      );
+    }
+  }
+  return refs;
+}
+
+/** 文本数组：去空白、去重，显式上限。 */
+function shiftTextList(
+  value: unknown,
+  field: string,
+  limit: number,
+  maxLength: number,
+  allowEmpty: boolean,
+): string[] {
+  if (!Array.isArray(value)) {
+    throw shiftInvalid(`${field} 必须是数组`, { field });
+  }
+  if (!allowEmpty && value.length === 0) {
+    throw shiftInvalid(`${field} 不能为空：至少 1 条`, { field });
+  }
+  if (value.length > limit) {
+    throw shiftInvalid(`${field} 不能超过 ${limit} 条：${value.length}`, {
+      field,
+      count: value.length,
+      limit,
+    });
+  }
+  const seen = new Set<string>();
+  return value.map((raw, index) => {
+    const at = `${field}[${index}]`;
+    if (typeof raw !== 'string') {
+      throw shiftInvalid(`${at} 必须是字符串`, { field: at });
+    }
+    const text = raw.trim();
+    if (text.length === 0) {
+      throw shiftInvalid(`${at} 不能为空`, { field: at });
+    }
+    if (text.length > maxLength) {
+      throw shiftInvalid(`${at} 不能超过 ${maxLength} 字：${text.length}`, {
+        field: at,
+        length: text.length,
+        limit: maxLength,
+      });
+    }
+    if (seen.has(text)) {
+      throw new DomainError('DUPLICATE', `${field} 重复条目：${text}`, { field, index, text });
+    }
+    seen.add(text);
+    return text;
+  });
+}
+
+function parseShiftInquiryOptions(value: unknown, field: string): InquiryOptionInput[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw shiftInvalid(`${field} 必须是 1–${INQUIRY_OPTION_LIMIT} 条的数组`, { field });
+  }
+  if (value.length > INQUIRY_OPTION_LIMIT) {
+    throw shiftInvalid(`${field} 不能超过 ${INQUIRY_OPTION_LIMIT} 条：${value.length}`, {
+      field,
+      count: value.length,
+      limit: INQUIRY_OPTION_LIMIT,
+    });
+  }
+  const seen = new Set<string>();
+  return value.map((raw, index) => {
+    const at = `${field}[${index}]`;
+    const record = parseDraftObject(raw, at);
+    assertDraftFields(record, ['label', 'tradeoff'], at);
+    const label = requiredDraftText(
+      record,
+      'label',
+      `${at}.label`,
+      INQUIRY_OPTION_LABEL_MAX_LENGTH,
+    );
+    if (seen.has(label)) {
+      throw new DomainError('DUPLICATE', `${field} 选项重复：${label}`, {
+        field,
+        index,
+        label,
+      });
+    }
+    seen.add(label);
+    const tradeoff = optionalDraftText(
+      record,
+      'tradeoff',
+      `${at}.tradeoff`,
+      INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
+    );
+    return { label, ...(tradeoff === undefined ? {} : { tradeoff }) };
+  });
+}
+
+function parseShiftOperation(value: unknown, index: number): ShiftDraftOperation {
+  const field = `operations[${index}]`;
+  const record = parseDraftObject(value, field);
+  const type = record['type'];
+  if (
+    typeof type !== 'string' ||
+    !(SHIFT_DRAFT_OPERATIONS as readonly string[]).includes(type)
+  ) {
+    throw shiftInvalid(
+      `${field}.type 非法：${String(type)}（只支持 ${SHIFT_DRAFT_OPERATIONS.join(
+        ' / ',
+      )}；完成、取消、删除、状态流转、交还租约、提案裁决都不在草案里）`,
+      { field, type },
+    );
+  }
+
+  if (type === 'claim_work') {
+    assertDraftFields(record, SHIFT_CLAIM_FIELDS, field);
+    const item = requiredDraftText(
+      record,
+      'item',
+      `${field}.item`,
+      SHIFT_DRAFT_ITEM_REF_MAX_LENGTH,
+    );
+    let ttlMinutes: number | undefined;
+    if (record['ttlMinutes'] !== undefined) {
+      const raw = record['ttlMinutes'];
+      if (
+        typeof raw !== 'number' ||
+        !Number.isInteger(raw) ||
+        raw < SHIFT_DRAFT_TTL_MIN_MINUTES ||
+        raw > SHIFT_DRAFT_TTL_MAX_MINUTES
+      ) {
+        throw shiftInvalid(
+          `${field}.ttlMinutes 必须是 ${SHIFT_DRAFT_TTL_MIN_MINUTES}–${SHIFT_DRAFT_TTL_MAX_MINUTES} 的整数`,
+          { field: `${field}.ttlMinutes`, value: raw },
+        );
+      }
+      ttlMinutes = raw;
+    }
+    const session = optionalDraftText(
+      record,
+      'session',
+      `${field}.session`,
+      SHIFT_DRAFT_SESSION_MAX_LENGTH,
+    );
+    const reason = requiredDraftText(
+      record,
+      'reason',
+      `${field}.reason`,
+      SHIFT_DRAFT_CLAIM_REASON_MAX_LENGTH,
+    );
+    const refs = shiftDraftRefs(record['refs'], `${field}.refs`);
+    return {
+      type,
+      item,
+      ...(ttlMinutes === undefined ? {} : { ttlMinutes }),
+      ...(session === undefined ? {} : { session }),
+      reason,
+      ...(refs === undefined ? {} : { refs }),
+    };
+  }
+
+  if (type === 'open_round') {
+    assertDraftFields(record, SHIFT_ROUND_FIELDS, field);
+    const item = requiredDraftText(
+      record,
+      'item',
+      `${field}.item`,
+      SHIFT_DRAFT_ITEM_REF_MAX_LENGTH,
+    );
+    const intent = requiredDraftText(
+      record,
+      'intent',
+      `${field}.intent`,
+      SHIFT_DRAFT_ROUND_TEXT_MAX_LENGTH,
+    );
+    const reason = requiredDraftText(
+      record,
+      'reason',
+      `${field}.reason`,
+      SHIFT_DRAFT_ROUND_TEXT_MAX_LENGTH,
+    );
+    const refs = shiftDraftRefs(record['refs'], `${field}.refs`);
+    return { type, item, intent, reason, ...(refs === undefined ? {} : { refs }) };
+  }
+
+  if (type === 'record_work_contract') {
+    assertDraftFields(record, SHIFT_CONTRACT_FIELDS, field);
+    const item = requiredDraftText(
+      record,
+      'item',
+      `${field}.item`,
+      SHIFT_DRAFT_ITEM_REF_MAX_LENGTH,
+    );
+    const criteriaIds = draftIdArray(
+      record['criteriaIds'],
+      `${field}.criteriaIds`,
+      SHIFT_DRAFT_CRITERIA_LIMIT,
+      false,
+    );
+    const intent = requiredDraftText(
+      record,
+      'intent',
+      `${field}.intent`,
+      SHIFT_DRAFT_CONTRACT_INTENT_MAX_LENGTH,
+    );
+    const stopConditions = shiftTextList(
+      record['stopConditions'],
+      `${field}.stopConditions`,
+      SHIFT_DRAFT_STOP_CONDITION_LIMIT,
+      SHIFT_DRAFT_TEXT_MAX_LENGTH,
+      false,
+    );
+    const assumptions =
+      record['assumptions'] === undefined
+        ? undefined
+        : shiftTextList(
+            record['assumptions'],
+            `${field}.assumptions`,
+            SHIFT_DRAFT_ASSUMPTION_LIMIT,
+            SHIFT_DRAFT_TEXT_MAX_LENGTH,
+            true,
+          );
+    const reason = requiredDraftText(
+      record,
+      'reason',
+      `${field}.reason`,
+      SHIFT_DRAFT_CONTRACT_REASON_MAX_LENGTH,
+    );
+    const refs = shiftDraftRefs(record['refs'], `${field}.refs`);
+    return {
+      type,
+      item,
+      criteriaIds,
+      intent,
+      stopConditions,
+      ...(assumptions === undefined ? {} : { assumptions }),
+      reason,
+      ...(refs === undefined ? {} : { refs }),
+    };
+  }
+
+  assertDraftFields(record, SHIFT_INQUIRY_FIELDS, field);
+  const rawScope = record['scope'];
+  if (typeof rawScope !== 'string' || !(INQUIRY_SCOPES as readonly string[]).includes(rawScope)) {
+    throw shiftInvalid(
+      `${field}.scope 非法：${String(rawScope)}（可选 ${INQUIRY_SCOPES.join(' / ')}）`,
+      { field, scope: rawScope },
+    );
+  }
+  const scope = rawScope as InquiryScope;
+  const scopeId = optionalDraftText(record, 'scopeId', `${field}.scopeId`, 200);
+  if (scope === 'project' && scopeId !== undefined) {
+    throw shiftInvalid(`${field}.scopeId：project 范围不接受 scopeId`, {
+      field: `${field}.scopeId`,
+    });
+  }
+  if (scope !== 'project' && scopeId === undefined) {
+    throw shiftInvalid(`${field}.scopeId：${scope} 范围必须指定 scopeId`, {
+      field: `${field}.scopeId`,
+      scope,
+    });
+  }
+  const question = requiredDraftText(
+    record,
+    'question',
+    `${field}.question`,
+    INQUIRY_QUESTION_MAX_LENGTH,
+  );
+  const options = parseShiftInquiryOptions(record['options'], `${field}.options`);
+  let recommendationIndex: number | undefined;
+  if (record['recommendationIndex'] !== undefined) {
+    const raw = record['recommendationIndex'];
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw >= options.length) {
+      throw shiftInvalid(
+        `${field}.recommendationIndex 必须是 0..${options.length - 1} 的整数`,
+        { field: `${field}.recommendationIndex`, value: raw },
+      );
+    }
+    recommendationIndex = raw;
+  }
+  const blocking = record['blocking'];
+  if (typeof blocking !== 'boolean') {
+    throw shiftInvalid(`${field}.blocking 必须是布尔值`, {
+      field: `${field}.blocking`,
+    });
+  }
+  const refs = shiftDraftRefs(record['refs'], `${field}.refs`);
+  return {
+    type: 'record_inquiry',
+    scope,
+    ...(scopeId === undefined ? {} : { scopeId }),
+    question,
+    options,
+    ...(recommendationIndex === undefined ? {} : { recommendationIndex }),
+    blocking,
+    ...(refs === undefined ? {} : { refs }),
+  };
+}
+
+/**
+ * 解析 shift-draft/v1 的结构。
+ *
+ * 只做形状 / 类型 / 长度 / 数组上限与操作白名单校验；baseRevision、波次归属、
+ * 事项 / 条件引用与 refs 命中由 assertShiftDraftReferences 对照当前上下文校验。
+ */
+export function parseShiftDraft(value: unknown): ShiftDraft {
+  const record = parseDraftObject(value, '草案');
+  assertDraftFields(record, SHIFT_DRAFT_FIELDS, '草案');
+  const schemaVersion = record['schemaVersion'];
+  if (schemaVersion !== SHIFT_DRAFT_SCHEMA_VERSION) {
+    throw shiftInvalid(
+      `schemaVersion 必须是 ${SHIFT_DRAFT_SCHEMA_VERSION}：${String(schemaVersion)}`,
+      { field: 'schemaVersion' },
+    );
+  }
+  const version = requiredDraftText(
+    record,
+    'version',
+    'version',
+    SHIFT_DRAFT_ITEM_REF_MAX_LENGTH,
+  );
+  const rawBaseRevision = record['baseRevision'];
+  if (
+    typeof rawBaseRevision !== 'number' ||
+    !Number.isInteger(rawBaseRevision) ||
+    rawBaseRevision < 0
+  ) {
+    throw shiftInvalid('baseRevision 必须是非负整数', {
+      field: 'baseRevision',
+      value: rawBaseRevision,
+    });
+  }
+  const rawWave = record['wave'];
+  if (typeof rawWave !== 'number' || !Number.isInteger(rawWave) || rawWave < 1) {
+    throw shiftInvalid('wave 必须是正整数', { field: 'wave', value: rawWave });
+  }
+
+  const rawOperations = record['operations'];
+  if (!Array.isArray(rawOperations)) {
+    throw shiftInvalid('operations 必须是数组', { field: 'operations' });
+  }
+  if (rawOperations.length === 0) {
+    throw shiftInvalid('operations 不能为空：至少 1 个操作', { field: 'operations' });
+  }
+  if (rawOperations.length > SHIFT_DRAFT_OPERATION_LIMIT) {
+    throw shiftInvalid(
+      `operations 不能超过 ${SHIFT_DRAFT_OPERATION_LIMIT} 个：${rawOperations.length}`,
+      {
+        field: 'operations',
+        count: rawOperations.length,
+        limit: SHIFT_DRAFT_OPERATION_LIMIT,
+      },
+    );
+  }
+
+  return {
+    schemaVersion: SHIFT_DRAFT_SCHEMA_VERSION,
+    version,
+    baseRevision: rawBaseRevision,
+    wave: rawWave,
+    operations: rawOperations.map(parseShiftOperation),
+  };
+}
+
+function assertShiftInquiryScope(
+  state: ProjectState,
+  scope: InquiryScope,
+  scopeId: string | undefined,
+  operationIndex: number,
+  subtree: ReadonlySet<string>,
+): void {
+  if (scope === 'project') return;
+  const id = scopeId!;
+  if (scope === 'version') {
+    const target = state.versions[id];
+    if (target === undefined || target.deletedAt !== null) {
+      throw new DomainError('NODE_NOT_FOUND', `版本不存在或已删除：${id}`, {
+        versionId: id,
+        operationIndex,
+      });
+    }
+    return;
+  }
+  if (scope === 'goal') {
+    if (state.goals[id] === undefined) {
+      throw new DomainError('NODE_NOT_FOUND', `目标不存在：${id}`, {
+        goalId: id,
+        operationIndex,
+      });
+    }
+    return;
+  }
+  if (scope === 'item') {
+    const target = state.items[id];
+    if (target === undefined || target.deletedAt !== null) {
+      throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${id}`, {
+        itemId: id,
+        operationIndex,
+      });
+    }
+    if (!subtree.has(id)) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `事项不属于该版本：${target.name}（${target.id}）`,
+        { itemId: id, operationIndex },
+      );
+    }
+    return;
+  }
+  const target = state.systems[id];
+  if (target === undefined || target.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `系统不存在或已删除：${id}`, {
+      systemId: id,
+      operationIndex,
+    });
+  }
+}
+
+/**
+ * 校验草案对当前上下文的事实引用。
+ *
+ * - baseRevision 必须等于当前 revision，否则 VERSION_CONFLICT；
+ * - 版本必须存在，wave 必须是选中波次；
+ * - 事项必须属于选中波次，同一操作类型不得重复同一事项；
+ * - 契约条件必须属于该事项；
+ * - 问询范围实体必须存在（item 范围限定版本子树）；
+ * - 每个操作的 refs 必须命中 shift-context/v1 的 facts[].ref。
+ *
+ * 只做结构与引用校验，不判断状态机、租约、回合或契约语义；那些全部交给
+ * 命令层的 simulatePlan。纯函数：不修改 state。
+ */
+export function assertShiftDraftReferences(
+  state: ProjectState,
+  draft: ShiftDraft,
+): ShiftContext {
+  if (draft.baseRevision !== state.project.revision) {
+    throw new DomainError(
+      'VERSION_CONFLICT',
+      `草案基线 revision ${draft.baseRevision} 已过期：当前 revision ${state.project.revision}，请重新读取 shift context`,
+      { baseRevision: draft.baseRevision, currentRevision: state.project.revision },
+    );
+  }
+
+  const context = buildShiftContext(state, draft.version, {
+    generatedAt: state.project.updatedAt,
+    now: state.project.updatedAt,
+    wave: draft.wave,
+  });
+  if (context.wave !== draft.wave) {
+    throw shiftInvalid(
+      `草案波次与上下文不一致：草案 ${draft.wave} / 上下文 ${String(context.wave)}`,
+      { draftWave: draft.wave, contextWave: context.wave },
+    );
+  }
+
+  const members = new Set(context.shift.entries.map((entry) => entry.itemId));
+  const factRefs = new Set(context.facts.map((fact) => fact.ref));
+  const subtree = new Set(descendantItemIds(state, context.version.id));
+  const seen = new Set<string>();
+
+  draft.operations.forEach((operation, index) => {
+    if (operation.type === 'record_inquiry') {
+      assertShiftInquiryScope(state, operation.scope, operation.scopeId, index, subtree);
+    } else {
+      const item = resolveRealityItem(state, operation.item);
+      if (!members.has(item.id)) {
+        const otherWave =
+          context.waves.find((wave) =>
+            wave.items.some((entry) => entry.itemId === item.id),
+          )?.wave ?? null;
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          context.shift.truncated
+            ? `事项不在选中波次（第 ${draft.wave} 波成员超过上限 ${WORK_SHIFT_LIMIT_MAX}，无法确认）：${item.name}（${item.id}）`
+            : `事项不在选中波次：${item.name}（${item.id}）${
+                otherWave === null ? '' : ` 属于第 ${otherWave} 波`
+              }，草案选中第 ${draft.wave} 波`,
+          {
+            itemId: item.id,
+            wave: draft.wave,
+            itemWave: otherWave,
+            operationIndex: index,
+          },
+        );
+      }
+      const key = `${operation.type}:${item.id}`;
+      if (seen.has(key)) {
+        throw new DomainError(
+          'DUPLICATE',
+          `草案重复操作：${operation.type} 已针对事项 ${item.name}（${item.id}）出现过`,
+          { itemId: item.id, operationType: operation.type, operationIndex: index },
+        );
+      }
+      seen.add(key);
+      if (operation.type === 'record_work_contract') {
+        const record = state.items[item.id]!;
+        const owned = new Set(record.criteria.map((criterion) => criterion.id));
+        for (const criterionId of operation.criteriaIds) {
+          if (!owned.has(criterionId)) {
+            throw new DomainError(
+              'INVALID_ARGUMENT',
+              `验收条件不属于该事项：${criterionId}（${item.name} / ${item.id}）`,
+              { itemId: item.id, criterionId, operationIndex: index },
+            );
+          }
+        }
+      }
+    }
+
+    for (const ref of operation.refs ?? []) {
+      if (factRefs.has(ref)) continue;
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `refs 未命中班次事实索引：${ref}（可能是上下文截断；提高 factLimit 后重试）`,
+        { operationIndex: index, ref },
+      );
+    }
+  });
+
+  return context;
+}
+
+/**
+ * 草案 → 命令。
+ *
+ * 只编译白名单里的四类既有命令，顺序固定：
+ * claim_work → open_round → record_work_contract → record_inquiry；
+ * 组内保持草案顺序。refs 只是草案引用，不进入命令。
+ * 不执行命令，领域语义仍由命令层校验。
+ */
+export function shiftDraftCommands(state: ProjectState, draft: ShiftDraft): Command[] {
+  const groups = new Map<ShiftDraftOperationType, Command[]>(
+    SHIFT_DRAFT_OPERATIONS.map((type) => [type, []]),
+  );
+
+  for (const operation of draft.operations) {
+    const group = groups.get(operation.type)!;
+    if (operation.type === 'claim_work') {
+      const item = resolveRealityItem(state, operation.item);
+      group.push({
+        type: 'claim_work',
+        nodeId: item.id,
+        ...(operation.ttlMinutes === undefined
+          ? {}
+          : { ttlMinutes: operation.ttlMinutes }),
+        ...(operation.session === undefined ? {} : { session: operation.session }),
+        reason: operation.reason,
+      });
+      continue;
+    }
+    if (operation.type === 'open_round') {
+      const item = resolveRealityItem(state, operation.item);
+      group.push({
+        type: 'open_round',
+        itemId: item.id,
+        intent: operation.intent,
+        reason: operation.reason,
+      });
+      continue;
+    }
+    if (operation.type === 'record_work_contract') {
+      const item = resolveRealityItem(state, operation.item);
+      group.push({
+        type: 'record_work_contract',
+        itemId: item.id,
+        criteriaIds: [...operation.criteriaIds],
+        intent: operation.intent,
+        stopConditions: [...operation.stopConditions],
+        ...(operation.assumptions === undefined
+          ? {}
+          : { assumptions: [...operation.assumptions] }),
+        reason: operation.reason,
+      });
+      continue;
+    }
+    group.push({
+      type: 'record_inquiry',
+      scope: operation.scope,
+      ...(operation.scopeId === undefined ? {} : { scopeId: operation.scopeId }),
+      question: operation.question,
+      options: operation.options.map((option) => ({
+        label: option.label,
+        ...(option.tradeoff === undefined ? {} : { tradeoff: option.tradeoff }),
+      })),
+      ...(operation.recommendationIndex === undefined
+        ? {}
+        : { recommendationIndex: operation.recommendationIndex }),
+      blocking: operation.blocking,
+    });
+  }
+
+  return SHIFT_DRAFT_OPERATIONS.flatMap((type) => groups.get(type)!);
 }

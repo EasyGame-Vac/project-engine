@@ -41,4 +41,34 @@ describe('shift 参数', () => {
     // 单段命令：分派只切掉命令名，版本引用留给处理器读取。
     expect(source).toContain("args.positionals = args.positionals.slice(key.split(' ').length)");
   });
+
+  it('shift context / shift check：子命令参数解析', () => {
+    const context = parseArgv(['shift', 'context', 'V0.3', '--wave', '2', '--json']);
+    expect(context.positionals).toEqual(['shift', 'context', 'V0.3']);
+    expect(flagString(context.flags, 'wave')).toBe('2');
+    expect(flagBool(context.flags, 'json')).toBe(true);
+
+    const check = parseArgv(['shift', 'check', '--from', 'draft.json', '--json']);
+    expect(check.positionals).toEqual(['shift', 'check']);
+    expect(flagString(check.flags, 'from')).toBe('draft.json');
+    expect(flagBool(check.flags, 'json')).toBe(true);
+
+    const missing = parseArgv(['shift', 'check', '--from']);
+    expect(missing.flags['from']).toBe(true);
+    expect(flagString(missing.flags, 'from')).toBeUndefined();
+  });
+
+  it('接线：shift context / shift check 处理器、帮助与分派都注册', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/main.ts', import.meta.url)),
+      'utf8',
+    );
+    expect(source).toContain("async 'shift context'(");
+    expect(source).toContain("async 'shift check'(");
+    expect(source).toContain('shift context <版本> [--wave N] [--json]');
+    expect(source).toContain('shift check --from <文件> [--json]');
+    expect(source).toContain(
+      "first === 'shift' && (second === 'context' || second === 'check')",
+    );
+  });
 });
