@@ -107,6 +107,8 @@ node packages/cli/bin/rdhub.mjs round open <事项> --intent "排查登录失败
 node packages/cli/bin/rdhub.mjs round show <事项> --json
 node packages/cli/bin/rdhub.mjs round finish <事项> --from result.json --summary "登录已修复" --reason "已验证"
 node packages/cli/bin/rdhub.mjs round close <事项> --summary "登录已修复" --reason "已验证"
+node packages/cli/bin/rdhub.mjs case
+node packages/cli/bin/rdhub.mjs case <提案> --narrative narrative.json
 node packages/cli/bin/rdhub.mjs policy <版本>
 node packages/cli/bin/rdhub.mjs policy record <版本> --require require_check --reason "本版本完成标准"
 node packages/cli/bin/rdhub.mjs show <节点>
@@ -1251,6 +1253,44 @@ node packages/cli/bin/rdhub.mjs round close <事项> --summary "登录已修复"
 
 协议口径见 [实现决策](docs/实现决策.md) §59、§60。
 
+### 判断会话：案件是材料，不是裁决
+
+```bash
+# 1. 下一条待判断案件（只读）：跨版本按议程取第一条可成案事实
+node packages/cli/bin/rdhub.mjs case
+node packages/cli/bin/rdhub.mjs case --version <版本> --json
+
+# 2. 指定提案（id 或 planId）：只读
+node packages/cli/bin/rdhub.mjs case <提案>
+
+# 3. 附外部论证 case-narrative/v1（材料，不是裁决）：
+#    每条论证必须引用本案已有事实 id；坏叙事整份拒绝，不半信半疑地渲染
+node packages/cli/bin/rdhub.mjs case <提案> --narrative narrative.json
+```
+
+`case/v1` 是单目标的最小充分案件：目标是提案 / 问询 / 发现 / 决定 / 回合之一，分节原样来自
+判断台、提案、问询、发现、决定与回合投影，并给出按序命令与不可逆标记、检查、diff、选项与后果、
+未知项与唯一保守建议。没有待判断事实时显式 `status=empty`，不伪造案件。
+
+`case-narrative/v1` 只是附加材料：`claims[]` 每条都必须逐句引用本案已有的事实 id，
+`recommendedOptionKey` 必须是本案已有选项；引用不存在时整份拒绝。叙事推荐不可逆选项时不采纳，
+保留核心建议并给固定警告。
+
+**边界**：
+
+- **案件是材料不是裁决；建议不是授权；叙事不是事实。** 案件不写事件、不改 revision，不改变事项
+  状态、验收条件、证据或进度，不替代验收门禁、独立审查或交付裁决；保守建议永远只有一条，
+  且**永不推荐不可逆选项**。
+- **会话不批准、不应用、不执行内嵌命令。** 读取案件不产生任何写入；Web「判断会话」一次只处理
+  一个案件，按钮是人的显式操作，只把 core 选项翻译成既有命令并走同一命令层：批准不等于应用，
+  不可逆选项先展示 dry-run 摘要并要求确认，成功后自动取下一条，失败保留当前案件。
+- 叙事引用只证明事实 id 出现在本案，不证明论证为真；叙事不改变案件的事实、选项、命令、未知项
+  或建议，也不进入项目状态。
+- MCP 只有只读 `next_case`（下一条与 CLI 同源），没有批准 / 驳回 / 应用案件或写叙事的工具，
+  也不接受叙事注入。
+
+协议口径见 [实现决策](docs/实现决策.md) §61。
+
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
 MCP 是新的对外接口，但只是**传输与工具发现**：它不新增门禁，也不提供绕过门禁的捷径；
@@ -1322,6 +1362,7 @@ node packages/cli/bin/rdhub.mjs mcp --project <项目 id 或名称>
 | 只读 | `delegation_context` | 无 | 委派授权上下文 `delegation/v1`：当前授权 / 上限 / 预算 / 代批历史 / 不可代批命令；不记录或撤销授权 |
 | 只读 | `decision_context` | `target?`、`version?`、`limit?` | 决定简报 `decision-context/v1`：目标 / 事实（稳定引用）/ 可逆与不可逆选项 / 推荐 / 既有决定 / 开放问询与提案 / 草案合同 / 截断；不写库 |
 | 提案 | `propose_decision` | `draft`、`dryRun?` | 把 `decision-draft/v1` 转成一条 `record_proposal`（内嵌 `record_decision`）；只成案，不批准、不应用、不裁决 |
+| 只读 | `next_case` | `target?`、`version?` | 下一条待判断案件 `case/v1`：不带 target 时按议程取第一个可成案目标，带 target 时读取指定案件目标；只给材料 / 选项 / 保守建议，不批准、不驳回、不应用、不裁决；不接受叙事注入 |
 
 - **边界**：MCP 只是传输与工具发现，不新增门禁；Agent 仍受现有提案门禁与验收门禁约束。
   工具清单不包含 `complete_node` / `cancel_node` / `delete_node` / 批准或应用提案等不可逆入口；
