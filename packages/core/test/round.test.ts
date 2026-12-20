@@ -3,6 +3,7 @@ import {
   ROUND_FACT_EVENT_TYPES,
   ROUND_SCHEMA_VERSION,
   ROUND_SECTION_LIMIT,
+  ROUND_START_SCHEMA_VERSION,
   buildRound,
   createSequentialIds,
   createSteppingClock,
@@ -11,12 +12,19 @@ import {
   openRoundOf,
   projectRounds,
   roundCloseProposalCommand,
+  roundStart,
   simulatePlan,
   type DomainEvent,
   type DomainEventType,
   type ProjectState,
 } from '../src/index.js';
-import { FIXED_START, addNode, catchDomainError, makeService } from './helpers.js';
+import {
+  FIXED_START,
+  addNode,
+  catchDomainError,
+  createdId,
+  makeService,
+} from './helpers.js';
 
 function open(
   svc: ReturnType<typeof makeService>,
@@ -558,5 +566,137 @@ describe('roundCloseProposalCommand：只成案，不批准、不应用', () => 
     expect(closed[0]!.payload['roundId']).toBe(built.roundId);
     expect(closed[0]!.payload['summary']).toBe('收口摘要');
     expect(openRoundOf(applied.state, itemId)).toBeNull();
+  });
+});
+
+describe('roundStart：回合开局薄切片', () => {
+  it('无开放回合：给出 open_round；落库后输出回合 id、契约、裁决、阻断、提交操作与下一步，且事项不变', () => {
+    const svc = makeService('开局项目');
+    const itemId = addNode(svc, svc.rootId, '登录事项', {
+      criteria: [{ description: '能登录' }],
+    });
+    const before = JSON.stringify(svc.state.items[itemId]);
+    const eventsBefore = svc.state.events.length;
+
+    const pending = roundStart(svc.state, {
+      item: itemId,
+      intent: '  排查登录  ',
+      reason: '  用户反馈  ',
+      now: FIXED_START,
+    });
+    expect(pending.schemaVersion).toBe(ROUND_START_SCHEMA_VERSION);
+    expect(pending.alreadyOpen).toBe(false);
+    expect(pending.roundId).toBeNull();
+    expect(pending.intentMismatch).toBe(false);
+    expect(pending.command).toEqual({
+      type: 'open_round',
+      itemId,
+      intent: '排查登录',
+      reason: '用户反馈',
+    });
+    expect(pending.next[0]).toContain('rdhub round start');
+    // 纯函数：不写事件、不改事项。
+    expect(svc.state.events).toHaveLength(eventsBefore);
+    expect(JSON.stringify(svc.state.items[itemId])).toBe(before);
+
+    const events = svc.dispatch(pending.command!);
+    expect(events.filter((event) => event.type === 'round.opened')).toHaveLength(1);
+    expect(svc.state.events).toHaveLength(eventsBefore + 1);
+
+    const started = roundStart(svc.state, {
+      item: '登录事项',
+      intent: '排查登录',
+      reason: '用户反馈',
+      now: FIXED_START,
+    });
+    expect(started.alreadyOpen).toBe(true);
+    expect(started.command).toBeNull();
+    expect(started.intentMismatch).toBe(false);
+    expect(started.roundId).toBe(events[0]!.payload['roundId']);
+    expect(started.contractStatus).toBe('none');
+    expect(['accept', 'rework', 'continue', 'redirect']).toContain(started.verdict);
+    expect(started.blockingReasons.entries.length).toBeLessThanOrEqual(started.limit);
+    expect(typeof started.submissionOperations).toBe('number');
+    expect(started.next).toEqual([
+      `rdhub work assign ${itemId}`,
+      `rdhub round close ${itemId} --summary <文本> --reason <原因>`,
+    ]);
+    // 开轮不改变事项状态 / 条件 / 证据 / 进度。
+    expect(JSON.stringify(svc.state.items[itemId])).toBe(before);
+  });
+
+  it('已有开放回合：不写事件，直接返回同一个包；意图不同只提示，不拒绝、不覆盖', () => {
+    const svc = makeService('开局项目');
+    const itemId = addNode(svc, svc.rootId, '事项');
+    const opened = svc.dispatch({
+      type: 'open_round',
+      itemId,
+      intent: '原意图',
+      reason: '原原因',
+    });
+    const roundId = opened[0]!.payload['roundId'];
+    const eventsBefore = svc.state.events.length;
+
+    const same = roundStart(svc.state, { item: itemId, intent: '原意图', now: FIXED_START });
+    const different = roundStart(svc.state, {
+      item: itemId,
+      intent: '新意图',
+      now: FIXED_START,
+    });
+
+    expect(same.command).toBeNull();
+    expect(same.intentMismatch).toBe(false);
+    expect(different.command).toBeNull();
+    expect(different.intentMismatch).toBe(true);
+    expect(different.alreadyOpen).toBe(true);
+    expect(different.roundId).toBe(roundId);
+    // 不写事件，也不覆盖原意图。
+    expect(svc.state.events).toHaveLength(eventsBefore);
+    expect(openRoundOf(svc.state, itemId)!.intent).toBe('原意图');
+  });
+
+  it('无开放回合且缺 intent / reason：明确报错，不生成命令', () => {
+    const svc = makeService('开局项目');
+    const itemId = addNode(svc, svc.rootId, '事项');
+
+    expect(catchDomainError(() => roundStart(svc.state, { item: itemId })).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(
+      catchDomainError(() =>
+        roundStart(svc.state, { item: itemId, intent: '   ', reason: '原因' }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() =>
+        roundStart(svc.state, { item: itemId, intent: '意图', reason: '   ' }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(svc.state.events.filter((event) => event.type === 'round.opened')).toHaveLength(0);
+  });
+
+  it('非事项 / 不存在 / 已删除事项 Fail Fast', () => {
+    const svc = makeService('开局项目');
+    const itemId = addNode(svc, svc.rootId, '将删除');
+    svc.dispatch({ type: 'delete_node', nodeId: itemId });
+    const systemId = createdId(
+      svc.dispatch({
+        type: 'create_node',
+        parentId: svc.rootId,
+        input: { name: '一个系统', type: 'system' },
+      }),
+    );
+
+    for (const ref of ['item-missing', systemId]) {
+      expect(
+        catchDomainError(() => roundStart(svc.state, { item: ref, intent: '意图', reason: '原因' }))
+          .code,
+      ).toBe('NODE_NOT_FOUND');
+    }
+    const deleted = catchDomainError(() =>
+      roundStart(svc.state, { item: itemId, intent: '意图', reason: '原因' }),
+    );
+    expect(deleted.code).toBe('NODE_NOT_FOUND');
+    expect(deleted.details['deleted']).toBe(true);
   });
 });

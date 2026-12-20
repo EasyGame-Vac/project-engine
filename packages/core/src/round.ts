@@ -717,6 +717,130 @@ export function resolveRoundItem(state: ProjectState, ref: string): ItemRecord {
   throw new DomainError('NODE_NOT_FOUND', `事项不存在：${target}`, { target });
 }
 
+// ---------------------------------------------------------------------------
+// 回合开局：round start（一条命令进入一轮）
+// ---------------------------------------------------------------------------
+
+/** 回合开局包版本；与 round/v1 分开，避免被当成完整回合投影。 */
+export const ROUND_START_SCHEMA_VERSION = 'round-start/v1' as const;
+
+/** roundStart 输入：事项引用 + 开轮意图 / 原因；其余与 buildRound 同口径。 */
+export interface RoundStartInput {
+  /** 事项 id 或唯一名称。 */
+  item: string;
+  /** 无开放回合时必填：这一轮要做什么。 */
+  intent?: string;
+  /** 无开放回合时必填：为什么开启这一轮。 */
+  reason?: string;
+  /** 各节上限；与 buildRound 同口径。 */
+  limit?: number;
+  /** 租约过期判断时间；与 buildRound 同口径。 */
+  now?: string;
+  /** 投影生成时间；与 buildRound 同口径。 */
+  generatedAt?: string;
+  /** 与 ProjectCalculator 相同的派生策略。 */
+  derived?: DerivedOptions;
+}
+
+/**
+ * 回合开局包：一条命令给出「这一轮做什么、边界是什么、下一步敲什么」。
+ *
+ * 只搬既有投影：回合 id / 契约状态 / 作业单裁决 / 阻断原因 / 提交操作数
+ * 全部来自 round/v1；每节定长并显式截断，完整明细仍由 round show 提供。
+ * 不新增判断规则，也不复制整份开工包。
+ */
+export interface RoundStart {
+  schemaVersion: typeof ROUND_START_SCHEMA_VERSION;
+  itemId: string;
+  itemName: string;
+  revision: number;
+  /** 当前开放回合 id；无开放回合时为 null（命令落库后重新读取才有）。 */
+  roundId: string | null;
+  /** 调用时是否已有开放回合；true 表示不写事件。 */
+  alreadyOpen: boolean;
+  /** 已有开放回合但意图不同：只提示，不拒绝、不覆盖。 */
+  intentMismatch: boolean;
+  /** 无开放回合时要落库的唯一命令；已有开放回合时为 null。 */
+  command: Extract<Command, { type: 'open_round' }> | null;
+  /** 契约状态（work-contract/v1）。 */
+  contractStatus: WorkContractStatus;
+  /** 契约是否没有未确认的 blocking 偏差。 */
+  contractReady: boolean;
+  /** 作业单裁决（assignment/v1）。 */
+  verdict: WorkVerdictId;
+  verdictReason: string;
+  readyToComplete: boolean;
+  /** 阻断原因定长切片。 */
+  blockingReasons: RoundSection<string>;
+  /** 提交合同允许的操作类型数。 */
+  submissionOperations: number;
+  /** 固定下一步命令，按顺序；只是提示，不是新的判断规则。 */
+  next: string[];
+  /** 本节上限。 */
+  limit: number;
+}
+
+/**
+ * 回合开局：解析事项、检查开放回合，并在需要时给出 open_round 命令。
+ *
+ * 纯函数、只读：
+ * - 无开放回合：返回一条 open_round（roundId 由命令层生成），并要求
+ *   intent / reason 非空；调用方落库后重新读取即可得到回合 id。
+ * - 已有开放回合：不生成命令；意图不同只标记 intentMismatch，不拒绝、不覆盖。
+ * - 非事项、不存在或已删除事项由 resolveRoundItem 统一 Fail Fast。
+ */
+export function roundStart(state: ProjectState, input: RoundStartInput): RoundStart {
+  const item = resolveRoundItem(state, input.item);
+  const intent = input.intent?.trim() ?? '';
+  const reason = input.reason?.trim() ?? '';
+  const projection = buildRound(state, item.id, {
+    ...(input.limit === undefined ? {} : { limit: input.limit }),
+    ...(input.now === undefined ? {} : { now: input.now }),
+    ...(input.generatedAt === undefined ? {} : { generatedAt: input.generatedAt }),
+    ...(input.derived === undefined ? {} : { derived: input.derived }),
+  });
+  const open = projection.open;
+
+  if (open === null) {
+    if (intent.length === 0) {
+      throw new DomainError('INVALID_ARGUMENT', '没有开放回合时必须给出 --intent <文本>', {
+        itemId: item.id,
+      });
+    }
+    if (reason.length === 0) {
+      throw new DomainError('INVALID_ARGUMENT', '没有开放回合时必须给出 --reason <原因>', {
+        itemId: item.id,
+      });
+    }
+  }
+
+  return {
+    schemaVersion: ROUND_START_SCHEMA_VERSION,
+    itemId: item.id,
+    itemName: item.name,
+    revision: projection.revision,
+    roundId: open?.roundId ?? null,
+    alreadyOpen: open !== null,
+    intentMismatch: open !== null && intent.length > 0 && intent !== open.intent,
+    command: open === null ? { type: 'open_round', itemId: item.id, intent, reason } : null,
+    contractStatus: projection.contract.status,
+    contractReady: projection.contract.ready,
+    verdict: projection.assignment.verdict,
+    verdictReason: projection.assignment.verdictReason,
+    readyToComplete: projection.assignment.readyToComplete,
+    blockingReasons: projection.assignment.blockingReasons,
+    submissionOperations: projection.assignment.submissionOperations,
+    next:
+      open === null
+        ? [`rdhub round start ${item.id} --intent <文本> --reason <原因>`]
+        : [
+            `rdhub work assign ${item.id}`,
+            `rdhub round close ${item.id} --summary <文本> --reason <原因>`,
+          ],
+    limit: projection.limit,
+  };
+}
+
 /** 收口提案输入：只接受关闭当前开放回合所需字段，不暴露任意内嵌命令。 */
 export interface RoundCloseProposalInput {
   /** 事项 id 或唯一名称。 */

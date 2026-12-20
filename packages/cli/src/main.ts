@@ -55,6 +55,7 @@ import {
   buildChallengePlan,
   buildChallengeProposalCommand,
   buildRound,
+  roundStart,
   buildCompletionPolicy,
   assertVerificationDraft,
   buildVerification,
@@ -206,6 +207,7 @@ import {
   type ChallengePlan,
   type RoundProjection,
   type RoundRecord,
+  type RoundStart,
   type VerificationContext,
   type VerificationDraft,
   type VerificationProjection,
@@ -513,6 +515,10 @@ const HELP = `研发中台 CLI（rdhub）
                                        无审查或审查已过期不阻断；这是回合裁决规则，不改变 complete 的验收门禁；
                                        --handoff 额外生成并应用可逆的版本意图回流建议（独立变更集）
   thread <事项> [--json]               工作线程：全部回合（裁决/回流/命令/产出）+ 未决清单（只读）
+  round start <事项> --intent <文本> --reason <原因> [--json]
+                                       回合开局：无开放回合时追加 round.opened 并输出回合包
+                                       （回合 id / 契约 / 裁决 / 阻断 / 提交操作数 / 下一步）；
+                                       已有开放回合时不写事件，意图不同只提示、不覆盖
   round open <事项> --intent <文本> --reason <原因> [--json]
                                        开启一轮显式工作会话：只追加 round.opened；
                                        同一事项已有开放回合时明确拒绝（DUPLICATE）
@@ -1925,6 +1931,45 @@ function renderRound(projection: RoundProjection): string {
     );
   }
 
+  return lines.join('\n');
+}
+
+/**
+ * 回合开局包的人读分节：回合 id、契约状态、作业单裁决、阻断原因、提交操作数与下一步。
+ * 不在这里重算事实，全部来自核心 round-start/v1；每节定长并标注截断。
+ */
+function renderRoundStart(start: RoundStart): string {
+  const lines: string[] = [
+    `回合开局：${start.itemName}（${start.itemId}） · revision ${start.revision}`,
+  ];
+  lines.push(
+    `  回合：${start.roundId ?? '（尚未开启）'}${
+      start.alreadyOpen ? '（已开放，未写事件）' : '（本次开启）'
+    }`,
+  );
+  if (start.intentMismatch) {
+    lines.push('  提示：开放回合的意图与你给的不同；不拒绝、不覆盖，继续沿用原回合。');
+  }
+  lines.push(
+    `  契约：${start.contractStatus}${start.contractReady ? ' · 无未确认 blocking' : ' · 存在未确认 blocking'}`,
+  );
+  lines.push(`  作业单裁决：${start.verdict} · ${start.verdictReason}`);
+  lines.push(
+    `  可完成：${start.readyToComplete ? '是' : '否'} · 提交操作 ${start.submissionOperations}`,
+  );
+  lines.push(`  阻断原因（最多 ${start.limit} 条）：`);
+  if (start.blockingReasons.entries.length === 0) {
+    lines.push('    无');
+  } else {
+    for (const reason of start.blockingReasons.entries) lines.push(`    - ${reason}`);
+  }
+  if (start.blockingReasons.truncated) {
+    lines.push(
+      `    （已截断：显示 ${start.blockingReasons.entries.length} / 共 ${start.blockingReasons.total} 条）`,
+    );
+  }
+  lines.push('  下一步：');
+  for (const command of start.next) lines.push(`    ${command}`);
   return lines.join('\n');
 }
 
@@ -10278,6 +10323,50 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 回合开局：一条命令进入一轮。
+   *
+   * 无开放回合时落一条 round.opened，然后重新读取并输出回合包；
+   * 已有开放回合时不写事件，直接输出同一个包（意图不同只提示）。
+   * 领域判断全部在 core 的 roundStart，CLI 只做参数校验与接线。
+   */
+  async 'round start'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail('用法：rdhub round start <事项> --intent <文本> --reason <原因> [--json]');
+    }
+    const intent = flagString(args.flags, 'intent')?.trim();
+    const reason = flagString(args.flags, 'reason')?.trim();
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`round start 只支持事项：${target.name}`);
+
+    const now = new Date().toISOString();
+    let started: RoundStart;
+    try {
+      started = roundStart(state, { item: target.id, intent, reason, now });
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    // 有命令时才落库；回合 id 由命令层生成，落库后重新读取同一投影。
+    if (started.command !== null) {
+      await sendCommand(ctx, project.id, started.command);
+      const reread = await loadModel(ctx, args);
+      try {
+        started = roundStart(reread.state, { item: target.id, intent, reason, now });
+      } catch (error) {
+        return failDomain(error);
+      }
+    }
+
+    if (flagBool(args.flags, 'json')) {
+      print(started);
+      return;
+    }
+    process.stdout.write(`${renderRoundStart(started)}\n`);
+  },
+
+  /**
    * 回合上下文：只读 round/v1，不产生事件。
    * 回合、租约、契约、作业单与收尾上下文全部由 core 组合，CLI 只注入当前时间用于租约过期判断。
    */
@@ -14076,8 +14165,11 @@ async function main(): Promise<void> {
   ) {
     key = `authority ${second}`;
   }
-  // round open / show / close 是子命令；没有单段 round 命令。
-  if (first === 'round' && (second === 'open' || second === 'show' || second === 'close')) {
+  // round start / open / show / close 是子命令；没有单段 round 命令。
+  if (
+    first === 'round' &&
+    (second === 'start' || second === 'open' || second === 'show' || second === 'close')
+  ) {
     key = `round ${second}`;
   }
   // challenge 默认是单段只读命令（challenge <事项>）；challenge record / context / plan / propose 才是子命令。
