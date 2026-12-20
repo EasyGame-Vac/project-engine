@@ -44,6 +44,13 @@ import {
   buildRecordProposalCommand,
 } from './proposal.js';
 import type { ReviewIndependence } from './review.js';
+import {
+  projectRounds,
+  summarizeRounds,
+  unresolvedOfRound,
+  type RoundSummary,
+  type RoundUnresolved,
+} from './round.js';
 import type { CommandContext } from './runtime.js';
 import type {
   AcceptanceResult,
@@ -279,6 +286,22 @@ export interface AssignmentDelegation {
   summary: string;
 }
 
+/**
+ * 作业单的回合分节：当前开放回合、上一回合与遗留项。
+ *
+ * 只搬运 round/v1 的回合事实；没有回合数据时整个分节省略，旧消费方输出不变。
+ */
+export interface AssignmentRound {
+  /** 当前开放回合；同一事项最多一个。 */
+  open: RoundSummary | null;
+  /** 上一回合（最近关闭）；没有为 null。 */
+  previous: RoundSummary | null;
+  /** 已关闭回合总数。 */
+  closedTotal: number;
+  /** 遗留项：未决问题与未确认 blocking 偏差；均按 limit 截断。 */
+  unresolved: RoundUnresolved;
+}
+
 /** 作业单：brief / work / verify / capture 的定长切片 + 提交合同。 */
 export interface WorkAssignment {
   schemaVersion: typeof ASSIGNMENT_SCHEMA_VERSION;
@@ -323,6 +346,8 @@ export interface WorkAssignment {
   /** delegation-policy/v1 切片：本轮可用授权、上限与剩余预算。 */
   delegation: AssignmentDelegation;
   submission: AssignmentSubmissionContract;
+  /** round/v1 切片：当前 / 上一回合与遗留项；没有任何回合时省略。 */
+  round?: AssignmentRound;
 }
 
 export interface BuildWorkAssignmentOptions {
@@ -541,6 +566,23 @@ export function buildWorkAssignment(
     memoryLimit: limit,
   });
 
+  // 回合分节：只切片既有 round/v1 事实；没有回合时整个字段省略，保持旧输出。
+  const rounds = projectRounds(state, itemId);
+  const roundDigest = summarizeRounds(rounds);
+  const round: AssignmentRound | undefined =
+    rounds.length === 0
+      ? undefined
+      : {
+          open: roundDigest.open[0] ?? null,
+          previous: roundDigest.closed[0] ?? null,
+          closedTotal: roundDigest.closed.length,
+          unresolved: unresolvedOfRound(
+            episode.openQuestions,
+            episode.reconcile.deviations,
+            limit,
+          ),
+        };
+
   return {
     schemaVersion: ASSIGNMENT_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -625,6 +667,7 @@ export function buildWorkAssignment(
     policy: policyOf(episode.contract.policy, limit),
     delegation: delegationOf(state, limit),
     submission: submissionContractOf(state, itemId),
+    ...(round === undefined ? {} : { round }),
   };
 }
 

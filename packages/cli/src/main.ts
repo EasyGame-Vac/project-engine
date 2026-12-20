@@ -1475,6 +1475,36 @@ function renderWorkAssignment(assignment: WorkAssignment): string {
   if (assignment.target.goal) lines.push(`  目标说明：${assignment.target.goal}`);
   lines.push('');
 
+  // 回合分节：只展示 round/v1 切片；没有回合数据时整节省略。
+  if (assignment.round !== undefined) {
+    const round = assignment.round;
+    lines.push(
+      `回合：当前 ${
+        round.open === null ? '（无）' : `${round.open.roundId} · 意图：${round.open.intent}`
+      } · 上一回合 ${round.previous === null ? '（无）' : round.previous.roundId} · 已关闭 ${round.closedTotal} 个`,
+    );
+    if (round.previous !== null && round.previous.close !== null) {
+      lines.push(
+        `  上一回合摘要：${round.previous.close.summary}（r${round.previous.close.closedRevision} · ${round.previous.close.closedAt}）`,
+      );
+      lines.push(`  关闭原因：${round.previous.close.reason}`);
+    }
+    lines.push(
+      `  遗留未决问题：${round.unresolved.openQuestions.entries.length}/${round.unresolved.openQuestions.total}${
+        round.unresolved.openQuestions.truncated ? '（已截断）' : ''
+      }  未确认 blocking 偏差：${round.unresolved.blocking.entries.length}/${round.unresolved.blocking.total}${
+        round.unresolved.blocking.truncated ? '（已截断）' : ''
+      }`,
+    );
+    for (const question of round.unresolved.openQuestions.entries) {
+      lines.push(`    ? [${question.source}] ${question.question}（entity=${question.entityId}）`);
+    }
+    for (const deviation of round.unresolved.blocking.entries) {
+      lines.push(`    ! [${deviation.code}] ${deviation.message}（entity=${deviation.entityId}）`);
+    }
+    lines.push('');
+  }
+
   const brief = assignment.brief;
   lines.push(`验收：${brief.acceptance.accepted ? '通过' : '未通过'}`);
   for (const reason of brief.acceptance.reasons) lines.push(`  - ${reason}`);
@@ -4746,6 +4776,64 @@ function renderHandoff(handoff: Handoff): string {
     }`,
   );
   lines.push('');
+
+  // 回合分节：只展示 round/v1 切片；没有回合数据时整节省略，保持旧输出。
+  if (handoff.round !== undefined) {
+    const round = handoff.round;
+    lines.push(
+      `回合：开放 ${round.open.total} 个${round.open.truncated ? '（已截断）' : ''} · 已关闭 ${round.closedTotal} 个`,
+    );
+    if (round.open.entries.length === 0) lines.push('  当前开放：（无）');
+    for (const entry of round.open.entries) {
+      lines.push(
+        `  当前开放：${entry.roundId} · 事项 ${entry.itemId} · 自 r${entry.openedRevision}（${entry.openedAt}）`,
+      );
+      lines.push(`    意图：${entry.intent}`);
+      lines.push(`    开启原因：${entry.reason}`);
+      lines.push(
+        `    窗口：r${entry.window.fromRevision} → r${entry.window.toRevision}${
+          entry.window.closed ? '' : '（未固定）'
+        }  固定事实 ${entry.window.total} 条`,
+      );
+    }
+    if (round.open.truncated) {
+      lines.push(`    （已截断：显示 ${round.open.entries.length} / 共 ${round.open.total} 个）`);
+    }
+    if (round.latestClosed === null) {
+      lines.push('  最近关闭：（无）');
+    } else {
+      const closed = round.latestClosed;
+      lines.push(`  最近关闭：${closed.roundId} · 事项 ${closed.itemId}`);
+      lines.push(`    意图：${closed.intent}`);
+      if (closed.close !== null) {
+        lines.push(
+          `    关闭：r${closed.close.closedRevision}（${closed.close.closedAt}） · 摘要：${closed.close.summary}`,
+        );
+        lines.push(`    关闭原因：${closed.close.reason}`);
+      }
+      lines.push(`    窗口固定事实：${closed.window.total} 条`);
+    }
+    const unresolved = round.unresolved;
+    lines.push(
+      `  未决问题：${unresolved.openQuestions.entries.length}/${unresolved.openQuestions.total}${
+        unresolved.openQuestions.truncated ? '（已截断）' : ''
+      }`,
+    );
+    if (unresolved.openQuestions.entries.length === 0) lines.push('    （无）');
+    for (const question of unresolved.openQuestions.entries) {
+      lines.push(`    ? [${question.source}] ${question.question}（entity=${question.entityId}）`);
+    }
+    lines.push(
+      `  未确认 blocking 偏差：${unresolved.blocking.entries.length}/${unresolved.blocking.total}${
+        unresolved.blocking.truncated ? '（已截断）' : ''
+      }`,
+    );
+    if (unresolved.blocking.entries.length === 0) lines.push('    （无）');
+    for (const deviation of unresolved.blocking.entries) {
+      lines.push(`    ! [${deviation.code}] ${deviation.message}（entity=${deviation.entityId}）`);
+    }
+    lines.push('');
+  }
 
   lines.push(
     `有效记忆：${handoff.memory.entries.length} 条（范围 ${handoff.memory.versionId ?? '全部'}，共 ${handoff.memory.total} 条${

@@ -33,6 +33,18 @@ import type {
 } from './brief.js';
 import type { DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
+import { descendantItemIds } from './graph.js';
+import {
+  buildRoundUnresolved,
+  mergeRoundUnresolved,
+  projectRounds,
+  roundItemIds,
+  roundSectionOf,
+  summarizeRounds,
+  type RoundSection,
+  type RoundSummary,
+  type RoundUnresolved,
+} from './round.js';
 import type { LifecycleStatus, ProjectState } from './types.js';
 
 /**
@@ -42,7 +54,7 @@ import type { LifecycleStatus, ProjectState } from './types.js';
  */
 export const HANDOFF_SCHEMA_VERSION = 'handoff/v1' as const;
 
-/** 固定分节；顺序即输出顺序。 */
+/** 固定必需分节；顺序即输出顺序。round 是可选新增分节，没有回合数据时不出现。 */
 export type HandoffSectionId = 'focus' | 'memory' | 'pending' | 'next' | 'changes';
 
 export const HANDOFF_SECTIONS: readonly HandoffSectionId[] = [
@@ -125,6 +137,22 @@ export interface HandoffChanges extends BriefChanges {
   truncated: boolean;
 }
 
+/**
+ * 接手包的回合分节：当前开放、最近关闭与未决。
+ *
+ * 范围是聚焦版本的子树；没有回合数据时整个分节省略，旧消费方输出不变。
+ */
+export interface HandoffRound {
+  /** 当前开放回合，按开启 revision 倒序；最多 limit 条。 */
+  open: RoundSection<RoundSummary>;
+  /** 最近关闭回合摘要；没有为 null。 */
+  latestClosed: RoundSummary | null;
+  /** 已关闭回合总数。 */
+  closedTotal: number;
+  /** 遗留项：未决问题与未确认 blocking 偏差；均按 limit 截断。 */
+  unresolved: RoundUnresolved;
+}
+
 /** 接手包：固定分节的只读投影。 */
 export interface Handoff {
   schemaVersion: typeof HANDOFF_SCHEMA_VERSION;
@@ -139,6 +167,8 @@ export interface Handoff {
   pending: HandoffPending;
   next: HandoffNext;
   changes: HandoffChanges | null;
+  /** round/v1 切片：当前开放、最近关闭与未决；没有任何回合时省略。 */
+  round?: HandoffRound;
 }
 
 export interface BuildHandoffOptions {
@@ -216,6 +246,59 @@ function changesOf(
 }
 
 /**
+ * 回合分节：只聚合聚焦版本子树内的 round/v1 事实。
+ *
+ * - 开放 / 关闭列表按固定顺序截断，total 保留截断前数量；
+ * - 未决只取当前开放与最近关闭两条回合所属事项的遗留项，按稳定键合并；
+ * - 没有任何回合时返回 undefined，保持旧输出。
+ */
+function roundOfHandoff(
+  state: ProjectState,
+  versionId: string,
+  options: {
+    generatedAt: string;
+    limit: number;
+    derived?: DerivedOptions;
+    versionQa?: readonly BriefVersionQa[];
+  },
+): HandoffRound | undefined {
+  const scope = new Set([versionId, ...descendantItemIds(state, versionId)]);
+  const itemIds = roundItemIds(state).filter(
+    (itemId) => scope.has(itemId) && state.items[itemId]?.deletedAt === null,
+  );
+  if (itemIds.length === 0) return undefined;
+  const digest = summarizeRounds(itemIds.flatMap((itemId) => projectRounds(state, itemId)));
+  if (digest.open.length === 0 && digest.closed.length === 0) return undefined;
+
+  // 未决只来自展示中的两条回合，避免为整棵子树重算作业单。
+  const unresolvedItems = [
+    ...new Set(
+      [digest.open[0]?.itemId, digest.closed[0]?.itemId].filter(
+        (itemId): itemId is string => itemId !== undefined,
+      ),
+    ),
+  ];
+  const unresolved = mergeRoundUnresolved(
+    unresolvedItems.map((itemId) =>
+      buildRoundUnresolved(state, itemId, {
+        generatedAt: options.generatedAt,
+        limit: options.limit,
+        ...(options.derived === undefined ? {} : { derived: options.derived }),
+        ...(options.versionQa === undefined ? {} : { versionQa: options.versionQa }),
+      }),
+    ),
+    options.limit,
+  );
+
+  return {
+    open: roundSectionOf(digest.open, options.limit),
+    latestClosed: digest.closed[0] ?? null,
+    closedTotal: digest.closed.length,
+    unresolved,
+  };
+}
+
+/**
  * 生成接手包。
  *
  * 纯函数、只读：
@@ -274,6 +357,13 @@ export function buildHandoff(state: ProjectState, options: BuildHandoffOptions):
     (finding: MissionFinding) => finding.code === 'expectation_stale',
   );
 
+  const round = roundOfHandoff(state, versionId, {
+    generatedAt: options.generatedAt,
+    limit,
+    ...(options.derived === undefined ? {} : { derived: options.derived }),
+    ...(options.versionQa === undefined ? {} : { versionQa: options.versionQa }),
+  });
+
   return {
     schemaVersion: HANDOFF_SCHEMA_VERSION,
     generatedAt: options.generatedAt,
@@ -307,5 +397,6 @@ export function buildHandoff(state: ProjectState, options: BuildHandoffOptions):
       totalAdvances: contract.nextAdvances.length,
     },
     changes: changesOf(contract.changes, limit),
+    ...(round === undefined ? {} : { round }),
   };
 }

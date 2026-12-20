@@ -476,3 +476,66 @@ describe('接手包 pending 范围漂移', () => {
     ).toEqual([]);
   });
 });
+
+describe('接手包 round 分节', () => {
+  it('关闭的回合进入接手包：最近关闭摘要与遗留项可见，无回合时字段省略', () => {
+    const svc = makeService('回合接手');
+    const version = addVersion(svc, 'V1');
+    const item = addNode(svc, version, '登录事项', { status: 'in_progress' });
+    svc.dispatch({ type: 'add_criterion', nodeId: item, description: '能登录', required: true });
+
+    // 没有任何回合数据：分节省略，旧输出不变。
+    const empty = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+    expect(empty.round).toBeUndefined();
+    expect(Object.keys(empty)).not.toContain('round');
+
+    svc.dispatch({ type: 'open_round', itemId: item, intent: '排查登录', reason: '用户反馈' });
+    svc.dispatch({
+      type: 'add_progress_record',
+      nodeId: item,
+      kind: 'implementation',
+      content: '修复登录',
+    });
+    svc.dispatch({ type: 'close_round', itemId: item, summary: '登录已修复', reason: '已验证' });
+
+    const handoff = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+    expect(handoff.round).toBeDefined();
+    expect(handoff.round!.closedTotal).toBe(1);
+    expect(handoff.round!.open.entries).toEqual([]);
+    expect(handoff.round!.latestClosed?.close?.summary).toBe('登录已修复');
+    expect(handoff.round!.latestClosed?.window.total).toBe(1);
+    // 必要验收条件未满足：关闭后仍是遗留项。
+    expect(handoff.round!.unresolved.openQuestions.total).toBeGreaterThan(0);
+    expect(
+      handoff.round!.unresolved.openQuestions.entries.some(
+        (entry) => entry.source === 'criterion',
+      ),
+    ).toBe(true);
+
+    // 同一 revision 输出稳定。
+    expect(JSON.stringify(buildHandoff(svc.state, { generatedAt: GENERATED_AT, version }))).toBe(
+      JSON.stringify(handoff),
+    );
+  });
+
+  it('分节遵守 limit 并保留截断标记；版本子树外的回合不进入接手包', () => {
+    const svc = makeService('回合接手');
+    const version = addVersion(svc, 'V1');
+    const other = addVersion(svc, 'V2');
+    const itemA = addNode(svc, version, 'A');
+    const itemB = addNode(svc, version, 'B');
+    const outside = addNode(svc, other, '别处');
+    svc.dispatch({ type: 'open_round', itemId: itemA, intent: 'A 轮', reason: '开始 A' });
+    svc.dispatch({ type: 'open_round', itemId: itemB, intent: 'B 轮', reason: '开始 B' });
+    svc.dispatch({ type: 'open_round', itemId: outside, intent: '外部回合', reason: '不该出现' });
+
+    const limited = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version, limit: 1 });
+    expect(limited.round!.open.entries).toHaveLength(1);
+    expect(limited.round!.open.total).toBe(2);
+    expect(limited.round!.open.truncated).toBe(true);
+    // 最近开启的回合优先。
+    expect(limited.round!.open.entries[0]?.itemId).toBe(itemB);
+    expect(JSON.stringify(limited.round)).not.toContain(outside);
+    expect(JSON.stringify(limited.round)).not.toContain('外部回合');
+  });
+});

@@ -756,4 +756,35 @@ describe('提交 submission/v1', () => {
     );
     expect(ok.ok).toBe(true);
   });
+
+  it('round 分节：带当前 / 上一回合与遗留项；没有回合时字段省略', () => {
+    const svc = makeService('回合作业单');
+    const item = addNode(svc, svc.rootId, '登录事项');
+    addCriterion(svc, item, '能登录');
+
+    const without = buildWorkAssignment(svc.state, item, { generatedAt: GENERATED_AT });
+    expect(without.round).toBeUndefined();
+    expect(Object.keys(without)).not.toContain('round');
+
+    svc.dispatch({ type: 'open_round', itemId: item, intent: '排查登录', reason: '开始' });
+    const opened = buildWorkAssignment(svc.state, item, { generatedAt: GENERATED_AT });
+    expect(opened.round?.open?.intent).toBe('排查登录');
+    expect(opened.round?.previous).toBeNull();
+    expect(opened.round?.closedTotal).toBe(0);
+
+    svc.dispatch({ type: 'close_round', itemId: item, summary: '登录修好', reason: '完成' });
+    const closed = buildWorkAssignment(svc.state, item, { generatedAt: GENERATED_AT });
+    expect(closed.round?.open).toBeNull();
+    expect(closed.round?.previous?.close?.summary).toBe('登录修好');
+    expect(closed.round?.previous?.window.total).toBeGreaterThanOrEqual(0);
+    expect(closed.round?.closedTotal).toBe(1);
+    expect(closed.round?.unresolved.openQuestions.total).toBeGreaterThan(0);
+
+    // limit 同样约束遗留项分节。
+    const limited = buildWorkAssignment(svc.state, item, {
+      generatedAt: GENERATED_AT,
+      limit: 1,
+    });
+    expect(limited.round!.unresolved.openQuestions.entries.length).toBeLessThanOrEqual(1);
+  });
 });

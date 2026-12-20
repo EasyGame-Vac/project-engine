@@ -20,6 +20,7 @@ import {
   type WorkContractStatus,
   type WorkReconcileDeviation,
 } from './contract.js';
+import type { BriefVersionQa } from './brief.js';
 import type { DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import type { InquiryEntry } from './inquiry.js';
@@ -123,6 +124,179 @@ export interface RoundSection<T> {
   entries: T[];
   total: number;
   truncated: boolean;
+}
+
+/** 定长切片：不重排、不去重，只按既有顺序保留前 limit 条。 */
+export function roundSectionOf<T>(
+  entries: readonly T[],
+  limit: number,
+  total = entries.length,
+): RoundSection<T> {
+  const kept = entries.slice(0, limit);
+  return { entries: kept, total, truncated: total > kept.length };
+}
+
+/**
+ * 回合摘要：接手包与作业单共用。
+ *
+ * 只搬运既有回合事实（开启 / 关闭 / 窗口），不重新判定意图或计费：
+ * 窗口只保留结论字段，逐事实明细仍由 round/v1 的完整投影提供。
+ */
+export interface RoundSummary {
+  roundId: string;
+  itemId: string;
+  intent: string;
+  reason: string;
+  openedRevision: number;
+  openedAt: string;
+  /** 关闭事实；开放回合为 null。 */
+  close: RoundCloseRecord | null;
+  window: {
+    fromRevision: number;
+    toRevision: number;
+    closed: boolean;
+    total: number;
+  };
+}
+
+/** 一条回合记录的摘要；纯映射，不改变字段含义。 */
+export function summarizeRound(round: RoundRecord): RoundSummary {
+  return {
+    roundId: round.roundId,
+    itemId: round.itemId,
+    intent: round.intent,
+    reason: round.reason,
+    openedRevision: round.openedRevision,
+    openedAt: round.openedAt,
+    close:
+      round.close === null
+        ? null
+        : {
+            summary: round.close.summary,
+            reason: round.close.reason,
+            closedEventId: round.close.closedEventId,
+            closedRevision: round.close.closedRevision,
+            closedAt: round.close.closedAt,
+          },
+    window: {
+      fromRevision: round.window.fromRevision,
+      toRevision: round.window.toRevision,
+      closed: round.window.closed,
+      total: round.window.total,
+    },
+  };
+}
+
+/** 回合清单摘要：开放按开启 revision 倒序，关闭按关闭 revision 倒序；相同 revision 按 roundId。 */
+export interface RoundDigest {
+  open: RoundSummary[];
+  closed: RoundSummary[];
+}
+
+/** 汇总一组回合：只排序分类，不丢弃任何回合。 */
+export function summarizeRounds(rounds: readonly RoundRecord[]): RoundDigest {
+  const summaries = rounds.map(summarizeRound);
+  return {
+    open: summaries
+      .filter((round) => round.close === null)
+      .sort(
+        (left, right) =>
+          right.openedRevision - left.openedRevision || left.roundId.localeCompare(right.roundId),
+      ),
+    closed: summaries
+      .filter((round) => round.close !== null)
+      .sort(
+        (left, right) =>
+          (right.close?.closedRevision ?? 0) - (left.close?.closedRevision ?? 0) ||
+          left.roundId.localeCompare(right.roundId),
+      ),
+  };
+}
+
+/**
+ * 回合遗留项：未决问题与未确认的 blocking 契约偏差。
+ *
+ * 两项都来自既有投影，只做过滤与截断；确认过的偏差不再算未决。
+ */
+export interface RoundUnresolved {
+  openQuestions: RoundSection<WorkOpenQuestion>;
+  /** 只含 severity=blocking 且尚未确认的偏差。 */
+  blocking: RoundSection<WorkReconcileDeviation>;
+}
+
+/** 从既有投影组装遗留项：不重新判定严重度，只过滤未确认 blocking 并按 limit 截断。 */
+export function unresolvedOfRound(
+  openQuestions: readonly WorkOpenQuestion[],
+  deviations: readonly WorkReconcileDeviation[],
+  limit: number,
+): RoundUnresolved {
+  const blocking = deviations.filter(
+    (deviation) => deviation.severity === 'blocking' && !deviation.acknowledged,
+  );
+  return {
+    openQuestions: roundSectionOf(openQuestions, limit),
+    blocking: roundSectionOf(blocking, limit),
+  };
+}
+
+/** 单个事项的遗留项：复用工作回合投影，再取未决问题与未确认 blocking 偏差。 */
+export function buildRoundUnresolved(
+  state: ProjectState,
+  itemId: string,
+  options: {
+    generatedAt: string;
+    limit: number;
+    derived?: DerivedOptions;
+    versionQa?: readonly BriefVersionQa[];
+  },
+): RoundUnresolved {
+  const episode = buildWorkEpisode(state, itemId, {
+    generatedAt: options.generatedAt,
+    ...(options.derived === undefined ? {} : { derived: options.derived }),
+    ...(options.versionQa === undefined ? {} : { versionQa: options.versionQa }),
+  });
+  return unresolvedOfRound(episode.openQuestions, episode.reconcile.deviations, options.limit);
+}
+
+/** 合并多个来源的遗留项：按稳定键去重，total 累加各来源截断前数量。 */
+export function mergeRoundUnresolved(
+  parts: readonly RoundUnresolved[],
+  limit: number,
+): RoundUnresolved {
+  const questions = new Map<string, WorkOpenQuestion>();
+  const blocking = new Map<string, WorkReconcileDeviation>();
+  let questionTotal = 0;
+  let blockingTotal = 0;
+  for (const part of parts) {
+    questionTotal += part.openQuestions.total;
+    for (const entry of part.openQuestions.entries) {
+      questions.set(`${entry.source}:${entry.id}:${entry.entityId}`, entry);
+    }
+    blockingTotal += part.blocking.total;
+    for (const entry of part.blocking.entries) {
+      blocking.set(`${entry.code}:${entry.entityId}`, entry);
+    }
+  }
+  return {
+    openQuestions: roundSectionOf([...questions.values()], limit, questionTotal),
+    blocking: roundSectionOf([...blocking.values()], limit, blockingTotal),
+  };
+}
+
+/** 出现过回合事件的事项 id（事件顺序去重）；只解析 itemId，不投影回合。 */
+export function roundItemIds(state: ProjectState): string[] {
+  const ids = new Set<string>();
+  for (const event of state.events) {
+    if (
+      event.type !== ROUND_OPENED_EVENT_TYPE &&
+      event.type !== ROUND_CLOSED_EVENT_TYPE
+    ) {
+      continue;
+    }
+    const itemId = event.payload?.['itemId'];
+    if (typeof itemId === 'string' && itemId.length > 0) ids.add(itemId);
+  }
+  return [...ids];
 }
 
 /**
@@ -397,16 +571,6 @@ export function openRoundOf(state: ProjectState, itemId: string): RoundRecord | 
   return projectRounds(state, itemId).find((round) => round.close === null) ?? null;
 }
 
-/** 定长切片：不重排、不去重，只按既有顺序保留前 limit 条。 */
-function sectionOf<T>(
-  entries: readonly T[],
-  limit: number,
-  total = entries.length,
-): RoundSection<T> {
-  const kept = entries.slice(0, limit);
-  return { entries: kept, total, truncated: total > kept.length };
-}
-
 function normalizeLimit(limit: number | undefined): number {
   if (limit === undefined) return ROUND_SECTION_LIMIT;
   if (!Number.isInteger(limit) || limit < 1) {
@@ -480,19 +644,19 @@ export function buildRound(
       intent: contract.latest?.intent ?? null,
       stopConditions: contract.latest?.stopConditions ?? [],
       assumptions: contract.latest?.assumptions ?? [],
-      blocking: sectionOf(blockingDeviations, limit),
+      blocking: roundSectionOf(blockingDeviations, limit),
       ready: episode.reconcile.ready,
     },
     assignment: {
       verdict: assignment.work.verdict,
       verdictReason: assignment.work.verdictReason,
       readyToComplete: assignment.work.readyToComplete,
-      blockingReasons: sectionOf(
+      blockingReasons: roundSectionOf(
         assignment.work.blockingReasons.entries,
         limit,
         assignment.work.blockingReasons.total,
       ),
-      openQuestions: sectionOf(
+      openQuestions: roundSectionOf(
         assignment.work.openQuestions.entries,
         limit,
         assignment.work.openQuestions.total,
@@ -503,14 +667,14 @@ export function buildRound(
       submissionOperations: assignment.submission.operations.length,
     },
     capture: {
-      hints: sectionOf(capture.hints, limit),
-      inquiries: sectionOf(capture.inquiries.entries, limit, capture.inquiries.total),
+      hints: roundSectionOf(capture.hints, limit),
+      inquiries: roundSectionOf(capture.inquiries.entries, limit, capture.inquiries.total),
     },
     legacy: {
       backfilled: rounds.length === 0 && threadRounds.length > 0,
       rounds:
         rounds.length === 0
-          ? sectionOf(threadRounds, limit)
+          ? roundSectionOf(threadRounds, limit)
           : { entries: [], total: 0, truncated: false },
     },
   };
