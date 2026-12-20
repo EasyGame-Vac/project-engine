@@ -112,6 +112,8 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       'propose_verification',
       'cover_context',
       'propose_cover',
+      'parallel_context',
+      'propose_parallel',
     ]);
     const names = new Set(first.map((tool) => tool.name));
     for (const forbidden of [
@@ -126,6 +128,8 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       'resolve_proposal',
       'approve_proposal',
       'set_criterion_status',
+      'claim_work',
+      'release_work',
     ]) {
       expect(names.has(forbidden)).toBe(false);
     }
@@ -175,6 +179,15 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     expect(proposeCover.description).toContain('不批准');
     expect(proposeCover.description).toContain('不应用');
     expect(proposeCover.inputSchema['required']).toEqual(['draft']);
+    const parallelContext = first.find((tool) => tool.name === 'parallel_context')!;
+    expect(parallelContext.description).toContain('只读');
+    expect(parallelContext.description).toContain('认领仍由人执行 CLI');
+    expect(parallelContext.inputSchema['required']).toEqual(['version']);
+    const proposeParallel = first.find((tool) => tool.name === 'propose_parallel')!;
+    expect(proposeParallel.description).toContain('只成案');
+    expect(proposeParallel.description).toContain('不批准');
+    expect(proposeParallel.description).toContain('不应用');
+    expect(proposeParallel.inputSchema['required']).toEqual(['draft']);
   });
 
   it('get_project_context 输出项目名、revision 与既有 handoff/v1 投影，同输入稳定', async () => {

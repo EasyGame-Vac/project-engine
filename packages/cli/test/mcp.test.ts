@@ -20,6 +20,7 @@ import {
   DomainError,
   EXPERIENCE_DRAFT_SCHEMA_VERSION,
   MEMORY_DRAFT_SCHEMA_VERSION,
+  PARALLEL_DRAFT_SCHEMA_VERSION,
   PROMISE_DRAFT_SCHEMA_VERSION,
   PROMISE_PROOF_LIMIT,
   PROMISE_PROOF_LIMIT_MAX,
@@ -42,6 +43,7 @@ import {
   buildExperienceContext,
   buildJudgment,
   buildMemoryReview,
+  buildParallelContext,
   buildPromiseProof,
   buildPromiseReview,
   buildRealityContext,
@@ -370,7 +372,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定五十一个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定五十三个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -400,6 +402,8 @@ describe('MCP stdio 协议帧', () => {
       'propose_verification',
       'cover_context',
       'propose_cover',
+      'parallel_context',
+      'propose_parallel',
       'get_scope_context',
       'record_scope_decision',
       'review_draft',
@@ -616,6 +620,25 @@ describe('MCP stdio 协议帧', () => {
         .map((tool) => String(tool['name']))
         .filter((name) => /^(approve|apply|complete|resolve|record)_cover$|^cover_(write|approve|apply)$/.test(name)),
     ).toEqual([]);
+    const parallelContext = tools.find((tool) => tool['name'] === 'parallel_context')!;
+    expect(parallelContext['description']).toContain('只读');
+    expect(parallelContext['description']).toContain('不写库');
+    expect(parallelContext['description']).toContain('认领仍由人执行 CLI');
+    expect(
+      Object.keys((parallelContext['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['version', 'limit']);
+    const proposeParallel = tools.find((tool) => tool['name'] === 'propose_parallel')!;
+    expect(proposeParallel['description']).toContain('record_proposal');
+    expect(proposeParallel['description']).toContain('只成案');
+    expect(proposeParallel['description']).toContain('不批准');
+    expect(proposeParallel['description']).toContain('不应用');
+    expect(
+      Object.keys((proposeParallel['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['draft', 'dryRun']);
+    // 只注册读 / 提案入口：没有认领、交还、批准、应用、完成或裁决工具。
+    expect(
+      tools.map((tool) => String(tool['name'])).filter((name) => name.includes('parallel')),
+    ).toEqual(['parallel_context', 'propose_parallel']);
   });
 
   it('judge_item 与 core buildJudgment 同源：非 review 明确 null，review 给出请求且只读', async () => {
@@ -2798,6 +2821,275 @@ describe('MCP 覆盖工具', () => {
       error: { code: JSON_RPC_ERROR_CODES.invalidParams },
     });
     expect(dispatch).not.toHaveBeenCalled();
+  });
+});
+
+describe('MCP 并行工具', () => {
+  /** 默认项目：两个叶子事项 + 重叠的路径声明，产生一条并行冲突。 */
+  function makeParallelProject() {
+    const project = makeProject();
+    const { svc, itemId } = project;
+    const versionId = svc.rootId;
+    const secondId = svc.dispatch({
+      type: 'create_node',
+      parentId: versionId,
+      input: { name: '并行事项', type: 'task', status: 'in_progress' },
+    }).find((event) => event.type === 'item.created')!.nodeId!;
+    svc.dispatch({
+      type: 'declare_item_paths',
+      itemId,
+      paths: ['packages/core/src'],
+      reason: '声明核心路径',
+    });
+    svc.dispatch({
+      type: 'declare_item_paths',
+      itemId: secondId,
+      paths: ['packages/core/src/parallel.ts'],
+      reason: '声明并行路径',
+    });
+    return { ...project, versionId, secondId };
+  }
+
+  function parallelDraft(
+    version: string,
+    baseRevision: number,
+    operations: unknown[],
+  ): Record<string, unknown> {
+    return {
+      schemaVersion: PARALLEL_DRAFT_SCHEMA_VERSION,
+      version,
+      baseRevision,
+      reason: '补齐并行足迹',
+      operations,
+    };
+  }
+
+  function declareOp(item: string, refs?: string[]): Record<string, unknown> {
+    return {
+      type: 'declare_item_paths',
+      item,
+      paths: ['packages/core/src/agent.ts'],
+      reason: '拥有 Agent 模块',
+      ...(refs === undefined ? {} : { refs }),
+    };
+  }
+
+  it('parallel_context 与 buildParallelContext 同源：只读，不产生事件、不推进 revision', async () => {
+    const { svc, backend, dispatch, versionId } = makeParallelProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildParallelContext(svc.state, versionId, {
+          generatedAt: svc.state.project.updatedAt,
+          now: svc.state.project.updatedAt,
+        }),
+      ),
+    ) as Record<string, unknown>;
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'parallel_context', { version: versionId }, 1),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toEqual(expected);
+    expect(payload.parsed['schemaVersion']).toBe('parallel-context/v1');
+    expect(payload.parsed['baseRevision']).toBe(revision);
+    expect(payload.parsed['boundary']).toMatchObject({
+      advisory: true,
+      lock: false,
+      gate: false,
+      readOnly: true,
+      writes: [],
+    });
+    expect(payload.parsed['draft']).toMatchObject({
+      schemaVersion: PARALLEL_DRAFT_SCHEMA_VERSION,
+      operations: ['declare_item_paths', 'record_inquiry'],
+    });
+    expect(payload.parsed['conflicts']).toMatchObject({ total: 1 });
+
+    // 按名称解析同样稳定；limit 只截断，不改全量计数。
+    const versionName = svc.state.versions[versionId]!.name;
+    const limited = toolPayload(
+      await callToolFrame(session, 'parallel_context', { version: versionName, limit: 1 }, 2),
+    );
+    expect(limited.isError).toBe(false);
+    expect(limited.parsed['version']).toEqual(expected['version']);
+    expect(limited.parsed['limit']).toBe(1);
+    expect(limited.parsed['counts']).toEqual(expected['counts']);
+    expect(
+      (limited.parsed['factCounts'] as { byKind: { item: unknown } }).byKind.item,
+    ).toEqual({ total: 2, kept: 1 });
+    expect((limited.parsed['factTruncation'] as { truncated: boolean }).truncated).toBe(true);
+
+    // 未知 / 越界参数是 JSON-RPC 协议错误：没有认领、交还等额外入口。
+    for (const [id, args] of [
+      [3, {}],
+      [4, { version: versionId, wave: 1 }],
+      [5, { version: versionId, claim: true }],
+      [6, { version: versionId, limit: 0 }],
+      [7, { version: versionId, limit: 101 }],
+    ] as const) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'parallel_context', arguments: args },
+      });
+      expect(response).toMatchObject({
+        id,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+
+    const missing = toolPayload(
+      await callToolFrame(session, 'parallel_context', { version: '不存在' }, 8),
+    );
+    expect(missing.isError).toBe(true);
+    expect(missing.parsed['code']).toBe('NODE_NOT_FOUND');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('propose_parallel dryRun 只校验不落库；写入时只有一条 record_proposal', async () => {
+    const { svc, backend, dispatch, versionId, itemId } = makeParallelProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const draft = parallelDraft(versionId, revision, [
+      declareOp(itemId, [`item:${itemId}`]),
+    ]);
+
+    const dry = toolPayload(
+      await callToolFrame(session, 'propose_parallel', { draft, dryRun: true }, 1),
+    );
+    expect(dry.isError).toBe(false);
+    expect(dry.parsed).toMatchObject({
+      proposalOnly: true,
+      dryRun: true,
+      baselineRevision: revision,
+      versionId,
+      operations: 1,
+      blocking: 0,
+      warning: 0,
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const written = toolPayload(
+      await callToolFrame(session, 'propose_parallel', { draft }, 2),
+    );
+    expect(written.isError).toBe(false);
+    expect(written.parsed).toMatchObject({
+      proposalOnly: true,
+      dryRun: false,
+      baselineRevision: revision,
+      versionId,
+      operations: 1,
+      blocking: 0,
+      warning: 0,
+      revision: revision + 1,
+    });
+    expect(written.parsed['eventIds']).toHaveLength(1);
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.map((command) => command.type)).toEqual(['declare_item_paths']);
+    expect(dispatch.mock.calls[0]![1]).toBe(revision);
+
+    // 只成案：内嵌命令未执行，只追加 plan.proposed。
+    expect(svc.revision).toBe(revision + 1);
+    expect(svc.state.events.length).toBe(eventCount + 1);
+    expect(svc.state.events.at(-1)!.type).toBe('plan.proposed');
+    expect(svc.state.events.filter((event) => event.type === 'plan.approved')).toHaveLength(0);
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: written.parsed['proposalId'], status: 'proposed' },
+    ]);
+  });
+
+  it('propose_parallel blocking 草案整份拒绝且不写库；未知参数是协议错误', async () => {
+    const { svc, backend, dispatch, versionId, itemId } = makeParallelProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const stale = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_parallel',
+        { draft: parallelDraft(versionId, revision - 1, [declareOp(itemId)]) },
+        1,
+      ),
+    );
+    expect(stale.isError).toBe(true);
+    expect(stale.parsed['code']).toBe('PLAN_CHECK_BLOCKED');
+    expect(
+      (stale.parsed['details'] as { findings: Array<{ code: string }> }).findings.map(
+        (finding) => finding.code,
+      ),
+    ).toContain('stale_base');
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+    expect(svc.revision).toBe(revision);
+
+    const unknownRef = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_parallel',
+        { draft: parallelDraft(versionId, revision, [declareOp(itemId, ['item:missing'])]) },
+        2,
+      ),
+    );
+    expect(unknownRef.isError).toBe(true);
+    expect(unknownRef.parsed['code']).toBe('PLAN_CHECK_BLOCKED');
+    expect(
+      (unknownRef.parsed['details'] as { findings: Array<{ code: string }> }).findings.map(
+        (finding) => finding.code,
+      ),
+    ).toContain('unknown_ref');
+
+    // 草案白名单：认领 / 交还 / 完成 / 裁决操作在 core 解析阶段就被拒绝。
+    for (const [index, type] of [
+      'claim_work',
+      'release_work',
+      'complete_node',
+      'resolve_proposal',
+    ].entries()) {
+      const payload = toolPayload(
+        await callToolFrame(
+          session,
+          'propose_parallel',
+          { draft: parallelDraft(versionId, revision, [{ type, item: itemId }]) },
+          10 + index,
+        ),
+      );
+      expect(payload.isError, type).toBe(true);
+      expect(payload.parsed['code'], type).toBe('INVALID_ARGUMENT');
+    }
+
+    for (const [id, args] of [
+      [20, {}],
+      [21, { draft: parallelDraft(versionId, revision, [declareOp(itemId)]), dryRun: 'yes' }],
+      [22, { draft: parallelDraft(versionId, revision, [declareOp(itemId)]), apply: true }],
+    ] as const) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'propose_parallel', arguments: args },
+      });
+      expect(response).toMatchObject({
+        id,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
   });
 });
 

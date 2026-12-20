@@ -62,6 +62,15 @@ import {
   buildMemoryReview,
   type MemoryReview,
 } from './memory-review.js';
+import {
+  PARALLEL_DRAFT_OPERATION_LIMIT,
+  PARALLEL_DRAFT_SCHEMA_VERSION,
+  WORK_PARALLEL_LIMIT_MAX,
+  buildParallelContext,
+  buildParallelProposalCommand,
+  type ParallelContext,
+  type ParallelProposalFinding,
+} from './parallel.js';
 import { checkPlan, type PlanCheckFinding } from './plan.js';
 import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand, projectProposals } from './proposal.js';
 import { createSystemContext, type CommandContext } from './runtime.js';
@@ -255,6 +264,24 @@ export interface ProposeCoverOutput {
   eventIds: string[];
 }
 
+/** 并行提案输出：只搬运 parallel propose 的摘要；不暴露认领 / 裁决字段。 */
+export interface ProposeParallelOutput {
+  /** 恒为 true：本工具只成案，不执行内嵌命令，也不批准 / 应用。 */
+  proposalOnly: true;
+  revision: number | null;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  versionId: string;
+  blocking: number;
+  warning: number;
+  operations: number;
+  findings: ParallelProposalFinding[];
+  diff: ProposalDiffSummary;
+  eventIds: string[];
+}
+
 /** 最近一次代批的摘要：只搬运 delegation/v1 台账字段。 */
 export interface DelegationContextApproval {
   proposalId: string;
@@ -362,6 +389,8 @@ const VERIFICATION_CONTEXT_NAME = 'verification_context';
 const PROPOSE_VERIFICATION_NAME = 'propose_verification';
 const COVER_CONTEXT_NAME = 'cover_context';
 const PROPOSE_COVER_NAME = 'propose_cover';
+const PARALLEL_CONTEXT_NAME = 'parallel_context';
+const PROPOSE_PARALLEL_NAME = 'propose_parallel';
 
 const NEXT_WORK_DEFAULT_LIMIT = 10;
 const NEXT_WORK_MAX_LIMIT = 50;
@@ -931,6 +960,49 @@ export function listAgentTools(): AgentToolDefinition[] {
             type: 'object',
             description:
               '覆盖草案对象（cover-draft/v1：{ schemaVersion, version（或 versionId）, baseRevision, reason, intent?, proposalId?, planId?, operations }）。',
+          },
+          dryRun: {
+            type: 'boolean',
+            description: '为 true 时只校验并返回摘要，不写入提案。',
+          },
+        },
+        required: ['draft'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: PARALLEL_CONTEXT_NAME,
+      description:
+        '读取并行上下文 parallel-context/v1：版本、事项、波次、已声明路径、冲突、稳定事实 ref、计数与截断、边界与 parallel-draft/v1 合同。只读；与 CLI `rdhub parallel context` 同源，只调用 buildParallelContext。不写库、不产生事件、不改 revision，也不认领 / 交还 / 批准 / 应用 / 完成或裁决；认领仍由人执行 CLI。limit 只截断分节与事实并保留全量计数。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          version: {
+            type: 'string',
+            minLength: 1,
+            description: '版本 id 或唯一名称。',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: WORK_PARALLEL_LIMIT_MAX,
+            description: `每节条数上限（1..${WORK_PARALLEL_LIMIT_MAX} 的整数）；省略时使用 parallel-context/v1 默认值。`,
+          },
+        },
+        required: ['version'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: PROPOSE_PARALLEL_NAME,
+      description:
+        `把 ${PARALLEL_DRAFT_SCHEMA_VERSION} 落成提案：结构 / 长度 / 操作白名单由 core 解析，版本归属、基线、refs 与事项引用对照同一 parallel-context/v1 校验，再复用命令层 checkPlan / simulatePlan 逐条预演，只构造一条 record_proposal（内嵌白名单 declare_item_paths / record_inquiry，最多 ${PARALLEL_DRAFT_OPERATION_LIMIT} 条）并交给命令层写入。只成案：不执行内嵌命令，不批准、不应用，也不暴露认领 / 交还 / 批准 / 应用 / 完成 / 裁决入口；认领与裁决仍由人执行 CLI。dryRun 时只校验并返回摘要，不写入。`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          draft: {
+            type: 'object',
+            description: `并行草案对象（${PARALLEL_DRAFT_SCHEMA_VERSION}：{ schemaVersion, version, baseRevision, reason, intent?, proposalId?, planId?, operations }）。`,
           },
           dryRun: {
             type: 'boolean',
@@ -2550,6 +2622,111 @@ async function proposeCover(
 }
 
 /**
+ * 并行上下文：只读复用 parallel-context/v1，不写库、不产生事件。
+ *
+ * 与 CLI `parallel context` 同一 core 函数与同一时间注入（project.updatedAt），
+ * 保证 boundary 与截断字段同源；不提供认领 / 交还入口。
+ */
+async function parallelContext(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ParallelContext> {
+  const tool = PARALLEL_CONTEXT_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['version', 'limit'], tool);
+
+  const version = requireNonEmptyString(args['version'], 'version', tool);
+  const limit = optionalPositiveInteger(
+    args['limit'],
+    'limit',
+    tool,
+    WORK_PARALLEL_LIMIT_MAX,
+  );
+
+  const state = await backend.getState();
+  return buildParallelContext(state, version, {
+    generatedAt: state.project.updatedAt,
+    now: state.project.updatedAt,
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+/**
+ * 并行提案：只构造并（可选）写入一条 record_proposal。
+ *
+ * 不执行内嵌命令，不认领、不交还、不批准、不应用、不裁决。
+ */
+async function proposeParallel(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeParallelOutput> {
+  const tool = PROPOSE_PARALLEL_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['draft', 'dryRun'], tool);
+  if (args['draft'] === undefined) {
+    throw new DomainError('INVALID_ARGUMENT', 'draft 必填', { tool, field: 'draft' });
+  }
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', {
+      tool,
+      field: 'dryRun',
+    });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = agentSystemContext(backend);
+  const built = buildParallelProposalCommand(
+    state,
+    { draft: args['draft'], proposalId: context.ids.next('proposal') },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        versionId: built.versionId,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  const summary = {
+    proposalOnly: true as const,
+    dryRun,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    versionId: built.versionId,
+    blocking: built.blocking,
+    warning: built.warning,
+    operations: built.operationCount,
+    findings: built.findings,
+    diff: built.diff,
+  };
+  if (dryRun) {
+    return { ...summary, revision: null, eventIds: [] };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ...summary,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
+/**
  * 调用 Agent 工具：领域拒绝以 DomainError 抛出，由协议层转成工具错误内容。
  */
 export async function callAgentTool(
@@ -2594,6 +2771,10 @@ export async function callAgentTool(
       return coverContext(backend, input);
     case PROPOSE_COVER_NAME:
       return proposeCover(backend, input);
+    case PARALLEL_CONTEXT_NAME:
+      return parallelContext(backend, input);
+    case PROPOSE_PARALLEL_NAME:
+      return proposeParallel(backend, input);
     default:
       throw new DomainError('INVALID_ARGUMENT', `未知工具：${name}`, { tool: name });
   }
