@@ -26,6 +26,7 @@ import {
   isItemActive,
   listGoals,
   listProgressRecords,
+  projectRounds,
   type BuildAuditProposalResult,
   type BuildCaptureProposalResult,
   type BuildVerificationProposalResult,
@@ -118,6 +119,18 @@ import {
   inquiryScopeText,
   itemInquiries,
 } from './inquiry';
+import {
+  EMPTY_ROUND_CLOSE_FORM,
+  EMPTY_ROUND_OPEN_FORM,
+  closeRoundCommand,
+  openRoundCommand,
+  roundErrorText,
+  roundListView,
+  type RoundCloseForm,
+  type RoundListView,
+  type RoundOpenForm,
+  type RoundView,
+} from './round';
 import {
   CHECK_OUTCOME_LABEL,
   canWrite,
@@ -901,6 +914,228 @@ function WitnessBindingForm({
   );
 }
 
+/** 单轮展示：状态、窗口事实与关闭摘要全部来自 round/v1 视图，不在页面重判。 */
+function RoundCard({ round }: { round: RoundView }) {
+  return (
+    <div className="round-card">
+      <div className="finding-head">
+        <Tag tone={round.status === 'open' ? 'ok' : 'neutral'}>{round.statusLabel}</Tag>
+        <strong>{round.roundId}</strong>
+        <span className="muted small">
+          开启 r{round.openedRevision} · {stamp(round.openedAt)}
+        </span>
+      </div>
+      <p className="muted small">意图：{round.intent}</p>
+      <p className="muted small">原因：{round.reason}</p>
+      <p className="muted small">
+        窗口 {round.window.rangeText} · {round.window.stateText} · 事实 {round.window.total} 条
+      </p>
+      {round.window.activeFacts.length === 0 ? (
+        <p className="muted small">窗口内还没有计数事实。</p>
+      ) : (
+        <p className="muted small">
+          {round.window.activeFacts.map((fact) => `${fact.label} ${fact.count}`).join(' · ')}
+        </p>
+      )}
+      {round.close === null ? null : (
+        <p className="muted small">
+          关闭 r{round.close.closedRevision} · {stamp(round.close.closedAt)}：
+          {round.close.summary}（{round.close.reason}）
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 推进回合分节：当前回合、事实计数、最近关闭与 open / close 表单。
+ *
+ * 数据来自 core round/v1 投影；两个表单只构造既有 open_round / close_round 命令，
+ * 经 onRunCommands 提交，成功后由工作区刷新重新投影，不做乐观更新。
+ */
+function RoundPanel({
+  itemId,
+  revision,
+  view,
+  projectionError,
+  writable,
+  onRunCommands,
+}: {
+  itemId: string;
+  revision: number;
+  view: RoundListView | null;
+  projectionError: string | null;
+  writable: boolean;
+  onRunCommands: (commands: readonly Command[]) => Promise<void>;
+}) {
+  const [openForm, setOpenForm] = useState<RoundOpenForm>(EMPTY_ROUND_OPEN_FORM);
+  const [closeForm, setCloseForm] = useState<RoundCloseForm>(EMPTY_ROUND_CLOSE_FORM);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const patchOpen = (next: Partial<RoundOpenForm>) => {
+    setOpenForm((current) => ({ ...current, ...next }));
+    setError(null);
+    setNotice(null);
+  };
+
+  const patchClose = (next: Partial<RoundCloseForm>) => {
+    setCloseForm((current) => ({ ...current, ...next }));
+    setError(null);
+    setNotice(null);
+  };
+
+  const run = (build: () => readonly Command[], success: string, reset: () => void) => {
+    if (busy) return;
+    let commands: readonly Command[];
+    try {
+      commands = build();
+    } catch (caught) {
+      setError(roundErrorText(caught));
+      setNotice(null);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    void (async () => {
+      try {
+        await onRunCommands(commands);
+        reset();
+        setNotice(success);
+      } catch (caught) {
+        setError(roundErrorText(caught));
+      } finally {
+        setBusy(false);
+      }
+    })();
+  };
+
+  const submitOpen = (event: { preventDefault(): void }) => {
+    event.preventDefault();
+    run(
+      () => [openRoundCommand(itemId, openForm)],
+      '已开启回合；窗口与事实以刷新后的投影为准。',
+      () => setOpenForm(EMPTY_ROUND_OPEN_FORM),
+    );
+  };
+
+  const submitClose = (event: { preventDefault(): void }) => {
+    event.preventDefault();
+    run(
+      () => [closeRoundCommand(itemId, closeForm)],
+      '已关闭回合；最近关闭与事实以刷新后的投影为准。',
+      () => setCloseForm(EMPTY_ROUND_CLOSE_FORM),
+    );
+  };
+
+  const open = view?.open ?? null;
+
+  return (
+    <div className="panel">
+      <div className="between">
+        <h2>推进回合</h2>
+        <span className="muted small">round/v1 · revision {revision}</span>
+      </div>
+      <p className="muted small">
+        当前回合、事实计数与最近关闭来自 core 的 round/v1 投影；开启 / 关闭只提交既有命令，
+        不在页面重算规则或门禁。
+      </p>
+
+      {projectionError === null ? null : (
+        <p className="notice notice-warn">{projectionError}</p>
+      )}
+      {view === null ? (
+        <p className="muted small">回合投影不可用。</p>
+      ) : view.empty ? (
+        <p className="muted small">该事项还没有回合：开启一轮后，窗口内的事实会在这里计数。</p>
+      ) : (
+        <>
+          {open === null ? (
+            <p className="muted small">当前没有开放回合。</p>
+          ) : (
+            <RoundCard round={open} />
+          )}
+          {view.latestClosed === null ? (
+            <p className="muted small">还没有已关闭回合。</p>
+          ) : (
+            <RoundCard round={view.latestClosed} />
+          )}
+          <p className="muted small">已关闭回合共 {view.closedTotal} 个。</p>
+        </>
+      )}
+
+      {!writable ? (
+        <p className="muted small">只读成员可以查看回合，不能开启或关闭。</p>
+      ) : view === null ? (
+        <p className="muted small">回合投影不可用时不能提交回合命令。</p>
+      ) : open === null ? (
+        <form className="evo-form" onSubmit={submitOpen}>
+          <h4>开启回合</h4>
+          <div className="form-row">
+            <label>
+              意图<em className="required">必填</em>
+              <input
+                value={openForm.intent}
+                disabled={busy}
+                placeholder="这一轮要做什么"
+                onChange={(event) => patchOpen({ intent: event.target.value })}
+              />
+            </label>
+            <label>
+              原因<em className="required">必填</em>
+              <input
+                value={openForm.reason}
+                disabled={busy}
+                placeholder="为什么开启这一轮"
+                onChange={(event) => patchOpen({ reason: event.target.value })}
+              />
+            </label>
+          </div>
+          <div className="form-row">
+            <button type="submit" disabled={busy}>
+              {busy ? '提交中…' : '开启回合'}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <form className="evo-form" onSubmit={submitClose}>
+          <h4>关闭回合 {open.roundId}</h4>
+          <div className="form-row">
+            <label>
+              摘要<em className="required">必填</em>
+              <textarea
+                rows={2}
+                value={closeForm.summary}
+                disabled={busy}
+                placeholder="这一轮实际发生了什么"
+                onChange={(event) => patchClose({ summary: event.target.value })}
+              />
+            </label>
+            <label>
+              原因<em className="required">必填</em>
+              <input
+                value={closeForm.reason}
+                disabled={busy}
+                placeholder="为什么结束这一轮"
+                onChange={(event) => patchClose({ reason: event.target.value })}
+              />
+            </label>
+          </div>
+          <div className="form-row">
+            <button type="submit" disabled={busy}>
+              {busy ? '提交中…' : '关闭回合'}
+            </button>
+          </div>
+        </form>
+      )}
+      {error === null ? null : <p className="notice notice-warn">{error}</p>}
+      {notice === null ? null : <p className="notice notice-ok">{notice}</p>}
+    </div>
+  );
+}
+
 /** 事项详情：事项概览 / 挂载目标 / 推进记录三个页签。 */
 export function ItemDetailPage({
   workspace,
@@ -942,6 +1177,16 @@ export function ItemDetailPage({
     () => (selectedNodeId ? changesForItem(state, selectedNodeId) : []),
     [state, selectedNodeId],
   );
+  // 回合来自 core 的 round/v1 投影：窗口事实与开放 / 关闭状态都由 core 计算；
+  // 这里只捕获投影错误并展示，不在页面重判回合或门禁。
+  const roundData = useMemo((): { view: RoundListView | null; error: string | null } => {
+    if (!selectedNodeId) return { view: null, error: null };
+    try {
+      return { view: roundListView(projectRounds(state, selectedNodeId)), error: null };
+    } catch (caught) {
+      return { view: null, error: roundErrorText(caught) };
+    }
+  }, [state, selectedNodeId]);
   // 见证来自 core checks.ts 的 projectWitnesses：绑定、最近同命令检查与过期原因都在 core 判定。
   const witnessViews = useMemo(
     () =>
@@ -3964,6 +4209,17 @@ export function ItemDetailPage({
         {tab === 'all' || tab === 'reviews' ? verificationPanel : null}
         {tab === 'all' || tab === 'reviews' ? witnessPanel : null}
         {tab === 'all' ? assignmentPanel : null}
+        {tab === 'all' ? (
+          <RoundPanel
+            key={node.id}
+            itemId={node.id}
+            revision={state.project.revision}
+            view={roundData.view}
+            projectionError={roundData.error}
+            writable={writable}
+            onRunCommands={onRunCommands}
+          />
+        ) : null}
         {tab === 'all' ? capturePanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewFindingsPanel : null}
         {tab === 'all' || tab === 'reviews' ? reviewPanel : null}
