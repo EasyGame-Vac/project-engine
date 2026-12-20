@@ -56,6 +56,7 @@ import {
   buildChallengeProposalCommand,
   buildRound,
   roundStart,
+  roundFinishProposalCommand,
   buildCompletionPolicy,
   assertVerificationDraft,
   buildVerification,
@@ -524,6 +525,10 @@ const HELP = `研发中台 CLI（rdhub）
                                        同一事项已有开放回合时明确拒绝（DUPLICATE）
   round close <事项> --summary <文本> --reason <原因> [--json]
                                        结束当前回合：只追加 round.closed；没有开放回合时拒绝
+  round finish <事项> --from <文件> --summary <文本> [--reason <原因>] [--dry-run] [--json]
+                                       回合收口：把 submission/v1 结果与 close_round 合成一条
+                                       record_proposal（末尾追加关闭当前回合）；--dry-run 只校验与预演，
+                                       不落库；批准并应用后同时出现提交事实与 round.closed
   round show <事项> [--json]          回合上下文 round/v1：当前开放回合、最近关闭回合与窗口计数，
                                        外加租约 / 契约 / 作业单摘要 / 收尾上下文 / 旧项目历史回填
                                        （每节定长并标注截断；只读，不改事项状态 / 条件 / 证据 / 进度）
@@ -10474,6 +10479,125 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 回合收口：submission/v1 + close_round → 一条 record_proposal。
+   *
+   * 提交解析 / 槽位 / 基线 / 归属与提交命令编译全部在 core 的
+   * roundFinishProposalCommand；CLI 只读文件、接线与展示。
+   * --dry-run 不落库，绝不批准或应用；批准并应用后提交事实与 round.closed 同时出现。
+   */
+  async 'round finish'(ctx, args) {
+    const ref = args.positionals[0];
+    const file = flagString(args.flags, 'from');
+    if (!ref || file === undefined) {
+      fail(
+        '用法：rdhub round finish <事项> --from <文件> --summary <文本> [--reason <原因>] [--dry-run] [--json]',
+      );
+    }
+    const summary = flagString(args.flags, 'summary')?.trim();
+    if (!summary) fail('必须给出 --summary <文本>');
+    const reason = flagString(args.flags, 'reason')?.trim();
+    let submission: unknown;
+    try {
+      submission = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取提交文件：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof roundFinishProposalCommand>;
+    try {
+      built = roundFinishProposalCommand(
+        state,
+        {
+          item: ref,
+          submission,
+          summary,
+          ...(reason === undefined ? {} : { reason }),
+        },
+        createSystemContext({ actor: { id: 'round-finish', type: 'agent' } }),
+      );
+    } catch (error) {
+      failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `回合收口未成案：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 round finish；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const resultSummary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      roundId: built.roundId,
+      baselineRevision: built.baselineRevision,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...resultSummary, revision: null });
+        return;
+      }
+      const lines = [
+        '回合收口可落成提案（未写入）：',
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  回合：${built.roundId}`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${built.commands.length} 条（含末尾 close_round）  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案；批准并应用后才关闭回合。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...resultSummary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `回合收口提案已记录：${built.proposalId}`,
+      `  变更集：${built.planId}`,
+      `  回合：${built.roundId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${built.commands.length} 条（含末尾 close_round）  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}（应用后提交事实与 round.closed 同时出现）`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
    * 收工上下文：只读投影，复用 core capture-context/v1。
    * generatedAt 注入 project.updatedAt，同一 revision 输出稳定；不产生事件。
    */
@@ -14165,10 +14289,14 @@ async function main(): Promise<void> {
   ) {
     key = `authority ${second}`;
   }
-  // round start / open / show / close 是子命令；没有单段 round 命令。
+  // round start / open / show / close / finish 是子命令；没有单段 round 命令。
   if (
     first === 'round' &&
-    (second === 'start' || second === 'open' || second === 'show' || second === 'close')
+    (second === 'start' ||
+      second === 'open' ||
+      second === 'show' ||
+      second === 'close' ||
+      second === 'finish')
   ) {
     key = `round ${second}`;
   }

@@ -4,9 +4,62 @@ import { describe, expect, it } from 'vitest';
 import { flagBool, flagString, parseArgv } from '../src/args.js';
 
 /**
- * CLI 处理器是 core 的薄接线：回合开局行为在 core 测试里端到端覆盖。
- * 这里只锁定 round start 的 CLI 语法与注册，防止接线漂移。
+ * CLI 处理器是 core 的薄接线：回合行为在 core 测试里端到端覆盖。
+ * 这里只锁定 round 子命令的 CLI 语法与注册，防止接线漂移。
  */
+describe('round finish 参数与接线', () => {
+  it('round finish：事项保持 positional，--from / --summary / --reason / --dry-run / --json 正确解析', () => {
+    const args = parseArgv([
+      'round',
+      'finish',
+      '登录',
+      '--from',
+      'submission.json',
+      '--summary',
+      '登录已修复',
+      '--reason',
+      '已验证',
+      '--dry-run',
+      '--json',
+    ]);
+    expect(args.positionals).toEqual(['round', 'finish', '登录']);
+    expect(flagString(args.flags, 'from')).toBe('submission.json');
+    expect(flagString(args.flags, 'summary')).toBe('登录已修复');
+    expect(flagString(args.flags, 'reason')).toBe('已验证');
+    expect(flagBool(args.flags, 'dry-run')).toBe(true);
+    expect(flagBool(args.flags, 'json')).toBe(true);
+  });
+
+  it('接线：帮助、子命令分派与处理器都注册了 round finish', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/main.ts', import.meta.url)),
+      'utf8',
+    );
+    expect(source).toContain("async 'round finish'(");
+    expect(source).toContain('round finish <事项>');
+    expect(source).toContain("second === 'finish'");
+  });
+
+  it('round finish：核心成案，dry-run 不落库，真实运行只写一条 record_proposal', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/main.ts', import.meta.url)),
+      'utf8',
+    );
+    const start = source.indexOf("async 'round finish'(");
+    const end = source.indexOf("async capture(", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const handler = source.slice(start, end);
+
+    // 领域判断在 core：解析文件后交给 roundFinishProposalCommand。
+    expect(handler).toContain('roundFinishProposalCommand(');
+    expect(handler).toContain('failDomain(error)');
+    // dry-run 提前返回；真实运行只写提案命令。
+    expect(handler).toContain("flagBool(args.flags, 'dry-run')");
+    expect(handler).toContain('commands: [built.command]');
+  });
+});
+
 describe('round start 参数与接线', () => {
   it('round start：事项保持 positional，--intent / --reason / --json 正确解析', () => {
     const args = parseArgv([

@@ -13,7 +13,13 @@
  * 这里是显式声明的工作会话。两者不合并、不互相替代：只有事项完全没有
  * round/v1 回合时，投影才用 thread/v1 的历史回合回填 legacy 分节。
  */
-import { buildWorkAssignment } from './assignment.js';
+import {
+  assertSubmissionReferences,
+  buildWorkAssignment,
+  parseWorkSubmission,
+  submissionCommands,
+  type WorkSubmission,
+} from './assignment.js';
 import { buildCaptureContext, type CaptureContextHint } from './capture.js';
 import type { Command } from './commands.js';
 import {
@@ -26,7 +32,7 @@ import type { DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import type { InquiryEntry } from './inquiry.js';
 import type { PlanCheckFinding } from './plan.js';
-import { buildRecordProposalCommand } from './proposal.js';
+import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand } from './proposal.js';
 import { createSystemContext, type CommandContext } from './runtime.js';
 import { buildThreadRounds, type ThreadRound } from './thread.js';
 import type {
@@ -981,6 +987,222 @@ export function roundCloseProposalCommand(
     command: built.command,
     closeCommand,
     commands: [closeCommand],
+    diff: built.diff,
+  };
+}
+
+/** 回合收口提案输入：submission/v1 + 关闭当前开放回合的摘要 / 可选原因。 */
+export interface RoundFinishProposalInput {
+  /** 事项 id 或唯一名称。 */
+  item: string;
+  /** submission/v1 结果；结构、槽位、基线与归属都按提交口径校验。 */
+  submission: unknown;
+  /** 收尾摘要；由 close_round 命令层按回合口径再次校验。 */
+  summary: string;
+  /** 关闭原因；省略时复用 submission.reason（提案 reason 始终是 submission.reason）。 */
+  reason?: string;
+  /** 提案 id；省略时由开放回合派生 `proposal:round-finish:<roundId>`。 */
+  proposalId?: string;
+  /** 变更集 id；省略时与提案 id 相同。 */
+  planId?: string;
+  /** 可选提案意图；省略时复用 submission.intent。 */
+  intent?: string;
+  /** 提案基线 revision；省略时取 submission.baseRevision 或当前 revision。 */
+  expectedRevision?: number;
+}
+
+export interface RoundFinishProposalSummary {
+  proposalId: string;
+  planId: string;
+  itemId: string;
+  roundId: string;
+  baselineRevision: number;
+  blocking: number;
+  warning: number;
+  findings: PlanCheckFinding[];
+}
+
+export type BuildRoundFinishProposalResult =
+  | (RoundFinishProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** record_proposal 内嵌的最后一条命令：close_round。 */
+      closeCommand: Extract<Command, { type: 'close_round' }>;
+      /** 内嵌命令：提交白名单命令（按提交顺序）+ close_round。 */
+      commands: Command[];
+      submission: WorkSubmission;
+      diff: ProposalDiffSummary;
+    })
+  | (RoundFinishProposalSummary & {
+      ok: false;
+      commands: Command[];
+      submission: WorkSubmission;
+    });
+
+/**
+ * 把一次「提交结果 + 收口」落成一条 record_proposal。
+ *
+ * - 事项按 id 或唯一名称解析；没有开放回合时与 close_round 命令层同口径拒绝；
+ * - submission/v1 的结构 / 槽位重复由 parseWorkSubmission 校验；
+ * - baseRevision 对当前 revision 过期固定报 VERSION_CONFLICT；
+ * - 条件 / 证据归属由 assertSubmissionReferences 校验；
+ * - 操作只映射白名单既有命令（submissionCommands），末尾追加 close_round；
+ * - 命令总数必须落在 PROPOSAL_COMMAND_LIMIT 内，提案 reason 沿用 submission.reason
+ *   （parseWorkSubmission 已限制 500 字）；
+ * - 提案字段、基线、预演与事实 diff 全部复用 buildRecordProposalCommand。
+ *
+ * 纯函数：不修改 state、不写事件、不改 revision；批准与应用仍由人完成，
+ * 应用前不会出现提交事实或 round.closed。
+ */
+export function roundFinishProposalCommand(
+  state: ProjectState,
+  input: RoundFinishProposalInput,
+  context?: CommandContext,
+): BuildRoundFinishProposalResult {
+  const item = resolveRoundItem(state, input.item);
+  const round = openRoundOf(state, item.id);
+  if (round === null) {
+    throw new DomainError('INVALID_TRANSITION', `事项没有开放回合：${item.name}`, {
+      itemId: item.id,
+    });
+  }
+
+  const submission = parseWorkSubmission(input.submission);
+  if (submission.item !== undefined) {
+    const fromSubmission = resolveRoundItem(state, submission.item);
+    if (fromSubmission.id !== item.id) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `提交 item 与调用方事项不一致：${submission.item}（${fromSubmission.id}）≠ ${input.item}（${item.id}）`,
+        { item: submission.item, target: input.item, submissionItemId: fromSubmission.id },
+      );
+    }
+  }
+
+  // 基线先对当前 state 校验：过期上下文不进入归属 / 提案构建，固定报 VERSION_CONFLICT。
+  if (submission.baseRevision !== undefined && submission.baseRevision !== state.project.revision) {
+    throw new DomainError(
+      'VERSION_CONFLICT',
+      `提交 baseRevision ${submission.baseRevision} 已过期：当前 revision ${state.project.revision}，请重新运行 rdhub work assign`,
+      {
+        code: 'baseline_stale',
+        field: 'baseRevision',
+        baseRevision: submission.baseRevision,
+        currentRevision: state.project.revision,
+        itemId: item.id,
+      },
+    );
+  }
+
+  assertSubmissionReferences(state, item.id, submission);
+
+  const summary = input.summary.trim();
+  if (summary.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '摘要 summary 不能为空', { itemId: item.id });
+  }
+  if (summary.length > ROUND_SUMMARY_MAX_LENGTH) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `摘要 summary 不能超过 ${ROUND_SUMMARY_MAX_LENGTH} 字：${summary.length}`,
+      { itemId: item.id, length: summary.length, limit: ROUND_SUMMARY_MAX_LENGTH },
+    );
+  }
+  const closeReason = input.reason?.trim() || submission.reason;
+  if (closeReason.length > ROUND_REASON_MAX_LENGTH) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `原因 reason 不能超过 ${ROUND_REASON_MAX_LENGTH} 字：${closeReason.length}`,
+      { itemId: item.id, length: closeReason.length, limit: ROUND_REASON_MAX_LENGTH },
+    );
+  }
+
+  const closeCommand: Extract<Command, { type: 'close_round' }> = {
+    type: 'close_round',
+    itemId: item.id,
+    summary,
+    reason: closeReason,
+  };
+  const commands: Command[] = [...submissionCommands(item.id, submission), closeCommand];
+  if (commands.length > PROPOSAL_COMMAND_LIMIT) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `提案命令不能超过 ${PROPOSAL_COMMAND_LIMIT} 条：提交 ${commands.length - 1} 条 + close_round 1 条`,
+      {
+        count: commands.length,
+        limit: PROPOSAL_COMMAND_LIMIT,
+        submissionCommands: commands.length - 1,
+      },
+    );
+  }
+
+  const proposalId =
+    (submission.proposalId ?? input.proposalId ?? '').trim() ||
+    `proposal:round-finish:${round.roundId}`;
+  const planId = (submission.planId ?? input.planId ?? '').trim() || proposalId;
+  const baselineRevision =
+    input.expectedRevision ?? submission.baseRevision ?? state.project.revision;
+  const intent = input.intent ?? submission.intent;
+
+  const effectiveContext =
+    context ??
+    createSystemContext({
+      actor: { id: 'round-finish', type: 'agent' },
+    });
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason: submission.reason,
+      ...(intent === undefined ? {} : { intent }),
+      commands,
+      expectedRevision: baselineRevision,
+    },
+    effectiveContext,
+  );
+
+  if (!built.ok) {
+    const stale = built.findings.find((finding) => finding.code === 'baseline_stale');
+    if (stale !== undefined) {
+      throw new DomainError('VERSION_CONFLICT', stale.message, {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        itemId: item.id,
+        roundId: round.roundId,
+        baselineRevision: built.baselineRevision,
+        currentRevision: state.project.revision,
+      });
+    }
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      itemId: item.id,
+      roundId: round.roundId,
+      baselineRevision: built.baselineRevision,
+      blocking: built.blocking,
+      warning: built.warning,
+      findings: built.findings,
+      commands,
+      submission,
+    };
+  }
+
+  return {
+    ok: true,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    itemId: item.id,
+    roundId: round.roundId,
+    baselineRevision: built.baselineRevision,
+    blocking: built.blocking,
+    warning: built.warning,
+    findings: built.findings,
+    command: built.command,
+    closeCommand,
+    commands,
+    submission,
     diff: built.diff,
   };
 }

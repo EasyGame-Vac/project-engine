@@ -4,6 +4,7 @@ import {
   ROUND_SCHEMA_VERSION,
   ROUND_SECTION_LIMIT,
   ROUND_START_SCHEMA_VERSION,
+  PROPOSAL_COMMAND_LIMIT,
   buildRound,
   createSequentialIds,
   createSteppingClock,
@@ -12,6 +13,7 @@ import {
   openRoundOf,
   projectRounds,
   roundCloseProposalCommand,
+  roundFinishProposalCommand,
   roundStart,
   simulatePlan,
   type DomainEvent,
@@ -565,6 +567,237 @@ describe('roundCloseProposalCommand：只成案，不批准、不应用', () => 
     expect(closed).toHaveLength(1);
     expect(closed[0]!.payload['roundId']).toBe(built.roundId);
     expect(closed[0]!.payload['summary']).toBe('收口摘要');
+    expect(openRoundOf(applied.state, itemId)).toBeNull();
+  });
+});
+
+describe('roundFinishProposalCommand：提交与收口一条原子提案', () => {
+  function makeFinishProject() {
+    const svc = makeService('回合收口项目');
+    const itemId = addNode(svc, svc.rootId, '登录事项', {
+      criteria: [{ description: '能登录' }],
+    });
+    const opened = svc.dispatch({
+      type: 'open_round',
+      itemId,
+      intent: '修复登录',
+      reason: '开始一轮',
+    });
+    const roundId = opened[0]!.payload['roundId'] as string;
+    return { svc, itemId, roundId };
+  }
+
+  function finishSubmission(overrides: Record<string, unknown> = {}) {
+    return {
+      schemaVersion: 'submission/v1',
+      reason: '提交结果',
+      operations: [
+        { type: 'add_progress_record', kind: 'implementation', content: '修复登录' },
+      ],
+      ...overrides,
+    };
+  }
+
+  it('构造一条 record_proposal：提交命令按顺序 + 末尾 close_round，且不改 state', () => {
+    const { svc, itemId, roundId } = makeFinishProject();
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const built = roundFinishProposalCommand(svc.state, {
+      item: itemId,
+      submission: finishSubmission({
+        proposalId: 'proposal:finish',
+        planId: 'plan:finish',
+        intent: '把一轮的提交与收口一起交给人',
+      }),
+      summary: '  登录已修复  ',
+      reason: '  已验证  ',
+    });
+
+    expect(built.ok).toBe(true);
+    if (!built.ok) throw new Error('期望成案');
+    expect(built.proposalId).toBe('proposal:finish');
+    expect(built.planId).toBe('plan:finish');
+    expect(built.roundId).toBe(roundId);
+    expect(built.itemId).toBe(itemId);
+    expect(built.baselineRevision).toBe(revision);
+    expect(built.commands.map((command) => command.type)).toEqual([
+      'add_progress_record',
+      'close_round',
+    ]);
+    expect(built.commands.at(-1)).toEqual({
+      type: 'close_round',
+      itemId,
+      summary: '登录已修复',
+      reason: '已验证',
+    });
+    expect(built.closeCommand).toEqual(built.commands.at(-1));
+    expect(built.command).toMatchObject({
+      type: 'record_proposal',
+      proposalId: 'proposal:finish',
+      planId: 'plan:finish',
+      baselineRevision: revision,
+      // 提案 reason 始终是 submission.reason；--reason 只影响 close_round。
+      reason: '提交结果',
+      intent: '把一轮的提交与收口一起交给人',
+    });
+    expect(built.command.commands).toEqual(built.commands);
+
+    // 纯函数：不写事件、不改 revision。
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+  });
+
+  it('默认 id 由开放回合派生，关闭原因缺省复用 submission.reason', () => {
+    const { svc, itemId, roundId } = makeFinishProject();
+    const built = roundFinishProposalCommand(svc.state, {
+      item: '登录事项',
+      submission: finishSubmission(),
+      summary: '收口摘要',
+    });
+    if (!built.ok) throw new Error('期望成案');
+    expect(built.proposalId).toBe(`proposal:round-finish:${roundId}`);
+    expect(built.planId).toBe(built.proposalId);
+    expect(built.closeCommand.reason).toBe('提交结果');
+  });
+
+  it('没有开放回合时拒绝（INVALID_TRANSITION）', () => {
+    const svc = makeService('回合收口项目');
+    const itemId = addNode(svc, svc.rootId, '空事项');
+    const error = catchDomainError(() =>
+      roundFinishProposalCommand(svc.state, {
+        item: itemId,
+        submission: finishSubmission(),
+        summary: '收口',
+      }),
+    );
+    expect(error.code).toBe('INVALID_TRANSITION');
+  });
+
+  it('baseRevision 过期抛 VERSION_CONFLICT；槽位重复抛 DUPLICATE', () => {
+    const { svc, itemId } = makeFinishProject();
+    const stale = catchDomainError(() =>
+      roundFinishProposalCommand(svc.state, {
+        item: itemId,
+        submission: finishSubmission({ baseRevision: svc.revision - 1 }),
+        summary: '收口',
+      }),
+    );
+    expect(stale.code).toBe('VERSION_CONFLICT');
+    expect(stale.details['code']).toBe('baseline_stale');
+
+    const duplicate = catchDomainError(() =>
+      roundFinishProposalCommand(svc.state, {
+        item: itemId,
+        submission: finishSubmission({
+          operations: [
+            { type: 'set_progress', value: 0.2 },
+            { type: 'set_progress', value: 0.5 },
+          ],
+        }),
+        summary: '收口',
+      }),
+    );
+    expect(duplicate.code).toBe('DUPLICATE');
+    expect(duplicate.details['slot']).toBe('progress');
+  });
+
+  it('条件 / 证据不属于该事项时落库前拒绝（NODE_NOT_FOUND）', () => {
+    const { svc, itemId } = makeFinishProject();
+    const error = catchDomainError(() =>
+      roundFinishProposalCommand(svc.state, {
+        item: itemId,
+        submission: finishSubmission({
+          operations: [
+            {
+              type: 'record_check',
+              criterionId: 'criterion-missing',
+              command: 'pnpm test',
+              exitCode: 0,
+            },
+          ],
+        }),
+        summary: '收口',
+      }),
+    );
+    expect(error.code).toBe('NODE_NOT_FOUND');
+    expect(error.details['criterionId']).toBe('criterion-missing');
+  });
+
+  it('命令总数不超过 PROPOSAL_COMMAND_LIMIT：48 条提交 + close 成案，49 条拒绝', () => {
+    const { svc, itemId } = makeFinishProject();
+    const operations = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        type: 'add_progress_record',
+        kind: 'implementation',
+        content: `第 ${index + 1} 条`,
+      }));
+
+    const full = roundFinishProposalCommand(svc.state, {
+      item: itemId,
+      submission: finishSubmission({ operations: operations(PROPOSAL_COMMAND_LIMIT - 1) }),
+      summary: '收口',
+    });
+    if (!full.ok) throw new Error('期望成案');
+    expect(full.commands).toHaveLength(PROPOSAL_COMMAND_LIMIT);
+
+    const tooMany = catchDomainError(() =>
+      roundFinishProposalCommand(svc.state, {
+        item: itemId,
+        submission: finishSubmission({ operations: operations(PROPOSAL_COMMAND_LIMIT) }),
+        summary: '收口',
+      }),
+    );
+    expect(tooMany.code).toBe('INVALID_ARGUMENT');
+    expect(tooMany.details['limit']).toBe(PROPOSAL_COMMAND_LIMIT);
+  });
+
+  it('记录提案不产生提交事实或 round.closed；批准并应用后两者同时出现', () => {
+    const { svc, itemId } = makeFinishProject();
+    const built = roundFinishProposalCommand(svc.state, {
+      item: itemId,
+      submission: finishSubmission(),
+      summary: '收口摘要',
+      reason: '收口原因',
+      proposalId: 'proposal:round-finish:apply',
+    });
+    if (!built.ok) throw new Error('期望成案');
+
+    svc.dispatch(built.command);
+    expect(svc.state.events.filter((event) => event.type === 'round.closed')).toHaveLength(0);
+    expect(
+      svc.state.events.filter((event) => event.type === 'progress_record.added'),
+    ).toHaveLength(0);
+    expect(openRoundOf(svc.state, itemId)).not.toBeNull();
+
+    svc.dispatch({
+      type: 'resolve_proposal',
+      proposalId: built.proposalId,
+      decision: 'approve',
+      reason: '同意收口',
+    });
+    expect(svc.state.events.filter((event) => event.type === 'round.closed')).toHaveLength(0);
+
+    const proposal = findProposal(svc.state, built.proposalId);
+    expect(proposal.status).toBe('approved');
+    const applied = simulatePlan(
+      svc.state,
+      proposal.commands,
+      createSystemContext({
+        ids: createSequentialIds(1000),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'tester', type: 'user' },
+        plan: { id: proposal.planId, reason: proposal.reason },
+      }),
+    );
+    expect(applied.ok).toBe(true);
+    const events = applied.state.events;
+    const submitted = events.findIndex((event) => event.type === 'progress_record.added');
+    const closed = events.findIndex((event) => event.type === 'round.closed');
+    expect(submitted).toBeGreaterThan(-1);
+    expect(closed).toBeGreaterThan(submitted);
+    expect(events[closed]!.payload['roundId']).toBe(built.roundId);
+    expect(events[closed]!.payload['summary']).toBe('收口摘要');
     expect(openRoundOf(applied.state, itemId)).toBeNull();
   });
 });
