@@ -102,6 +102,9 @@ node packages/cli/bin/rdhub.mjs reality context <版本> --limit 5
 node packages/cli/bin/rdhub.mjs reality propose --from reality-draft.json
 node packages/cli/bin/rdhub.mjs work assign <事项> --json > assignment.json
 node packages/cli/bin/rdhub.mjs work submit <事项> --from result.json
+node packages/cli/bin/rdhub.mjs round open <事项> --intent "排查登录失败" --reason "用户反馈"
+node packages/cli/bin/rdhub.mjs round show <事项> --json
+node packages/cli/bin/rdhub.mjs round close <事项> --summary "登录已修复" --reason "已验证"
 node packages/cli/bin/rdhub.mjs policy <版本>
 node packages/cli/bin/rdhub.mjs policy record <版本> --require require_check --reason "本版本完成标准"
 node packages/cli/bin/rdhub.mjs show <节点>
@@ -1179,6 +1182,48 @@ node packages/cli/bin/rdhub.mjs decide revisit decision:login-session --reason "
   - 回访不自动触发、不判断条件语义，也不按日期检查；人专属策略命令未列入 `resolve` 的固定不可逆集合。详见 [实现决策](docs/实现决策.md) §58。
 
 协议口径见 [实现决策](docs/实现决策.md) §58。
+
+### 回合：工作事实容器，不是验收、门禁或租约
+
+`round/v1` 把「这一轮要做什么、为什么开、窗口里发生了什么、收尾留下什么」记成只追加事实：
+`round.opened` / `round.closed` 按 `roundId` 配对，同一事项同时最多一个开放回合。回合不是验收、
+不是门禁、不是租约，也不替代 `thread/v1` 从工作事件派生的回合。
+
+```bash
+# 1. 开启回合：只追加 round.opened，不改事项状态 / 条件 / 证据 / 进度
+node packages/cli/bin/rdhub.mjs round open <事项> --intent "排查登录失败" --reason "用户反馈"
+
+# 2. 读回合上下文（只读）：当前开放 / 最近关闭、窗口事实计数，以及租约 / 契约 /
+#    作业单摘要 / 收尾上下文 / 旧线程回填的定长切片
+node packages/cli/bin/rdhub.mjs round show <事项>
+node packages/cli/bin/rdhub.mjs round show <事项> --json
+
+# 3. 结束回合：只追加 round.closed，窗口由 roundId 配对固定；没有开放回合时拒绝
+node packages/cli/bin/rdhub.mjs round close <事项> --summary "登录已修复" --reason "已验证"
+```
+
+- **边界**：回合是工作事实容器，不是验收、不是门禁、不是租约。它不写 `met`、证据、进度或状态，
+  不阻断 `complete`、`work close` 或版本 `ship`；唯一约束是同一事项最多一个开放回合、没有开放
+  回合不能关闭。它不认领 / 续租 / 交还租约，`round show` 的 `leases` 分节只是 `work-lease/v1`
+  的定长切片。
+- **窗口**：只统计固定事实（`progress_record.added` / `evidence.submitted` / `criterion.checked` /
+  `challenge.recorded` / `verification.recorded` / `review.recorded`），按 `(open, close]`、
+  事项 `nodeId`、固定顺序输出，零也保留。事件不带 `roundId`，所以计数不是事实归属，也不判断
+  事实是否有效或通过。
+- **与 `thread/v1` 的边界**：线程回合按 `work:<事项>:<revision>` 从工作事件派生（裁决 / 回流 /
+  命令 / 产出），仍是 Inbox、议程、任务板与收工窗口等消费方的来源；两种回合不合并、不互相
+  替代。只有事项完全没有 `round/v1` 回合时，`round show` 才用 `thread/v1` 回填 `legacy`。
+- **与契约 / 收工 / 作业单的边界**：`round show` 的 `contract` / `assignment` / `capture` 分节
+  是事项级既有投影的定长切片，不按回合窗口过滤。契约与 `ack`、收工草案、作业单 / 提交合同
+  仍各自独立：开 / 关回合不写契约、不生成收工草案、不完成事项，也不产生 `work` 裁决或 handoff。
+  `handoff/v1` 与 `assignment/v1` 的 `round` 分节只是读取 `round/v1` 的当前 / 上一回合与遗留项。
+- **Agent 面**：MCP 回合工具只有 `round_context`（只读，与 `round show` 同源）与
+  `propose_round_close`（只写一条 `record_proposal`，内嵌 `close_round`；不批准、不应用、
+  不执行）。批准并应用后才出现 `round.closed`。
+- **已知缺口**：Web 只有事项详情的推进回合分节（开启 / 关闭表单），没有收口提案入口；
+  CLI 没有 `round propose`，`round show` 也不暴露 `--limit`（MCP 才有）。
+
+协议口径见 [实现决策](docs/实现决策.md) §59。
 
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
