@@ -1120,6 +1120,66 @@ node packages/cli/bin/rdhub.mjs authority record --revoke --reason "停止代批
 Web 在计划审查页提供「授权与监督」分节；MCP `delegation_context` 只读同一台账。
 协议口径见 [实现决策](docs/实现决策.md) §56。
 
+### 决策：决定是事实，不是执行证明
+
+`decision/v1` 把「要选什么、有哪些选项、选了之后执行哪些命令、为什么选」记成只追加事实；
+`decision-context/v1` 把当前事实 / 选项 / 推荐 / 既有决定 / 开放问询与提案收成只读简报，
+`decision-draft/v1` 是据此填写的草案，`decide propose` 只把草案落成一条 `record_proposal`。
+
+```bash
+# 1. 写 decision-draft/v1 并预演 / 记录（只追加 decision.recorded）
+cat > decision.json <<'JSON'
+{
+  "schemaVersion": "decision-draft/v1",
+  "decisionId": "decision:login-session",
+  "title": "登录采用哪种会话方案",
+  "question": "这一版登录保持哪种会话方式？",
+  "reason": "影响鉴权实现与后续扩展",
+  "options": [
+    { "key": "cookie", "label": "Cookie 会话", "tradeoff": "实现快，跨端需另做适配",
+      "commands": [{ "type": "change_status", "nodeId": "<事项 id>", "to": "in_progress" }] },
+    { "key": "token", "label": "Bearer Token", "commands": [] }
+  ],
+  "recommendation": "cookie",
+  "refs": ["node:<事项 id>"],
+  "revisitWhen": "登录量或跨端需求明显变化后"
+}
+JSON
+node packages/cli/bin/rdhub.mjs decide record --from decision.json --dry-run
+node packages/cli/bin/rdhub.mjs decide record --from decision.json
+
+# 2. 读回投影 / 简报（只读）
+node packages/cli/bin/rdhub.mjs decide --json
+node packages/cli/bin/rdhub.mjs decide context --target decision:login-session --limit 5
+
+# 3. 人裁决：resolve_decision 与所选选项的可逆命令同批原子提交
+node packages/cli/bin/rdhub.mjs decide resolve decision:login-session --option cookie --reason "复用现有会话"
+
+# 4. 从简报导出草案骨架，再转成待批提案（只成案，不批准、不应用）
+node packages/cli/bin/rdhub.mjs decide draft --target item:<事项 id> --out decision-draft.json
+node packages/cli/bin/rdhub.mjs decide propose --from decision-draft.json --dry-run
+node packages/cli/bin/rdhub.mjs decide propose --from decision-draft.json
+
+# 5. 回访：只追加 decision.revisited（不重开 / 不裁决 / 不取代）
+node packages/cli/bin/rdhub.mjs decide revisit decision:login-session --reason "登录量变化，复核会话方案"
+```
+
+**边界**：
+
+- **决定是事实，不是执行证明**：`record_decision` 只追加 `decision.recorded`，不改事项状态、验收条件、证据或进度；`resolve_decision` 自身只追加 `decision.resolved`。CLI / Web 裁决时把 `resolve_decision` 与所选选项的可逆命令放进**同一批**提交，整批原子；单独提交 `resolve_decision` 不会自动执行选项命令。投影里 `executedCommandCount` / `commandCountMatches` 只是只读标记，不是门禁。
+- **只有可逆命令可直接裁决**：选项禁止嵌套 `record_decision` / `resolve_decision` / `revisit_decision` / `record_proposal` / `resolve_proposal` 元命令；固定不可逆 / 受限集合（`complete_node` / `cancel_node` / `delete_node` / `resolve_decision` / `revisit_decision` / `record_decision` / `record_proposal` / `resolve_proposal`）的选项可以记录，但不能由 `resolve_decision` 直接执行，必须另转提案，由人批准并应用。
+- **Agent 只能记录决定或提案，不能裁决**：`resolve_decision` 对 Agent 一律 `APPROVAL_REQUIRED`；授权白名单也不覆盖决定或裁决，代批不会替人做出决定。
+- **回访只是提示，不是门禁**：`revisit_decision` 只追加 `decision.revisited`，不重开、不重新裁决、不取代；只有「已裁决 + 带 `revisitWhen` + 之后有项目事件」才派生回访候选，不判断条件语义或日期；回访候选只在 Inbox 以 info 提示，不阻断任何命令；已被取代的决定不能裁决或回访。
+- **记忆条目是派生，不是第二本账**：每条决定派生一条 `decision_record` 记忆，裁决后更新同一条，`supersedes` 链把旧决定标为 superseded；只读派生、不写事件，不能对派生条目执行 `memory retract`（撤回只针对显式结论）。
+- **不替代验收、审查、交付裁决或委派授权**：决定不把验收条件标 `met`、不替代证据、独立审查、`delivery.recorded` 的 ship / hold 或授权策略；选项命令仍走各自命令层校验与门禁。它与范围决定（§40）、风险处置（§30）、交付裁决（§29）是不同事实，不统一、不互相替代。
+- **已知缺口**：
+  - CLI `decide revisit` 处理器与帮助已存在，但主分派尚未接入 `revisit`，当前 `rdhub decide revisit` 会落到只读 `rdhub decide` 投影；核心 `revisit_decision` 命令、schema、回放候选与 Inbox 回访条目已存在。
+  - `record_proposal` 的 schema 内嵌命令白名单仍用基础命令集，未包含 `record_decision`，因此 HTTP 写入 `decide propose`（非 `--dry-run`）与 MCP `propose_decision` 真实写入会被 Zod 拒绝；核心 `decisionProposalCommand` 与 `--dry-run` 正常。`decide record` 的顶层 `record_decision` 不受影响。
+  - Web 只有 Inbox 的决定卡、决定简报与裁决对话框，没有决定创建 / 草案 / 提案面板；Web 裁决批次未携带 `planId`，投影中的执行计数核验字段为 `null`。
+  - 回访不自动触发、不判断条件语义，也不按日期检查；人专属策略命令未列入 `resolve` 的固定不可逆集合。详见 [实现决策](docs/实现决策.md) §58。
+
+协议口径见 [实现决策](docs/实现决策.md) §58。
+
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
 MCP 是新的对外接口，但只是**传输与工具发现**：它不新增门禁，也不提供绕过门禁的捷径；
@@ -1185,12 +1245,17 @@ node packages/cli/bin/rdhub.mjs mcp --project <项目 id 或名称>
 | 只读 | `work_assignment` | `item`、`limit?` | 作业单 `assignment/v1`：brief / work / verification / capture 定长切片 + 提交合同；不写库 |
 | 提案 | `propose_submission` | `item`、`submission`、`dryRun?` | 作业提交 `submission/v1` 只落一条提案；不批准、不应用、不执行内嵌命令 |
 | 只读 | `delegation_context` | 无 | 委派授权上下文 `delegation/v1`：当前授权 / 上限 / 预算 / 代批历史 / 不可代批命令；不记录或撤销授权 |
+| 只读 | `decision_context` | `target?`、`version?`、`limit?` | 决定简报 `decision-context/v1`：目标 / 事实（稳定引用）/ 可逆与不可逆选项 / 推荐 / 既有决定 / 开放问询与提案 / 草案合同 / 截断；不写库 |
+| 提案 | `propose_decision` | `draft`、`dryRun?` | 把 `decision-draft/v1` 转成一条 `record_proposal`（内嵌 `record_decision`）；只成案，不批准、不应用、不裁决 |
 
 - **边界**：MCP 只是传输与工具发现，不新增门禁；Agent 仍受现有提案门禁与验收门禁约束。
   工具清单不包含 `complete_node` / `cancel_node` / `delete_node` / 批准或应用提案等不可逆入口；
   `propose_plan` 只记录待批提案，批准与应用仍由人完成。完成与验收只能走既有命令层。
 - **错误**：工具业务拒绝以 `isError:true` 的文本 JSON `{ code, message, details }` 返回；
   协议层错误才是 JSON-RPC `error`。工具输出是事实与投影，**不等于审查结论，也不等于验收通过**。
+- **已知缺口**：`decision_context` 只读正常；`propose_decision` 与 CLI `decide propose` 因
+  `record_proposal` 的 schema 内嵌命令白名单未含 `record_decision`，真实写入会被 Zod 拒绝
+  （`dryRun` 与核心编译正常），详见「决策」节与 [实现决策](docs/实现决策.md) §58。
 - 完整协议常量、方法、错误码、工具边界与后端适配见
   [实现决策](docs/实现决策.md) §38。
 
