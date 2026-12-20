@@ -1,13 +1,49 @@
 import {
   agendaBundleId,
   buildAgenda,
+  type Agenda,
   type AgendaBundle,
   type AgendaRecommendation,
 } from './agenda.js';
 import type { Command } from './commands.js';
+import type { WorkReconcileDeviation } from './contract.js';
+import {
+  DECISION_IRREVERSIBLE_COMMANDS,
+  findDecision,
+  projectDecisions,
+  type DecisionRecord,
+  type DecisionResolution,
+} from './decision.js';
+import { DomainError } from './errors.js';
+import {
+  FINDING_RESOLUTIONS,
+  findFinding,
+  type FindingRecord,
+  type FindingResolutionRecord,
+} from './findings.js';
 import type { InboxEntryType, InboxSeverity, InboxTarget } from './inbox.js';
-import { IRREVERSIBLE_COMMAND_TYPES, findProposal } from './proposal.js';
-import type { ProjectState, ProposalRecord, ProposalStatus } from './types.js';
+import {
+  buildInquiries,
+  findInquiry,
+  type InquiryAnswer,
+  type InquiryEntry,
+  type InquiryStatus,
+} from './inquiry.js';
+import { IRREVERSIBLE_COMMAND_TYPES, findProposal, projectProposals } from './proposal.js';
+import {
+  projectRounds,
+  roundItemIds,
+  roundSectionOf,
+  type RoundRecord,
+  type RoundSection,
+} from './round.js';
+import { parseWorkPlanId } from './thread.js';
+import type { FindingResolution, ProjectState, ProposalRecord, ProposalStatus } from './types.js';
+import {
+  buildWorkEpisode,
+  type WorkOpenQuestion,
+  type WorkVerdictId,
+} from './work.js';
 
 /**
  * 判断案件协议版本。
@@ -30,11 +66,61 @@ export const CASE_AGENDA_ENTRY_LIMIT = 5;
 /** 单段文本上限：命令摘要与检查消息超出时显式标记截断。 */
 export const CASE_TEXT_LIMIT = 500;
 
-/** 案件的三种固定选项：批准 / 驳回 / 暂不处理。 */
-export type CaseOptionKey = 'approve' | 'reject' | 'hold';
+/** 问询选项上限：与 inquiry/v1 的选项上限一致，不丢选项。 */
+export const CASE_INQUIRY_OPTION_LIMIT = 5;
+
+/** 每条发现最多列出的处置历史条数；超出显式截断。 */
+export const CASE_FINDING_RESOLUTION_LIMIT = 10;
+
+/** 决定选项上限：与 decision/v1 的选项上限一致，不丢选项。 */
+export const CASE_DECISION_OPTION_LIMIT = 5;
+
+/** 回合分节最多列出的显式回合数；超出显式截断。 */
+export const CASE_ROUND_LIMIT = 10;
+
+/** 回合分节里未决问题 / 偏差的条目上限。 */
+export const CASE_ROUND_ENTRY_LIMIT = 10;
+
+/**
+ * 案件的选项 key：固定动作 + 带参数的动作。
+ *
+ * 同类选项可能有多条（问询的每个选项、决定的每个选项），key 带上参数保证唯一，
+ * 推荐才能稳定指向其中一条。
+ */
+export type CaseOptionKey =
+  | 'approve'
+  | 'reject'
+  | 'hold'
+  | 'open'
+  | 'answer-text'
+  | `answer:${number}`
+  | `resolve:${FindingResolution}`
+  | `decide:${string}`
+  | 'round-close'
+  | 'work:accept'
+  | 'work:rework'
+  | 'work:redirect';
 
 /** 案件状态：空队列时显式 empty，不伪造案件。 */
 export type CaseStatus = 'ready' | 'empty';
+
+/** 可成案的目标类型；枚举只追加不修改。 */
+export type CaseTargetKind = 'proposal' | 'inquiry' | 'finding' | 'decision' | 'round';
+
+/** 固定顺序：只用于稳定输出与错误文案，不表示优先级。 */
+export const CASE_TARGET_KINDS: readonly CaseTargetKind[] = [
+  'proposal',
+  'inquiry',
+  'finding',
+  'decision',
+  'round',
+];
+
+/** 案件唯一目标。 */
+export interface CaseTarget {
+  kind: CaseTargetKind;
+  id: string;
+}
 
 /** 一条 revision 事实：基线 / 记录提案 / 当前。 */
 export interface CaseRevisionFact {
@@ -152,14 +238,179 @@ export interface CaseProposalSection {
   diff: CaseDiffSection;
 }
 
+/** 问询的一个选项事实：直接来自 inquiry/v1，不重新解释。 */
+export interface CaseInquiryOptionFact {
+  /** 稳定事实 id：inquiry-option:<i>。 */
+  factId: string;
+  /** 0 基下标。 */
+  index: number;
+  label: string;
+  tradeoff: string | null;
+  /** 是否命中问询记录的 recommendationIndex（只标记，不改变选项）。 */
+  recommended: boolean;
+}
+
+/** 问询分节：问题、范围、选项、回答与注意力标记。 */
+export interface CaseInquirySection {
+  /** 稳定事实 id：inquiry:<id>。 */
+  factId: string;
+  inquiryId: string;
+  status: InquiryStatus;
+  /** 只是注意力：不是验收门禁，回答也不改变验收 / 进度 / 完成。 */
+  blocking: boolean;
+  scope: InquiryEntry['scope'];
+  scopeId: string | null;
+  scopeName: string | null;
+  /** 范围实体已删除或不存在。 */
+  staleScope: boolean;
+  question: string;
+  askedBy: string;
+  askedRevision: number;
+  askedAt: string;
+  age: number | null;
+  optionTotal: number;
+  options: CaseInquiryOptionFact[];
+  recommendationIndex: number | null;
+  answer: InquiryAnswer | null;
+}
+
+/** 一条发现处置事实：直接来自 finding/v1 的处置历史。 */
+export interface CaseFindingResolutionFact {
+  /** 稳定事实 id：finding-resolution:<i>:<resolution|none>。 */
+  factId: string;
+  resolution: FindingResolution | null;
+  reason: string | null;
+  reviewAt: string | null;
+  projectRevision: number;
+  recordedAt: string;
+  actorId: string;
+  actorType: string;
+}
+
+/** 发现分节：审查发现 + 处置历史；处置永远不等于事项完成。 */
+export interface CaseFindingSection {
+  /** 稳定事实 id：finding:<id>。 */
+  factId: string;
+  findingId: string;
+  itemId: string | null;
+  criterionId: string;
+  findingStatus: FindingRecord['findingStatus'];
+  kind: FindingRecord['kind'];
+  note: string;
+  evidenceId: string | null;
+  changeId: string | null;
+  reviewId: string | null;
+  reviewEventId: string;
+  recordedRevision: number;
+  recordedAt: string;
+  actorId: string;
+  actorType: string;
+  status: FindingRecord['status'];
+  resolutionTotal: number;
+  kept: number;
+  truncated: boolean;
+  resolutions: CaseFindingResolutionFact[];
+  latestResolution: CaseFindingResolutionFact | null;
+  /** 固定为 false：处置只记录结论，不完成事项、不改变验收。 */
+  completesItem: false;
+}
+
+/** 决定的一个选项事实：命令逐条摘要，不可逆由决策模块自己的集合判定。 */
+export interface CaseDecisionOptionFact {
+  /** 稳定事实 id：decision-option:<key>。 */
+  factId: string;
+  key: string;
+  label: string;
+  tradeoff: string | null;
+  commandCount: number;
+  commandTypes: string[];
+  /** 含 DECISION_IRREVERSIBLE_COMMANDS：只能转提案。 */
+  irreversible: boolean;
+  irreversibleTypes: string[];
+  /** 是否命中决策记录的 recommendation。 */
+  recommended: boolean;
+}
+
+/** 决定分节：问题、选项、裁决与回访；裁决永远是人专属。 */
+export interface CaseDecisionSection {
+  /** 稳定事实 id：decision:<id>。 */
+  factId: string;
+  decisionId: string;
+  title: string | null;
+  question: string | null;
+  reason: string;
+  baseRevision: number;
+  recommendation: string | null;
+  refs: string[];
+  supersedes: string[];
+  revisitWhen: string | null;
+  status: DecisionRecord['status'];
+  recordedRevision: number;
+  recordedAt: string;
+  supersededBy: string | null;
+  resolution: DecisionResolution | null;
+  revisitCandidate: DecisionRecord['revisitCandidate'];
+  optionTotal: number;
+  options: CaseDecisionOptionFact[];
+}
+
+/** 回合判断事实的固定种类。 */
+export type CaseRoundJudgmentKind =
+  | 'no_final_verdict'
+  | 'handoff_pending'
+  | 'blocking_deviation';
+
+/**
+ * 一条回合判断事实：无最终裁决 / 回流待处理 / 未确认 blocking 偏差各自一条。
+ * 全部来自既有投影，不在这里重新判定严重度。
+ */
+export interface CaseRoundJudgmentFact {
+  factId: string;
+  kind: CaseRoundJudgmentKind;
+  entityId: string;
+  message: string;
+  /** 只有 blocking_deviation 有值：false 表示未确认。 */
+  acknowledged: boolean | null;
+}
+
+/** 回合分节：显式回合记录 + 既有工作投影的判断事实。 */
+export interface CaseRoundSection {
+  /** 稳定事实 id：round:<itemId>。 */
+  factId: string;
+  itemId: string;
+  itemName: string;
+  roundTotal: number;
+  kept: number;
+  truncated: boolean;
+  rounds: RoundRecord[];
+  openRound: RoundRecord | null;
+  latestClosed: RoundRecord | null;
+  /** 上一工作回合的 work 变更集 id；没有时为 null。 */
+  workPlanId: string | null;
+  /** 既有工作投影的裁决；continue 表示没有最终裁决。 */
+  verdict: WorkVerdictId;
+  verdictReason: string;
+  noFinalVerdict: boolean;
+  /** 待处理回流的 handoff planId；没有时为空数组。 */
+  pendingHandoffs: string[];
+  openQuestions: RoundSection<WorkOpenQuestion>;
+  /** 全部 blocking 偏差（含已确认），顺序来自 reconcile/v1。 */
+  blockingDeviations: RoundSection<WorkReconcileDeviation>;
+  blockingAcknowledged: number;
+  blockingUnacknowledged: number;
+  judgments: CaseRoundJudgmentFact[];
+}
+
 /** 一个固定选项及其后果。 */
 export interface CaseOption {
   key: CaseOptionKey;
   label: string;
-  /** 现有 CLI 命令；暂不处理为 null。 */
+  /** 现有 CLI 命令；暂不处理或缺参数时为 null。 */
   command: string | null;
   /** 该选项是否会导向不可逆命令。 */
   irreversible: boolean;
+  /** 只能由人执行（例如裁决决定）。 */
+  humanOnly: boolean;
   /** 选择后的后果：包括“会被拒绝”的明确说明。 */
   consequence: string;
 }
@@ -200,10 +451,14 @@ export interface Case {
   /** 判断队列的 bundle 总数（不是案件数）。 */
   queueTotal: number;
   /** 案件唯一目标；空队列为 null。 */
-  target: InboxTarget | null;
+  target: CaseTarget | null;
   proposal: CaseProposalSection | null;
+  inquiry: CaseInquirySection | null;
+  finding: CaseFindingSection | null;
+  decision: CaseDecisionSection | null;
+  round: CaseRoundSection | null;
   agenda: CaseAgendaSection | null;
-  /** 固定三项：批准 / 驳回 / 暂不处理；空队列为空数组。 */
+  /** 该目标可执行或可打开的全部选项；空队列为空数组。 */
   options: CaseOption[];
   unknowns: CaseUnknown[];
   recommendation: CaseRecommendation | null;
@@ -406,6 +661,7 @@ function optionsOf(
       command: `rdhub plan approve ${proposal.proposalId}`,
       // 批准一个含不可逆命令的提案等于放行不可逆执行：标记并永不推荐。
       irreversible: hasIrreversible,
+      humanOnly: false,
       consequence: consequences.approve,
     },
     {
@@ -413,6 +669,7 @@ function optionsOf(
       label: '驳回',
       command: `rdhub plan reject ${proposal.proposalId} --reason <原因>`,
       irreversible: false,
+      humanOnly: false,
       consequence: consequences.reject,
     },
     {
@@ -420,6 +677,7 @@ function optionsOf(
       label: '暂不处理',
       command: null,
       irreversible: false,
+      humanOnly: false,
       consequence: consequences.hold,
     },
   ];
@@ -592,6 +850,10 @@ function caseOfProposal(
     note: null,
     queueTotal,
     target: { kind: 'proposal', id: proposal.proposalId },
+    inquiry: null,
+    finding: null,
+    decision: null,
+    round: null,
     proposal: {
       factId: proposalFactId(proposal.proposalId),
       proposalId: proposal.proposalId,
@@ -655,12 +917,1138 @@ function emptyCase(
     queueTotal,
     target: null,
     proposal: null,
+    inquiry: null,
+    finding: null,
+    decision: null,
+    round: null,
     agenda: null,
     options: [],
     unknowns: [],
     recommendation: null,
     limits: LIMITS,
   };
+}
+
+// ---------------------------------------------------------------------------
+// T2：目标分派与固定映射（只搬运既有投影，不新增规则）
+// ---------------------------------------------------------------------------
+
+/** 一个已解析的成案目标；只有对应分节非空。 */
+interface ResolvedCaseTarget {
+  target: CaseTarget;
+  proposal: ProposalRecord | null;
+  inquiry: InquiryEntry | null;
+  finding: FindingRecord | null;
+  decision: DecisionRecord | null;
+  roundItemId: string | null;
+}
+
+function resolvedTarget(target: CaseTarget): ResolvedCaseTarget {
+  return {
+    target,
+    proposal: null,
+    inquiry: null,
+    finding: null,
+    decision: null,
+    roundItemId: null,
+  };
+}
+
+function unsupportedTarget(kind: string, id: string): DomainError {
+  return new DomainError(
+    'INVALID_ARGUMENT',
+    `不支持的目标类型：${kind}（支持 ${CASE_TARGET_KINDS.join(' / ')}）`,
+    { kind, id },
+  );
+}
+
+/** 显式 `kind:id` 前缀：只在整串 id 没有命中时才尝试，避免拆坏自带冒号的 id。 */
+function resolveKindPrefixedTarget(
+  state: ProjectState,
+  ref: string,
+): ResolvedCaseTarget | null {
+  const separator = ref.indexOf(':');
+  if (separator <= 0) return null;
+  const kind = ref.slice(0, separator);
+  const id = ref.slice(separator + 1).trim();
+  if (id.length === 0) return null;
+
+  switch (kind) {
+    case 'proposal': {
+      const proposal = findProposal(state, id);
+      return { ...resolvedTarget({ kind: 'proposal', id: proposal.proposalId }), proposal };
+    }
+    case 'inquiry': {
+      const inquiry = findInquiry(state, id);
+      if (inquiry === null) {
+        throw new DomainError('NODE_NOT_FOUND', `问询不存在：${id}`, { inquiryId: id });
+      }
+      return { ...resolvedTarget({ kind: 'inquiry', id: inquiry.id }), inquiry };
+    }
+    case 'finding': {
+      const finding = findFinding(state, id);
+      if (finding === null) {
+        throw new DomainError('NODE_NOT_FOUND', `发现不存在：${id}`, { findingId: id });
+      }
+      return { ...resolvedTarget({ kind: 'finding', id: finding.findingId }), finding };
+    }
+    case 'decision': {
+      const decision = projectDecisions(state).find((entry) => entry.decisionId === id);
+      if (decision === undefined) {
+        throw new DomainError('NODE_NOT_FOUND', `决策不存在：${id}`, { decisionId: id });
+      }
+      return {
+        ...resolvedTarget({ kind: 'decision', id: decision.decisionId }),
+        decision,
+      };
+    }
+    case 'round': {
+      for (const itemId of roundItemIds(state)) {
+        if (itemId === id || projectRounds(state, itemId).some((round) => round.roundId === id)) {
+          return { ...resolvedTarget({ kind: 'round', id: itemId }), roundItemId: itemId };
+        }
+      }
+      const work = parseWorkPlanId(id);
+      if (work !== null && state.items[work.itemId] !== undefined) {
+        return {
+          ...resolvedTarget({ kind: 'round', id: work.itemId }),
+          roundItemId: work.itemId,
+        };
+      }
+      throw new DomainError('NODE_NOT_FOUND', `回合目标不存在：${id}`, { roundId: id });
+    }
+    case 'item':
+    case 'version':
+    case 'risk':
+    case 'qa':
+    case 'goal':
+    case 'system':
+    case 'unknown':
+      throw unsupportedTarget(kind, id);
+    default:
+      return null;
+  }
+}
+
+/**
+ * 解析案件目标：先精确 id，再提案 planId / 回合变更集 id / 有回合的事项 id，
+ * 最后才尝试显式 `kind:id` 前缀。
+ *
+ * 同一引用命中多个类型时保持 DUPLICATE，绝不按导入顺序悄悄选一个；
+ * 命中不支持的实体类型时固定 INVALID_ARGUMENT；完全不存在时 NODE_NOT_FOUND。
+ */
+function resolveCaseTarget(state: ProjectState, ref: string): ResolvedCaseTarget {
+  const target = typeof ref === 'string' ? ref.trim() : '';
+  if (target.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '案件目标不能为空', { ref });
+  }
+
+  const matches: ResolvedCaseTarget[] = [];
+  for (const proposal of projectProposals(state)) {
+    if (proposal.proposalId !== target) continue;
+    matches.push({ ...resolvedTarget({ kind: 'proposal', id: proposal.proposalId }), proposal });
+  }
+  const inquiry = findInquiry(state, target);
+  if (inquiry !== null) {
+    matches.push({ ...resolvedTarget({ kind: 'inquiry', id: inquiry.id }), inquiry });
+  }
+  const finding = findFinding(state, target);
+  if (finding !== null) {
+    matches.push({ ...resolvedTarget({ kind: 'finding', id: finding.findingId }), finding });
+  }
+  for (const decision of projectDecisions(state)) {
+    if (decision.decisionId !== target) continue;
+    matches.push({
+      ...resolvedTarget({ kind: 'decision', id: decision.decisionId }),
+      decision,
+    });
+  }
+  for (const itemId of roundItemIds(state)) {
+    if (!projectRounds(state, itemId).some((round) => round.roundId === target)) continue;
+    matches.push({ ...resolvedTarget({ kind: 'round', id: itemId }), roundItemId: itemId });
+  }
+
+  if (matches.length > 1) {
+    throw new DomainError('DUPLICATE', `案件目标不唯一：${target}`, {
+      target,
+      candidates: matches.map((match) => `${match.target.kind}:${match.target.id}`),
+    });
+  }
+  if (matches.length === 1) return matches[0]!;
+
+  // 提案还接受 planId：与 findProposal 同口径，不存在才继续往下找。
+  try {
+    const proposal = findProposal(state, target);
+    return { ...resolvedTarget({ kind: 'proposal', id: proposal.proposalId }), proposal };
+  } catch (error) {
+    if (!(error instanceof DomainError) || error.code !== 'NODE_NOT_FOUND') throw error;
+  }
+
+  // 回合还接受 work 变更集 id（work:<事项>:<revision>）。
+  const work = parseWorkPlanId(target);
+  if (work !== null && state.items[work.itemId] !== undefined) {
+    return {
+      ...resolvedTarget({ kind: 'round', id: work.itemId }),
+      roundItemId: work.itemId,
+    };
+  }
+
+  // 有回合事件的事项 id 也可以直接成案。
+  if (state.items[target] !== undefined && roundItemIds(state).includes(target)) {
+    return { ...resolvedTarget({ kind: 'round', id: target }), roundItemId: target };
+  }
+
+  const prefixed = resolveKindPrefixedTarget(state, target);
+  if (prefixed !== null) return prefixed;
+
+  const unsupportedKind =
+    state.items[target] !== undefined
+      ? 'item'
+      : state.versions[target] !== undefined
+        ? 'version'
+        : state.goals?.[target] !== undefined
+          ? 'goal'
+          : state.systems[target] !== undefined
+            ? 'system'
+            : null;
+  if (unsupportedKind !== null) throw unsupportedTarget(unsupportedKind, target);
+
+  throw new DomainError('NODE_NOT_FOUND', `案件目标不存在：${target}`, { target });
+}
+
+/** 案件外壳：单目标、单分节；没有的分节显式为 null。 */
+function caseOfSection(
+  state: ProjectState,
+  generatedAt: string,
+  queueTotal: number,
+  target: CaseTarget,
+  bundle: AgendaBundle | null,
+  section: Partial<
+    Pick<Case, 'proposal' | 'inquiry' | 'finding' | 'decision' | 'round'>
+  >,
+  options: CaseOption[],
+  unknowns: CaseUnknown[],
+  recommendation: CaseRecommendation | null,
+): Case {
+  return {
+    schemaVersion: CASE_SCHEMA_VERSION,
+    generatedAt,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    status: 'ready',
+    note: null,
+    queueTotal,
+    target,
+    proposal: null,
+    inquiry: null,
+    finding: null,
+    decision: null,
+    round: null,
+    ...section,
+    agenda: bundle === null ? null : agendaSection(bundle),
+    options,
+    unknowns,
+    recommendation,
+    limits: LIMITS,
+  };
+}
+
+/** 判断台 bundle：先按目标直接匹配，再按条目实体 / 回合变更集匹配。 */
+function agendaBundleForTarget(agenda: Agenda, target: CaseTarget): AgendaBundle | null {
+  for (const bundle of agenda.bundles) {
+    if (
+      (target.kind === 'proposal' ||
+        target.kind === 'inquiry' ||
+        target.kind === 'decision') &&
+      bundle.target.kind === target.kind &&
+      bundle.target.id === target.id
+    ) {
+      return bundle;
+    }
+    if (target.kind === 'finding' && bundle.entries.some((entry) => entry.entityId === target.id)) {
+      return bundle;
+    }
+    if (
+      target.kind === 'round' &&
+      bundle.entries.some(
+        (entry) =>
+          entry.target.kind === 'round' &&
+          (entry.target.id.startsWith(`work:${target.id}:`) ||
+            entry.entityId.startsWith(`work:${target.id}:`)),
+      )
+    ) {
+      return bundle;
+    }
+  }
+  return null;
+}
+
+/** agenda bundle → 案件目标；不支持的 bundle 返回 null，由调用方跳过。 */
+function caseTargetOfBundle(bundle: AgendaBundle): CaseTarget | null {
+  switch (bundle.target.kind) {
+    case 'proposal':
+      return { kind: 'proposal', id: bundle.target.id };
+    case 'inquiry':
+      return { kind: 'inquiry', id: bundle.target.id };
+    case 'decision':
+      return { kind: 'decision', id: bundle.target.id };
+    case 'round': {
+      const work = parseWorkPlanId(bundle.target.id);
+      return work === null ? null : { kind: 'round', id: work.itemId };
+    }
+    case 'item':
+    case 'unknown': {
+      const entry = bundle.entries.find((candidate) => candidate.type === 'review_finding');
+      return entry === undefined ? null : { kind: 'finding', id: entry.entityId };
+    }
+    default:
+      return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 问询
+// ---------------------------------------------------------------------------
+
+function inquiryFactId(id: string): string {
+  return `inquiry:${id}`;
+}
+
+function inquiryOptionFactId(index: number): string {
+  return `inquiry-option:${index}`;
+}
+
+function inquirySection(entry: InquiryEntry): CaseInquirySection {
+  const options = entry.options.slice(0, CASE_INQUIRY_OPTION_LIMIT).map((option, index) => ({
+    factId: inquiryOptionFactId(index),
+    index,
+    label: option.label,
+    tradeoff: option.tradeoff,
+    recommended: entry.recommendationIndex === index,
+  }));
+  return {
+    factId: inquiryFactId(entry.id),
+    inquiryId: entry.id,
+    status: entry.status,
+    blocking: entry.blocking,
+    scope: entry.scope,
+    scopeId: entry.scopeId,
+    scopeName: entry.scopeName,
+    staleScope: entry.staleScope,
+    question: entry.question,
+    askedBy: entry.askedBy,
+    askedRevision: entry.askedRevision,
+    askedAt: entry.askedAt,
+    age: entry.age,
+    optionTotal: entry.options.length,
+    options,
+    recommendationIndex: entry.recommendationIndex,
+    answer: entry.answer,
+  };
+}
+
+const INQUIRY_ANSWER_EFFECT =
+  '只追加回答事实：blocking 只是注意力，回答不改变验收、进度或完成状态，也不是门禁';
+
+function inquiryOptions(entry: InquiryEntry): CaseOption[] {
+  const options: CaseOption[] = [];
+  if (entry.status === 'open') {
+    entry.options.slice(0, CASE_INQUIRY_OPTION_LIMIT).forEach((option, index) => {
+      options.push({
+        key: `answer:${index}`,
+        label: `回答：${option.label}`,
+        command: `rdhub inquiry answer ${entry.id} --option ${index} --reason <原因>`,
+        irreversible: false,
+        humanOnly: false,
+        consequence: `${INQUIRY_ANSWER_EFFECT}${
+          option.tradeoff === null ? '' : `；取舍：${option.tradeoff}`
+        }`,
+      });
+    });
+    options.push({
+      key: 'answer-text',
+      label: '自由回答',
+      command: `rdhub inquiry answer ${entry.id} --text <回答> --reason <原因>`,
+      irreversible: false,
+      humanOnly: false,
+      consequence: `${INQUIRY_ANSWER_EFFECT}；同一问询只能回答一次`,
+    });
+  }
+  options.push({
+    key: 'open',
+    label: '打开问询',
+    command: 'rdhub inquiries --status open',
+    irreversible: false,
+    humanOnly: false,
+    consequence: '只读：列出问询投影，不写入任何事件',
+  });
+  options.push({
+    key: 'hold',
+    label: '暂不处理',
+    command: null,
+    irreversible: false,
+    humanOnly: false,
+    consequence: '不写入任何事件：问询保持当前状态',
+  });
+  return options;
+}
+
+/**
+ * 只有推荐选项存在且唯一时才给建议：仍不自动回答，命令只是待执行的回答。
+ * 已回答、没有 recommendationIndex 或标签不唯一时返回 null。
+ */
+function inquiryRecommendation(
+  entry: InquiryEntry,
+  options: readonly CaseOption[],
+): CaseRecommendation | null {
+  if (entry.status !== 'open') return null;
+  const index = entry.recommendationIndex;
+  if (index === null) return null;
+  const option = entry.options[index];
+  if (option === undefined) return null;
+  if (entry.options.filter((candidate) => candidate.label === option.label).length !== 1) {
+    return null;
+  }
+  const key = `answer:${index}` as CaseOptionKey;
+  const caseOption = options.find((candidate) => candidate.key === key);
+  if (caseOption === undefined || caseOption.command === null) return null;
+  return {
+    option: key,
+    label: caseOption.label,
+    command: caseOption.command,
+    reason: `问询记录了唯一建议选项「${option.label}」；建议不自动回答，仍需人确认后执行命令`,
+    factIds: [inquiryFactId(entry.id), inquiryOptionFactId(index)],
+  };
+}
+
+function inquiryUnknowns(entry: InquiryEntry): CaseUnknown[] {
+  const factId = inquiryFactId(entry.id);
+  const unknowns: CaseUnknown[] = [];
+  if (entry.blocking) {
+    unknowns.push({
+      code: 'blocking_attention',
+      message: 'blocking 只是注意力：回答不改变验收、进度或完成状态，也不是门禁',
+      factIds: [factId],
+    });
+  }
+  if (entry.staleScope) {
+    unknowns.push({
+      code: 'stale_scope',
+      message: '范围实体已删除或不存在：只能按记录时的范围 id 理解',
+      factIds: [factId],
+    });
+  }
+  if (entry.status === 'answered') {
+    unknowns.push({
+      code: 'already_answered',
+      message: '问询已回答：同一问询只能回答一次，不再提供回答选项',
+      factIds: [factId],
+    });
+  }
+  if (entry.options.length === 0) {
+    unknowns.push({
+      code: 'no_options',
+      message: '问询没有可用选项：只能自由回答或打开判断包',
+      factIds: [factId],
+    });
+  }
+  return unknowns;
+}
+
+function caseOfInquiry(
+  state: ProjectState,
+  entry: InquiryEntry,
+  generatedAt: string,
+  bundle: AgendaBundle | null,
+  queueTotal: number,
+): Case {
+  const section = inquirySection(entry);
+  const options = inquiryOptions(entry);
+  return caseOfSection(
+    state,
+    generatedAt,
+    queueTotal,
+    { kind: 'inquiry', id: entry.id },
+    bundle,
+    { inquiry: section },
+    options,
+    inquiryUnknowns(entry),
+    inquiryRecommendation(entry, options),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 发现
+// ---------------------------------------------------------------------------
+
+function findingFactId(id: string): string {
+  return `finding:${id}`;
+}
+
+function findingResolutionFactId(index: number, resolution: FindingResolution | null): string {
+  return `finding-resolution:${index}:${resolution ?? 'none'}`;
+}
+
+function findingResolutionFact(
+  record: FindingResolutionRecord,
+  index: number,
+): CaseFindingResolutionFact {
+  return {
+    factId: findingResolutionFactId(index, record.resolution),
+    resolution: record.resolution,
+    reason: record.reason,
+    reviewAt: record.reviewAt,
+    projectRevision: record.projectRevision,
+    recordedAt: record.recordedAt,
+    actorId: record.actorId,
+    actorType: record.actorType,
+  };
+}
+
+function findingSection(finding: FindingRecord): CaseFindingSection {
+  const indexed = finding.resolutions.map((record, index) => ({ record, index }));
+  const kept = indexed.slice(-CASE_FINDING_RESOLUTION_LIMIT);
+  const resolutions = kept.map(({ record, index }) => findingResolutionFact(record, index));
+  return {
+    factId: findingFactId(finding.findingId),
+    findingId: finding.findingId,
+    itemId: finding.itemId,
+    criterionId: finding.criterionId,
+    findingStatus: finding.findingStatus,
+    kind: finding.kind,
+    note: finding.note,
+    evidenceId: finding.evidenceId,
+    changeId: finding.changeId,
+    reviewId: finding.reviewId,
+    reviewEventId: finding.reviewEventId,
+    recordedRevision: finding.recordedRevision,
+    recordedAt: finding.recordedAt,
+    actorId: finding.actorId,
+    actorType: finding.actorType,
+    status: finding.status,
+    resolutionTotal: finding.resolutions.length,
+    kept: resolutions.length,
+    truncated: resolutions.length < finding.resolutions.length,
+    resolutions,
+    latestResolution: resolutions.at(-1) ?? null,
+    completesItem: false,
+  };
+}
+
+const FINDING_RESOLUTION_CONSEQUENCE: Record<FindingResolution, string> = {
+  fixed: '记录处置 fixed：只说明问题已修复，不等于事项完成、验收通过或发现重开',
+  accepted: '记录处置 accepted：接受该风险，不等于事项完成或验收通过',
+  deferred: '记录处置 deferred：延后处理（可带复核日期），不等于事项完成',
+  invalid: '记录处置 invalid：判定发现无效，不等于事项完成或验收通过',
+};
+
+function findingOptions(
+  state: ProjectState,
+  finding: FindingRecord,
+): CaseOption[] {
+  const options: CaseOption[] = FINDING_RESOLUTIONS.map((resolution) => ({
+    key: `resolve:${resolution}` as CaseOptionKey,
+    label: `处置：${resolution}`,
+    command:
+      resolution === 'deferred'
+        ? `rdhub finding resolve ${finding.findingId} --resolution deferred --reason <原因> --review-at <YYYY-MM-DD>`
+        : `rdhub finding resolve ${finding.findingId} --resolution ${resolution} --reason <原因>`,
+    irreversible: false,
+    humanOnly: false,
+    consequence: `${FINDING_RESOLUTION_CONSEQUENCE[resolution]}；处置只追加 finding.resolved`,
+  }));
+  options.push({
+    key: 'open',
+    label: '打开未决发现',
+    command:
+      finding.itemId !== null && state.items[finding.itemId] !== undefined
+        ? `rdhub findings --item ${finding.itemId}`
+        : 'rdhub findings --status open',
+    irreversible: false,
+    humanOnly: false,
+    consequence: '只读：列出发现与处置历史，不写入任何事件',
+  });
+  options.push({
+    key: 'hold',
+    label: '暂不处理',
+    command: null,
+    irreversible: false,
+    humanOnly: false,
+    consequence: '不写入任何事件：发现保持当前状态',
+  });
+  return options;
+}
+
+function findingUnknowns(state: ProjectState, finding: FindingRecord): CaseUnknown[] {
+  const factId = findingFactId(finding.findingId);
+  const unknowns: CaseUnknown[] = [];
+  if (finding.itemId === null || state.items[finding.itemId] === undefined) {
+    unknowns.push({
+      code: 'item_missing',
+      message: '发现对应的事项不存在：无法解析当前验收条件',
+      factIds: [factId],
+    });
+  } else if (state.items[finding.itemId]!.deletedAt !== null) {
+    unknowns.push({
+      code: 'item_deleted',
+      message: '发现对应的事项已删除：处置仍可记录，但不能代表事项仍在推进',
+      factIds: [factId],
+    });
+  }
+  if (finding.status === 'resolved') {
+    const latest = finding.latestResolution;
+    unknowns.push({
+      code: 'already_resolved',
+      message: '发现已有处置：再次处置只追加新事实，不重开发现，也不改变事项状态',
+      factIds: [
+        factId,
+        ...(latest === null
+          ? []
+          : [findingResolutionFactId(finding.resolutions.length - 1, latest.resolution)]),
+      ],
+    });
+  }
+  if (finding.findingStatus === 'pass') {
+    unknowns.push({
+      code: 'pass_not_actionable',
+      message: '该发现状态为 pass：条件已满足，处置不是完成门禁',
+      factIds: [factId],
+    });
+  }
+  return unknowns;
+}
+
+function caseOfFinding(
+  state: ProjectState,
+  finding: FindingRecord,
+  generatedAt: string,
+  bundle: AgendaBundle | null,
+  queueTotal: number,
+): Case {
+  const section = findingSection(finding);
+  const options = findingOptions(state, finding);
+  const open = options.find((option) => option.key === 'open');
+  return caseOfSection(
+    state,
+    generatedAt,
+    queueTotal,
+    { kind: 'finding', id: finding.findingId },
+    bundle,
+    { finding: section },
+    options,
+    findingUnknowns(state, finding),
+    open === undefined
+      ? null
+      : {
+          option: 'open',
+          label: open.label,
+          command: open.command,
+          reason: '四种处置结论需要人判断；处置只记录结论，不等于事项完成',
+          factIds: [section.factId],
+        },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 决定
+// ---------------------------------------------------------------------------
+
+function decisionFactId(id: string): string {
+  return `decision:${id}`;
+}
+
+function decisionOptionFactId(key: string): string {
+  return `decision-option:${key}`;
+}
+
+function decisionSection(record: DecisionRecord): CaseDecisionSection {
+  const options = record.options.slice(0, CASE_DECISION_OPTION_LIMIT).map((option) => {
+    const irreversibleTypes = [
+      ...new Set(
+        option.commands
+          .filter((command) => DECISION_IRREVERSIBLE_COMMANDS.has(command.type))
+          .map((command) => command.type),
+      ),
+    ];
+    return {
+      factId: decisionOptionFactId(option.key),
+      key: option.key,
+      label: option.label,
+      tradeoff: option.tradeoff,
+      commandCount: option.commands.length,
+      commandTypes: [...new Set(option.commands.map((command) => command.type))],
+      irreversible: irreversibleTypes.length > 0,
+      irreversibleTypes,
+      recommended: record.recommendation === option.key,
+    };
+  });
+  return {
+    factId: decisionFactId(record.decisionId),
+    decisionId: record.decisionId,
+    title: record.title,
+    question: record.question,
+    reason: record.reason,
+    baseRevision: record.baseRevision,
+    recommendation: record.recommendation,
+    refs: record.refs,
+    supersedes: record.supersedes,
+    revisitWhen: record.revisitWhen,
+    status: record.status,
+    recordedRevision: record.projectRevision,
+    recordedAt: record.recordedAt,
+    supersededBy: record.supersededBy,
+    resolution: record.resolution,
+    revisitCandidate: record.revisitCandidate,
+    optionTotal: record.options.length,
+    options,
+  };
+}
+
+function decisionOptions(record: DecisionRecord, section: CaseDecisionSection): CaseOption[] {
+  const options: CaseOption[] = section.options.map((option) => {
+    const key = `decide:${option.key}` as CaseOptionKey;
+    if (record.status !== 'open') {
+      return {
+        key,
+        label: `选择：${option.label}`,
+        command: null,
+        irreversible: option.irreversible,
+        humanOnly: true,
+        consequence: `决策状态为 ${record.status}：不能再裁决；打开简报查看已有结论`,
+      };
+    }
+    if (option.irreversible) {
+      return {
+        key,
+        label: `选择（转提案）：${option.label}`,
+        command: null,
+        irreversible: true,
+        humanOnly: true,
+        consequence:
+          `不能直接裁决：选项含不可逆或受限命令 ${option.irreversibleTypes.join(' / ')}；` +
+          '请转提案：rdhub decide propose --from <文件>，批准后再应用',
+      };
+    }
+    return {
+      key,
+      label: `裁决：${option.label}`,
+      command: `rdhub decide resolve ${record.decisionId} --option ${option.key} --reason <原因>`,
+      irreversible: false,
+      humanOnly: true,
+      consequence:
+        option.commandCount === 0
+          ? '人专属裁决：Agent 不能执行；该选项没有内嵌命令，只记录裁决'
+          : `人专属裁决：Agent 不能执行；会记录裁决并执行该选项的 ${option.commandCount} 条可逆命令`,
+    };
+  });
+  options.push({
+    key: 'open',
+    label: '打开决定简报',
+    command: `rdhub decide context --target decision:${record.decisionId}`,
+    irreversible: false,
+    humanOnly: false,
+    consequence: '只读：查看决定上下文与选项，不写入任何事件',
+  });
+  options.push({
+    key: 'hold',
+    label: '暂不处理',
+    command: null,
+    irreversible: false,
+    humanOnly: false,
+    consequence: '不写入任何事件：决定保持当前状态',
+  });
+  return options;
+}
+
+function decisionRecommendation(
+  record: DecisionRecord,
+  section: CaseDecisionSection,
+  options: readonly CaseOption[],
+): CaseRecommendation {
+  const openOption = options.find((option) => option.key === 'open')!;
+  const recommendedKey = record.recommendation;
+  if (record.status === 'open' && recommendedKey !== null) {
+    const optionFact = section.options.find((option) => option.key === recommendedKey);
+    const caseOption = options.find(
+      (option) => option.key === (`decide:${recommendedKey}` as CaseOptionKey),
+    );
+    if (
+      optionFact !== undefined &&
+      caseOption !== undefined &&
+      caseOption.command !== null &&
+      !caseOption.irreversible
+    ) {
+      return {
+        option: caseOption.key,
+        label: caseOption.label,
+        command: caseOption.command,
+        reason: `决策记录了唯一建议选项「${optionFact.label}」；裁决人专属，建议不自动执行`,
+        factIds: [section.factId, optionFact.factId],
+      };
+    }
+    return {
+      option: 'open',
+      label: openOption.label,
+      command: openOption.command,
+      reason: '记录的推荐选项不可直接裁决（含不可逆命令或已关闭）：只建议打开简报',
+      factIds: [
+        section.factId,
+        ...(optionFact === undefined ? [] : [optionFact.factId]),
+      ],
+    };
+  }
+  return {
+    option: 'open',
+    label: openOption.label,
+    command: openOption.command,
+    reason: '裁决人专属：建议先打开简报，不自动裁决',
+    factIds: [section.factId],
+  };
+}
+
+function decisionUnknowns(record: DecisionRecord, section: CaseDecisionSection): CaseUnknown[] {
+  const unknowns: CaseUnknown[] = [];
+  if (record.status !== 'open') {
+    unknowns.push({
+      code: 'decision_closed',
+      message: `决策已${record.status === 'resolved' ? '裁决' : '被取代'}：不能再执行裁决命令`,
+      factIds: [section.factId],
+    });
+  }
+  for (const option of section.options) {
+    if (!option.irreversible) continue;
+    unknowns.push({
+      code: 'irreversible_option',
+      message: `选项「${option.label}」含不可逆或受限命令：只能转提案，不能直接裁决`,
+      factIds: [option.factId],
+    });
+  }
+  if (
+    record.recommendation !== null &&
+    section.options.find((option) => option.key === record.recommendation)?.irreversible === true
+  ) {
+    unknowns.push({
+      code: 'recommendation_requires_proposal',
+      message: '决策记录的推荐选项含不可逆命令：案件只给转提案提示',
+      factIds: [section.factId, decisionOptionFactId(record.recommendation)],
+    });
+  }
+  if (record.revisitCandidate !== null) {
+    unknowns.push({
+      code: 'revisit_candidate',
+      message: `已裁决决定可回访：条件「${record.revisitCandidate.revisitWhen}」，其后 ${record.revisitCandidate.eventCount} 条事件`,
+      factIds: [section.factId],
+    });
+  }
+  return unknowns;
+}
+
+function caseOfDecision(
+  state: ProjectState,
+  record: DecisionRecord,
+  generatedAt: string,
+  bundle: AgendaBundle | null,
+  queueTotal: number,
+): Case {
+  const section = decisionSection(record);
+  const options = decisionOptions(record, section);
+  return caseOfSection(
+    state,
+    generatedAt,
+    queueTotal,
+    { kind: 'decision', id: record.decisionId },
+    bundle,
+    { decision: section },
+    options,
+    decisionUnknowns(record, section),
+    decisionRecommendation(record, section, options),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 回合
+// ---------------------------------------------------------------------------
+
+function roundFactId(itemId: string): string {
+  return `round:${itemId}`;
+}
+
+function roundSection(
+  state: ProjectState,
+  itemId: string,
+  generatedAt: string,
+): CaseRoundSection {
+  const item = state.items[itemId];
+  if (item === undefined || item.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `事项不存在或已删除：${itemId}`, { itemId });
+  }
+  const rounds = projectRounds(state, itemId);
+  const kept = rounds.slice(-CASE_ROUND_LIMIT);
+  const openRound = rounds.find((round) => round.close === null) ?? null;
+  const latestClosed = [...rounds].reverse().find((round) => round.close !== null) ?? null;
+
+  const episode = buildWorkEpisode(state, itemId, {
+    generatedAt,
+    limit: CASE_ROUND_ENTRY_LIMIT,
+  });
+  const noFinalVerdict = episode.verdict.id === 'continue';
+  const pendingHandoffs = [...episode.thread.pendingHandoffs];
+  const blocking = episode.reconcile.deviations.filter(
+    (deviation) => deviation.severity === 'blocking',
+  );
+  const blockingAcknowledged = blocking.filter((deviation) => deviation.acknowledged).length;
+  const blockingUnacknowledged = blocking.length - blockingAcknowledged;
+
+  const judgments: CaseRoundJudgmentFact[] = [];
+  if (noFinalVerdict) {
+    judgments.push({
+      factId: `round-verdict:${itemId}:continue`,
+      kind: 'no_final_verdict',
+      entityId: itemId,
+      message: `没有最终裁决（continue）：${episode.verdict.reason}`,
+      acknowledged: null,
+    });
+  }
+  for (const planId of pendingHandoffs) {
+    judgments.push({
+      factId: `handoff:${planId}`,
+      kind: 'handoff_pending',
+      entityId: planId,
+      message: `回流待处理：${planId} 尚未应用`,
+      acknowledged: null,
+    });
+  }
+  const seenDeviations = new Map<string, number>();
+  for (const deviation of blocking) {
+    if (deviation.acknowledged) continue;
+    const base = `deviation:${deviation.code}:${deviation.entityId}`;
+    const count = seenDeviations.get(base) ?? 0;
+    seenDeviations.set(base, count + 1);
+    judgments.push({
+      factId: count === 0 ? base : `${base}:${count}`,
+      kind: 'blocking_deviation',
+      entityId: deviation.entityId,
+      message: `未确认 blocking 偏差 ${deviation.code}：${deviation.message}`,
+      acknowledged: false,
+    });
+  }
+
+  return {
+    factId: roundFactId(itemId),
+    itemId,
+    itemName: item.name,
+    roundTotal: rounds.length,
+    kept: kept.length,
+    truncated: kept.length < rounds.length,
+    rounds: kept,
+    openRound,
+    latestClosed,
+    workPlanId: episode.thread.previousRound?.workPlanId ?? null,
+    verdict: episode.verdict.id,
+    verdictReason: episode.verdict.reason,
+    noFinalVerdict,
+    pendingHandoffs,
+    openQuestions: roundSectionOf(episode.openQuestions, CASE_ROUND_ENTRY_LIMIT),
+    blockingDeviations: roundSectionOf(blocking, CASE_ROUND_ENTRY_LIMIT),
+    blockingAcknowledged,
+    blockingUnacknowledged,
+    judgments,
+  };
+}
+
+function roundOptions(section: CaseRoundSection): CaseOption[] {
+  const options: CaseOption[] = [];
+  if (section.openRound !== null) {
+    options.push({
+      key: 'round-close',
+      label: '关闭回合',
+      command: `rdhub round close ${section.itemName} --summary <文本> --reason <原因>`,
+      irreversible: false,
+      humanOnly: false,
+      consequence:
+        '只关闭回合窗口并记录摘要 / 原因：不给出最终工作裁决，也不完成事项',
+    });
+  }
+  options.push({
+    key: 'work:accept',
+    label: '最终裁决：受理',
+    command: `rdhub work close ${section.itemName} --verdict accept --reason <原因>`,
+    irreversible: true,
+    humanOnly: true,
+    consequence: '受理是最终裁决并导向完成事项（不可逆）；案件永不推荐它',
+  });
+  options.push({
+    key: 'work:rework',
+    label: '最终裁决：打回',
+    command: `rdhub work close ${section.itemName} --verdict rework --reason <原因>`,
+    irreversible: false,
+    humanOnly: true,
+    consequence: '记录打回并重开事项：不完成事项',
+  });
+  options.push({
+    key: 'work:redirect',
+    label: '最终裁决：改向',
+    command: `rdhub work close ${section.itemName} --verdict redirect --reason <原因> --goal <新目标>`,
+    irreversible: false,
+    humanOnly: true,
+    consequence: '记录改向并更新目标：不完成事项',
+  });
+  options.push({
+    key: 'open',
+    label: '打开工作回合',
+    command: `rdhub work ${section.itemName}`,
+    irreversible: false,
+    humanOnly: false,
+    consequence: '只读：查看契约、验收、未决与回合事实，不写入任何事件',
+  });
+  options.push({
+    key: 'hold',
+    label: '暂不处理',
+    command: null,
+    irreversible: false,
+    humanOnly: false,
+    consequence: '不写入任何事件：回合与事项保持当前状态',
+  });
+  return options;
+}
+
+function roundUnknowns(section: CaseRoundSection): CaseUnknown[] {
+  const unknowns: CaseUnknown[] = [];
+  if (section.roundTotal === 0) {
+    unknowns.push({
+      code: 'no_round_records',
+      message: '事项没有显式 round/v1 记录：回合判断只能来自工作投影',
+      factIds: [section.factId],
+    });
+  }
+  if (section.openRound === null) {
+    unknowns.push({
+      code: 'no_open_round',
+      message: '没有开放回合：只能查看历史或开始新回合',
+      factIds: [section.factId],
+    });
+  }
+  if (section.verdict === 'accept') {
+    unknowns.push({
+      code: 'already_accepted',
+      message: '工作投影已有受理裁决：案件不重放裁决，也不自动完成事项',
+      factIds: [section.factId],
+    });
+  }
+  return unknowns;
+}
+
+/**
+ * 回合建议：永远只建议只读打开，不自动 accept。
+ * 依据事实 id 全部来自回合分节里已有的判断事实。
+ */
+function roundRecommendation(section: CaseRoundSection): CaseRecommendation {
+  const reasons: string[] = [];
+  if (section.noFinalVerdict) reasons.push('没有最终裁决');
+  if (section.pendingHandoffs.length > 0) reasons.push('回流待处理');
+  if (section.blockingUnacknowledged > 0) reasons.push('未确认 blocking 偏差');
+  return {
+    option: 'open',
+    label: '打开工作回合',
+    command: `rdhub work ${section.itemName}`,
+    reason: `建议先打开工作回合（只读）：${
+      reasons.length === 0 ? '回合材料需要人判断' : reasons.join('、')
+    }；不自动 accept`,
+    factIds: [section.factId, ...section.judgments.map((judgment) => judgment.factId)],
+  };
+}
+
+function caseOfRound(
+  state: ProjectState,
+  itemId: string,
+  generatedAt: string,
+  bundle: AgendaBundle | null,
+  queueTotal: number,
+): Case {
+  const section = roundSection(state, itemId, generatedAt);
+  return caseOfSection(
+    state,
+    generatedAt,
+    queueTotal,
+    { kind: 'round', id: itemId },
+    bundle,
+    { round: section },
+    roundOptions(section),
+    roundUnknowns(section),
+    roundRecommendation(section),
+  );
+}
+
+/** 按已解析目标生成案件；分节只来自既有投影。 */
+function caseForTarget(
+  state: ProjectState,
+  resolved: ResolvedCaseTarget,
+  options: BuildCaseOptions,
+  bundle: AgendaBundle | null,
+  queueTotal: number,
+): Case {
+  switch (resolved.target.kind) {
+    case 'proposal':
+      return caseOfProposal(
+        state,
+        resolved.proposal ?? findProposal(state, resolved.target.id),
+        options.generatedAt,
+        bundle,
+        queueTotal,
+      );
+    case 'inquiry': {
+      const inquiry = resolved.inquiry ?? findInquiry(state, resolved.target.id);
+      if (inquiry === null) {
+        throw new DomainError('NODE_NOT_FOUND', `问询不存在：${resolved.target.id}`, {
+          inquiryId: resolved.target.id,
+        });
+      }
+      return caseOfInquiry(state, inquiry, options.generatedAt, bundle, queueTotal);
+    }
+    case 'finding': {
+      const finding = resolved.finding ?? findFinding(state, resolved.target.id);
+      if (finding === null) {
+        throw new DomainError('NODE_NOT_FOUND', `发现不存在：${resolved.target.id}`, {
+          findingId: resolved.target.id,
+        });
+      }
+      return caseOfFinding(state, finding, options.generatedAt, bundle, queueTotal);
+    }
+    case 'decision': {
+      const decision =
+        resolved.decision ?? findDecision(state, resolved.target.id);
+      return caseOfDecision(state, decision, options.generatedAt, bundle, queueTotal);
+    }
+    case 'round': {
+      const itemId = resolved.roundItemId ?? resolved.target.id;
+      return caseOfRound(state, itemId, options.generatedAt, bundle, queueTotal);
+    }
+  }
+}
+
+/**
+ * 通用案件入口：解析任意支持的目标（提案 / 问询 / 发现 / 决定 / 回合）。
+ *
+ * 纯函数、只读：只搬运既有投影，不新增门禁、不写事件；
+ * 目标不存在 / 类型不支持时固定 NODE_NOT_FOUND / INVALID_ARGUMENT。
+ */
+export function buildCase(
+  state: ProjectState,
+  ref: string,
+  options: BuildCaseOptions,
+): Case {
+  const resolved = resolveCaseTarget(state, ref);
+  const agenda = buildAgenda(state, {
+    generatedAt: options.generatedAt,
+    limit: Number.MAX_SAFE_INTEGER,
+  });
+  return caseForTarget(
+    state,
+    resolved,
+    options,
+    agendaBundleForTarget(agenda, resolved.target),
+    agenda.bundleTotal,
+  );
 }
 
 /**
@@ -687,11 +2075,12 @@ export function buildCaseForProposal(
 }
 
 /**
- * 下一条待判断的提案案件。
+ * 下一条待判断案件。
  *
  * 复用 agenda（它再复用 inbox）：按议程固定的严重度 → 类型 → bundleId 顺序，
- * 取第一个提案 bundle；不重算严重度。没有提案时显式 empty：
- * 队列为空给出「没有待判断事实」，队列非空则说明本切片只支持提案。
+ * 取第一个可成案的 bundle；不重算严重度，也不把不支持的目标伪装成案件。
+ * 没有可成案目标时显式 empty：队列为空给出「没有待判断事实」，
+ * 队列非空则说明哪些目标类型可以成案。
  */
 export function nextCase(state: ProjectState, options: NextCaseOptions): Case {
   const agenda = buildAgenda(state, {
@@ -699,17 +2088,23 @@ export function nextCase(state: ProjectState, options: NextCaseOptions): Case {
     ...(options.version === undefined ? {} : { version: options.version }),
     limit: Number.MAX_SAFE_INTEGER,
   });
-  const bundle = agenda.bundles.find((entry) => entry.target.kind === 'proposal');
-  if (bundle === undefined) {
-    return emptyCase(
+  for (const bundle of agenda.bundles) {
+    const target = caseTargetOfBundle(bundle);
+    if (target === null) continue;
+    return caseForTarget(
       state,
-      options.generatedAt,
+      { ...resolvedTarget(target) },
+      { generatedAt: options.generatedAt },
+      bundle,
       agenda.bundleTotal,
-      agenda.bundleTotal === 0
-        ? '没有待判断事实'
-        : '待判断事实中没有提案：本切片只生成提案案件',
     );
   }
-  const proposal = findProposal(state, bundle.target.id);
-  return caseOfProposal(state, proposal, options.generatedAt, bundle, agenda.bundleTotal);
+  return emptyCase(
+    state,
+    options.generatedAt,
+    agenda.bundleTotal,
+    agenda.bundleTotal === 0
+      ? '没有待判断事实'
+      : `待判断事实中没有可成案的目标：支持 ${CASE_TARGET_KINDS.join(' / ')}`,
+  );
 }

@@ -4,12 +4,18 @@ import {
   CASE_CHECK_LIMIT,
   CASE_COMMAND_LIMIT,
   CASE_SCHEMA_VERSION,
+  buildCase,
   buildCaseForProposal,
+  createSequentialIds,
+  createSteppingClock,
+  createSystemContext,
+  execute,
   nextCase,
   type Case,
+  type Command,
   type ProjectState,
 } from '../src/index.js';
-import { addNode, catchDomainError, makeService } from './helpers.js';
+import { FIXED_START, addNode, catchDomainError, makeService } from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
@@ -66,6 +72,118 @@ function next(state: ProjectState, version?: string): Case {
     generatedAt: GENERATED_AT,
     ...(version === undefined ? {} : { version }),
   });
+}
+
+function anyCase(state: ProjectState, ref: string): Case {
+  return buildCase(state, ref, { generatedAt: GENERATED_AT });
+}
+
+function recordInquiry(
+  svc: Service,
+  overrides: Partial<Extract<Command, { type: 'record_inquiry' }>> = {},
+): string {
+  const event = svc.dispatch({
+    type: 'record_inquiry',
+    scope: 'project',
+    question: '要不要做？',
+    options: [{ label: '做' }, { label: '不做' }],
+    blocking: false,
+    ...overrides,
+  })[0]!;
+  return String(event.payload['inquiryId']);
+}
+
+function recordFinding(svc: Service): { itemId: string; findingId: string } {
+  const itemId = addNode(svc, svc.state.project.rootId, '待审查事项', {
+    status: 'in_progress',
+  });
+  svc.dispatch({
+    type: 'add_criterion',
+    nodeId: itemId,
+    description: '测试通过',
+    required: true,
+  });
+  const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+  const review = svc.dispatch({
+    type: 'record_review',
+    itemId,
+    verdict: 'reject',
+    reason: '验收不通过',
+    findings: [
+      { criterionId, status: 'fail', kind: 'evidence', note: '缺少报告' },
+    ],
+  })[0]!;
+  return { itemId, findingId: `${String(review.payload['reviewId'])}:${criterionId}` };
+}
+
+function recordDecision(svc: Service): string {
+  const itemId = addNode(svc, svc.state.project.rootId, '决定事项');
+  const event = svc.dispatch({
+    type: 'record_decision',
+    decisionId: 'decision-case',
+    title: '选择推进方式',
+    reason: '需要裁决',
+    options: [
+      {
+        key: 'safe',
+        label: '安全推进',
+        commands: [{ type: 'change_status', nodeId: itemId, to: 'in_progress' }],
+      },
+      {
+        key: 'risky',
+        label: '直接完成',
+        commands: [{ type: 'complete_node', nodeId: itemId }],
+      },
+    ],
+    recommendation: 'safe',
+  })[0]!;
+  return String(event.payload['decisionId']);
+}
+
+/** 造出同一个事项上的三类回合事实：无最终裁决、回流待处理、未确认 blocking 偏差。 */
+function roundCaseState(svc: Service): {
+  itemId: string;
+  state: ProjectState;
+  workPlanId: string;
+} {
+  const itemId = addNode(svc, svc.state.project.rootId, '回合事项', {
+    status: 'in_progress',
+  });
+  svc.dispatch({
+    type: 'add_criterion',
+    nodeId: itemId,
+    description: '可选条件',
+    required: false,
+  });
+  const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+  svc.dispatch({
+    type: 'record_work_contract',
+    itemId,
+    criteriaIds: [criterionId],
+    intent: '完成这一回合',
+    stopConditions: ['验收通过'],
+    reason: '测试契约',
+  });
+  svc.dispatch({ type: 'open_round', itemId, intent: '推进这一轮', reason: '开始' });
+
+  const revision = svc.state.project.revision;
+  const workPlanId = `work:${itemId}:${revision}`;
+  const result = execute(
+    svc.state,
+    {
+      type: 'add_progress_record',
+      nodeId: itemId,
+      kind: 'implementation',
+      content: '推进一条',
+    },
+    createSystemContext({
+      ids: createSequentialIds(),
+      clock: createSteppingClock(FIXED_START),
+      actor: { id: 'tester', type: 'user' },
+      plan: { id: workPlanId, reason: null },
+    }),
+  );
+  return { itemId, state: result.state, workPlanId };
 }
 
 describe('判断案件 case/v1', () => {
@@ -276,5 +394,221 @@ describe('判断案件 case/v1', () => {
       'proposal-a',
       'proposal-b',
     ]);
+  });
+
+  it('通用入口：目标不存在 NODE_NOT_FOUND；类型不支持固定 INVALID_ARGUMENT，不静默降级', () => {
+    const svc = makeService();
+    expect(catchDomainError(() => anyCase(svc.state, 'missing')).code).toBe('NODE_NOT_FOUND');
+    expect(catchDomainError(() => anyCase(svc.state, '  ')).code).toBe('INVALID_ARGUMENT');
+
+    const item = addNode(svc, svc.state.project.rootId, '普通事项');
+    const unsupported = catchDomainError(() => anyCase(svc.state, item));
+    expect(unsupported.code).toBe('INVALID_ARGUMENT');
+    expect(unsupported.message).toContain('不支持的目标类型：item');
+    expect(unsupported.message).toContain('proposal / inquiry / finding / decision / round');
+    expect(unsupported.details).toMatchObject({ kind: 'item', id: item });
+  });
+
+  it('问询：blocking 只是注意力；唯一推荐选项才给建议，且不自动回答', () => {
+    const svc = makeService();
+    const inquiryId = recordInquiry(svc, {
+      question: '要不要做？',
+      options: [{ label: '做', tradeoff: '成本高' }, { label: '不做' }],
+      recommendationIndex: 0,
+      blocking: true,
+    });
+
+    const result = anyCase(svc.state, inquiryId);
+    expect(result.target).toEqual({ kind: 'inquiry', id: inquiryId });
+    expect(result.proposal).toBeNull();
+    expect(result.inquiry).toMatchObject({
+      factId: `inquiry:${inquiryId}`,
+      inquiryId,
+      status: 'open',
+      blocking: true,
+      question: '要不要做？',
+      recommendationIndex: 0,
+      answer: null,
+    });
+    expect(result.inquiry!.options.map((option) => option.factId)).toEqual([
+      'inquiry-option:0',
+      'inquiry-option:1',
+    ]);
+    expect(result.inquiry!.options[0]).toMatchObject({ recommended: true, tradeoff: '成本高' });
+
+    expect(result.options.map((option) => option.key)).toEqual([
+      'answer:0',
+      'answer:1',
+      'answer-text',
+      'open',
+      'hold',
+    ]);
+    expect(result.options[0]).toMatchObject({
+      command: `rdhub inquiry answer ${inquiryId} --option 0 --reason <原因>`,
+      irreversible: false,
+    });
+    expect(result.options[0]!.consequence).toContain('blocking 只是注意力');
+    expect(result.options[0]!.consequence).toContain('不改变验收');
+
+    expect(result.recommendation).toMatchObject({
+      option: 'answer:0',
+      command: `rdhub inquiry answer ${inquiryId} --option 0 --reason <原因>`,
+    });
+    expect(result.recommendation!.reason).toContain('不自动回答');
+    expect(result.recommendation!.factIds).toEqual([
+      `inquiry:${inquiryId}`,
+      'inquiry-option:0',
+    ]);
+    expect(result.unknowns.map((unknown) => unknown.code)).toContain('blocking_attention');
+
+    // 案件只读：建议不会自己回答。
+    expect(result.inquiry!.status).toBe('open');
+    expect(result.inquiry!.answer).toBeNull();
+  });
+
+  it('问询：没有推荐下标时不给建议；已回答后不再给回答选项', () => {
+    const svc = makeService();
+    const openId = recordInquiry(svc, { question: '没有建议', options: [{ label: 'A' }] });
+    const openCase = anyCase(svc.state, openId);
+    expect(openCase.recommendation).toBeNull();
+
+    const answeredId = recordInquiry(svc, {
+      question: '会回答',
+      options: [{ label: 'A' }],
+      recommendationIndex: 0,
+    });
+    svc.dispatch({
+      type: 'answer_inquiry',
+      inquiryId: answeredId,
+      optionIndex: 0,
+      reason: '选 A',
+    });
+    const answered = anyCase(svc.state, answeredId);
+    expect(answered.inquiry!.status).toBe('answered');
+    expect(answered.inquiry!.answer).toMatchObject({ optionIndex: 0, optionLabel: 'A' });
+    expect(answered.recommendation).toBeNull();
+    expect(answered.options.map((option) => option.key)).toEqual(['open', 'hold']);
+    expect(answered.unknowns.map((unknown) => unknown.code)).toContain('already_answered');
+  });
+
+  it('发现：四种处置结论都是选项；处置不等于事项完成', () => {
+    const svc = makeService();
+    const { findingId, itemId } = recordFinding(svc);
+
+    const before = JSON.stringify(svc.state);
+    const result = anyCase(svc.state, findingId);
+    expect(JSON.stringify(svc.state)).toBe(before);
+
+    expect(result.target).toEqual({ kind: 'finding', id: findingId });
+    expect(result.finding).toMatchObject({
+      factId: `finding:${findingId}`,
+      findingId,
+      itemId,
+      status: 'open',
+      completesItem: false,
+    });
+    expect(result.options.map((option) => option.key)).toEqual([
+      'resolve:fixed',
+      'resolve:accepted',
+      'resolve:deferred',
+      'resolve:invalid',
+      'open',
+      'hold',
+    ]);
+    for (const option of result.options.slice(0, 4)) {
+      expect(option.command).toContain(`rdhub finding resolve ${findingId}`);
+      expect(option.irreversible).toBe(false);
+      expect(option.consequence).toContain('不等于事项完成');
+    }
+    expect(result.options[2]!.command).toContain('--review-at <YYYY-MM-DD>');
+    expect(result.recommendation).toMatchObject({ option: 'open' });
+    expect(result.recommendation!.reason).toContain('不等于事项完成');
+  });
+
+  it('决定：裁决标为人专属；含不可逆命令的选项只给转提案提示', () => {
+    const svc = makeService();
+    const decisionId = recordDecision(svc);
+
+    const result = anyCase(svc.state, decisionId);
+    expect(result.target).toEqual({ kind: 'decision', id: decisionId });
+    expect(result.decision).toMatchObject({
+      factId: `decision:${decisionId}`,
+      decisionId,
+      status: 'open',
+      recommendation: 'safe',
+    });
+    expect(result.decision!.options.map((option) => option.factId)).toEqual([
+      'decision-option:safe',
+      'decision-option:risky',
+    ]);
+
+    const safe = result.options.find((option) => option.key === 'decide:safe')!;
+    const risky = result.options.find((option) => option.key === 'decide:risky')!;
+    expect(safe).toMatchObject({
+      command: `rdhub decide resolve ${decisionId} --option safe --reason <原因>`,
+      humanOnly: true,
+      irreversible: false,
+    });
+    expect(risky).toMatchObject({ command: null, humanOnly: true, irreversible: true });
+    expect(risky.consequence).toContain('转提案');
+    expect(risky.consequence).toContain('rdhub decide propose --from <文件>');
+    expect(risky.consequence).not.toContain('rdhub decide resolve');
+
+    expect(result.recommendation).toMatchObject({ option: 'decide:safe' });
+    expect(result.recommendation!.option).not.toBe('decide:risky');
+    expect(result.unknowns.map((unknown) => unknown.code)).toContain('irreversible_option');
+  });
+
+  it('回合：无最终裁决、回流待处理、未确认 blocking 偏差各自成事实；建议不 accept', () => {
+    const svc = makeService();
+    const { itemId, state, workPlanId } = roundCaseState(svc);
+
+    const result = anyCase(state, `round:${itemId}`);
+    expect(result.target).toEqual({ kind: 'round', id: itemId });
+    expect(result.round).toMatchObject({
+      factId: `round:${itemId}`,
+      itemId,
+      verdict: 'continue',
+      noFinalVerdict: true,
+    });
+    expect(result.round!.openRound).not.toBeNull();
+    expect(result.round!.pendingHandoffs).toContain(`handoff:${itemId}:${workPlanId.split(':').at(-1)}`);
+    expect(result.round!.blockingUnacknowledged).toBeGreaterThan(0);
+
+    const kinds = result.round!.judgments.map((judgment) => judgment.kind);
+    expect(kinds).toContain('no_final_verdict');
+    expect(kinds).toContain('handoff_pending');
+    expect(kinds).toContain('blocking_deviation');
+    expect(
+      result.round!.judgments
+        .filter((judgment) => judgment.kind === 'blocking_deviation')
+        .every((judgment) => judgment.acknowledged === false),
+    ).toBe(true);
+
+    expect(result.options.map((option) => option.key)).toEqual([
+      'round-close',
+      'work:accept',
+      'work:rework',
+      'work:redirect',
+      'open',
+      'hold',
+    ]);
+    expect(result.options.find((option) => option.key === 'work:accept')).toMatchObject({
+      irreversible: true,
+      humanOnly: true,
+    });
+    expect(result.recommendation).toMatchObject({ option: 'open', command: `rdhub work ${result.round!.itemName}` });
+    expect(result.recommendation!.option).not.toBe('work:accept');
+    expect(result.recommendation!.reason).toContain('不自动 accept');
+  });
+
+  it('下一条：没有提案时按议程顺序取问询 / 决定，不退回提案切片', () => {
+    const inquirySvc = makeService();
+    const inquiryId = recordInquiry(inquirySvc, { question: '只有一个问询' });
+    expect(next(inquirySvc.state).target).toEqual({ kind: 'inquiry', id: inquiryId });
+
+    const decisionSvc = makeService();
+    const decisionId = recordDecision(decisionSvc);
+    expect(next(decisionSvc.state).target).toEqual({ kind: 'decision', id: decisionId });
   });
 });
