@@ -38,6 +38,14 @@ import {
 } from './delegation.js';
 import { ProjectCalculator } from './derived.js';
 import { DomainError, type ErrorCode } from './errors.js';
+import {
+  EXPERIENCE_COVER_LIMIT_MAX,
+  buildCoverContext,
+  buildCoverProposalCommand,
+  type CoverContext,
+  type CoverProposalFinding,
+  type ExperienceScenarioInput,
+} from './experience-cover.js';
 import { childItemIds, descendantItemIds, itemParentId } from './graph.js';
 import { buildHandoff, defaultFocusVersionId, type Handoff } from './handoff.js';
 import { buildIntakeContext } from './intake.js';
@@ -93,6 +101,12 @@ export interface AgentToolBackend {
   getState(): Promise<ProjectState>;
   dispatch(command: Command, expectedRevision?: number): Promise<AgentToolDispatchResult>;
   now(): string;
+  /**
+   * 体验场景来源（experience-scenarios 描述性数据）。
+   *
+   * 省略表示后端不提供：cover 工具必须显式报错，绝不把不可用当成空覆盖。
+   */
+  listExperienceScenarios?(): Promise<readonly ExperienceScenarioInput[]>;
 }
 
 export interface AgentToolDefinition {
@@ -223,6 +237,24 @@ export interface ProposeVerificationOutput {
   eventIds: string[];
 }
 
+/** 覆盖提案输出：只搬运 cover propose 的摘要；不暴露任何裁决字段。 */
+export interface ProposeCoverOutput {
+  /** 恒为 true：本工具只成案，不执行内嵌命令，也不批准 / 应用。 */
+  proposalOnly: true;
+  revision: number | null;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  versionId: string;
+  blocking: number;
+  warning: number;
+  operations: number;
+  findings: CoverProposalFinding[];
+  diff: ProposalDiffSummary;
+  eventIds: string[];
+}
+
 /** 最近一次代批的摘要：只搬运 delegation/v1 台账字段。 */
 export interface DelegationContextApproval {
   proposalId: string;
@@ -328,6 +360,8 @@ const CHALLENGE_CONTEXT_NAME = 'challenge_context';
 const PROPOSE_CHALLENGE_NAME = 'propose_challenge';
 const VERIFICATION_CONTEXT_NAME = 'verification_context';
 const PROPOSE_VERIFICATION_NAME = 'propose_verification';
+const COVER_CONTEXT_NAME = 'cover_context';
+const PROPOSE_COVER_NAME = 'propose_cover';
 
 const NEXT_WORK_DEFAULT_LIMIT = 10;
 const NEXT_WORK_MAX_LIMIT = 50;
@@ -853,6 +887,50 @@ export function listAgentTools(): AgentToolDefinition[] {
           draft: {
             type: 'object',
             description: `验证草案对象（${VERIFICATION_DRAFT_SCHEMA_VERSION}：{ schemaVersion, item, reason, intent?, baseRevision?, proposalId?, planId?, operations }，operations 最多 ${VERIFICATION_DRAFT_OPERATION_LIMIT} 条）。`,
+          },
+          dryRun: {
+            type: 'boolean',
+            description: '为 true 时只校验并返回摘要，不写入提案。',
+          },
+        },
+        required: ['draft'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: COVER_CONTEXT_NAME,
+      description:
+        '读取体验覆盖上下文 cover-context/v1：版本交付 / 预期、场景 → 目标 → 事项 → 条件 / 检查 → 观察的只读链路、缺口与启发式关闭建议、稳定事实索引（草案 refs 只能引用 facts[].ref）与 cover-draft/v1 草案合同。只读；与 CLI `rdhub cover context` 同源，只调用 buildCoverContext。不写库、不产生事件、不改 revision，也不进入任何门禁。场景不可用时显式报错，绝不返回空覆盖。limit 只截断各节并保留全量计数。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          version: {
+            type: 'string',
+            minLength: 1,
+            description: '版本 id 或唯一名称。',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: EXPERIENCE_COVER_LIMIT_MAX,
+            description: `每节条数上限（1..${EXPERIENCE_COVER_LIMIT_MAX} 的整数）；省略时使用 experience-cover/v1 默认值。`,
+          },
+        },
+        required: ['version'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: PROPOSE_COVER_NAME,
+      description:
+        '把 cover-draft/v1 落成提案：结构 / 长度由 core 解析，基线、refs 与场景绑定对照同一 cover-context/v1 校验，再复用命令层 checkPlan / simulatePlan 预演，只构造一条 record_proposal（内嵌白名单 record_inquiry / record_experience / record_requirement）并交给命令层写入。只写提案，不执行内嵌命令，不批准、不应用，也不暴露批准 / 应用 / 场景写入 / 完成 / 裁决入口；批准与应用仍由人完成。场景不可用时显式报错，绝不按空场景校验。dryRun 时只校验并返回摘要，不写入。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          draft: {
+            type: 'object',
+            description:
+              '覆盖草案对象（cover-draft/v1：{ schemaVersion, version（或 versionId）, baseRevision, reason, intent?, proposalId?, planId?, operations }）。',
           },
           dryRun: {
             type: 'boolean',
@@ -2343,6 +2421,135 @@ async function proposeVerification(
 }
 
 /**
+ * 读取体验场景：后端不支持或响应不是数组时显式拒绝。
+ *
+ * 场景不可用不等于「没有场景」：绝不静默降级为空覆盖。
+ */
+async function experienceScenarios(
+  backend: AgentToolBackend,
+  tool: string,
+): Promise<readonly ExperienceScenarioInput[]> {
+  const read = backend.listExperienceScenarios;
+  if (read === undefined) {
+    throw new DomainError(
+      'INVALID_CONFIG',
+      '当前后端不提供体验场景：拒绝把不可用当作空覆盖',
+      { tool, capability: 'experience_scenarios' },
+    );
+  }
+  const scenarios = await read.call(backend);
+  if (!Array.isArray(scenarios)) {
+    throw new DomainError(
+      'INVALID_CONFIG',
+      '体验场景响应不是数组：拒绝当作空场景',
+      { tool, capability: 'experience_scenarios' },
+    );
+  }
+  return scenarios;
+}
+
+/** 覆盖上下文：只读复用 cover-context/v1，不写库、不产生事件。 */
+async function coverContext(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<CoverContext> {
+  const tool = COVER_CONTEXT_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['version', 'limit'], tool);
+
+  const version = requireNonEmptyString(args['version'], 'version', tool);
+  const limit = optionalPositiveInteger(
+    args['limit'],
+    'limit',
+    tool,
+    EXPERIENCE_COVER_LIMIT_MAX,
+  );
+
+  const state = await backend.getState();
+  const scenarios = await experienceScenarios(backend, tool);
+  return buildCoverContext(state, version, scenarios, {
+    generatedAt: state.project.updatedAt,
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+/**
+ * 覆盖提案：只构造并（可选）写入一条 record_proposal。
+ *
+ * 不执行内嵌命令，不批准、不应用；场景不可用时显式报错。
+ */
+async function proposeCover(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeCoverOutput> {
+  const tool = PROPOSE_COVER_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['draft', 'dryRun'], tool);
+  if (args['draft'] === undefined) {
+    throw new DomainError('INVALID_ARGUMENT', 'draft 必填', { tool, field: 'draft' });
+  }
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', {
+      tool,
+      field: 'dryRun',
+    });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const scenarios = await experienceScenarios(backend, tool);
+  const context = agentSystemContext(backend);
+  const built = buildCoverProposalCommand(
+    state,
+    { draft: args['draft'], proposalId: context.ids.next('proposal'), scenarios },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        versionId: built.versionId,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  const summary = {
+    proposalOnly: true as const,
+    dryRun,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    versionId: built.versionId,
+    blocking: built.blocking,
+    warning: built.warning,
+    operations: built.operationCount,
+    findings: built.findings,
+    diff: built.diff,
+  };
+  if (dryRun) {
+    return { ...summary, revision: null, eventIds: [] };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ...summary,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
+/**
  * 调用 Agent 工具：领域拒绝以 DomainError 抛出，由协议层转成工具错误内容。
  */
 export async function callAgentTool(
@@ -2383,6 +2590,10 @@ export async function callAgentTool(
       return verificationContextTool(backend, input);
     case PROPOSE_VERIFICATION_NAME:
       return proposeVerification(backend, input);
+    case COVER_CONTEXT_NAME:
+      return coverContext(backend, input);
+    case PROPOSE_COVER_NAME:
+      return proposeCover(backend, input);
     default:
       throw new DomainError('INVALID_ARGUMENT', `未知工具：${name}`, { tool: name });
   }

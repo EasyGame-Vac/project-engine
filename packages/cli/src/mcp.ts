@@ -3453,6 +3453,7 @@ export function createHubAgentBackend(
 ): AgentToolBackend {
   return {
     getState: () => client.getState(projectId),
+    listExperienceScenarios: () => client.listExperienceScenarios(projectId),
     async dispatch(command, expectedRevision): Promise<AgentToolDispatchResult> {
       const result = await client.command(projectId, command, expectedRevision);
       const events = Array.isArray(result.events) ? result.events : [];

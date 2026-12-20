@@ -13,6 +13,7 @@ import {
   CONVERGE_STAGES,
   CONVERGE_STAGE_LIMIT,
   CONVERGE_STAGE_LIMIT_MAX,
+  COVER_DRAFT_SCHEMA_VERSION,
   DECISION_DRAFT_SCHEMA_VERSION,
   DELEGATION_FORBIDDEN_COMMANDS,
   DELEGATION_GRANT_CODES,
@@ -35,6 +36,7 @@ import {
   buildCaptureContext,
   buildCase,
   buildConverge,
+  buildCoverContext,
   buildDeliveryJudgment,
   buildDecisionContext,
   buildExperienceContext,
@@ -60,6 +62,7 @@ import {
   type AgentToolBackend,
   type AgentToolDispatchResult,
   type Command,
+  type ExperienceScenarioInput,
   type ProjectState,
 } from '@project-engine/core';
 import { commandRequestSchema } from '@project-engine/schema';
@@ -367,7 +370,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定四十八个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定五十一个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -395,6 +398,8 @@ describe('MCP stdio 协议帧', () => {
       'propose_challenge',
       'verification_context',
       'propose_verification',
+      'cover_context',
+      'propose_cover',
       'get_scope_context',
       'record_scope_decision',
       'review_draft',
@@ -590,6 +595,27 @@ describe('MCP stdio 协议帧', () => {
     expect(
       tools.map((tool) => String(tool['name'])).filter((name) => name.includes('verification')),
     ).toEqual(['verification_context', 'propose_verification']);
+    const coverContext = tools.find((tool) => tool['name'] === 'cover_context')!;
+    expect(coverContext['description']).toContain('只读');
+    expect(coverContext['description']).toContain('不写库');
+    expect(coverContext['description']).toContain('场景不可用时显式报错');
+    expect(
+      Object.keys((coverContext['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['version', 'limit']);
+    const proposeCover = tools.find((tool) => tool['name'] === 'propose_cover')!;
+    expect(proposeCover['description']).toContain('record_proposal');
+    expect(proposeCover['description']).toContain('不批准');
+    expect(proposeCover['description']).toContain('不应用');
+    expect(proposeCover['description']).toContain('场景不可用时显式报错');
+    expect(
+      Object.keys((proposeCover['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['draft', 'dryRun']);
+    // 只注册读 / 提案入口：没有批准、应用、场景写入、完成或裁决工具。
+    expect(
+      tools
+        .map((tool) => String(tool['name']))
+        .filter((name) => /^(approve|apply|complete|resolve|record)_cover$|^cover_(write|approve|apply)$/.test(name)),
+    ).toEqual([]);
   });
 
   it('judge_item 与 core buildJudgment 同源：非 review 明确 null，review 给出请求且只读', async () => {
@@ -2549,6 +2575,229 @@ describe('MCP 体验工具', () => {
       id: 10,
       error: { code: JSON_RPC_ERROR_CODES.invalidParams },
     });
+  });
+});
+
+describe('MCP 覆盖工具', () => {
+  /** 在默认项目上准备一个场景，并给后端接上 experience-scenarios 来源。 */
+  function makeCoverProject() {
+    const project = makeScopeProject();
+    const { svc, versionId, goalId, itemId } = project;
+    svc.dispatch({ type: 'link_goal_item', goalId, nodeId: itemId });
+    const scenarios: ExperienceScenarioInput[] = [
+      { id: 'sc-login', versionId, title: '登录', goalIds: [goalId] },
+    ];
+    const backend: AgentToolBackend = {
+      ...project.backend,
+      listExperienceScenarios: async () => scenarios,
+    };
+    return { ...project, backend, scenarios };
+  }
+
+  function coverDraft(
+    version: string,
+    baseRevision: number,
+    operations: unknown[],
+  ): Record<string, unknown> {
+    return {
+      schemaVersion: COVER_DRAFT_SCHEMA_VERSION,
+      version,
+      baseRevision,
+      reason: '补齐体验覆盖缺口',
+      operations,
+    };
+  }
+
+  function experienceOp(): Record<string, unknown> {
+    return {
+      type: 'record_experience',
+      scenarioKey: 'sc-login',
+      title: '登录',
+      expectation: '能登录',
+      description: '实际登录成功',
+      outcome: 'pass',
+    };
+  }
+
+  it('cover_context 与 buildCoverContext 同源：只读，不产生事件、不推进 revision', async () => {
+    const { svc, backend, dispatch, versionId, scenarios } = makeCoverProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildCoverContext(svc.state, versionId, scenarios, {
+          generatedAt: svc.state.project.updatedAt,
+        }),
+      ),
+    ) as Record<string, unknown>;
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'cover_context', { version: versionId }, 1),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toEqual(expected);
+    expect(payload.parsed['schemaVersion']).toBe('cover-context/v1');
+    expect(payload.parsed['eventSourced']).toBe(false);
+    expect(payload.parsed['boundary']).toMatchObject({ readOnly: true, writes: [] });
+    expect(payload.parsed['draft']).toMatchObject({ schemaVersion: COVER_DRAFT_SCHEMA_VERSION });
+
+    // 同一输入按名称解析也稳定；limit 只截断，不改计数。
+    const versionName = svc.state.versions[versionId]!.name;
+    const limited = toolPayload(
+      await callToolFrame(session, 'cover_context', { version: versionName, limit: 1 }, 2),
+    );
+    expect(limited.isError).toBe(false);
+    expect(limited.parsed['counts']).toEqual(expected['counts']);
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+
+    const missing = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'cover_context', arguments: {} },
+    });
+    expect(missing).toMatchObject({
+      id: 3,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+
+    const unknownArg = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'cover_context', arguments: { version: versionId, extra: true } },
+    });
+    expect(unknownArg).toMatchObject({
+      id: 4,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+  });
+
+  it('场景不可用时显式报错，不静默返回空覆盖', async () => {
+    const { backend } = makeProject();
+    const session = createMcpSession(backend);
+
+    for (const [id, name, args] of [
+      [1, 'cover_context', { version: '任意版本' }],
+      [2, 'propose_cover', { draft: coverDraft('任意版本', 0, [experienceOp()]) }],
+    ] as const) {
+      const payload = toolPayload(await callToolFrame(session, name, args, id));
+      expect(payload.isError, name).toBe(true);
+      expect(payload.parsed['code'], name).toBe('INVALID_CONFIG');
+      expect(String(payload.parsed['message']), name).toContain('场景');
+      expect(payload.parsed['details'], name).toMatchObject({
+        capability: 'experience_scenarios',
+      });
+    }
+  });
+
+  it('propose_cover dryRun 只校验不落库；写入时只有一条 record_proposal', async () => {
+    const { svc, backend, dispatch, versionId } = makeCoverProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const dry = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_cover',
+        {
+          draft: coverDraft(versionId, revision, [experienceOp()]),
+          dryRun: true,
+        },
+        1,
+      ),
+    );
+    expect(dry.isError).toBe(false);
+    expect(dry.parsed).toMatchObject({
+      proposalOnly: true,
+      dryRun: true,
+      baselineRevision: revision,
+      versionId,
+      operations: 1,
+      blocking: 0,
+      warning: 0,
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const written = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_cover',
+        { draft: coverDraft(versionId, revision, [experienceOp()]) },
+        2,
+      ),
+    );
+    expect(written.isError).toBe(false);
+    expect(written.parsed).toMatchObject({
+      proposalOnly: true,
+      dryRun: false,
+      baselineRevision: revision,
+      versionId,
+      operations: 1,
+      blocking: 0,
+      warning: 0,
+      revision: revision + 1,
+    });
+    expect(written.parsed['eventIds']).toHaveLength(1);
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.map((command) => command.type)).toEqual(['record_experience']);
+    expect(dispatch.mock.calls[0]![1]).toBe(revision);
+
+    // 只成案：内嵌命令不执行，不产生领域事件。
+    expect(svc.state.events.filter((event) => event.type === 'experience.recorded')).toHaveLength(
+      0,
+    );
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: written.parsed['proposalId'], status: 'proposed' },
+    ]);
+    expect(svc.revision).toBe(revision + 1);
+  });
+
+  it('propose_cover blocking 草案整份拒绝且不写库；未知参数是协议错误', async () => {
+    const { svc, backend, dispatch, versionId } = makeCoverProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+
+    const stale = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_cover',
+        { draft: coverDraft(versionId, revision - 1, [experienceOp()]) },
+        1,
+      ),
+    );
+    expect(stale.isError).toBe(true);
+    expect(stale.parsed['code']).toBe('PLAN_CHECK_BLOCKED');
+    expect((stale.parsed['details'] as { findings: unknown[] }).findings).toBeTruthy();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+    expect(svc.revision).toBe(revision);
+
+    const unknownArg = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'propose_cover',
+        arguments: { draft: coverDraft(versionId, revision, [experienceOp()]), apply: true },
+      },
+    });
+    expect(unknownArg).toMatchObject({
+      id: 2,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+    expect(dispatch).not.toHaveBeenCalled();
   });
 });
 
@@ -5809,14 +6058,17 @@ describe('MCP 回合工具（真实 HTTP 写入路径）', () => {
 });
 
 describe('HubClient 到 AgentToolBackend 适配', () => {
-  it('getState / dispatch / now 绑定项目 id 并保留 eventId', async () => {
+  it('getState / listExperienceScenarios / dispatch / now 绑定项目 id 并保留 eventId', async () => {
     const state = { project: { id: 'p1' } };
     const getState = vi.fn(async () => state);
+    const listExperienceScenarios = vi.fn(async () => [
+      { id: 'sc-1', versionId: 'v1', title: '登录' },
+    ]);
     const command = vi.fn(async () => ({
       revision: 7,
       events: [{ eventId: 'event-1' }, { eventId: 'event-2' }],
     }));
-    const client = { getState, command } as unknown as HubClient;
+    const client = { getState, listExperienceScenarios, command } as unknown as HubClient;
     const backend = createHubAgentBackend(client, 'p1', () => FIXED_NOW);
 
     expect(await backend.getState()).toBe(state);
@@ -5834,6 +6086,10 @@ describe('HubClient 到 AgentToolBackend 适配', () => {
       { type: 'set_progress', nodeId: 'item-1', value: 0.5, reason: '适配测试' },
       6,
     );
+    expect(await backend.listExperienceScenarios?.()).toEqual([
+      { id: 'sc-1', versionId: 'v1', title: '登录' },
+    ]);
+    expect(listExperienceScenarios).toHaveBeenCalledWith('p1');
     expect(backend.now()).toBe(FIXED_NOW);
   });
 

@@ -110,6 +110,8 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       'propose_challenge',
       'verification_context',
       'propose_verification',
+      'cover_context',
+      'propose_cover',
     ]);
     const names = new Set(first.map((tool) => tool.name));
     for (const forbidden of [
@@ -166,6 +168,13 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     expect(proposeMemory.description).toContain('不批准');
     expect(proposeMemory.description).toContain('不应用');
     expect(proposeMemory.inputSchema['required']).toEqual(['draft']);
+    const coverContext = first.find((tool) => tool.name === 'cover_context')!;
+    expect(coverContext.description).toContain('只读');
+    expect(coverContext.inputSchema['required']).toEqual(['version']);
+    const proposeCover = first.find((tool) => tool.name === 'propose_cover')!;
+    expect(proposeCover.description).toContain('不批准');
+    expect(proposeCover.description).toContain('不应用');
+    expect(proposeCover.inputSchema['required']).toEqual(['draft']);
   });
 
   it('get_project_context 输出项目名、revision 与既有 handoff/v1 投影，同输入稳定', async () => {
