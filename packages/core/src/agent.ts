@@ -77,10 +77,13 @@ import { createSystemContext, type CommandContext } from './runtime.js';
 import {
   SHIFT_DRAFT_OPERATION_LIMIT,
   SHIFT_DRAFT_SCHEMA_VERSION,
+  SHIFT_REPORT_LIMIT_MAX,
   buildShiftContext,
+  buildShiftReport,
   buildShiftStartProposal,
   type ShiftContext,
   type ShiftProposalFinding,
+  type ShiftReport,
 } from './shift.js';
 import type {
   DelegationGrantCode,
@@ -420,6 +423,7 @@ const PARALLEL_CONTEXT_NAME = 'parallel_context';
 const PROPOSE_PARALLEL_NAME = 'propose_parallel';
 const SHIFT_CONTEXT_NAME = 'shift_context';
 const PROPOSE_SHIFT_NAME = 'propose_shift';
+const SHIFT_REPORT_NAME = 'shift_report';
 
 const NEXT_WORK_DEFAULT_LIMIT = 10;
 const NEXT_WORK_MAX_LIMIT = 50;
@@ -1081,6 +1085,38 @@ export function listAgentTools(): AgentToolDefinition[] {
           },
         },
         required: ['draft'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: SHIFT_REPORT_NAME,
+      description:
+        '读取班次回执 shift-report/v1：按班次 id 或「版本 + 波次的最新已应用班次提案」定位，成员只来自该 planId 下的 work.claimed / round.opened（不从租约猜）；逐事项汇总回合窗口计数、未决项、契约偏差、验收状态、开放发现 / 问询、租约与班次之后的提案，并给固定 closeout（close_round / finish_round / continue / human_decision / blocked，只提示既有可逆命令）。只读；不写库、不关回合、不完成事项；报告是投影不是裁决，关闭回合不是完成事项。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          version: {
+            type: 'string',
+            minLength: 1,
+            description: '版本 id 或唯一名称；给了 shiftId 时可省略。',
+          },
+          wave: {
+            type: 'integer',
+            minimum: 1,
+            description: '波次（正整数）；省略时取该版本最新已应用班次。',
+          },
+          shiftId: {
+            type: 'string',
+            minLength: 1,
+            description: '班次 id（提案 id / planId，形如 shift:<版本>:w<波次>:r<revision>）。',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: SHIFT_REPORT_LIMIT_MAX,
+            description: `每节条数上限（1~${SHIFT_REPORT_LIMIT_MAX}）；省略时使用默认值。`,
+          },
+        },
         additionalProperties: false,
       },
     },
@@ -2823,6 +2859,38 @@ async function shiftContextTool(
 }
 
 /**
+ * 班次回执：只读复用 shift-report/v1，不写库、不关回合、不完成事项。
+ *
+ * 与 CLI `shift report` 同一 core 函数与同一时间注入（project.updatedAt），
+ * 同一 state 重复读取稳定。
+ */
+async function shiftReportTool(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ShiftReport> {
+  const tool = SHIFT_REPORT_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['version', 'wave', 'shiftId', 'limit'], tool);
+
+  const rawVersion = args['version'];
+  const version =
+    rawVersion === undefined ? undefined : requireNonEmptyString(rawVersion, 'version', tool);
+  const wave = optionalPositiveInteger(args['wave'], 'wave', tool);
+  const rawShiftId = args['shiftId'];
+  const shiftId =
+    rawShiftId === undefined ? undefined : requireNonEmptyString(rawShiftId, 'shiftId', tool);
+  const limit = optionalPositiveInteger(args['limit'], 'limit', tool, SHIFT_REPORT_LIMIT_MAX);
+
+  const state = await backend.getState();
+  return buildShiftReport(state, {
+    ...(version === undefined ? {} : { version }),
+    ...(wave === undefined ? {} : { wave }),
+    ...(shiftId === undefined ? {} : { id: shiftId }),
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+/**
  * 班次提案：只构造并（可选）写入一条 record_proposal。
  *
  * 不执行内嵌命令，不认领、不交还、不批准、不应用、不裁决。
@@ -2949,6 +3017,8 @@ export async function callAgentTool(
       return proposeParallel(backend, input);
     case SHIFT_CONTEXT_NAME:
       return shiftContextTool(backend, input);
+    case SHIFT_REPORT_NAME:
+      return shiftReportTool(backend, input);
     case PROPOSE_SHIFT_NAME:
       return proposeShift(backend, input);
     default:

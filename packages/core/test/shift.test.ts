@@ -5,6 +5,10 @@ import {
   SHIFT_DRAFT_OPERATIONS,
   SHIFT_DRAFT_SCHEMA_VERSION,
   SHIFT_FACT_KINDS,
+  SHIFT_REPORT_BOUNDARY_STATEMENT,
+  SHIFT_REPORT_CLOSEOUT_CODES,
+  SHIFT_REPORT_LIMIT,
+  SHIFT_REPORT_SCHEMA_VERSION,
   WORK_SHIFT_BOUNDARY_STATEMENT,
   WORK_SHIFT_DECISION_CODES,
   WORK_SHIFT_LIMIT,
@@ -12,9 +16,11 @@ import {
   WORK_SHIFT_REASON_CODES,
   WORK_SHIFT_SCHEMA_VERSION,
   WORK_SHIFT_STOP_CODES,
+  assertProposalApplicable,
   assertShiftDraftReferences,
   buildShiftContext,
   buildShiftPlan,
+  buildShiftReport,
   buildShiftStartProposal,
   callAgentTool,
   DomainError,
@@ -23,12 +29,12 @@ import {
   createSystemContext,
   listAgentTools,
   parseShiftDraft,
+  ProjectService,
   shiftDraftCommands,
   simulatePlan,
   type AgentToolBackend,
   type BuildWorkShiftOptions,
   type Command,
-  type ProjectService,
   type ProposeShiftOutput,
   type ShiftContext,
 } from '../src/index.js';
@@ -916,5 +922,244 @@ describe('班次成案 shift start', () => {
     const names = listAgentTools().map((tool) => tool.name);
     expect(names).toContain('shift_context');
     expect(names).toContain('propose_shift');
+  });
+});
+
+/** 把一份「认领 + 开回合」草案落成提案、批准并应用，返回可继续操作的新服务。 */
+function applyShiftProposal(svc: ProjectService, version: string, items: string[]) {
+  const draft = draftOf(
+    svc,
+    version,
+    items.flatMap((item) => [
+      {
+        type: 'claim_work',
+        item,
+        session: '班次-1',
+        ttlMinutes: 1440,
+        reason: '开工',
+      },
+      { type: 'open_round', item, intent: `实现 ${item}`, reason: '开工' },
+    ]),
+  );
+  const built = buildShiftStartProposal(svc.state, { draft }, checkContext());
+  expect(built.ok).toBe(true);
+  if (!built.ok) throw new Error('班次提案失败');
+  svc.dispatch(built.command);
+  svc.dispatch({
+    type: 'resolve_proposal',
+    proposalId: built.proposalId,
+    decision: 'approve',
+  });
+  const proposal = assertProposalApplicable(svc.state, built.proposalId);
+  const applied = simulatePlan(
+    svc.state,
+    proposal.commands,
+    createSystemContext({
+      ids: createSequentialIds(10_000),
+      clock: createSteppingClock(FIXED_START),
+      actor: { id: 'applier', type: 'user' },
+      plan: { id: proposal.planId, reason: proposal.reason },
+    }),
+  );
+  expect(applied.ok).toBe(true);
+  if (!applied.ok) throw new Error('班次应用失败');
+  const service = ProjectService.fromExport(applied.state, {
+    context: {
+      ids: createSequentialIds(100_000),
+      clock: createSteppingClock('2026-11-24T12:00:00.000Z'),
+      actor: { id: 'tester', type: 'user' },
+    },
+  });
+  return { proposal, svc: service };
+}
+
+describe('班次回执 shift-report/v1', () => {
+  it('协议、边界与 closeout code 固定；没有班次 empty、只有提案 not_started，不伪造成员', () => {
+    expect(SHIFT_REPORT_SCHEMA_VERSION).toBe('shift-report/v1');
+    expect(SHIFT_REPORT_BOUNDARY_STATEMENT).toBe(
+      '报告是投影，不是裁决；关闭回合不是完成事项。',
+    );
+    expect(SHIFT_REPORT_CLOSEOUT_CODES).toEqual([
+      'close_round',
+      'finish_round',
+      'continue',
+      'human_decision',
+      'blocked',
+    ]);
+    expect(SHIFT_REPORT_LIMIT).toBeGreaterThan(0);
+
+    const { svc, version } = setup();
+    const item = addNode(svc, version, 'A');
+    const empty = buildShiftReport(svc.state, { version: 'V0.3' });
+    expect(empty.status).toBe('empty');
+    expect(empty.shiftId).toBeNull();
+    expect(empty.proposal).toBeNull();
+    expect(empty.items.total).toBe(0);
+    expect(empty.counts.items).toBe(0);
+    expect(empty.boundary).toMatchObject({
+      advisory: true,
+      lock: false,
+      gate: false,
+      readOnly: true,
+      writes: [],
+    });
+
+    const draft = draftOf(svc, version, [{ type: 'claim_work', item, reason: '开工' }]);
+    const built = buildShiftStartProposal(svc.state, { draft }, checkContext());
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    svc.dispatch(built.command);
+
+    const notStarted = buildShiftReport(svc.state, { version: 'V0.3', wave: 1 });
+    expect(notStarted.status).toBe('not_started');
+    expect(notStarted.shiftId).toBe(built.proposalId);
+    expect(notStarted.proposal).toMatchObject({ status: 'proposed' });
+    expect(notStarted.appliedRevision).toBeNull();
+    expect(notStarted.items.total).toBe(0);
+    expect(notStarted.counts.items).toBe(0);
+    expect(notStarted.note).toContain('尚未应用');
+
+    expect(
+      catchDomainError(() => buildShiftReport(svc.state, { id: 'not-a-shift' })).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() =>
+        buildShiftReport(svc.state, { id: `shift:${version}:w1:r999` }),
+      ).code,
+    ).toBe('NODE_NOT_FOUND');
+  });
+
+  it('Demo：3 事项班次应用后 2 开 1 关、1 条未确认偏差、1 个可完成验收；closeout 只给三条可逆提示', async () => {
+    const { svc, version } = setup();
+    const a = addNode(svc, version, 'A');
+    const b = addNode(svc, version, 'B');
+    const c = addNode(svc, version, 'C');
+    const criterionA = addCriterion(svc, a, 'A 必须通过');
+    const criterionA2 = addCriterion(svc, a, 'A 仍有未满足条件');
+    const criterionB = addCriterion(svc, b, 'B 必须通过');
+    const criterionC = addCriterion(svc, c, 'C 仍未满足');
+    const criterionC2 = addCriterion(svc, c, 'C 的契约条件');
+
+    const applied = applyShiftProposal(svc, version, [a, b, c]);
+    const after = applied.svc;
+
+    // A：有契约、有证据，但契约后又有改动 → 唯一未确认偏差；另有条件未满足 → 不可完成。
+    after.dispatch({
+      type: 'submit_evidence',
+      nodeId: a,
+      uri: 'https://example.com/a',
+      criterionIds: [criterionA],
+    });
+    after.dispatch({
+      type: 'record_work_contract',
+      itemId: a,
+      criteriaIds: [criterionA],
+      intent: '完成 A',
+      stopConditions: ['条件满足'],
+      reason: '记录契约',
+    });
+    after.dispatch({
+      type: 'record_change',
+      itemId: a,
+      commit: 'abcdef1',
+      summary: '契约后的改动',
+      files: [{ path: 'packages/core/src/shift.ts' }],
+    });
+
+    // B：契约条件满足且有证据 → 可提交并收口。
+    after.dispatch({
+      type: 'submit_evidence',
+      nodeId: b,
+      uri: 'https://example.com/b',
+      criterionIds: [criterionB],
+    });
+    after.dispatch({
+      type: 'set_criterion_status',
+      nodeId: b,
+      criterionId: criterionB,
+      status: 'met',
+    });
+    after.dispatch({
+      type: 'record_work_contract',
+      itemId: b,
+      criteriaIds: [criterionB],
+      intent: '完成 B',
+      stopConditions: ['条件满足'],
+      reason: '记录契约',
+    });
+
+    // C：收口班次回合后另开一轮；契约无偏差，但仍有未满足条件 → 不可完成验收。
+    after.dispatch({ type: 'close_round', itemId: c, summary: 'C 阶段完成', reason: '收口' });
+    after.dispatch({ type: 'open_round', itemId: c, intent: '继续 C', reason: '下一轮' });
+    after.dispatch({
+      type: 'submit_evidence',
+      nodeId: c,
+      uri: 'https://example.com/c',
+      criterionIds: [criterionC2],
+    });
+    after.dispatch({
+      type: 'set_criterion_status',
+      nodeId: c,
+      criterionId: criterionC2,
+      status: 'met',
+    });
+    after.dispatch({
+      type: 'record_work_contract',
+      itemId: c,
+      criteriaIds: [criterionC2],
+      intent: '完成 C',
+      stopConditions: ['条件满足'],
+      reason: '记录契约',
+    });
+
+    const before = JSON.stringify(after.state);
+    const revision = after.revision;
+    const events = after.state.events.length;
+    const report = buildShiftReport(after.state, { version: 'V0.3', wave: 1 });
+
+    expect(report.schemaVersion).toBe(SHIFT_REPORT_SCHEMA_VERSION);
+    expect(report.status).toBe('applied');
+    expect(report.shiftId).toBe(applied.proposal.proposalId);
+    expect(report.wave).toBe(1);
+    expect(report.counts.items).toBe(3);
+    expect(report.counts.roundsOpened).toBe(3);
+    expect(report.counts.roundsClosed).toBe(1);
+    expect(report.counts.roundsOpen).toBe(2);
+    expect(report.counts.deviationsUnacknowledged).toBe(1);
+    expect(report.counts.accepted).toBe(1);
+    expect(report.counts.leases).toBe(3);
+    expect(report.closeout.entries.map((entry) => entry.code)).toEqual([
+      'close_round',
+      'finish_round',
+      'human_decision',
+    ]);
+    for (const entry of report.closeout.entries) {
+      for (const command of entry.commands) {
+        expect(command).not.toMatch(/complete|cancel|delete/);
+      }
+    }
+
+    // 同一班次重复读取稳定；不写 state、不关回合、不完成事项。
+    const again = buildShiftReport(after.state, { id: report.shiftId! });
+    expect(again).toEqual(report);
+    expect(after.revision).toBe(revision);
+    expect(after.state.events).toHaveLength(events);
+    expect(JSON.stringify(after.state)).toBe(before);
+
+    // Agent 工具与 CLI 同源，只读。
+    const viaTool = await callAgentTool(memoryBackend(after), 'shift_report', {
+      version: 'V0.3',
+      wave: 1,
+    });
+    expect(viaTool).toEqual(report);
+    expect(listAgentTools().map((tool) => tool.name)).toContain('shift_report');
+
+    // 计数全量、分节截断。
+    const limited = buildShiftReport(after.state, { version: 'V0.3', wave: 1, limit: 1 });
+    expect(limited.items.entries).toHaveLength(1);
+    expect(limited.items.total).toBe(3);
+    expect(limited.items.truncated).toBe(true);
+    expect(limited.counts.items).toBe(3);
+    expect(limited.counts.roundsOpen).toBe(2);
   });
 });

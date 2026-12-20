@@ -14,9 +14,10 @@
  * 边界：班次是建议，不是锁；提案不是执行；报告不是裁决。
  */
 import type { Command } from './commands.js';
-import { latestWorkContract } from './contract.js';
+import { latestWorkContract, type WorkReconcileDeviation } from './contract.js';
 import { ProjectCalculator } from './derived.js';
 import { DomainError } from './errors.js';
+import { openActionableFindingsFor, type FindingRecord } from './findings.js';
 import { descendantItemIds } from './graph.js';
 import {
   INQUIRY_OPTION_LABEL_MAX_LENGTH,
@@ -47,19 +48,33 @@ import {
   type WorkParallelSection,
   type WorkParallelWave,
 } from './parallel.js';
-import { type PlanCheckFinding } from './plan.js';
-import { buildRecordProposalCommand } from './proposal.js';
-import { resolveRealityItem } from './reality.js';
-import { openRoundOf } from './round.js';
+import { type PlanCheckFinding, planMetaOfEvent } from './plan.js';
+import { buildRecordProposalCommand, projectProposals } from './proposal.js';
+import { resolveRealityItem, resolveRealityVersion } from './reality.js';
+import {
+  ROUND_OPENED_EVENT_TYPE,
+  openRoundOf,
+  projectRounds,
+  type RoundRecord,
+} from './round.js';
 import type { CommandContext } from './runtime.js';
 import type {
+  ActorType,
   InquiryOptionInput,
   InquiryScope,
   LifecycleStatus,
   ProjectState,
   ProposalDiffSummary,
+  ProposalRecord,
+  ProposalStatus,
+  VersionRecord,
 } from './types.js';
-import { activeWorkLease } from './work-lease.js';
+import { buildWorkEpisode, type WorkOpenQuestion } from './work.js';
+import {
+  WORK_CLAIMED_EVENT_TYPE,
+  activeWorkLease,
+  workClaimRecordOfEvent,
+} from './work-lease.js';
 
 /** 班次建议的协议版本；字段一旦发布就向后兼容，只能新增。 */
 export const WORK_SHIFT_SCHEMA_VERSION = 'work-shift/v1' as const;
@@ -2024,5 +2039,965 @@ export function buildShiftStartProposal(
     command: built.command,
     commands,
     diff: built.diff,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 班次回执 shift-report/v1：回答「这一班留下了什么」
+// ---------------------------------------------------------------------------
+
+/** 班次回执的协议版本；字段一旦发布就向后兼容，只能新增。 */
+export const SHIFT_REPORT_SCHEMA_VERSION = 'shift-report/v1' as const;
+
+/** 每节默认条目上限；与班次建议共用同一套上限。 */
+export const SHIFT_REPORT_LIMIT = WORK_SHIFT_LIMIT;
+
+/** 每节条目上限的最大值。 */
+export const SHIFT_REPORT_LIMIT_MAX = WORK_SHIFT_LIMIT_MAX;
+
+/** 固定的边界声明：报告只是投影，永远不是裁决。 */
+export const SHIFT_REPORT_BOUNDARY_STATEMENT =
+  '报告是投影，不是裁决；关闭回合不是完成事项。' as const;
+
+/**
+ * 固定的 closeout code 顺序。
+ *
+ * 只提示既有可逆命令：收口 / 提交并收口 / 继续 / 人判断 / 阻塞；
+ * 永不建议完成、取消或删除。
+ */
+export const SHIFT_REPORT_CLOSEOUT_CODES = [
+  'close_round',
+  'finish_round',
+  'continue',
+  'human_decision',
+  'blocked',
+] as const;
+
+export type ShiftReportCloseoutCode = (typeof SHIFT_REPORT_CLOSEOUT_CODES)[number];
+
+/** 回执状态：没有班次 / 只有提案未应用 / 已应用。 */
+export type ShiftReportStatus = 'empty' | 'not_started' | 'applied';
+
+/** 回执边界：仍是建议不是锁；额外声明只读、无写入。 */
+export interface ShiftReportBoundary extends Omit<WorkParallelBoundary, 'statement'> {
+  statement: typeof SHIFT_REPORT_BOUNDARY_STATEMENT;
+  readOnly: true;
+  writes: readonly [];
+}
+
+/** 定位到的班次提案摘要；字段全部来自 proposal 投影。 */
+export interface ShiftReportProposal {
+  proposalId: string;
+  planId: string;
+  status: ProposalStatus;
+  baselineRevision: number;
+  projectRevision: number;
+  appliedRevision: number | null;
+  reason: string;
+  intent: string | null;
+  commandCount: number;
+}
+
+/** 开放回合的窗口摘要；窗口计数来自 round/v1。 */
+export interface ShiftReportRoundEntry {
+  roundId: string;
+  open: boolean;
+  openedRevision: number;
+  closedRevision: number | null;
+  /** 窗口内固定事实总数。 */
+  facts: number;
+}
+
+/** 单个班次成员的回合汇总。 */
+export interface ShiftReportItemRounds {
+  opened: number;
+  closed: number;
+  open: number;
+  facts: number;
+  entries: ShiftReportRoundEntry[];
+}
+
+/** 单个成员的契约偏差计数；条目本身原样来自 reconcile/v1。 */
+export interface ShiftReportItemDeviations {
+  total: number;
+  blocking: number;
+  unacknowledged: number;
+  blockingUnacknowledged: number;
+}
+
+/** 单个成员的验收现状；直接复用 ProjectCalculator 的验收口径。 */
+export interface ShiftReportItemAcceptance {
+  accepted: boolean;
+  criteria: number;
+  required: number;
+  met: number;
+  unmetRequired: string[];
+  reasons: string[];
+}
+
+/** 一条有效租约；是事实，不是成员依据。 */
+export interface ShiftReportLeaseEntry {
+  itemId: string;
+  leaseId: string;
+  holder: string;
+  holderType: ActorType;
+  session: string;
+  expiresAt: string;
+}
+
+/** 单个成员：成员事实只来自班次 planId 下的 work.claimed / round.opened。 */
+export interface ShiftReportItem {
+  itemId: string;
+  /** 事项不存在或已删除时为 null，不伪造名称。 */
+  itemName: string | null;
+  status: LifecycleStatus | null;
+  sources: { claimed: number; roundsOpened: number };
+  rounds: ShiftReportItemRounds;
+  /** 未决问题数；事项不可读时为 null。 */
+  pending: number | null;
+  deviations: ShiftReportItemDeviations | null;
+  acceptance: ShiftReportItemAcceptance | null;
+  lease: ShiftReportLeaseEntry | null;
+  findings: number;
+  inquiries: number;
+  proposalsAfter: number;
+}
+
+/** 一条未决问题；字段原样来自 work/v1。 */
+export interface ShiftReportPendingEntry extends WorkOpenQuestion {
+  itemId: string;
+}
+
+/** 一条未确认契约偏差；字段原样来自 reconcile/v1，只追加事项 id。 */
+export interface ShiftReportDeviationEntry extends WorkReconcileDeviation {
+  itemId: string;
+}
+
+/** 一条开放发现；字段原样来自 finding/v1。 */
+export interface ShiftReportFindingEntry {
+  itemId: string;
+  findingId: string;
+  criterionId: string;
+  findingStatus: FindingRecord['findingStatus'];
+  note: string;
+}
+
+/** 一条开放问询；字段原样来自 inquiry/v1。 */
+export interface ShiftReportInquiryEntry {
+  inquiryId: string;
+  scope: InquiryScope;
+  scopeId: string | null;
+  question: string;
+  blocking: boolean;
+}
+
+/** 班次之后记录的提案。 */
+export interface ShiftReportProposalAfter {
+  proposalId: string;
+  planId: string;
+  status: ProposalStatus;
+  baselineRevision: number;
+  projectRevision: number;
+  appliedRevision: number | null;
+}
+
+/** 一条固定 closeout 提示。 */
+export interface ShiftReportCloseout {
+  code: ShiftReportCloseoutCode;
+  message: string;
+  itemIds: string[];
+  /** 既有可逆命令模板；永不包含完成 / 取消 / 删除。 */
+  commands: string[];
+}
+
+/** 全量计数；分节截断不影响这里。 */
+export interface ShiftReportCounts {
+  items: number;
+  claimed: number;
+  roundsOpened: number;
+  roundsClosed: number;
+  roundsOpen: number;
+  pending: number;
+  deviations: number;
+  deviationsBlocking: number;
+  deviationsUnacknowledged: number;
+  accepted: number;
+  findings: number;
+  inquiries: number;
+  inquiriesBlocking: number;
+  leases: number;
+  proposalsAfter: number;
+  closeout: number;
+}
+
+/** shift-report/v1 固定输出。 */
+export interface ShiftReport {
+  schemaVersion: typeof SHIFT_REPORT_SCHEMA_VERSION;
+  projectId: string;
+  revision: number;
+  generatedAt: string;
+  now: string;
+  status: ShiftReportStatus;
+  boundary: ShiftReportBoundary;
+  version: { id: string; name: string } | null;
+  wave: number | null;
+  shiftId: string | null;
+  proposal: ShiftReportProposal | null;
+  appliedRevision: number | null;
+  /** 状态说明：empty / not_started 明确说明，不伪造成员。 */
+  note: string | null;
+  counts: ShiftReportCounts;
+  items: WorkParallelSection<ShiftReportItem>;
+  pending: WorkParallelSection<ShiftReportPendingEntry>;
+  deviations: WorkParallelSection<ShiftReportDeviationEntry>;
+  findings: WorkParallelSection<ShiftReportFindingEntry>;
+  inquiries: WorkParallelSection<ShiftReportInquiryEntry>;
+  leases: WorkParallelSection<ShiftReportLeaseEntry>;
+  after: WorkParallelSection<ShiftReportProposalAfter>;
+  closeout: WorkParallelSection<ShiftReportCloseout>;
+  limit: number;
+}
+
+export interface BuildShiftReportOptions {
+  /** 版本 id 或唯一名称；给了 id 时可省略。 */
+  version?: string;
+  /** 波次；缺省取该版本最新已应用班次（没有已应用时取最新提案）。 */
+  wave?: number;
+  /** 精确班次 id（提案 id / planId）。 */
+  id?: string;
+  /** 每节条目上限；默认 SHIFT_REPORT_LIMIT，最大 SHIFT_REPORT_LIMIT_MAX。 */
+  limit?: number;
+  /** 投影生成时间；缺省 project.updatedAt。 */
+  generatedAt?: string;
+  /** 租约过期判断时间；缺省等于 generatedAt，保证同一 state 重复读取稳定。 */
+  now?: string;
+}
+
+const SHIFT_REPORT_ID_PATTERN = /^shift:(.+):w(\d+):r(\d+)$/;
+
+interface ParsedShiftReportId {
+  versionId: string;
+  wave: number;
+  revision: number;
+}
+
+interface IndexedShiftReportProposal {
+  proposal: ProposalRecord;
+  parsed: ParsedShiftReportId;
+}
+
+interface LocatedShiftReport {
+  status: ShiftReportStatus;
+  version: VersionRecord;
+  wave: number | null;
+  proposal: ProposalRecord | null;
+}
+
+function normalizeReportTime(value: string, field: string): string {
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) {
+    throw new DomainError('INVALID_ARGUMENT', `${field} 不是合法时间：${String(value)}`, {
+      [field]: value,
+    });
+  }
+  return new Date(time).toISOString();
+}
+
+function shiftReportBoundary(): ShiftReportBoundary {
+  return {
+    advisory: true,
+    lock: false,
+    gate: false,
+    statement: SHIFT_REPORT_BOUNDARY_STATEMENT,
+    readOnly: true,
+    writes: [],
+  };
+}
+
+function emptyReportSection<T>(): WorkParallelSection<T> {
+  return { entries: [], total: 0, truncated: false };
+}
+
+function emptyShiftReportCounts(): ShiftReportCounts {
+  return {
+    items: 0,
+    claimed: 0,
+    roundsOpened: 0,
+    roundsClosed: 0,
+    roundsOpen: 0,
+    pending: 0,
+    deviations: 0,
+    deviationsBlocking: 0,
+    deviationsUnacknowledged: 0,
+    accepted: 0,
+    findings: 0,
+    inquiries: 0,
+    inquiriesBlocking: 0,
+    leases: 0,
+    proposalsAfter: 0,
+    closeout: 0,
+  };
+}
+
+function parseShiftReportId(id: string): ParsedShiftReportId {
+  const match = SHIFT_REPORT_ID_PATTERN.exec(id.trim());
+  if (match === null) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `不是班次 id：${id}（期望 shift:<版本>:w<波次>:r<revision>）`,
+      { shiftId: id },
+    );
+  }
+  const wave = Number(match[2]);
+  const revision = Number(match[3]);
+  if (!Number.isInteger(wave) || wave < 1) {
+    throw new DomainError('INVALID_ARGUMENT', `班次 id 的波次必须是正整数：${id}`, {
+      shiftId: id,
+      wave: match[2],
+    });
+  }
+  return { versionId: match[1]!, wave, revision };
+}
+
+/** 只索引 shift:<版本>:w<波次>:r<revision> 形态的提案；其它提案不参与班次定位。 */
+function indexedShiftReportProposals(state: ProjectState): IndexedShiftReportProposal[] {
+  return projectProposals(state).flatMap((proposal) => {
+    const match = SHIFT_REPORT_ID_PATTERN.exec(proposal.proposalId);
+    if (match === null) return [];
+    const wave = Number(match[2]);
+    const revision = Number(match[3]);
+    if (!Number.isInteger(wave) || wave < 1) return [];
+    return [{ proposal, parsed: { versionId: match[1]!, wave, revision } }];
+  });
+}
+
+function latestShiftReportProposal(
+  entries: readonly IndexedShiftReportProposal[],
+): IndexedShiftReportProposal | null {
+  return (
+    [...entries].sort(
+      (left, right) =>
+        right.proposal.projectRevision - left.proposal.projectRevision ||
+        compareText(left.proposal.proposalId, right.proposal.proposalId),
+    )[0] ?? null
+  );
+}
+
+/**
+ * 定位班次：--id 精确优先；否则在「版本 + 波次」内取最新已应用提案，
+ * 没有已应用时取最新提案（状态为 not_started）。没有提案时显式 empty。
+ */
+function locateShiftReport(
+  state: ProjectState,
+  options: { version?: string; wave?: number; id?: string },
+): LocatedShiftReport {
+  const indexed = indexedShiftReportProposals(state);
+
+  if (options.id !== undefined) {
+    const parsed = parseShiftReportId(options.id);
+    const version = resolveRealityVersion(state, options.version ?? parsed.versionId);
+    if (version.id !== parsed.versionId) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `班次 id 与版本不一致：${options.id} 属于 ${parsed.versionId}，但指定了 ${version.id}`,
+        { shiftId: options.id, versionId: version.id, shiftVersionId: parsed.versionId },
+      );
+    }
+    if (options.wave !== undefined && options.wave !== parsed.wave) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `班次 id 与波次不一致：${options.id} 是第 ${parsed.wave} 波，但指定了第 ${options.wave} 波`,
+        { shiftId: options.id, wave: options.wave, shiftWave: parsed.wave },
+      );
+    }
+    const match = indexed.find(
+      (entry) =>
+        entry.proposal.proposalId === options.id || entry.proposal.planId === options.id,
+    );
+    if (match === undefined) {
+      throw new DomainError('NODE_NOT_FOUND', `班次提案不存在：${options.id}`, {
+        shiftId: options.id,
+      });
+    }
+    return {
+      status: match.proposal.status === 'applied' ? 'applied' : 'not_started',
+      version,
+      wave: parsed.wave,
+      proposal: match.proposal,
+    };
+  }
+
+  if (options.version === undefined) {
+    throw new DomainError('INVALID_ARGUMENT', '必须给出版本引用或班次 id', {});
+  }
+  const version = resolveRealityVersion(state, options.version);
+  const candidates = indexed.filter(
+    (entry) =>
+      entry.parsed.versionId === version.id &&
+      (options.wave === undefined || entry.parsed.wave === options.wave),
+  );
+  if (candidates.length === 0) {
+    return { status: 'empty', version, wave: options.wave ?? null, proposal: null };
+  }
+  const applied = candidates.filter((entry) => entry.proposal.status === 'applied');
+  const chosen = latestShiftReportProposal(applied.length > 0 ? applied : candidates)!;
+  return {
+    status: chosen.proposal.status === 'applied' ? 'applied' : 'not_started',
+    version,
+    wave: chosen.parsed.wave,
+    proposal: chosen.proposal,
+  };
+}
+
+function shiftReportProposalOf(proposal: ProposalRecord): ShiftReportProposal {
+  return {
+    proposalId: proposal.proposalId,
+    planId: proposal.planId,
+    status: proposal.status,
+    baselineRevision: proposal.baselineRevision,
+    projectRevision: proposal.projectRevision,
+    appliedRevision: proposal.appliedRevision,
+    reason: proposal.reason,
+    intent: proposal.intent ?? null,
+    commandCount: proposal.commands.length,
+  };
+}
+
+function emptyShiftReport(input: {
+  state: ProjectState;
+  limit: number;
+  generatedAt: string;
+  now: string;
+  status: ShiftReportStatus;
+  version: VersionRecord | null;
+  wave: number | null;
+  proposal: ProposalRecord | null;
+  note: string;
+}): ShiftReport {
+  return {
+    schemaVersion: SHIFT_REPORT_SCHEMA_VERSION,
+    projectId: input.state.project.id,
+    revision: input.state.project.revision,
+    generatedAt: input.generatedAt,
+    now: input.now,
+    status: input.status,
+    boundary: shiftReportBoundary(),
+    version:
+      input.version === null
+        ? null
+        : { id: input.version.id, name: input.version.name },
+    wave: input.wave,
+    shiftId: input.proposal?.proposalId ?? null,
+    proposal: input.proposal === null ? null : shiftReportProposalOf(input.proposal),
+    appliedRevision: null,
+    note: input.note,
+    counts: emptyShiftReportCounts(),
+    items: emptyReportSection(),
+    pending: emptyReportSection(),
+    deviations: emptyReportSection(),
+    findings: emptyReportSection(),
+    inquiries: emptyReportSection(),
+    leases: emptyReportSection(),
+    after: emptyReportSection(),
+    closeout: emptyReportSection(),
+    limit: input.limit,
+  };
+}
+
+interface ShiftReportMemberFacts {
+  itemId: string;
+  claimed: number;
+  roundIds: string[];
+}
+
+/**
+ * 成员只来自该 planId 下的 work.claimed / round.opened：
+ * 不读租约、不猜未开工事项；事件顺序即首次出现顺序。
+ */
+function shiftReportMembers(state: ProjectState, planId: string): ShiftReportMemberFacts[] {
+  const members = new Map<string, ShiftReportMemberFacts>();
+  const memberOf = (itemId: string): ShiftReportMemberFacts => {
+    const existing = members.get(itemId);
+    if (existing !== undefined) return existing;
+    const created: ShiftReportMemberFacts = { itemId, claimed: 0, roundIds: [] };
+    members.set(itemId, created);
+    return created;
+  };
+
+  for (const event of state.events) {
+    if (planMetaOfEvent(event)?.id !== planId) continue;
+    if (event.type === WORK_CLAIMED_EVENT_TYPE) {
+      const claim = workClaimRecordOfEvent(event);
+      if (claim === null) continue;
+      memberOf(claim.nodeId).claimed += 1;
+      continue;
+    }
+    if (event.type === ROUND_OPENED_EVENT_TYPE) {
+      const payload = event.payload ?? {};
+      const itemId =
+        typeof payload['itemId'] === 'string' && payload['itemId'].trim().length > 0
+          ? payload['itemId']
+          : event.nodeId;
+      const roundId =
+        typeof payload['roundId'] === 'string' && payload['roundId'].trim().length > 0
+          ? payload['roundId']
+          : null;
+      if (itemId === null || roundId === null) continue;
+      memberOf(itemId).roundIds.push(roundId);
+    }
+  }
+  return [...members.values()];
+}
+
+/** 命令直接引用的事项 id；只读字段，不做语义推断。 */
+function shiftReportCommandItemRefs(command: Command): string[] {
+  const record = command as unknown as Record<string, unknown>;
+  const refs: string[] = [];
+  for (const key of ['nodeId', 'itemId', 'scopeId']) {
+    const value = record[key];
+    if (typeof value === 'string' && value.length > 0) refs.push(value);
+  }
+  return refs;
+}
+
+const SHIFT_REPORT_CLOSEOUT_MESSAGES: Record<
+  ShiftReportCloseoutCode,
+  (itemIds: readonly string[]) => string
+> = {
+  close_round: (itemIds) => `先收口开放回合：${itemIds.join(', ')}`,
+  finish_round: (itemIds) => `可提交并收口：${itemIds.join(', ')}`,
+  continue: (itemIds) => `可开下一轮继续：${itemIds.join(', ')}`,
+  human_decision: (itemIds) => `需要人判断：${itemIds.join(', ')}`,
+  blocked: (itemIds) => `被阻塞：${itemIds.join(', ')}`,
+};
+
+/**
+ * 构建 shift-report/v1 班次回执。
+ *
+ * 纯函数、只读：
+ * - 按班次 id 或「版本 + 波次的最新已应用提案」定位；没有班次 = empty，
+ *   只有提案未应用 = not_started，都不伪造成员；
+ * - 成员只来自该 planId 下的 work.claimed / round.opened 事件，不从租约猜；
+ * - 回合窗口、未决问题、契约偏差、发现、问询、租约与验收全部复用既有投影，
+ *   这里只做过滤 / 计数 / 截断，不重新判定严重度；
+ * - closeout 固定 code 顺序，只给既有可逆命令模板，永不建议完成 / 取消 / 删除；
+ * - 不写 state、不产生事件、不关回合、不完成事项；同一 state 输出稳定。
+ */
+export function buildShiftReport(
+  state: ProjectState,
+  options: BuildShiftReportOptions = {},
+): ShiftReport {
+  const limit = normalizeLimit(options.limit);
+  const generatedAt = normalizeReportTime(
+    options.generatedAt ?? state.project.updatedAt,
+    'generatedAt',
+  );
+  const now = normalizeReportTime(options.now ?? generatedAt, 'now');
+  const wave = normalizeWave(options.wave);
+  const located = locateShiftReport(state, {
+    ...(options.version === undefined ? {} : { version: options.version }),
+    ...(wave === undefined ? {} : { wave }),
+    ...(options.id === undefined ? {} : { id: options.id }),
+  });
+
+  if (located.status !== 'applied' || located.proposal === null) {
+    const note =
+      located.status === 'empty'
+        ? `没有班次提案：${located.version.name}（${located.version.id}）${
+            located.wave === null ? '' : `第 ${located.wave} 波`
+          }尚无班次；先运行 rdhub shift 与 shift start。`
+        : `班次提案尚未应用（${located.proposal!.status}）：${located.proposal!
+            .proposalId}；报告不伪造成员。`;
+    return emptyShiftReport({
+      state,
+      limit,
+      generatedAt,
+      now,
+      status: located.status,
+      version: located.version,
+      wave: located.wave,
+      proposal: located.proposal,
+      note,
+    });
+  }
+
+  const proposal = located.proposal;
+  const appliedRevision = proposal.appliedRevision;
+  if (appliedRevision === null) {
+    throw new DomainError(
+      'INVARIANT_VIOLATION',
+      `已应用提案缺少应用 revision：${proposal.proposalId}`,
+      { proposalId: proposal.proposalId },
+    );
+  }
+  if (located.wave === null) {
+    throw new DomainError(
+      'INVARIANT_VIOLATION',
+      `班次提案缺少波次：${proposal.proposalId}`,
+      { proposalId: proposal.proposalId },
+    );
+  }
+  const version = located.version;
+  const shiftWave = located.wave;
+  const shiftId = proposal.proposalId;
+  const planId = proposal.planId;
+
+  const members = shiftReportMembers(state, planId);
+  const memberIds = new Set(members.map((member) => member.itemId));
+  const versionScope = new Set<string>([version.id, ...descendantItemIds(state, version.id)]);
+  const calculator = new ProjectCalculator(state);
+
+  const inquiryBoard = buildInquiries(state, {
+    generatedAt,
+    status: 'open',
+    limit: Math.max(INQUIRY_ENTRY_LIMIT, state.events.length + 1),
+  });
+  const inquiries: ShiftReportInquiryEntry[] = inquiryBoard.entries
+    .filter((entry) => !entry.staleScope)
+    .filter(
+      (entry) =>
+        entry.scope === 'project' ||
+        (entry.scope === 'version' && entry.scopeId === version.id) ||
+        (entry.scope === 'item' && entry.scopeId !== null && memberIds.has(entry.scopeId)),
+    )
+    .map((entry) => ({
+      inquiryId: entry.id,
+      scope: entry.scope,
+      scopeId: entry.scopeId,
+      question: entry.question,
+      blocking: entry.blocking,
+    }));
+
+  const findings: ShiftReportFindingEntry[] = members
+    .flatMap((member) =>
+      openActionableFindingsFor(state, member.itemId).map((finding) => ({
+        itemId: member.itemId,
+        findingId: finding.findingId,
+        criterionId: finding.criterionId,
+        findingStatus: finding.findingStatus,
+        note: finding.note,
+      })),
+    )
+    .sort(
+      (left, right) =>
+        compareText(left.itemId, right.itemId) ||
+        compareText(left.findingId, right.findingId),
+    );
+
+  const leases: ShiftReportLeaseEntry[] = members.flatMap((member) => {
+    const lease = activeWorkLease(state, member.itemId, now);
+    if (lease === null) return [];
+    return [
+      {
+        itemId: member.itemId,
+        leaseId: lease.leaseId,
+        holder: lease.actorId,
+        holderType: lease.actorType,
+        session: lease.session,
+        expiresAt: lease.expiresAt,
+      },
+    ];
+  });
+
+  const laterProposals = projectProposals(state).filter((entry) => {
+    if (
+      entry.proposalId === proposal.proposalId ||
+      entry.planId === proposal.planId ||
+      entry.projectRevision <= proposal.projectRevision
+    ) {
+      return false;
+    }
+    // 只保留触及本版本视野的提案：不回执无关版本，避免变成第二个任务台。
+    return entry.commands.some((command) =>
+      shiftReportCommandItemRefs(command).some((ref) => versionScope.has(ref)),
+    );
+  });
+  const after: ShiftReportProposalAfter[] = laterProposals.map((entry) => ({
+    proposalId: entry.proposalId,
+    planId: entry.planId,
+    status: entry.status,
+    baselineRevision: entry.baselineRevision,
+    projectRevision: entry.projectRevision,
+    appliedRevision: entry.appliedRevision,
+  }));
+  const proposalsAfterByItem = new Map<string, number>();
+  for (const entry of laterProposals) {
+    const refs = new Set(entry.commands.flatMap(shiftReportCommandItemRefs));
+    for (const itemId of refs) {
+      if (!memberIds.has(itemId)) continue;
+      proposalsAfterByItem.set(itemId, (proposalsAfterByItem.get(itemId) ?? 0) + 1);
+    }
+  }
+
+  const roundsByItem = new Map<string, RoundRecord[]>();
+  const roundsOf = (itemId: string): RoundRecord[] => {
+    const cached = roundsByItem.get(itemId);
+    if (cached !== undefined) return cached;
+    const projected = projectRounds(state, itemId);
+    roundsByItem.set(itemId, projected);
+    return projected;
+  };
+
+  const items: ShiftReportItem[] = [];
+  const pendingEntries: ShiftReportPendingEntry[] = [];
+  const deviationEntries: ShiftReportDeviationEntry[] = [];
+  const rawCloseouts: Array<{
+    code: ShiftReportCloseoutCode;
+    itemId: string;
+    commands: string[];
+  }> = [];
+  let claimedItems = 0;
+  let roundsOpened = 0;
+  let roundsClosed = 0;
+  let roundsOpen = 0;
+  let pendingTotal = 0;
+  let deviationsTotal = 0;
+  let deviationsBlocking = 0;
+  let deviationsUnacknowledged = 0;
+  let acceptedItems = 0;
+
+  for (const member of members) {
+    const itemId = member.itemId;
+    const item = state.items[itemId];
+    const known = item !== undefined && item.deletedAt === null;
+    const itemRounds = member.roundIds.map((roundId) => {
+      const record = roundsOf(itemId).find((entry) => entry.roundId === roundId);
+      if (record === undefined) {
+        throw new DomainError(
+          'INVARIANT_VIOLATION',
+          `班次回合缺少 round/v1 记录：${roundId}（事项 ${itemId}）`,
+          { itemId, roundId },
+        );
+      }
+      return record;
+    });
+    const closed = itemRounds.filter((entry) => entry.close !== null).length;
+    const open = itemRounds.length - closed;
+    const facts = itemRounds.reduce((sum, entry) => sum + entry.window.total, 0);
+    roundsOpened += itemRounds.length;
+    roundsClosed += closed;
+    roundsOpen += open;
+    if (member.claimed > 0) claimedItems += 1;
+
+    const itemInquiryEntries = inquiries.filter(
+      (entry) => entry.scope === 'item' && entry.scopeId === itemId,
+    );
+    const itemFindingCount = findings.filter((entry) => entry.itemId === itemId).length;
+
+    let pending: number | null = null;
+    let deviations: ShiftReportItemDeviations | null = null;
+    let acceptance: ShiftReportItemAcceptance | null = null;
+    let unacknowledged: WorkReconcileDeviation[] = [];
+
+    if (known) {
+      const episode = buildWorkEpisode(state, itemId, {
+        generatedAt,
+        limit: SHIFT_REPORT_LIMIT_MAX,
+      });
+      pending = episode.openQuestions.length;
+      pendingTotal += pending;
+      pendingEntries.push(
+        ...episode.openQuestions.map((question) => ({ itemId, ...question })),
+      );
+
+      const reconcile = episode.reconcile;
+      const blocking = reconcile.deviations.filter(
+        (entry) => entry.severity === 'blocking',
+      ).length;
+      const blockingUnacknowledged = reconcile.deviations.filter(
+        (entry) => entry.severity === 'blocking' && !entry.acknowledged,
+      ).length;
+      unacknowledged = reconcile.deviations.filter((entry) => !entry.acknowledged);
+      deviations = {
+        total: reconcile.deviations.length,
+        blocking,
+        unacknowledged: unacknowledged.length,
+        blockingUnacknowledged,
+      };
+      deviationsTotal += reconcile.deviations.length;
+      deviationsBlocking += blocking;
+      deviationsUnacknowledged += unacknowledged.length;
+      deviationEntries.push(
+        ...unacknowledged.map((deviation) => ({ itemId, ...deviation })),
+      );
+
+      const acceptanceResult = calculator.acceptance(itemId);
+      acceptance = {
+        accepted: acceptanceResult.accepted,
+        criteria: item!.criteria.length,
+        required: item!.criteria.filter((criterion) => criterion.required).length,
+        met: item!.criteria.filter((criterion) => criterion.status === 'met').length,
+        unmetRequired: [...acceptanceResult.unmetRequiredCriteria],
+        reasons: [...acceptanceResult.reasons],
+      };
+      if (acceptanceResult.accepted) acceptedItems += 1;
+    }
+
+    items.push({
+      itemId,
+      itemName: known ? item!.name : null,
+      status: known ? item!.status : null,
+      sources: { claimed: member.claimed, roundsOpened: member.roundIds.length },
+      rounds: {
+        opened: itemRounds.length,
+        closed,
+        open,
+        facts,
+        entries: itemRounds.map((entry) => ({
+          roundId: entry.roundId,
+          open: entry.close === null,
+          openedRevision: entry.openedRevision,
+          closedRevision: entry.close?.closedRevision ?? null,
+          facts: entry.window.total,
+        })),
+      },
+      pending,
+      deviations,
+      acceptance,
+      lease: leases.find((entry) => entry.itemId === itemId) ?? null,
+      findings: itemFindingCount,
+      inquiries: itemInquiryEntries.length,
+      proposalsAfter: proposalsAfterByItem.get(itemId) ?? 0,
+    });
+
+    // closeout 只提示既有可逆命令：不完成、不取消、不删除。
+    const terminal =
+      item !== undefined && (item.status === 'completed' || item.status === 'cancelled');
+    const currentOpen = known ? openRoundOf(state, itemId) : null;
+    const blocked = known && calculator.blockedBy(itemId).length > 0;
+    const openShiftRounds = itemRounds.filter((entry) => entry.close === null);
+    const hasBlockingInquiry = itemInquiryEntries.some((entry) => entry.blocking);
+    const review = known && item!.status === 'review';
+
+    if (openShiftRounds.length > 0) {
+      const canFinish =
+        known &&
+        !terminal &&
+        acceptance?.accepted === true &&
+        (deviations?.blockingUnacknowledged ?? 0) === 0 &&
+        !hasBlockingInquiry;
+      rawCloseouts.push(
+        canFinish
+          ? {
+              code: 'finish_round',
+              itemId,
+              commands: [`rdhub round finish ${itemId} --from <提交文件> --summary <文本>`],
+            }
+          : {
+              code: 'close_round',
+              itemId,
+              commands: [`rdhub round close ${itemId} --summary <文本> --reason <原因>`],
+            },
+      );
+    }
+
+    if (known && !terminal) {
+      const hasDeviation = (deviations?.unacknowledged ?? 0) > 0;
+      if (hasDeviation || review || hasBlockingInquiry) {
+        const commands: string[] = [];
+        for (const deviation of unacknowledged) {
+          commands.push(
+            `rdhub work ack ${itemId} --code ${deviation.code} --entity ${deviation.entityId} --reason <原因>`,
+          );
+        }
+        for (const inquiry of itemInquiryEntries) {
+          if (!inquiry.blocking) continue;
+          commands.push(
+            `rdhub inquiry answer ${inquiry.inquiryId} --option <n>|--text <回答> --reason <原因>`,
+          );
+        }
+        if (review || commands.length === 0) commands.push(`rdhub work assign ${itemId}`);
+        rawCloseouts.push({ code: 'human_decision', itemId, commands });
+      }
+      if (blocked) {
+        rawCloseouts.push({
+          code: 'blocked',
+          itemId,
+          commands: [`rdhub work assign ${itemId}`],
+        });
+      } else if (
+        openShiftRounds.length === 0 &&
+        currentOpen === null &&
+        acceptance?.accepted !== true
+      ) {
+        rawCloseouts.push({
+          code: 'continue',
+          itemId,
+          commands: [`rdhub round start ${itemId} --intent <文本> --reason <原因>`],
+        });
+      }
+    }
+  }
+
+  const closeoutBuckets = new Map<
+    ShiftReportCloseoutCode,
+    { itemIds: Set<string>; commands: Set<string> }
+  >();
+  for (const entry of rawCloseouts) {
+    const bucket = closeoutBuckets.get(entry.code) ?? {
+      itemIds: new Set<string>(),
+      commands: new Set<string>(),
+    };
+    bucket.itemIds.add(entry.itemId);
+    for (const command of entry.commands) bucket.commands.add(command);
+    closeoutBuckets.set(entry.code, bucket);
+  }
+  const closeout: ShiftReportCloseout[] = SHIFT_REPORT_CLOSEOUT_CODES.flatMap((code) => {
+    const bucket = closeoutBuckets.get(code);
+    if (bucket === undefined) return [];
+    const itemIds = [...bucket.itemIds].sort(compareText);
+    return [
+      {
+        code,
+        message: SHIFT_REPORT_CLOSEOUT_MESSAGES[code](itemIds),
+        itemIds,
+        commands: [...bucket.commands].sort(compareText),
+      },
+    ];
+  });
+
+  const counts: ShiftReportCounts = {
+    items: members.length,
+    claimed: claimedItems,
+    roundsOpened,
+    roundsClosed,
+    roundsOpen,
+    pending: pendingTotal,
+    deviations: deviationsTotal,
+    deviationsBlocking,
+    deviationsUnacknowledged,
+    accepted: acceptedItems,
+    findings: findings.length,
+    inquiries: inquiries.length,
+    inquiriesBlocking: inquiries.filter((entry) => entry.blocking).length,
+    leases: leases.length,
+    proposalsAfter: laterProposals.length,
+    closeout: closeout.length,
+  };
+
+  return {
+    schemaVersion: SHIFT_REPORT_SCHEMA_VERSION,
+    projectId: state.project.id,
+    revision: state.project.revision,
+    generatedAt,
+    now,
+    status: 'applied',
+    boundary: shiftReportBoundary(),
+    version: { id: version.id, name: version.name },
+    wave: shiftWave,
+    shiftId,
+    proposal: shiftReportProposalOf(proposal),
+    appliedRevision,
+    note: null,
+    counts,
+    items: sectionOf(items, limit),
+    pending: sectionOf(pendingEntries, limit),
+    deviations: sectionOf(deviationEntries, limit),
+    findings: sectionOf(findings, limit),
+    inquiries: sectionOf(inquiries, limit),
+    leases: sectionOf(leases, limit),
+    after: sectionOf(after, limit),
+    closeout: sectionOf(closeout, limit),
+    limit,
   };
 }

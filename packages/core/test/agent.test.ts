@@ -116,6 +116,7 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       'propose_parallel',
       'shift_context',
       'propose_shift',
+      'shift_report',
     ]);
     const names = new Set(first.map((tool) => tool.name));
     for (const forbidden of [

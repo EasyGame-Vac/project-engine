@@ -372,7 +372,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定五十三个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定五十四个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -406,6 +406,7 @@ describe('MCP stdio 协议帧', () => {
       'propose_parallel',
       'shift_context',
       'propose_shift',
+      'shift_report',
       'get_scope_context',
       'record_scope_decision',
       'review_draft',

@@ -127,10 +127,12 @@ import {
   buildWorkParallel,
   buildShiftContext,
   buildShiftPlan,
+  buildShiftReport,
   buildShiftStartProposal,
   parseShiftDraft,
   assertShiftDraftReferences,
   shiftDraftCommands,
+  type ShiftReport,
   buildWorkThread,
   changesForItem,
   checkPlan,
@@ -492,6 +494,12 @@ const HELP = `研发中台 CLI（rdhub）
   shift start --from <文件> [--dry-run] [--json]
                                        把 shift-draft/v1 落成一条 record_proposal（提案 id 与变更集 id 都是班次 id，
                                        基线为当前 revision）；--dry-run 只预演不写库；不批准、不应用、不执行内嵌命令
+  shift report <版本> [--wave N] [--id <shiftId>] [--limit N] [--json]
+                                       班次回执 shift-report/v1：这一班留下了什么；按班次 id 或版本 + 波次的
+                                       最新已应用班次提案定位，成员只来自该 planId 下的 work.claimed / round.opened；
+                                       逐事项汇总回合窗口、未决、契约偏差、验收、开放发现 / 问询、租约与后续提案，
+                                       给固定 closeout（只提示既有可逆命令）（只读；报告是投影不是裁决，
+                                       关闭回合不是完成事项）
   case [<提案>] [--version <版本>] [--narrative <文件>] [--json]
                                        判断案件：下一条待判断提案（或指定提案）的最小充分案件：
                                        提案事实、按序命令与不可逆标记、检查、diff、判断台严重度与
@@ -3952,6 +3960,99 @@ function renderShift(plan: WorkShiftProjection): string {
   ]);
   pushSection('warnings', plan.warnings, (warning) => [
     `  - [${warning.code}] ${warning.message}`,
+  ]);
+  return lines.join('\n');
+}
+
+/** 班次回执的人读摘要；--json 时才输出完整协议。 */
+function renderShiftReport(report: ShiftReport): string {
+  const lines: string[] = [];
+  const version =
+    report.version === null ? '无版本' : `${report.version.name}（${report.version.id}）`;
+  lines.push(
+    `班次回执：${report.schemaVersion} · ${version} · revision ${report.revision} · 生成于 ${report.generatedAt}`,
+  );
+  lines.push(
+    `状态：${report.status} · 班次：${report.shiftId ?? '无'} · 波次：${report.wave ?? '无'}`,
+  );
+  lines.push(`边界：${report.boundary.statement}`);
+  if (report.note !== null) lines.push(`说明：${report.note}`);
+  if (report.proposal !== null) {
+    const p = report.proposal;
+    lines.push(
+      `提案：${p.proposalId} · ${p.status} · 基线 ${p.baselineRevision} · 提出于 ${p.projectRevision} · 应用：${p.appliedRevision ?? '未应用'} · 命令 ${p.commandCount}`,
+    );
+  }
+  if (report.status !== 'applied') return lines.join('\n');
+
+  const counts = report.counts;
+  lines.push(
+    `计数：成员 ${counts.items} · 已认领 ${counts.claimed} · 回合 开 ${counts.roundsOpened} / 关 ${counts.roundsClosed} / 仍开 ${counts.roundsOpen} · 未决 ${counts.pending} · 偏差 ${counts.deviations}（blocking ${counts.deviationsBlocking} · 未确认 ${counts.deviationsUnacknowledged}） · 验收通过 ${counts.accepted} · 发现 ${counts.findings} · 问询 ${counts.inquiries}（blocking ${counts.inquiriesBlocking}） · 租约 ${counts.leases} · 后续提案 ${counts.proposalsAfter} · closeout ${counts.closeout}`,
+  );
+
+  const pushSection = <T>(
+    title: string,
+    section: { entries: T[]; total: number; truncated: boolean },
+    render: (entry: T) => string[],
+  ): void => {
+    if (section.total === 0) return;
+    lines.push('');
+    lines.push(
+      `${title}（${section.entries.length}/${section.total}${section.truncated ? '，已截断' : ''}）`,
+    );
+    for (const entry of section.entries) lines.push(...render(entry));
+  };
+
+  pushSection('成员', report.items, (item) => {
+    const rounds = item.rounds;
+    const deviations =
+      item.deviations === null
+        ? '未知'
+        : `${item.deviations.total}（blocking ${item.deviations.blocking} · 未确认 ${item.deviations.unacknowledged}）`;
+    const acceptance =
+      item.acceptance === null
+        ? '未知'
+        : item.acceptance.accepted
+          ? '可完成'
+          : `未通过（未满足必要 ${item.acceptance.unmetRequired.length}）`;
+    return [
+      `  - ${item.itemName ?? '（不可读）'}（${item.itemId}） · ${item.status ?? '未知'} · 来源 认领 ${item.sources.claimed} / 开回合 ${item.sources.roundsOpened}`,
+      `      回合：开 ${rounds.opened} · 关 ${rounds.closed} · 仍开 ${rounds.open} · 窗口事实 ${rounds.facts}`,
+      `      未决：${item.pending ?? '未知'} · 偏差：${deviations} · 验收：${acceptance}`,
+      `      租约：${
+        item.lease === null
+          ? '无'
+          : `${item.lease.leaseId} · ${item.lease.holder}（${item.lease.holderType}） · 会话 ${item.lease.session} · 到期 ${item.lease.expiresAt}`
+      } · 发现 ${item.findings} · 问询 ${item.inquiries} · 后续提案 ${item.proposalsAfter}`,
+    ];
+  });
+  pushSection('未决问题', report.pending, (entry) => [
+    `  - [${entry.source}] ${entry.question}（事项 ${entry.itemId} · ${entry.id}）`,
+  ]);
+  pushSection('未确认契约偏差', report.deviations, (entry) => [
+    `  - [${entry.severity}] ${entry.code} · 事项 ${entry.itemId} · ${entry.entityId}`,
+    `      ${entry.message}`,
+    `      关闭：${entry.closeHint}`,
+  ]);
+  pushSection('开放发现', report.findings, (entry) => [
+    `  - ${entry.findingId} · 事项 ${entry.itemId} · 条件 ${entry.criterionId} · ${entry.findingStatus}`,
+    `      ${entry.note}`,
+  ]);
+  pushSection('开放问询', report.inquiries, (entry) => [
+    `  - ${entry.inquiryId} · ${entry.scope}${
+      entry.scopeId === null ? '' : ` ${entry.scopeId}`
+    } · ${entry.blocking ? 'blocking' : '非 blocking'}`,
+    `      ${entry.question}`,
+  ]);
+  pushSection('有效租约', report.leases, (entry) => [
+    `  - ${entry.itemId} · ${entry.leaseId} · ${entry.holder}（${entry.holderType}） · 会话 ${entry.session} · 到期 ${entry.expiresAt}`,
+  ]);
+  pushSection('班次之后的提案', report.after, (entry) => [
+    `  - ${entry.proposalId} · ${entry.status} · 变更集 ${entry.planId} · 基线 ${entry.baselineRevision} · 提出于 ${entry.projectRevision} · 应用：${entry.appliedRevision ?? '未应用'}`,
+  ]);
+  pushSection('closeout（只提示可逆命令）', report.closeout, (entry) => [
+    `  - [${entry.code}] ${entry.message} · ${entry.itemIds.join(', ')}`,
+    ...entry.commands.map((command) => `      ${command}`),
   ]);
   return lines.join('\n');
 }
@@ -9140,6 +9241,64 @@ const handlers: Record<string, Handler> = {
       `  读回：rdhub shift context ${built.versionId} --wave ${built.wave}`,
     ];
     process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 班次回执：只读 shift-report/v1。
+   *
+   * 成员只来自班次 planId 下的 work.claimed / round.opened；不写事件、不改 revision，
+   * 也不关回合、不完成事项。时间注入 project.updatedAt，同一 state 重复读取稳定。
+   */
+  async 'shift report'(ctx, args) {
+    const ref = args.positionals[0];
+    const id = flagString(args.flags, 'id');
+    if (args.flags['id'] !== undefined && id === undefined) {
+      fail('--id 需要班次 id');
+    }
+    if (!ref && id === undefined) {
+      fail('用法：rdhub shift report <版本> [--wave N] [--id <shiftId>] [--limit N] [--json]');
+    }
+    if (args.positionals.length > 1) {
+      fail(`多余参数：${args.positionals.slice(1).join(' ')}`);
+    }
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    let limit: number | undefined;
+    if (limitRaw !== undefined) {
+      const parsed = Number(limitRaw);
+      if (!Number.isInteger(parsed) || parsed < 1) fail(`--limit 必须是正整数：${limitRaw}`);
+      limit = parsed;
+    }
+    const waveRaw = flagString(args.flags, 'wave');
+    if (args.flags['wave'] !== undefined && waveRaw === undefined) {
+      fail('--wave 需要正整数');
+    }
+    let wave: number | undefined;
+    if (waveRaw !== undefined) {
+      const parsed = Number(waveRaw);
+      if (!Number.isInteger(parsed) || parsed < 1) fail(`--wave 必须是正整数：${waveRaw}`);
+      wave = parsed;
+    }
+
+    const { state } = await loadModel(ctx, args);
+    let report: ShiftReport;
+    try {
+      report = buildShiftReport(state, {
+        ...(ref === undefined ? {} : { version: ref }),
+        ...(wave === undefined ? {} : { wave }),
+        ...(id === undefined ? {} : { id }),
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(report);
+      return;
+    }
+    process.stdout.write(`${renderShiftReport(report)}\n`);
   },
 
   /**
@@ -16063,8 +16222,14 @@ async function main(): Promise<void> {
   if (first === 'parallel' && (second === 'context' || second === 'propose')) {
     key = `parallel ${second}`;
   }
-  // shift context 只读，shift check 只预演，shift start 只成案；都不直接执行内嵌命令。
-  if (first === 'shift' && (second === 'context' || second === 'check' || second === 'start')) {
+  // shift context / report 只读，shift check 只预演，shift start 只成案；都不直接执行内嵌命令。
+  if (
+    first === 'shift' &&
+    (second === 'context' ||
+      second === 'report' ||
+      second === 'check' ||
+      second === 'start')
+  ) {
     key = `shift ${second}`;
   }
   // capture 默认是单段只读命令（capture <事项>）；只有 capture propose 才是写入子命令。

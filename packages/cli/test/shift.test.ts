@@ -75,8 +75,45 @@ describe('shift 参数', () => {
     expect(source).toContain('shift context <版本> [--wave N] [--json]');
     expect(source).toContain('shift check --from <文件> [--json]');
     expect(source).toContain('shift start --from <文件> [--dry-run] [--json]');
-    expect(source).toContain(
-      "first === 'shift' && (second === 'context' || second === 'check' || second === 'start')",
+    expect(source).toContain("first === 'shift' &&");
+    expect(source).toContain("second === 'context' ||");
+    expect(source).toContain("second === 'check' ||");
+    expect(source).toContain("second === 'start'");
+  });
+
+  it('shift report：--wave / --id / --limit / --json 正确解析', () => {
+    const args = parseArgv([
+      'shift',
+      'report',
+      'V0.3',
+      '--wave',
+      '1',
+      '--id',
+      'shift:version-1:w1:r3',
+      '--limit',
+      '5',
+      '--json',
+    ]);
+    expect(args.positionals).toEqual(['shift', 'report', 'V0.3']);
+    expect(flagString(args.flags, 'wave')).toBe('1');
+    expect(flagString(args.flags, 'id')).toBe('shift:version-1:w1:r3');
+    expect(flagString(args.flags, 'limit')).toBe('5');
+    expect(flagBool(args.flags, 'json')).toBe(true);
+
+    const missing = parseArgv(['shift', 'report', 'V0.3', '--id']);
+    expect(missing.flags['id']).toBe(true);
+    expect(flagString(missing.flags, 'id')).toBeUndefined();
+  });
+
+  it('接线：shift report 处理器、帮助与分派都注册', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/main.ts', import.meta.url)),
+      'utf8',
     );
+    expect(source).toContain("async 'shift report'(");
+    expect(source).toContain(
+      'shift report <版本> [--wave N] [--id <shiftId>] [--limit N] [--json]',
+    );
+    expect(source).toContain("second === 'report'");
   });
 });
