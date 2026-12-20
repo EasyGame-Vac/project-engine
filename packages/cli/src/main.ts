@@ -83,6 +83,8 @@ import {
   buildHandoff,
   buildInbox,
   buildAgenda,
+  buildCaseForProposal,
+  nextCase,
   buildInquiries,
   buildIntakeContext,
   buildJudgment,
@@ -217,6 +219,7 @@ import {
   type Handoff,
   type Agenda,
   type AgendaOverflowReason,
+  type Case,
   type DecisionContext,
   type DecisionDraft,
   type Inbox,
@@ -427,6 +430,10 @@ const HELP = `研发中台 CLI（rdhub）
   agenda [--version <版本>] [--limit N] [--json]
                                        判断议程：把判断队列按目标合并成决定 bundle，固定优先级、
                                        原生选项、推荐与理由、上限与截断（只读）
+  case [<提案>] [--version <版本>] [--json]
+                                       判断案件：下一条待判断提案（或指定提案）的最小充分案件：
+                                       提案事实、按序命令与不可逆标记、检查、diff、判断台严重度与
+                                       关闭方式、选项与后果、未知项、保守建议（只读）
   intake <文本> [--version <版本>] [--json]
                                        意图上下文：命中事项/系统/版本/目标/风险与版本上下文（只读）
   ask <文本> [--version <版本>] [--json]
@@ -3457,6 +3464,147 @@ function renderAgenda(agenda: Agenda): string {
         `  - [${AGENDA_OVERFLOW_LABEL[entry.reason]}] ${entry.target.kind}:${entry.target.id} · ${entry.type} · ${entry.versionName}`,
       );
     }
+  }
+  return lines.join('\n');
+}
+
+/** 判断案件的人读分节：固定分节、单目标；规则与排序都来自 core。 */
+function renderCase(judgment: Case): string {
+  const lines: string[] = [];
+  lines.push(
+    `判断案件：${judgment.schemaVersion} · revision ${judgment.revision} · 生成于 ${judgment.generatedAt}`,
+  );
+  lines.push(`项目：${judgment.projectId}`);
+  if (judgment.status === 'empty') {
+    lines.push('');
+    lines.push(`（${judgment.note ?? '没有待判断事实'}）`);
+    return lines.join('\n');
+  }
+
+  const proposal = judgment.proposal!;
+  lines.push('');
+  lines.push(`【提案】${proposal.factId}`);
+  lines.push(`  原因：${proposal.reason}`);
+  lines.push(`  意图：${proposal.intent ?? '（未记录）'}`);
+  lines.push(
+    `  状态：${proposal.status}${proposal.approvedNotApplied ? '（已批准未应用）' : ''}${
+      proposal.expired ? ' · 基线已过期' : ''
+    }`,
+  );
+  lines.push(
+    `  基线：revision ${proposal.baselineRevision} · 记录于 revision ${proposal.proposedRevision} · 当前 revision ${proposal.currentRevision}`,
+  );
+  lines.push(`  记录时间：${proposal.proposedAt}`);
+
+  lines.push('');
+  lines.push(
+    `【命令】${proposal.commands.length}/${proposal.commandTotal}${
+      proposal.commandTruncated ? '（已截断）' : ''
+    }`,
+  );
+  if (proposal.commands.length === 0) {
+    lines.push('  （无）');
+  } else {
+    for (const command of proposal.commands) {
+      lines.push(
+        `  ${command.index + 1}. [${command.type}]${
+          command.irreversible ? ' 不可逆' : ''
+        } ${command.summary}${command.summaryTruncated ? '（摘要已截断）' : ''}`,
+      );
+    }
+  }
+
+  const checks = proposal.checks;
+  lines.push('');
+  lines.push(
+    `【检查】blocking ${checks.blocking} / warning ${checks.warning} · 明细 ${checks.kept}/${checks.total}${
+      checks.truncated ? '（已截断）' : ''
+    }`,
+  );
+  if (checks.findings.length === 0) {
+    lines.push('  （无）');
+  } else {
+    for (const finding of checks.findings) {
+      const where = [
+        finding.commandIndex === null ? null : `命令 ${finding.commandIndex + 1}`,
+        finding.entityId === null ? null : finding.entityId,
+      ].filter((part): part is string => part !== null);
+      lines.push(
+        `  - [${finding.severity}] ${finding.factId}：${finding.message}${
+          finding.messageTruncated ? '（已截断）' : ''
+        }${where.length === 0 ? '' : `（${where.join(' · ')}）`}`,
+      );
+    }
+  }
+
+  const diff = proposal.diff;
+  lines.push('');
+  lines.push(
+    `【diff】+${diff.added} ~${diff.updated} -${diff.removed} · ${diff.facts
+      .map((fact) => fact.factId)
+      .join(' / ')}`,
+  );
+
+  lines.push('');
+  if (judgment.agenda === null) {
+    lines.push('【判断台】不在判断台：没有可复用的严重度与关闭方式');
+  } else {
+    const agenda = judgment.agenda;
+    lines.push(`【判断台】${agenda.factId} · ${agenda.severity} · ${agenda.type}`);
+    lines.push(`  标题：${agenda.title}`);
+    lines.push(
+      `  条目：${agenda.kept}/${agenda.entryTotal}${agenda.truncated ? '（已截断）' : ''}`,
+    );
+    for (const entry of agenda.entries) {
+      lines.push(`  - [${entry.type}·${entry.severity}] ${entry.message}`);
+      lines.push(`      关闭：${entry.closeHint}`);
+    }
+    lines.push(
+      `  判断台推荐：${
+        agenda.recommended === null
+          ? `无（${agenda.recommendationReason}）`
+          : `${agenda.recommended.label} → ${agenda.recommended.command}`
+      }`,
+    );
+  }
+
+  lines.push('');
+  lines.push('【选项与后果】');
+  for (const option of judgment.options) {
+    lines.push(
+      `  ${option.label}：${option.command ?? '（无命令）'}${
+        option.irreversible ? '（不可逆）' : ''
+      }`,
+    );
+    lines.push(`     后果：${option.consequence}`);
+  }
+
+  lines.push('');
+  lines.push(`【未知】${judgment.unknowns.length} 项`);
+  if (judgment.unknowns.length === 0) {
+    lines.push('  （无）');
+  } else {
+    for (const unknown of judgment.unknowns) {
+      lines.push(
+        `  - ${unknown.code}：${unknown.message}${
+          unknown.factIds.length === 0 ? '' : `（依据：${unknown.factIds.join(', ')}）`
+        }`,
+      );
+    }
+  }
+
+  lines.push('');
+  if (judgment.recommendation === null) {
+    lines.push('【保守建议】无');
+  } else {
+    const recommendation = judgment.recommendation;
+    lines.push(
+      `【保守建议】${recommendation.label}${
+        recommendation.command === null ? '（无命令）' : ` → ${recommendation.command}`
+      }`,
+    );
+    lines.push(`  理由：${recommendation.reason}`);
+    lines.push(`  依据：${recommendation.factIds.join(', ')}`);
   }
   return lines.join('\n');
 }
@@ -8044,6 +8192,40 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderAgenda(agenda)}\n`);
+  },
+
+  /**
+   * 判断案件：下一条待判断提案（或指定提案）的最小充分案件。
+   * --version 只在不带目标时参与下一条选择；generatedAt 注入 project.updatedAt。
+   * 只读：不写事件、不改 revision。
+   */
+  async case(ctx, args) {
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+    if (args.positionals.length > 1) {
+      fail('用法：rdhub case [<提案>] [--version <版本>] [--json]');
+    }
+    const ref = args.positionals[0];
+    const { state } = await loadModel(ctx, args);
+    let result: Case;
+    try {
+      result =
+        ref === undefined
+          ? nextCase(state, {
+              generatedAt: state.project.updatedAt,
+              ...(version === undefined ? {} : { version }),
+            })
+          : buildCaseForProposal(state, ref, { generatedAt: state.project.updatedAt });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(result);
+      return;
+    }
+    process.stdout.write(`${renderCase(result)}\n`);
   },
 
   /**

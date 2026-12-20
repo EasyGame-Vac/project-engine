@@ -42,6 +42,7 @@ export * from './mission.js';
 export * from './delivery-review.js';
 export * from './inbox.js';
 export * from './agenda.js';
+export * from './case.js';
 export * from './decision-context.js';
 export * from './intake.js';
 export * from './intent-route.js';
