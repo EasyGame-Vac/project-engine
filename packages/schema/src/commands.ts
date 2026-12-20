@@ -13,6 +13,9 @@ import {
   DELEGATION_MAX_APPROVALS_LIMIT,
   DELEGATION_MAX_COMMANDS_LIMIT,
   DELEGATION_POLICY_REASON_MAX_LENGTH,
+  ROUND_INTENT_MAX_LENGTH,
+  ROUND_REASON_MAX_LENGTH,
+  ROUND_SUMMARY_MAX_LENGTH,
   VERIFICATION_ATTEMPT_MAX_LENGTH,
   VERIFICATION_EVIDENCE_LIMIT,
   VERIFICATION_METHODS,
@@ -603,6 +606,22 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     reason: z.string().trim().min(1).max(CHALLENGE_REASON_MAX_LENGTH),
     // 可选证据 id：最多 20 条；非空 / 去重 / 归属由命令层校验。
     evidenceIds: z.array(z.string().trim().min(1)).max(CHALLENGE_EVIDENCE_LIMIT).optional(),
+  }),
+  z.object({
+    type: z.literal('open_round'),
+    itemId: z.string().min(1),
+    // 与 core 同口径：去空白后 1–2000 字。
+    intent: z.string().trim().min(1).max(ROUND_INTENT_MAX_LENGTH),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(ROUND_REASON_MAX_LENGTH),
+  }),
+  z.object({
+    type: z.literal('close_round'),
+    itemId: z.string().min(1),
+    // 与 core 同口径：去空白后 1–2000 字。
+    summary: z.string().trim().min(1).max(ROUND_SUMMARY_MAX_LENGTH),
+    // 与 core 同口径：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(ROUND_REASON_MAX_LENGTH),
   }),
   z.object({
     type: z.literal('record_verification'),

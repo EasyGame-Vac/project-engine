@@ -54,6 +54,7 @@ import {
   buildChallengeContext,
   buildChallengePlan,
   buildChallengeProposalCommand,
+  buildRound,
   buildCompletionPolicy,
   assertVerificationDraft,
   buildVerification,
@@ -203,6 +204,8 @@ import {
   type ChallengeProjection,
   type ChallengeContext,
   type ChallengePlan,
+  type RoundProjection,
+  type RoundRecord,
   type VerificationContext,
   type VerificationDraft,
   type VerificationProjection,
@@ -510,6 +513,13 @@ const HELP = `研发中台 CLI（rdhub）
                                        无审查或审查已过期不阻断；这是回合裁决规则，不改变 complete 的验收门禁；
                                        --handoff 额外生成并应用可逆的版本意图回流建议（独立变更集）
   thread <事项> [--json]               工作线程：全部回合（裁决/回流/命令/产出）+ 未决清单（只读）
+  round open <事项> --intent <文本> --reason <原因> [--json]
+                                       开启一轮显式工作会话：只追加 round.opened；
+                                       同一事项已有开放回合时明确拒绝（DUPLICATE）
+  round close <事项> --summary <文本> --reason <原因> [--json]
+                                       结束当前回合：只追加 round.closed；没有开放回合时拒绝
+  round show <事项> [--json]          回合投影 round/v1：当前开放回合、最近关闭回合与
+                                       窗口内固定事实计数（只读；不改事项状态 / 条件 / 证据 / 进度）
   capture <事项> [--since <revision>] [--json]
                                        收工上下文：事项身份 / 状态 / 进度 / 验收摘要、所属版本承诺与预期、
                                        since 窗口内的改动与回合、最近推进记录、有效记忆与未答问询、固定提示（只读）
@@ -1712,6 +1722,44 @@ function renderThread(thread: WorkThread): string {
   }
   lines.push('');
   lines.push(`revision：${thread.revision}（生成于 ${thread.generatedAt}）`);
+  return lines.join('\n');
+}
+
+/**
+ * 回合投影的人读分节：当前开放回合、最近关闭回合与窗口内固定事实计数。
+ * 不在这里重算事实，全部来自核心 round/v1。
+ */
+function renderRound(projection: RoundProjection): string {
+  const lines: string[] = [
+    `回合：${projection.itemName}（${projection.itemId}）  ${projection.schemaVersion} · revision ${projection.revision}`,
+  ];
+
+  const renderOne = (label: string, round: RoundRecord): void => {
+    lines.push(
+      `${label}：${round.roundId}  自 r${round.openedRevision}（${round.openedAt}）`,
+    );
+    lines.push(`  意图：${round.intent}`);
+    lines.push(`  开启原因：${round.reason}`);
+    if (round.close === null) {
+      lines.push('  状态：开放中');
+    } else {
+      lines.push(`  关闭：r${round.close.closedRevision}（${round.close.closedAt}）`);
+      lines.push(`  摘要：${round.close.summary}`);
+      lines.push(`  关闭原因：${round.close.reason}`);
+    }
+    lines.push(
+      `  窗口：r${round.window.fromRevision} → r${round.window.toRevision}${
+        round.window.closed ? '' : '（未固定）'
+      }  固定事实 ${round.window.total} 条`,
+    );
+    for (const fact of round.window.facts) lines.push(`    ${fact.type} ×${fact.count}`);
+  };
+
+  if (projection.open === null) lines.push('当前开放：无');
+  else renderOne('当前开放', projection.open);
+  if (projection.latestClosed === null) lines.push('最近关闭：无');
+  else renderOne('最近关闭', projection.latestClosed);
+  lines.push(`已关闭回合：${projection.closedCount}`);
   return lines.join('\n');
 }
 
@@ -10007,6 +10055,113 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 回合投影：只读 round/v1，不产生事件。
+   * 当前开放回合、最近关闭回合与窗口计数全部由 core 保证。
+   */
+  async 'round show'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub round show <事项> [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`round 只支持事项：${target.name}`);
+    let projection: RoundProjection;
+    try {
+      projection = buildRound(state, target.id);
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(projection);
+      return;
+    }
+    process.stdout.write(`${renderRound(projection)}\n`);
+  },
+
+  /**
+   * 开启回合：只追加 round.opened，不改事项状态 / 条件 / 证据 / 进度。
+   * 重复 open 由命令层明确拒绝（DUPLICATE）。
+   */
+  async 'round open'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail('用法：rdhub round open <事项> --intent <文本> --reason <原因> [--json]');
+    }
+    const intent = flagString(args.flags, 'intent')?.trim();
+    if (!intent) fail('必须给出 --intent <文本>');
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason) fail('必须给出 --reason <原因>');
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`round open 只支持事项：${target.name}`);
+    const command: Command = { type: 'open_round', itemId: target.id, intent, reason };
+    const result = await sendCommand(ctx, project.id, command);
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'round.opened');
+    const roundId =
+      typeof event?.payload?.['roundId'] === 'string' ? event.payload['roundId'] : null;
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        revision: result.revision,
+        roundId,
+        itemId: target.id,
+        intent,
+        reason,
+      });
+      return;
+    }
+    process.stdout.write(
+      `已开启回合：${roundId ?? '（未知）'} · ${target.name}（${target.id}） · revision ${result.revision}\n` +
+        `意图：${intent}\n` +
+        `原因：${reason}\n` +
+        `提示：只追加 round.opened，不改变事项状态 / 条件 / 证据 / 进度；用 rdhub round show ${ref} 读回。\n`,
+    );
+  },
+
+  /**
+   * 结束回合：只追加 round.closed，窗口由 roundId 配对固定。
+   * 没有开放回合时由命令层拒绝（INVALID_TRANSITION）。
+   */
+  async 'round close'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail('用法：rdhub round close <事项> --summary <文本> --reason <原因> [--json]');
+    }
+    const summary = flagString(args.flags, 'summary')?.trim();
+    if (!summary) fail('必须给出 --summary <文本>');
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason) fail('必须给出 --reason <原因>');
+    const { project, state, model } = await loadModel(ctx, args);
+    const target = resolveNode(model, ref);
+    if (state.items[target.id] === undefined) fail(`round close 只支持事项：${target.name}`);
+    const command: Command = { type: 'close_round', itemId: target.id, summary, reason };
+    const result = await sendCommand(ctx, project.id, command);
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'round.closed');
+    const roundId =
+      typeof event?.payload?.['roundId'] === 'string' ? event.payload['roundId'] : null;
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        revision: result.revision,
+        roundId,
+        itemId: target.id,
+        summary,
+        reason,
+      });
+      return;
+    }
+    process.stdout.write(
+      `已结束回合：${roundId ?? '（未知）'} · ${target.name}（${target.id}） · revision ${result.revision}\n` +
+        `摘要：${summary}\n` +
+        `原因：${reason}\n` +
+        `提示：只追加 round.closed，不改变事项状态 / 条件 / 证据 / 进度；用 rdhub round show ${ref} 读回。\n`,
+    );
+  },
+
+  /**
    * 收工上下文：只读投影，复用 core capture-context/v1。
    * generatedAt 注入 project.updatedAt，同一 revision 输出稳定；不产生事件。
    */
@@ -13697,6 +13852,10 @@ async function main(): Promise<void> {
     (second === 'record' || second === 'check' || second === 'preview')
   ) {
     key = `authority ${second}`;
+  }
+  // round open / show / close 是子命令；没有单段 round 命令。
+  if (first === 'round' && (second === 'open' || second === 'show' || second === 'close')) {
+    key = `round ${second}`;
   }
   // challenge 默认是单段只读命令（challenge <事项>）；challenge record / context / plan / propose 才是子命令。
   if (

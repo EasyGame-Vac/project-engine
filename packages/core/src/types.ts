@@ -310,6 +310,8 @@ export type DomainEventType =
   | 'work.deviation_acknowledged'
   | 'work.claimed'
   | 'work.lease_released'
+  | 'round.opened'
+  | 'round.closed'
   | 'experience.recorded'
   | 'requirement.recorded'
   | 'decision.recorded'
@@ -628,6 +630,37 @@ export interface WorkLeaseReleasedPayload {
   nodeId: string;
   reason: string;
   forced: boolean;
+}
+
+/**
+ * round.opened 事件 payload。
+ *
+ * 一轮显式工作会话的开始：只建立回合身份与窗口起点，
+ * 不修改事项状态、验收条件、证据或进度。
+ * 同一事项同时最多一个开放回合，由命令层拒绝重复 open。
+ */
+export interface RoundOpenedPayload {
+  roundId: string;
+  itemId: string;
+  /** 去空白后 1–2000 字：这一轮要做什么。 */
+  intent: string;
+  /** 去空白后 1–2000 字：为什么开启这一轮。 */
+  reason: string;
+}
+
+/**
+ * round.closed 事件 payload。
+ *
+ * 按 roundId 结束一轮：只追加收尾摘要与原因，不重开、不改事项任何字段。
+ * roundId 必须指向该事项当前开放回合，由命令层校验。
+ */
+export interface RoundClosedPayload {
+  roundId: string;
+  itemId: string;
+  /** 去空白后 1–2000 字：这一轮实际发生了什么。 */
+  summary: string;
+  /** 去空白后 1–2000 字：为什么结束这一轮。 */
+  reason: string;
 }
 
 /**

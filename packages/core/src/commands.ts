@@ -29,6 +29,12 @@ import {
   type ChallengeOutcome,
 } from './challenge.js';
 import {
+  ROUND_INTENT_MAX_LENGTH,
+  ROUND_REASON_MAX_LENGTH,
+  ROUND_SUMMARY_MAX_LENGTH,
+  openRoundOf,
+} from './round.js';
+import {
   VERIFICATION_ATTEMPT_MAX_LENGTH,
   VERIFICATION_EVIDENCE_LIMIT,
   VERIFICATION_METHODS,
@@ -233,6 +239,8 @@ import type {
   RequirementKind,
   RequirementRecordedPayload,
   RiskDispositionDecision,
+  RoundClosedPayload,
+  RoundOpenedPayload,
   ScopeResolution,
   ScopeTargetKind,
   SystemRecord,
@@ -649,6 +657,24 @@ export type Command =
       reason: string;
       /** 可选证据 id，最多 20 条；每条必须属于该事项，不得重复。 */
       evidenceIds?: string[];
+    }
+  | {
+      type: 'open_round';
+      /** 必须是存在、未删除的事项。 */
+      itemId: string;
+      /** 去空白后 1–2000 字：这一轮要做什么。 */
+      intent: string;
+      /** 去空白后 1–2000 字：为什么开启这一轮。 */
+      reason: string;
+    }
+  | {
+      type: 'close_round';
+      /** 必须是存在、未删除且当前有开放回合的事项。 */
+      itemId: string;
+      /** 去空白后 1–2000 字：这一轮实际发生了什么。 */
+      summary: string;
+      /** 去空白后 1–2000 字：为什么结束这一轮。 */
+      reason: string;
     }
   | {
       type: 'record_verification';
@@ -4411,6 +4437,80 @@ export function execute(
         [draftEvent('challenge.recorded', item.id, { ...payload }, reason)],
         ctx,
       );
+    }
+
+    case 'open_round': {
+      // 回合开启是事实：只追加 round.opened，不改事项状态、字段、条件、证据或进度。
+      const item = requireActiveItem(state, command.itemId);
+      const intent = typeof command.intent === 'string' ? command.intent.trim() : '';
+      if (intent.length === 0 || intent.length > ROUND_INTENT_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `意图 intent 去空白后必须是 1–${ROUND_INTENT_MAX_LENGTH} 字：${intent.length}`,
+          { itemId: item.id, length: intent.length, limit: ROUND_INTENT_MAX_LENGTH },
+        );
+      }
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > ROUND_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `原因 reason 去空白后必须是 1–${ROUND_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { itemId: item.id, length: reason.length, limit: ROUND_REASON_MAX_LENGTH },
+        );
+      }
+      const existing = openRoundOf(state, item.id);
+      if (existing !== null) {
+        throw new DomainError(
+          'DUPLICATE',
+          `事项已有开放回合：${existing.roundId}（自 revision ${existing.openedRevision}）`,
+          {
+            itemId: item.id,
+            roundId: existing.roundId,
+            openedRevision: existing.openedRevision,
+          },
+        );
+      }
+      const payload: RoundOpenedPayload = {
+        roundId: ctx.ids.next('round'),
+        itemId: item.id,
+        intent,
+        reason,
+      };
+      return commit(state, [draftEvent('round.opened', item.id, { ...payload }, reason)], ctx);
+    }
+
+    case 'close_round': {
+      // 回合关闭是事实：只追加 round.closed，窗口由 roundId 配对固定。
+      const item = requireActiveItem(state, command.itemId);
+      const summary = typeof command.summary === 'string' ? command.summary.trim() : '';
+      if (summary.length === 0 || summary.length > ROUND_SUMMARY_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `摘要 summary 去空白后必须是 1–${ROUND_SUMMARY_MAX_LENGTH} 字：${summary.length}`,
+          { itemId: item.id, length: summary.length, limit: ROUND_SUMMARY_MAX_LENGTH },
+        );
+      }
+      const reason = typeof command.reason === 'string' ? command.reason.trim() : '';
+      if (reason.length === 0 || reason.length > ROUND_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `原因 reason 去空白后必须是 1–${ROUND_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { itemId: item.id, length: reason.length, limit: ROUND_REASON_MAX_LENGTH },
+        );
+      }
+      const open = openRoundOf(state, item.id);
+      if (open === null) {
+        throw new DomainError('INVALID_TRANSITION', `事项没有开放回合：${item.name}`, {
+          itemId: item.id,
+        });
+      }
+      const payload: RoundClosedPayload = {
+        roundId: open.roundId,
+        itemId: item.id,
+        summary,
+        reason,
+      };
+      return commit(state, [draftEvent('round.closed', item.id, { ...payload }, reason)], ctx);
     }
 
     case 'record_verification': {
