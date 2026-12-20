@@ -1402,6 +1402,102 @@ node packages/cli/bin/rdhub.mjs plan apply <提案 id>
 
 协议口径见 [实现决策](docs/实现决策.md) §63。
 
+### 班次：建议不是锁，报告不是裁决
+
+`work-shift/v1` 回答「这一班要做什么」：复用 `work-parallel/v1` 的版本解析、波次、
+冲突与 occupied / review / blocked / excluded 分类，只追加班次 id、选中波次、逐事项的
+验收门禁摘要、开放回合、有效租约、契约状态与预期的人判断。`shift-report/v1` 回答
+「这一班留下了什么」：按班次 id（提案 id / `planId`）或「版本 + 波次的最新已应用提案」
+定位，成员只来自该 `planId` 下的 `work.claimed` / `round.opened`，逐事项汇总回合窗口、
+未决项、契约偏差、验收、开放发现 / 问询、租约与班次之后的提案，并给出固定 closeout 提示。
+
+它不新增表、列或事件类型：**班次身份就是提案的 `planId`**（`shift start` 令
+`proposalId = planId = shiftId`），没有班次实体表，也没有班次事件；唯一写入仍是一条
+`record_proposal`。
+
+```bash
+# 1. 读班次建议（只读）：这一班做什么；--wave 默认第一波，--limit 1..100（默认 10）
+node packages/cli/bin/rdhub.mjs shift <版本>
+node packages/cli/bin/rdhub.mjs shift <版本> --wave 2 --limit 20 --json
+
+# 2. 读班次上下文（只读）：work-shift/v1 全部字段 + 基线 revision +
+#    稳定事实 ref（版本 / 波次 / 事项 / 条件 / 冲突 / 路径 / 租约 / 回合 / 问询）+
+#    shift-draft/v1 合同；不自动生成草案，也不调用 LLM
+node packages/cli/bin/rdhub.mjs shift context <版本> --wave 1 --json
+
+# 3. 写 shift-draft/v1：operations 1–49 条，只允许 claim_work / open_round /
+#    record_work_contract / record_inquiry；refs 只能引用上一步的 facts[].ref
+cat > shift-draft.json <<'JSON'
+{
+  "schemaVersion": "shift-draft/v1",
+  "version": "<版本>",
+  "baseRevision": 12,
+  "wave": 1,
+  "operations": [
+    {
+      "type": "claim_work",
+      "item": "<事项>",
+      "ttlMinutes": 120,
+      "session": "agent-a",
+      "reason": "开工",
+      "refs": ["item:<事项>", "wave:1"]
+    },
+    {
+      "type": "record_work_contract",
+      "item": "<事项>",
+      "criteriaIds": ["<条件 id>"],
+      "intent": "完成登录修复",
+      "stopConditions": ["验收通过"],
+      "reason": "本回合",
+      "refs": ["criterion:<事项>:<条件 id>"]
+    }
+  ]
+}
+JSON
+
+# 4. 校验并预演：只解析、校验引用、编译成既有命令并 simulatePlan，不落库；
+#    有 blocking 时退出码 1
+node packages/cli/bin/rdhub.mjs shift check --from shift-draft.json
+
+# 5. 成案：只有一条 record_proposal（提案 id 与变更集 id 都是班次 id）；
+#    --dry-run 只预演；不批准、不应用、不执行内嵌命令
+node packages/cli/bin/rdhub.mjs shift start --from shift-draft.json --dry-run
+node packages/cli/bin/rdhub.mjs shift start --from shift-draft.json
+node packages/cli/bin/rdhub.mjs plan approve <班次 id> --reason "同意"
+node packages/cli/bin/rdhub.mjs plan apply <班次 id>
+
+# 6. 读班次回执（只读）：这一班留下了什么；--id 精确到班次，
+#    否则取版本 + 波次的最新已应用提案；--limit 1..100（默认 10）
+node packages/cli/bin/rdhub.mjs shift report <版本>
+node packages/cli/bin/rdhub.mjs shift report <版本> --wave 1 --id <班次 id> --limit 20 --json
+```
+
+- **边界：班次是建议，不是锁；提案是审查批次，不是执行；报告是投影，不是裁决。**
+  `work-shift/v1` / `shift-report/v1` 的 `boundary` 恒为 `advisory: true / lock: false /
+  gate: false`（回执另带 `readOnly: true / writes: []`）；建议与上下文不写 state、不产生
+  事件、不改 revision，也不改变 `ready / complete / work close / ship`。班次不替代验收、
+  独立审查或交付裁决，也不是第二个任务台：回执只回执本版本视野内的事项与后续提案。
+- **无调度、无抢占、无自动续租、无强制中断**：班次不分配工作、不排队、不抢占、不续租、
+  不撤销租约、不关闭回合，也不会杀死 Agent。**停止条件是约定，不是强制中断**：
+  停止码（`empty / conflict / occupied / review_pending / acceptance_pending / blocked`）只是投影提示，
+  契约里的 `stopConditions` 也只是文本约定；系统不强制执行，遵守靠人与 Agent。
+- **班次身份 = `planId`**：`shiftId` 形如 `shift:<版本 id>:w<波次>:r<revision>`，
+  `shift start` 写入的提案 `proposalId` 与 `planId` 都等于它；回执的成员事件按 `planId`
+  归属。没有班次表、班次列或班次事件类型。
+- **草案只成案**：`shift-draft/v1` 只允许认领、开回合、记录契约、记问询，明确不包含完成、
+  取消、删除、状态流转、交还租约或提案裁决；`refs` 只是草案引用，不进入命令。基线过期或
+  `refs` 未命中都是 blocking，不构造半成品提案。
+- **Agent 与 Web**：MCP `shift_context`（只读）、`propose_shift`（只成案，`dryRun` 只校验）、
+  `shift_report`（只读）；Web 版本页「班次」页签与 CLI 同源，只做标签、分组与文案，
+  不提供认领、启动、批准或关闭入口。
+- **已知缺口**：没有共享调度器、抢占、自动续租或跨版本协调；班次本身不认领 / 交还，
+  停止条件不被强制执行；回执的 closeout 只是静态提示与命令模板，不保证当前状态仍可执行；
+  成员只按 `planId` 与 `work.claimed / round.opened` 归属，事件不带班次或回合 id；
+  CLI `shift` 用墙钟判断租约过期，`shift context / report` 用项目更新时间，同一 revision
+  可能对 occupied 分类不同。
+
+协议口径见 [实现决策](docs/实现决策.md) §64。
+
 ### 判断会话：案件是材料，不是裁决
 
 ```bash
