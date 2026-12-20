@@ -18,7 +18,6 @@ import {
   DomainError,
   EXPERIENCE_HINT_CODES,
   EXPERIENCE_COVER_GAP_CODES,
-  EXPERIENCE_COVER_GAP_HINTS,
   INBOX_SEVERITIES,
   INQUIRY_ANSWER_TEXT_MAX_LENGTH,
   INQUIRY_OPTION_LABEL_MAX_LENGTH,
@@ -572,8 +571,9 @@ const HELP = `研发中台 CLI（rdhub）
   experience propose --from <文件> [--dry-run] [--json]
                                         把 experience-draft/v1 草案落成一条 record_proposal
                                         （只含 record_experience）；--dry-run 只校验与预演，不落库
-  cover <版本> [--json]                体验覆盖：场景 → 目标 → 事项 → 条件 → 观察的只读链路，
-                                        每个场景给出缺口与下一条动作（场景是外部描述性数据，
+  cover <版本> [--limit N] [--json]    体验覆盖：场景 → 目标 → 事项 → 条件 / 检查 → 观察的只读链路，
+                                        每个场景给出缺口、关闭提示与检查；版本级列出承诺子句与未答问询
+                                        （每节独立上限并显式截断；场景是外部描述性数据，
                                         eventSourced=false；覆盖不是事实、不是门禁）
   requirement <版本> [--json] [--limit N]
                                         需求论证上下文：版本承诺 / 预期、对账子句、现有活动论证、
@@ -2865,14 +2865,14 @@ function renderExperienceContext(context: ExperienceContext): string {
   return lines.join('\n');
 }
 
-/** 体验覆盖的人读输出：缺口按 core 固定顺序，下一步只给第一条缺口的建议。 */
+/** 体验覆盖的人读输出：缺口按 core 固定顺序，每条缺口都带关闭提示。 */
 function renderExperienceCover(cover: ExperienceCover): string {
   const gaps = EXPERIENCE_COVER_GAP_CODES.filter((code) => cover.counts.byGap[code] > 0);
   const lines: string[] = [
     `体验覆盖：${cover.version.name}（${cover.version.id}）· revision ${cover.baseRevision} · ${cover.schemaVersion}`,
     `  来源：experience-scenarios 描述性数据（eventSourced=${cover.eventSourced}）；不是事件账本，可能比事件旧。`,
     `  计数：场景 ${cover.counts.scenarios}（完整 ${cover.counts.completeScenarios} / 忽略 ${cover.counts.ignoredScenarios}）· 目标 ${cover.counts.goals}（缺失 ${cover.counts.missingGoals}）· 事项 ${cover.counts.items}（完成 ${cover.counts.finishedItems}）· 未满足必要条件 ${cover.counts.unmetCriteria}`,
-    `  观察：pass ${cover.counts.observations.pass} / fail ${cover.counts.observations.fail} / unknown ${cover.counts.observations.unknown}（已绑定 ${cover.counts.boundObservations} / 未绑定 ${cover.counts.unboundObservations}）`,
+    `  观察：pass ${cover.counts.observations.pass} / fail ${cover.counts.observations.fail} / unknown ${cover.counts.observations.unknown}（已绑定 ${cover.counts.boundObservations} / 标题候选 ${cover.counts.titleCandidates} / 未绑定 ${cover.counts.unboundObservations} / stale ${cover.counts.staleObservations}）`,
     `  缺口：${
       gaps.length === 0
         ? '（无）'
@@ -2902,10 +2902,20 @@ function renderExperienceCover(cover: ExperienceCover): string {
     lines.push(
       `      观察：${
         observation === null
-          ? '（从未体验）'
-          : `[${observation.outcome}] ${observation.scenarioKey} · ${observation.title} · r${observation.projectRevision}`
+          ? '（无确定绑定）'
+          : `[${observation.outcome}${scenario.latestObservationStale ? ' · stale' : ''}] ${observation.scenarioKey} · ${observation.title} · r${observation.projectRevision}`
       }`,
     );
+    if (scenario.titleCandidates.length > 0) {
+      lines.push(
+        `      标题候选（启发式，不是绑定）：${scenario.titleCandidates
+          .map(
+            (candidate) =>
+              `${candidate.observation.scenarioKey}[${candidate.observation.outcome}${candidate.stale ? ' · stale' : ''}]`,
+          )
+          .join(' · ')}`,
+      );
+    }
     for (const item of scenario.items) {
       if (item.unmetCriteria.length === 0) continue;
       lines.push(
@@ -2914,18 +2924,66 @@ function renderExperienceCover(cover: ExperienceCover): string {
           .join('；')}`,
       );
     }
+    if (scenario.checksTotal > 0) {
+      lines.push(
+        `      检查：${scenario.checksTotal} 条${
+          scenario.checksTruncated ? `（仅显示 ${scenario.checks.length}）` : ''
+        }`,
+      );
+      for (const check of scenario.checks) {
+        const outcome = check.outcome === 'none' ? 'unknown' : check.outcome;
+        lines.push(
+          `        · [${outcome}] ${check.itemName} / ${check.criterionDescription}${
+            check.revision === null ? '' : ` · r${check.revision}`
+          }`,
+        );
+      }
+    }
     lines.push(
       `      缺口：${scenario.gaps.length === 0 ? '（无）' : scenario.gaps.join(' / ')}`,
     );
-    if (scenario.gaps.length > 0) {
-      lines.push(`      下一步：${EXPERIENCE_COVER_GAP_HINTS[scenario.gaps[0]!]}`);
+    for (const detail of scenario.gapDetails) {
+      lines.push(`        - ${detail.code}：${detail.closeHint}`);
+    }
+  }
+
+  if (cover.clausesTotal > 0) {
+    lines.push('');
+    lines.push(
+      `  承诺子句：${cover.clausesTotal} 条（未服务 ${cover.counts.byGap['clause_unserved']}${
+        cover.clausesTruncated ? '；已截断' : ''
+      }）`,
+    );
+    for (const clause of cover.clauses) {
+      const mark = clause.covered ? '✓' : clause.explained ? '≈' : '✗';
+      const status = clause.covered
+        ? 'covered'
+        : clause.explained
+          ? 'uncovered/explained'
+          : 'unserved';
+      lines.push(`    ${mark} ${clause.key} [${status}] ${clause.text}`);
+      if (clause.goalIds.length > 0) lines.push(`      目标：${clause.goalIds.join(', ')}`);
+      if (clause.unserved) lines.push(`      关闭：${clause.closeHint}`);
+    }
+  }
+
+  if (cover.inquiriesTotal > 0) {
+    lines.push('');
+    lines.push(
+      `  未答问询：${cover.inquiriesTotal} 条（显示 ${cover.inquiries.length}）`,
+    );
+    for (const inquiry of cover.inquiries) {
+      lines.push(
+        `    · ${inquiry.blocking ? '[阻塞] ' : ''}${inquiry.id} ${inquiry.question}`,
+      );
+      lines.push(`      关闭：${inquiry.closeHint}`);
     }
   }
 
   if (cover.unboundObservations.length > 0) {
     lines.push('');
     lines.push(
-      `  未绑定观察：${cover.counts.unboundObservations} 条（只按 scenarioKey === scenario.id 绑定，不按标题 / 前缀猜测）`,
+      `  未绑定观察：${cover.counts.unboundObservations} 条（只按 scenarioKey === scenario.id 确定绑定，不按前缀 / 相似度猜测）`,
     );
     for (const observation of cover.unboundObservations) {
       lines.push(
@@ -2944,7 +3002,7 @@ function renderExperienceCover(cover: ExperienceCover): string {
   }
   for (const note of cover.notes) lines.push(`  说明：${note}`);
   lines.push(
-    '  边界：只读投影，不写 state、不产生事件；覆盖不是事实，也不是门禁。',
+    '  边界：只读投影，不写 state、不产生事件；缺口只是启发式提示，覆盖不是事实，也不是门禁。',
   );
   return lines.join('\n');
 }
@@ -11816,8 +11874,16 @@ const handlers: Record<string, Handler> = {
    */
   async cover(ctx, args) {
     const ref = args.positionals[0];
-    if (!ref) fail('用法：rdhub cover <版本> [--json]');
+    if (!ref) fail('用法：rdhub cover <版本> [--limit N] [--json]');
     const { project, state } = await loadModel(ctx, args);
+    let limit: number | undefined;
+    if (args.flags['limit'] !== undefined) {
+      const parsed = flagNumber(args.flags, 'limit');
+      if (parsed === undefined || !Number.isInteger(parsed) || parsed < 1) {
+        fail('--limit 必须是正整数');
+      }
+      limit = parsed;
+    }
     const scenarios = await ctx.client.listExperienceScenarios(project.id);
     if (!Array.isArray(scenarios)) {
       fail('体验场景响应不是数组：拒绝当作空场景');
@@ -11826,6 +11892,7 @@ const handlers: Record<string, Handler> = {
     try {
       cover = buildExperienceCoverage(state, ref, scenarios, {
         generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
       });
     } catch (error) {
       return failDomain(error);
