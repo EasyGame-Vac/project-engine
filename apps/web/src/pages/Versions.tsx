@@ -41,7 +41,7 @@ import {
   type ScopeDecisionView,
   type VersionDraftPhase,
 } from '@project-engine/core';
-import { EntityLink, openEntity } from '../components/EntityLink';
+import { EntityLink, EntityLinks, openEntity } from '../components/EntityLink';
 import { NodeDialog, type DialogField } from '../components/NodeDialog';
 import { VersionEditDialog, type VersionEditValues } from '../components/VersionEditDialog';
 import { PageHeader } from '../components/PageHeader';
@@ -66,6 +66,7 @@ import {
 } from './riskReview';
 import { learnHintTone, learnSectionLabel, readLearnContext } from './learn';
 import { deliveryJudgmentView } from './delivery';
+import { parallelView, type ParallelView } from './parallel';
 import {
   EMPTY_REALITY_DECLARATION_FORM,
   REALITY_HEURISTIC_LABEL,
@@ -193,7 +194,7 @@ import {
   requirementTruncationLines,
 } from './requirement';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'reality' | 'completion' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'reality' | 'parallel' | 'completion' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -501,6 +502,23 @@ export function VersionsPage({
         : [],
     [state.events, selected?.id, tab],
   );
+  // 并行开工与 CLI `rdhub parallel` 同源：只读 core 的 work-parallel/v1，
+  // 页面只按波次分组展示，不重算波次、冲突或计数；只在当前页签构建。
+  const parallelState = useMemo((): { view: ParallelView | null; error: string | null } => {
+    if (!selected || tab !== 'parallel') return { view: null, error: null };
+    try {
+      return {
+        view: parallelView(state, selected.id, {
+          generatedAt: state.project.updatedAt,
+          now: new Date().toISOString(),
+        }),
+        error: null,
+      };
+    } catch (caught) {
+      return { view: null, error: describePromiseError(caught) };
+    }
+  }, [tab, state, selected?.id]);
+  const parallel = parallelState.view;
   const completionFormError = completionPolicyFormError(completionForm);
   useEffect(() => {
     if (!scope) return;
@@ -1788,6 +1806,7 @@ export function VersionsPage({
       tab === 'converge' ||
       tab === 'requirement' ||
       tab === 'reality' ||
+      tab === 'parallel' ||
       tab === 'completion' ||
       tab === 'draft'
     ) {
@@ -1815,6 +1834,7 @@ export function VersionsPage({
           tab !== 'converge' &&
           tab !== 'requirement' &&
           tab !== 'reality' &&
+          tab !== 'parallel' &&
           tab !== 'completion' &&
           tab !== 'draft'
         }
@@ -1952,6 +1972,12 @@ export function VersionsPage({
                 工程现实{' '}
                 <span className={`tab-count${(reality?.counts.hints ?? 0) > 0 ? ' is-warn' : ''}`}>
                   {reality ? reality.counts.hints : '—'}
+                </span>
+              </button>
+              <button type="button" className={tab === 'parallel' ? 'tab active' : 'tab'} onClick={() => setTab('parallel')}>
+                并行开工{' '}
+                <span className={`tab-count${(parallel?.counts.conflicted ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {parallel ? parallel.counts.assignable : '—'}
                 </span>
               </button>
               <button type="button" className={tab === 'completion' ? 'tab active' : 'tab'} onClick={() => setTab('completion')}>
@@ -5466,6 +5492,246 @@ export function VersionsPage({
                             {completionBusy ? '提交中…' : '记录策略'}
                           </button>
                         </div>
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </section>
+            ) : null}
+
+            {tab === 'parallel' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>并行开工</h2>
+                    <p className="muted small">
+                      与 CLI `rdhub parallel` 同源：只读 work-parallel/v1，按波次分组展示事项、
+                      依赖、冲突、未知足迹与已租 / 回合；页面不重算波次、冲突或计数。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <Tag tone="neutral">只读</Tag>
+                    {parallel ? (
+                      <span className="muted small">
+                        revision {parallel.revision} · limit {parallel.limit}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+
+                {parallelState.error !== null ? (
+                  <div className="notice notice-warn">
+                    <b>并行投影不可用</b>
+                    <p className="muted small">{parallelState.error}</p>
+                  </div>
+                ) : parallel === null ? (
+                  <p className="muted small">正在读取并行投影…</p>
+                ) : (
+                  <>
+                    <p className="muted small">{parallel.countsSummary}</p>
+                    <p className="muted small">边界：{parallel.boundaryStatement}</p>
+                    <p className="muted small">
+                      生成于 {formatDateTime(parallel.generatedAt)} · 租约判断时间{' '}
+                      {formatDateTime(parallel.now)} · {parallel.readOnlyNote}
+                    </p>
+
+                    {parallel.empty !== null ? (
+                      <div className="notice">
+                        <b>{parallel.empty.title}</b>
+                        <p className="muted small">{parallel.empty.detail}</p>
+                      </div>
+                    ) : null}
+
+                    {parallel.waves.map((wave) => (
+                      <div className="version-accept-gaps" key={`wave-${wave.wave}`}>
+                        <span>
+                          波次 {wave.wave} · {wave.kept}/{wave.total}
+                          {wave.truncated ? ' · 已截断' : ''}
+                        </span>
+                        {wave.truncationText ? (
+                          <p className="muted small">{wave.truncationText}</p>
+                        ) : null}
+                        <ul className="mission-list">
+                          {wave.items.map((item) => (
+                            <li key={item.itemId}>
+                              <EntityLink
+                                state={state}
+                                id={item.itemId}
+                                label={item.itemName}
+                                onNavigate={onNavigate}
+                                onOpenSystem={onOpenSystem}
+                              />
+                              <StatusPill status={item.status} />
+                              <span className="muted small">路径：{item.pathsText}</span>
+                              {item.dependsOn.length > 0 ? (
+                                <span className="muted small">
+                                  依赖：
+                                  <EntityLinks
+                                    state={state}
+                                    ids={item.dependsOn}
+                                    onNavigate={onNavigate}
+                                    onOpenSystem={onOpenSystem}
+                                  />
+                                </span>
+                              ) : null}
+                              {item.conflicts.length > 0 ? (
+                                <span className="muted small">
+                                  冲突：
+                                  <EntityLinks
+                                    state={state}
+                                    ids={item.conflicts}
+                                    onNavigate={onNavigate}
+                                    onOpenSystem={onOpenSystem}
+                                  />
+                                </span>
+                              ) : null}
+                              {item.reasons.map((reason) => (
+                                <span className="muted small" key={reason.code}>
+                                  说明：{reason.label} · {reason.message}
+                                </span>
+                              ))}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+
+                    <div className="version-accept-gaps">
+                      <span>未知足迹</span>
+                      <p className="muted small">{parallel.unknownFootprint.text}</p>
+                      {parallel.unknownFootprint.undeclared.length > 0 ? (
+                        <p className="muted small">
+                          未声明路径：
+                          <EntityLinks
+                            state={state}
+                            ids={parallel.unknownFootprint.undeclared.map((item) => item.itemId)}
+                            onNavigate={onNavigate}
+                            onOpenSystem={onOpenSystem}
+                          />
+                        </p>
+                      ) : null}
+                      {parallel.unknownFootprint.emptyDeclared.length > 0 ? (
+                        <p className="muted small">
+                          已声明但为空：
+                          <EntityLinks
+                            state={state}
+                            ids={parallel.unknownFootprint.emptyDeclared.map((item) => item.itemId)}
+                            onNavigate={onNavigate}
+                            onOpenSystem={onOpenSystem}
+                          />
+                        </p>
+                      ) : null}
+                      {parallel.unknownFootprint.crossSystem.map((warning) => (
+                        <p className="muted small" key={warning.key}>
+                          <Tag tone="warn">{warning.label}</Tag> {warning.message}
+                        </p>
+                      ))}
+                    </div>
+
+                    <div className="version-accept-gaps">
+                      <span>
+                        已租 / 回合 · {parallel.occupied.kept}/{parallel.occupied.total}
+                      </span>
+                      {parallel.occupied.entries.length === 0 ? (
+                        <p className="muted small">（没有已租或开放回合的事项）</p>
+                      ) : (
+                        <ul className="mission-list">
+                          {parallel.occupied.entries.map((item) => (
+                            <li key={item.itemId}>
+                              <EntityLink
+                                state={state}
+                                id={item.itemId}
+                                label={item.itemName}
+                                onNavigate={onNavigate}
+                                onOpenSystem={onOpenSystem}
+                              />
+                              {item.leaseText ? (
+                                <span className="muted small">{item.leaseText}</span>
+                              ) : null}
+                              {item.roundText ? (
+                                <span className="muted small">{item.roundText}</span>
+                              ) : null}
+                              <EntityLink
+                                state={state}
+                                id={item.itemId}
+                                label="在事项详情查看租约 / 回合"
+                                onNavigate={onNavigate}
+                                onOpenSystem={onOpenSystem}
+                              />
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {parallel.occupied.truncationText ? (
+                        <p className="muted small">{parallel.occupied.truncationText}</p>
+                      ) : null}
+                    </div>
+
+                    <div className="version-accept-gaps">
+                      <span>
+                        冲突 · {parallel.conflicts.kept}/{parallel.conflicts.total}
+                      </span>
+                      {parallel.conflicts.entries.length === 0 ? (
+                        <p className="muted small">（波次内没有路径重叠或同系统未知足迹冲突）</p>
+                      ) : (
+                        <ul className="mission-list">
+                          {parallel.conflicts.entries.map((conflict) => (
+                            <li key={conflict.key}>
+                              <Tag tone={conflict.kind === 'path_overlap' ? 'warn' : 'neutral'}>
+                                {conflict.kindLabel}
+                              </Tag>
+                              <EntityLinks
+                                state={state}
+                                ids={conflict.itemIds}
+                                onNavigate={onNavigate}
+                                onOpenSystem={onOpenSystem}
+                              />
+                              {conflict.paths.length > 0 ? (
+                                <span className="muted small">共享路径：{conflict.pathsText}</span>
+                              ) : null}
+                              {conflict.systemIds.length > 0 ? (
+                                <span className="muted small">系统：{conflict.systemsText}</span>
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {parallel.conflicts.truncationText ? (
+                        <p className="muted small">{parallel.conflicts.truncationText}</p>
+                      ) : null}
+                    </div>
+
+                    {parallel.warnings.total > 0 ? (
+                      <div className="version-accept-gaps">
+                        <span>
+                          足迹提示 · {parallel.warnings.kept}/{parallel.warnings.total}
+                        </span>
+                        <ul className="mission-list">
+                          {parallel.warnings.entries.map((warning) => (
+                            <li key={warning.key}>
+                              <Tag tone="warn">{warning.label}</Tag>
+                              <span className="muted small">{warning.message}</span>
+                            </li>
+                          ))}
+                        </ul>
+                        {parallel.warnings.truncationText ? (
+                          <p className="muted small">{parallel.warnings.truncationText}</p>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {parallel.truncations.length > 0 ? (
+                      <div className="notice notice-warn">
+                        <b>已截断（显式）</b>
+                        <ul>
+                          {parallel.truncations.map((entry) => (
+                            <li key={entry.key}>{entry.text}</li>
+                          ))}
+                        </ul>
+                        <p className="muted small">
+                          截断只影响展示；计数来自全量投影。需要更大范围时在 CLI 用
+                          `rdhub parallel {selected.name} --limit 100` 重新查看。
+                        </p>
                       </div>
                     ) : null}
                   </>
