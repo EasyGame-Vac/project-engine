@@ -15,6 +15,7 @@
  */
 import { buildWorkAssignment } from './assignment.js';
 import { buildCaptureContext, type CaptureContextHint } from './capture.js';
+import type { Command } from './commands.js';
 import {
   buildWorkContract,
   type WorkContractStatus,
@@ -24,10 +25,15 @@ import type { BriefVersionQa } from './brief.js';
 import type { DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import type { InquiryEntry } from './inquiry.js';
+import type { PlanCheckFinding } from './plan.js';
+import { buildRecordProposalCommand } from './proposal.js';
+import { createSystemContext, type CommandContext } from './runtime.js';
 import { buildThreadRounds, type ThreadRound } from './thread.js';
 import type {
   DomainEvent,
+  ItemRecord,
   ProjectState,
+  ProposalDiffSummary,
   RoundClosedPayload,
   RoundOpenedPayload,
 } from './types.js';
@@ -677,5 +683,180 @@ export function buildRound(
           ? roundSectionOf(threadRounds, limit)
           : { entries: [], total: 0, truncated: false },
     },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 收口成案：close_round → record_proposal（只成案，不批准、不应用）
+// ---------------------------------------------------------------------------
+
+/** 按事项 id 或唯一名称解析；不存在 / 已删除 / 重名都 Fail Fast。 */
+export function resolveRoundItem(state: ProjectState, ref: string): ItemRecord {
+  const target = ref.trim();
+  if (target.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '事项引用不能为空', { ref });
+  }
+  const byId = state.items[target];
+  if (byId !== undefined) {
+    if (byId.deletedAt === null) return byId;
+    throw new DomainError('NODE_NOT_FOUND', `事项已删除：${target}`, {
+      target,
+      deleted: true,
+    });
+  }
+  const matches = Object.values(state.items)
+    .filter((item) => item.deletedAt === null && item.name === target)
+    .sort((left, right) => left.id.localeCompare(right.id));
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    throw new DomainError('DUPLICATE', `有 ${matches.length} 个事项叫「${target}」，请用 id 指定`, {
+      target,
+      candidates: matches.map((item) => ({ id: item.id, name: item.name })),
+    });
+  }
+  throw new DomainError('NODE_NOT_FOUND', `事项不存在：${target}`, { target });
+}
+
+/** 收口提案输入：只接受关闭当前开放回合所需字段，不暴露任意内嵌命令。 */
+export interface RoundCloseProposalInput {
+  /** 事项 id 或唯一名称。 */
+  item: string;
+  /** 收尾摘要；由 close_round 命令层按回合口径再次校验。 */
+  summary: string;
+  /** 关闭原因；同时作为提案原因（record_proposal 上限 500 字）。 */
+  reason: string;
+  /** 提案 id；省略时由开放回合派生 `proposal:round:<roundId>`。 */
+  proposalId?: string;
+  /** 变更集 id；省略时与提案 id 相同。 */
+  planId?: string;
+  /** 可选提案意图，原样交给 record_proposal。 */
+  intent?: string;
+  /** 提案基线 revision；省略时取当前 revision。 */
+  expectedRevision?: number;
+}
+
+export interface RoundCloseProposalSummary {
+  proposalId: string;
+  planId: string;
+  itemId: string;
+  roundId: string;
+  baselineRevision: number;
+  blocking: number;
+  warning: number;
+  findings: PlanCheckFinding[];
+}
+
+export type BuildRoundCloseProposalResult =
+  | (RoundCloseProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** record_proposal 内嵌的唯一命令：close_round。 */
+      closeCommand: Extract<Command, { type: 'close_round' }>;
+      commands: Command[];
+      diff: ProposalDiffSummary;
+    })
+  | (RoundCloseProposalSummary & { ok: false });
+
+/**
+ * 把一次收口结论落成一条 record_proposal（内嵌 close_round）。
+ *
+ * - 事项按 id 或唯一名称解析；没有开放回合时与 close_round 命令层同口径拒绝；
+ * - 内嵌命令只有一条 close_round，不提供任意命令入口；
+ * - 提案字段、基线、预演与事实 diff 全部复用 buildRecordProposalCommand；
+ * - 基线过期抛 VERSION_CONFLICT；其它 blocking 返回 ok:false，由调用方展示。
+ *
+ * 纯函数：不修改 state、不写事件、不改 revision；批准与应用仍由人完成，
+ * 应用前不会出现 round.closed。
+ */
+export function roundCloseProposalCommand(
+  state: ProjectState,
+  input: RoundCloseProposalInput,
+  context?: CommandContext,
+): BuildRoundCloseProposalResult {
+  const item = resolveRoundItem(state, input.item);
+  const round = openRoundOf(state, item.id);
+  if (round === null) {
+    throw new DomainError('INVALID_TRANSITION', `事项没有开放回合：${item.name}`, {
+      itemId: item.id,
+    });
+  }
+
+  const summary = input.summary.trim();
+  const reason = input.reason.trim();
+  if (summary.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '摘要 summary 不能为空', { itemId: item.id });
+  }
+  if (reason.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '原因 reason 不能为空', { itemId: item.id });
+  }
+  const proposalId = input.proposalId?.trim() || `proposal:round:${round.roundId}`;
+  const planId = input.planId?.trim() || proposalId;
+  const baselineRevision = input.expectedRevision ?? state.project.revision;
+
+  const closeCommand: Extract<Command, { type: 'close_round' }> = {
+    type: 'close_round',
+    itemId: item.id,
+    summary,
+    reason,
+  };
+
+  const effectiveContext =
+    context ??
+    createSystemContext({
+      actor: { id: 'round-propose', type: 'agent' },
+    });
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason,
+      ...(input.intent === undefined ? {} : { intent: input.intent }),
+      commands: [closeCommand],
+      expectedRevision: baselineRevision,
+    },
+    effectiveContext,
+  );
+
+  if (!built.ok) {
+    const stale = built.findings.find((finding) => finding.code === 'baseline_stale');
+    if (stale !== undefined) {
+      throw new DomainError('VERSION_CONFLICT', stale.message, {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        itemId: item.id,
+        roundId: round.roundId,
+        baselineRevision: built.baselineRevision,
+        currentRevision: state.project.revision,
+      });
+    }
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      itemId: item.id,
+      roundId: round.roundId,
+      baselineRevision: built.baselineRevision,
+      blocking: built.blocking,
+      warning: built.warning,
+      findings: built.findings,
+    };
+  }
+
+  return {
+    ok: true,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    itemId: item.id,
+    roundId: round.roundId,
+    baselineRevision: built.baselineRevision,
+    blocking: built.blocking,
+    warning: built.warning,
+    findings: built.findings,
+    command: built.command,
+    closeCommand,
+    commands: [closeCommand],
+    diff: built.diff,
   };
 }

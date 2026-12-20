@@ -27,6 +27,7 @@ import {
   buildConverge,
   buildDelegationContext,
   buildScope,
+  buildRound,
   buildWorkAssignment,
   decisionProposalCommand,
   buildJudgment,
@@ -42,6 +43,8 @@ import {
   buildRequirementContext,
   buildRequirementProposalCommand,
   buildReviewProposalCommand,
+  resolveRoundItem,
+  roundCloseProposalCommand,
   callAgentTool,
   checkVersionDraft,
   compileConvergeDraft,
@@ -78,6 +81,7 @@ import {
   type ProposalDiffSummary,
   type RealityContext,
   type RequirementContext,
+  type RoundProjection,
   type Scope,
   type ScopeResolution,
   type ScopeTargetKind,
@@ -1053,6 +1057,90 @@ const DECISION_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const ROUND_CONTEXT_NAME = 'round_context';
+const PROPOSE_ROUND_CLOSE_NAME = 'propose_round_close';
+
+/**
+ * 回合工具：读只调用 core 的 buildRound（round/v1），写只把收口结论经
+ * core 的 roundCloseProposalCommand 落成一条 record_proposal（内嵌
+ * close_round）；MCP 不复制规则，也不提供批准 / 应用 / 完成入口。
+ */
+const ROUND_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: ROUND_CONTEXT_NAME,
+    description:
+      '读取回合上下文 round/v1：按事项 id 或唯一名称解析，返回当前开放回合、最近关闭回合、关闭总数，以及租约 / 契约 / 作业单摘要 / 收尾上下文 / 旧线程回填的定长切片。只读；与 CLI `rdhub round show` 同源，复用 core buildRound；不写库、不产生事件、不改 revision，也不改变事项状态或验收。limit 只截断各节并保留 total / truncated，不改变事实。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        item: {
+          type: 'string',
+          minLength: 1,
+          description: '事项 id 或唯一名称。',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          description: '各节条数上限（正整数）；省略时使用 round/v1 默认值。',
+        },
+      },
+      required: ['item'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: PROPOSE_ROUND_CLOSE_NAME,
+    description:
+      '把收口结论落成提案：复用 core 的 roundCloseProposalCommand，只构造一条 record_proposal（内嵌一条 close_round）并交给命令层写入。事项必须已有开放回合；提案字段、基线与预演由命令层把关。只写提案，不执行内嵌的 close_round，不批准、不应用、不完成事项；批准并应用后才追加 round.closed。dryRun 时只校验并返回摘要，不写入。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        item: {
+          type: 'string',
+          minLength: 1,
+          description: '事项 id 或唯一名称；必须已有开放回合。',
+        },
+        summary: {
+          type: 'string',
+          minLength: 1,
+          description: '收尾摘要（close_round.summary）。',
+        },
+        reason: {
+          type: 'string',
+          minLength: 1,
+          description: '关闭原因（close_round.reason，同时作为提案原因）。',
+        },
+        proposalId: {
+          type: 'string',
+          minLength: 1,
+          description: '可选提案 id；省略时由开放回合派生 proposal:round:<roundId>。',
+        },
+        planId: {
+          type: 'string',
+          minLength: 1,
+          description: '可选变更集 id；省略时与提案 id 相同。',
+        },
+        intent: {
+          type: 'string',
+          minLength: 1,
+          description: '可选提案意图。',
+        },
+        expectedRevision: {
+          type: 'integer',
+          minimum: 0,
+          description: '可选提案基线 revision；省略时取当前 revision。',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: '可选：只校验并返回提案摘要，不写入。',
+        },
+      },
+      required: ['item', 'summary', 'reason'],
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -1072,6 +1160,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...WORK_TOOL_DEFINITIONS,
     ...DELEGATION_TOOL_DEFINITIONS,
     ...DECISION_TOOL_DEFINITIONS,
+    ...ROUND_TOOL_DEFINITIONS,
   ];
 }
 
@@ -2664,6 +2753,138 @@ async function proposeDecision(
   };
 }
 
+/**
+ * 回合上下文：只读 getState 后调用 core 的 buildRound，与 CLI `rdhub round show` 同源。
+ * 租约过期用 backend.now() 判断；不写库、不产生事件、不改 revision。
+ */
+async function roundContext(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<RoundProjection> {
+  const tool = ROUND_CONTEXT_NAME;
+  const args = input as Record<string, unknown>;
+  const itemRef = requireScopeString(args['item'], 'item', tool);
+  const limit = optionalScopeLimit(args['limit'], tool);
+
+  const state = await backend.getState();
+  const item = resolveRoundItem(state, itemRef);
+  return buildRound(state, item.id, {
+    now: backend.now(),
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+interface ProposeRoundCloseOutput {
+  ok: true;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  itemId: string;
+  roundId: string;
+  baselineRevision: number;
+  commands: number;
+  blocking: number;
+  warning: number;
+  diff: ProposalDiffSummary;
+  /** 写入后的 revision；dryRun 时为 null。 */
+  revision: number | null;
+  eventIds: string[];
+}
+
+/**
+ * 收口提案：只构造并（可选）写入 record_proposal（内嵌 close_round），不执行内嵌命令。
+ * 解析、开放回合守卫与 plan 检查复用 core 的 roundCloseProposalCommand；
+ * MCP 不新增规则或门禁，不批准、不应用、不完成事项。
+ */
+async function proposeRoundClose(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeRoundCloseOutput> {
+  const tool = PROPOSE_ROUND_CLOSE_NAME;
+  const args = input as Record<string, unknown>;
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', { tool, field: 'dryRun' });
+  }
+  const dryRun = rawDryRun === true;
+
+  const item = requireScopeString(args['item'], 'item', tool);
+  const summary = requireScopeString(args['summary'], 'summary', tool);
+  const reason = requireScopeString(args['reason'], 'reason', tool);
+  const proposalId =
+    args['proposalId'] === undefined
+      ? undefined
+      : requireScopeString(args['proposalId'], 'proposalId', tool);
+  const planId =
+    args['planId'] === undefined ? undefined : requireScopeString(args['planId'], 'planId', tool);
+  const intent =
+    args['intent'] === undefined ? undefined : requireScopeString(args['intent'], 'intent', tool);
+  const expectedRevision = optionalExpectedRevision(args['expectedRevision'], tool);
+
+  const state = await backend.getState();
+  const context = createSystemContext({
+    actor: { id: 'agent', type: 'agent' },
+    clock: () => backend.now(),
+  });
+  const built = roundCloseProposalCommand(
+    state,
+    {
+      item,
+      summary,
+      reason,
+      ...(proposalId === undefined ? {} : { proposalId }),
+      ...(planId === undefined ? {} : { planId }),
+      ...(intent === undefined ? {} : { intent }),
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        itemId: built.itemId,
+        roundId: built.roundId,
+        baselineRevision: built.baselineRevision,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  const proposalSummary = {
+    ok: true as const,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    itemId: built.itemId,
+    roundId: built.roundId,
+    baselineRevision: built.baselineRevision,
+    commands: built.commands.length,
+    blocking: built.blocking,
+    warning: built.warning,
+    diff: built.diff,
+  };
+
+  if (dryRun) {
+    return { ...proposalSummary, dryRun: true, revision: null, eventIds: [] };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ...proposalSummary,
+    dryRun: false,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
 async function callTool(
   backend: AgentToolBackend,
   params: Record<string, unknown>,
@@ -2742,6 +2963,10 @@ async function callTool(
       output = await decisionContext(backend, args);
     } else if (name === PROPOSE_DECISION_NAME) {
       output = await proposeDecision(backend, args);
+    } else if (name === ROUND_CONTEXT_NAME) {
+      output = await roundContext(backend, args);
+    } else if (name === PROPOSE_ROUND_CLOSE_NAME) {
+      output = await proposeRoundClose(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }
