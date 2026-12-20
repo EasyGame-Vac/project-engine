@@ -125,6 +125,7 @@ import {
   buildWorkAssignment,
   buildWorkEpisode,
   buildWorkParallel,
+  buildShiftPlan,
   buildWorkThread,
   changesForItem,
   checkPlan,
@@ -279,6 +280,7 @@ import {
   type WorkEpisode,
   type WorkLeaseProjection,
   type WorkParallelProjection,
+  type WorkShiftProjection,
   type WorkReconcile,
   type WorkReconcileCode,
   type WorkThread,
@@ -469,6 +471,11 @@ const HELP = `研发中台 CLI（rdhub）
                                        把 parallel-draft/v1 草案落成一条 record_proposal（内嵌
                                        declare_item_paths / record_inquiry）；baseRevision 必须等于
                                        当前 revision，refs 必须命中上下文事实；不批准、不应用
+  shift <版本> [--wave N] [--limit N] [--json]
+                                       班次建议 work-shift/v1：这一班要做什么；版本按 id 或唯一名称解析，
+                                       波次 / 冲突 / occupied / review / blocked / excluded 复用并行建议；
+                                       --wave 指定波次（默认第一波），逐事项给验收门禁摘要、开放回合、
+                                       租约、契约状态与预期的人判断（只读；班次是建议，不是锁）
   case [<提案>] [--version <版本>] [--narrative <文件>] [--json]
                                        判断案件：下一条待判断提案（或指定提案）的最小充分案件：
                                        提案事实、按序命令与不可逆标记、检查、diff、判断台严重度与
@@ -3797,6 +3804,137 @@ function renderParallel(projection: WorkParallelProjection): string {
     `  - ${item.itemName}（${item.itemId}） · ${item.status}`,
   ]);
   pushSection('warnings', projection.warnings, (warning) => [
+    `  - [${warning.code}] ${warning.message}`,
+  ]);
+  return lines.join('\n');
+}
+
+/** 班次建议的人读分节：班次头、事项、冲突 / 占用 / 待审查分组；顺序都来自 core。 */
+function renderShift(plan: WorkShiftProjection): string {
+  const lines: string[] = [];
+  lines.push(
+    `班次建议：${plan.schemaVersion} · 版本 ${plan.version.name}（${plan.version.id}） · revision ${plan.revision} · 生成于 ${plan.generatedAt}`,
+  );
+  lines.push(`班次 id：${plan.shiftId ?? '无（empty）'} · 波次：${plan.wave ?? '无'} · 状态：${plan.status}`);
+  lines.push(`租约判断时间：${plan.now}`);
+  lines.push(
+    `边界：${plan.boundary.statement}（advisory=${plan.boundary.advisory} · lock=${plan.boundary.lock} · gate=${plan.boundary.gate}）`,
+  );
+  const counts = plan.counts;
+  lines.push(
+    `计数：叶子 ${counts.leaves} · 排除 ${counts.excluded}（完成 ${counts.completed} / 取消 ${counts.cancelled}） · review ${counts.review} · occupied ${counts.occupied} · blocked ${counts.blocked} · 可开工 ${counts.assignable} · 波次 ${counts.waves}`,
+  );
+  lines.push(
+    `班次计数：成员 ${counts.members} · 有冲突 ${counts.memberConflicted} · 租约 ${counts.leased} · 开放回合 ${counts.roundOpen} · 契约 ${counts.contracted} · 验收通过 ${counts.accepted} · 需人判断 ${counts.decisions} · 停止条件 ${counts.stops}`,
+  );
+
+  if (plan.status === 'empty') {
+    lines.push('');
+    lines.push('班次：empty（没有可开工波次，不伪造空班次）');
+    for (const stop of plan.stops.entries) {
+      if (stop.code === 'empty') lines.push(`  - ${stop.message}`);
+    }
+  } else {
+    lines.push('');
+    lines.push(
+      `事项（${plan.shift.entries.length}/${plan.shift.total}${plan.shift.truncated ? '，已截断' : ''}）`,
+    );
+    for (const item of plan.shift.entries) {
+      const paths = item.pathsDeclared
+        ? item.paths.length === 0
+          ? '已声明但为空'
+          : item.paths.join(', ')
+        : '未声明';
+      lines.push(
+        `  - ${item.itemName}（${item.itemId}） · ${item.status} · 波次 ${item.wave} · 路径：${paths}`,
+      );
+      if (item.dependsOn.length > 0) lines.push(`      依赖：${item.dependsOn.join(', ')}`);
+      if (item.conflicts.length > 0) lines.push(`      冲突：${item.conflicts.join(', ')}`);
+      const gate = item.gate;
+      lines.push(
+        `      验收门禁：${gate.accepted ? '通过' : '未通过'} · 条件 ${gate.met}/${gate.criteria} met（必要 ${gate.required} · 未满足 ${gate.unmet} · 未知 ${gate.unknown}） · 证据 ${gate.evidence}`,
+      );
+      if (gate.unmetRequired.length > 0) {
+        lines.push(`      未满足必要条件：${gate.unmetRequired.join(', ')}`);
+      }
+      for (const reason of gate.reasons) lines.push(`      验收说明：${reason}`);
+      lines.push(
+        `      租约：${
+          item.lease === null
+            ? '无'
+            : `${item.lease.leaseId} · 持有人 ${item.lease.holder}（${item.lease.holderType}） · 会话 ${item.lease.session} · 到期 ${item.lease.expiresAt}`
+        }`,
+      );
+      lines.push(
+        `      开放回合：${
+          item.openRound === null
+            ? '无'
+            : `${item.openRound.roundId} · ${item.openRound.intent} · 开启于 ${item.openRound.openedAt}`
+        }`,
+      );
+      lines.push(
+        `      契约：${item.contract === 'none' ? 'none' : `open（${item.contractId}）`}`,
+      );
+      lines.push(`      预期人判断：[${item.decision}]`);
+      lines.push(`      原因：${item.reasons.join(', ')}`);
+      if (item.stops.length > 0) lines.push(`      停止：${item.stops.join(', ')}`);
+    }
+  }
+
+  function pushSection<T>(
+    title: string,
+    section: { entries: T[]; total: number; truncated: boolean },
+    render: (entry: T) => string[],
+  ): void {
+    if (section.total === 0) return;
+    lines.push('');
+    lines.push(
+      `${title}（${section.entries.length}/${section.total}${section.truncated ? '，已截断' : ''}）`,
+    );
+    for (const entry of section.entries) lines.push(...render(entry));
+  }
+
+  pushSection('预期人判断', plan.decisions, (decision) => [
+    `  - [${decision.code}] ${decision.message} · ${decision.itemIds.join(', ')}`,
+  ]);
+  pushSection('原因', plan.reasons, (reason) => [
+    `  - [${reason.code}] ${reason.message} · ${reason.itemIds.join(', ')}`,
+  ]);
+  pushSection('停止条件', plan.stops, (stop) => [`  - [${stop.code}] ${stop.message}`]);
+  pushSection('冲突', plan.conflicts, (conflict) => {
+    const shared = conflict.paths.length > 0 ? ` · 共享路径：${conflict.paths.join(', ')}` : '';
+    const systems =
+      conflict.systemIds.length > 0 ? ` · 系统：${conflict.systemIds.join(', ')}` : '';
+    return [
+      `  - [${conflict.kind}] ${conflict.itemIds[0]} ↔ ${conflict.itemIds[1]}${shared}${systems}`,
+    ];
+  });
+  pushSection('occupied', plan.occupied, (item) => {
+    const facts: string[] = [];
+    if (item.lease !== null) {
+      facts.push(
+        `租约 ${item.lease.leaseId} · 持有人 ${item.lease.holder}（${item.lease.holderType}） · 会话 ${item.lease.session} · 到期 ${item.lease.expiresAt}`,
+      );
+    }
+    if (item.openRound !== null) {
+      facts.push(`回合 ${item.openRound.roundId} · ${item.openRound.intent}`);
+    }
+    return [
+      `  - ${item.itemName}（${item.itemId}） · ${item.status}`,
+      `      ${facts.join('；')}`,
+    ];
+  });
+  pushSection('review 待判断', plan.review, (item) => [
+    `  - ${item.itemName}（${item.itemId}）`,
+  ]);
+  pushSection('blocked', plan.blocked, (item) => [
+    `  - ${item.itemName}（${item.itemId}）`,
+    ...item.reasons.map((reason) => `      ${reason.message}`),
+  ]);
+  pushSection('excluded', plan.excluded, (item) => [
+    `  - ${item.itemName}（${item.itemId}） · ${item.status}`,
+  ]);
+  pushSection('warnings', plan.warnings, (warning) => [
     `  - [${warning.code}] ${warning.message}`,
   ]);
   return lines.join('\n');
@@ -8653,6 +8791,57 @@ const handlers: Record<string, Handler> = {
       return;
     }
     process.stdout.write(`${renderParallel(projection)}\n`);
+  },
+
+  /**
+   * 班次建议：只读 work-shift/v1。
+   * generatedAt 注入 project.updatedAt；租约过期判断用当前时间（只影响 occupied 归类）。
+   * 不写事件、不改 revision，也不是锁或门禁。
+   */
+  async shift(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub shift <版本> [--wave N] [--limit N] [--json]');
+    if (args.positionals.length > 1) {
+      fail(`多余参数：${args.positionals.slice(1).join(' ')}`);
+    }
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    let limit: number | undefined;
+    if (limitRaw !== undefined) {
+      const parsed = Number(limitRaw);
+      if (!Number.isInteger(parsed) || parsed < 1) fail(`--limit 必须是正整数：${limitRaw}`);
+      limit = parsed;
+    }
+    const waveRaw = flagString(args.flags, 'wave');
+    if (args.flags['wave'] !== undefined && waveRaw === undefined) {
+      fail('--wave 需要正整数');
+    }
+    let wave: number | undefined;
+    if (waveRaw !== undefined) {
+      const parsed = Number(waveRaw);
+      if (!Number.isInteger(parsed) || parsed < 1) fail(`--wave 必须是正整数：${waveRaw}`);
+      wave = parsed;
+    }
+
+    const { state } = await loadModel(ctx, args);
+    let plan: WorkShiftProjection;
+    try {
+      plan = buildShiftPlan(state, ref, {
+        generatedAt: state.project.updatedAt,
+        now: new Date().toISOString(),
+        ...(limit === undefined ? {} : { limit }),
+        ...(wave === undefined ? {} : { wave }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(plan);
+      return;
+    }
+    process.stdout.write(`${renderShift(plan)}\n`);
   },
 
   /**
