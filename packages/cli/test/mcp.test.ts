@@ -33,6 +33,7 @@ import {
   buildAskContext,
   buildAuditContext,
   buildCaptureContext,
+  buildCase,
   buildConverge,
   buildDeliveryJudgment,
   buildDecisionContext,
@@ -51,6 +52,7 @@ import {
   createSteppingClock,
   findProposal,
   latestDelegationPolicy,
+  nextCase,
   openRoundOf,
   projectDecisions,
   projectProposals,
@@ -425,6 +427,7 @@ describe('MCP stdio 协议帧', () => {
       'round_start',
       'propose_round_close',
       'propose_round_finish',
+      'next_case',
     ]);
     // 只有读取 / 提案入口：不暴露完成、批准、应用、裁决或删除工具。
     expect(
@@ -547,6 +550,21 @@ describe('MCP stdio 协议帧', () => {
       'expectedRevision',
       'dryRun',
     ]);
+    const nextCaseTool = tools.find((tool) => tool['name'] === 'next_case')!;
+    expect(nextCaseTool['description']).toContain('只读');
+    expect(nextCaseTool['description']).toContain('不批准');
+    expect(nextCaseTool['description']).toContain('不驳回');
+    expect(nextCaseTool['description']).toContain('不应用');
+    expect(nextCaseTool['description']).toContain('不接受叙事注入');
+    expect(
+      Object.keys((nextCaseTool['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['target', 'version']);
+    // 只注册读入口：没有批准 / 驳回 / 应用案件或写叙事的工具。
+    expect(
+      tools
+        .map((tool) => String(tool['name']))
+        .filter((name) => /^(approve|reject|apply)_case$|case_narrative/.test(name)),
+    ).toEqual([]);
     const challengeContext = tools.find((tool) => tool['name'] === 'challenge_context')!;
     expect(challengeContext['description']).toContain('只读');
     expect(challengeContext['description']).toContain('不写库');
@@ -5828,5 +5846,151 @@ describe('HubClient 到 AgentToolBackend 适配', () => {
     await expect(
       backend.dispatch({ type: 'set_progress', nodeId: 'item-1', value: 0.5, reason: '坏响应' }),
     ).rejects.toMatchObject({ code: 'BAD_RESPONSE' });
+  });
+});
+
+describe('next_case（只读判断案件）', () => {
+  /** 空项目：没有任何事项 / 提案 / 问询，用来锁定显式空态。 */
+  function makeEmptyProject() {
+    const svc = ProjectService.create(
+      { name: '空项目', status: 'in_progress' },
+      {
+        context: {
+          ids: createSequentialIds(),
+          clock: createSteppingClock('2026-11-24T09:00:00.000Z'),
+          actor: { id: 'tester', type: 'user' },
+        },
+      },
+    );
+    const dispatch = vi.fn(
+      async (): Promise<AgentToolDispatchResult> => {
+        throw new Error('只读工具不应写入');
+      },
+    );
+    const backend: AgentToolBackend = {
+      getState: async () => svc.state,
+      dispatch,
+      now: () => FIXED_NOW,
+    };
+    return { svc, backend, dispatch };
+  }
+
+  /** 记录一条待批提案；返回提案 id。 */
+  function recordPendingProposal(svc: ProjectService): string {
+    const proposalId = 'proposal:mcp-case';
+    svc.dispatch({
+      type: 'record_proposal',
+      proposalId,
+      planId: proposalId,
+      baselineRevision: svc.state.project.revision,
+      reason: '等待人判断',
+      commands: [
+        { type: 'record_conclusion', kind: 'note', text: '案件材料', scope: 'project' },
+      ],
+      check: { blocking: 0, warning: 0, findings: [] },
+      diff: { added: 0, updated: 0, removed: 0 },
+    } as Parameters<ProjectService['dispatch']>[0]);
+    return proposalId;
+  }
+
+  it('无待判断事实时显式空态：status=empty、target=null，只读且不调用 dispatch', async () => {
+    const { svc, backend, dispatch } = makeEmptyProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const payload = toolPayload(await callToolFrame(session, 'next_case', {}, 1));
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toEqual(
+      JSON.parse(
+        JSON.stringify(
+          nextCase(svc.state, { generatedAt: svc.state.project.updatedAt }),
+        ),
+      ) as Record<string, unknown>,
+    );
+    expect(payload.parsed['schemaVersion']).toBe('case/v1');
+    expect(payload.parsed['status']).toBe('empty');
+    expect(payload.parsed['target']).toBeNull();
+    expect(String(payload.parsed['note'])).toContain('没有待判断事实');
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('不带 target 取下一案，带 target 与 core buildCase 同源，version 只影响下一条选择', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const proposalId = recordPendingProposal(svc);
+    const session = createMcpSession(backend);
+    const generatedAt = svc.state.project.updatedAt;
+    const revision = svc.revision;
+
+    const nextPayload = toolPayload(await callToolFrame(session, 'next_case', {}, 1));
+    expect(nextPayload.isError).toBe(false);
+    expect(nextPayload.parsed).toEqual(
+      JSON.parse(
+        JSON.stringify(nextCase(svc.state, { generatedAt })),
+      ) as Record<string, unknown>,
+    );
+    expect(nextPayload.parsed['target']).toEqual({ kind: 'proposal', id: proposalId });
+
+    const targetPayload = toolPayload(
+      await callToolFrame(session, 'next_case', { target: proposalId }, 2),
+    );
+    expect(targetPayload.isError).toBe(false);
+    expect(targetPayload.parsed).toEqual(
+      JSON.parse(
+        JSON.stringify(buildCase(svc.state, proposalId, { generatedAt })),
+      ) as Record<string, unknown>,
+    );
+    expect(targetPayload.parsed['target']).toEqual({ kind: 'proposal', id: proposalId });
+
+    const versionPayload = toolPayload(
+      await callToolFrame(session, 'next_case', { version: svc.rootId }, 3),
+    );
+    expect(versionPayload.isError).toBe(false);
+    expect(versionPayload.parsed).toEqual(
+      JSON.parse(
+        JSON.stringify(nextCase(svc.state, { generatedAt, version: svc.rootId })),
+      ) as Record<string, unknown>,
+    );
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('未知版本 / 目标返回工具错误，不伪造案件', async () => {
+    const { backend } = makeProject();
+    const session = createMcpSession(backend);
+
+    const unknownVersion = toolPayload(
+      await callToolFrame(session, 'next_case', { version: '不存在' }, 1),
+    );
+    expect(unknownVersion.isError).toBe(true);
+    expect(unknownVersion.parsed['code']).toBe('NODE_NOT_FOUND');
+
+    const unknownTarget = toolPayload(
+      await callToolFrame(session, 'next_case', { target: '不存在' }, 2),
+    );
+    expect(unknownTarget.isError).toBe(true);
+    expect(unknownTarget.parsed['code']).toBe('NODE_NOT_FOUND');
+  });
+
+  it('不接受叙事注入：narrative 等未知参数是协议错误', async () => {
+    const { backend } = makeProject();
+    const session = createMcpSession(backend);
+
+    const frame = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'next_case',
+        arguments: { narrative: { schemaVersion: 'case-narrative/v1', claims: [] } },
+      },
+    });
+    expect(frame).toMatchObject({
+      id: 1,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
   });
 });

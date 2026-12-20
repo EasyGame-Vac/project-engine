@@ -24,6 +24,7 @@ import {
   buildAuditProposalCommand,
   buildCaptureContext,
   buildCaptureProposalCommand,
+  buildCase,
   buildConverge,
   buildDelegationContext,
   buildScope,
@@ -57,6 +58,7 @@ import {
   diffVersionDraft,
   isBlockingDraftGap,
   listAgentTools,
+  nextCase,
   parseVersionDraft,
   type AgentToolBackend,
   type AgentToolDefinition,
@@ -65,6 +67,7 @@ import {
   type AskSection,
   type AuditContext,
   type CaptureContext,
+  type Case,
   type Command,
   type CompileConvergeDraftFailure,
   type ConvergeDraftCommandType,
@@ -1236,6 +1239,38 @@ const ROUND_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   },
 ];
 
+const NEXT_CASE_NAME = 'next_case';
+
+/**
+ * 判断案件工具：只读。不带 target 时与 CLI `rdhub case` 共用 core 的 nextCase；
+ * 带 target 时走 core 的通用案件入口 buildCase（提案目标与 CLI 同口径）。
+ * 只返回材料与选项，不提供批准、驳回、应用或叙事写入口。
+ */
+const CASE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
+  {
+    name: NEXT_CASE_NAME,
+    description:
+      '读取下一条待判断案件 case/v1（只读）：不带 target 时按议程取第一个可成案目标（与 CLI `rdhub case` 共用 core nextCase）；带 target 时读取指定案件目标（core buildCase，提案目标与 CLI 同口径）。没有待判断事实时显式返回 status=empty 与 note，不伪造案件。version 只在没有 target 时限定下一条选择的版本范围。只返回材料、选项与保守建议：不批准、不驳回、不应用、不裁决，不写库、不产生事件、不改 revision；不接受叙事注入，也不把材料写进项目。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          minLength: 1,
+          description:
+            '可选案件目标：提案 id / planId、问询 id、发现 id、决定 id 或回合目标；提案与 CLI `rdhub case <提案>` 同口径，其它类型走 core 的通用案件入口。',
+        },
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '可选版本 id 或唯一名称；只在没有 target 时参与下一条选择。',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
 function mcpToolDefinitions(): AgentToolDefinition[] {
   return [
     ...listAgentTools(),
@@ -1256,6 +1291,7 @@ function mcpToolDefinitions(): AgentToolDefinition[] {
     ...DELEGATION_TOOL_DEFINITIONS,
     ...DECISION_TOOL_DEFINITIONS,
     ...ROUND_TOOL_DEFINITIONS,
+    ...CASE_TOOL_DEFINITIONS,
   ];
 }
 
@@ -2869,6 +2905,33 @@ async function roundContext(
   });
 }
 
+/**
+ * 下一条判断案件：只读 getState 后调用 core。
+ * 不带 target 用 nextCase（与 CLI `rdhub case` 相同），带 target 用通用 buildCase。
+ * generatedAt 注入 project.updatedAt，同一 revision 输出稳定；不写库、不产生事件、不改 revision。
+ */
+async function nextCaseTool(backend: AgentToolBackend, input: unknown): Promise<Case> {
+  const tool = NEXT_CASE_NAME;
+  const args = input as Record<string, unknown>;
+  const target =
+    args['target'] === undefined
+      ? undefined
+      : requireScopeString(args['target'], 'target', tool);
+  const version =
+    args['version'] === undefined
+      ? undefined
+      : requireScopeString(args['version'], 'version', tool);
+
+  const state = await backend.getState();
+  if (target !== undefined) {
+    return buildCase(state, target, { generatedAt: state.project.updatedAt });
+  }
+  return nextCase(state, {
+    generatedAt: state.project.updatedAt,
+    ...(version === undefined ? {} : { version }),
+  });
+}
+
 interface ProposeRoundCloseOutput {
   ok: true;
   dryRun: boolean;
@@ -3216,6 +3279,8 @@ async function callTool(
       output = await proposeRoundClose(backend, args);
     } else if (name === PROPOSE_ROUND_FINISH_NAME) {
       output = await proposeRoundFinish(backend, args);
+    } else if (name === NEXT_CASE_NAME) {
+      output = await nextCaseTool(backend, args);
     } else {
       output = await callAgentTool(backend, name, args);
     }
