@@ -5,7 +5,12 @@ import {
   WORK_PARALLEL_LIMIT_MAX,
   WORK_PARALLEL_REASON_CODES,
   WORK_PARALLEL_SCHEMA_VERSION,
+  WORK_PARALLEL_WAVE_BOUNDARY_STATEMENT,
+  buildWaveClaimCommands,
+  buildWaveReleaseCommands,
   buildWorkParallel,
+  type BuildWaveClaimOptions,
+  type BuildWaveReleaseOptions,
   type BuildWorkParallelOptions,
   type ProjectService,
 } from '../src/index.js';
@@ -342,5 +347,189 @@ describe('并行建议 work-parallel/v1', () => {
       waves: 3,
     });
     expect(WORK_PARALLEL_REASON_CODES).toContain('path_conflict');
+  });
+});
+
+describe('波次批量认领与交还', () => {
+  function claimPlan(
+    svc: ProjectService,
+    ref = 'V0.3',
+    wave = 1,
+    options: Partial<BuildWaveClaimOptions> = {},
+  ) {
+    return buildWaveClaimCommands(svc.state, ref, wave, {
+      session: 'agent-a',
+      reason: '并行认领',
+      now: FIXED_START,
+      ...options,
+    });
+  }
+
+  function releasePlan(
+    svc: ProjectService,
+    ref = 'V0.3',
+    wave = 1,
+    options: Partial<BuildWaveReleaseOptions> = {},
+  ) {
+    return buildWaveReleaseCommands(svc.state, ref, wave, {
+      reason: '并行交还',
+      now: FIXED_START,
+      ...options,
+    });
+  }
+
+  it('认领计划只生成 claim_work：session / ttl / reason 原样落到既有命令', () => {
+    const { svc, version } = setup();
+    addNode(svc, version, 'A');
+    addNode(svc, version, 'B');
+
+    const plan = claimPlan(svc, 'V0.3', 1, { ttlMinutes: 30 });
+    expect(plan.wave).toBe(1);
+    expect(plan.version.name).toBe('V0.3');
+    expect(plan.commands).toHaveLength(2);
+    for (const command of plan.commands) {
+      expect(command.type).toBe('claim_work');
+      expect(command.session).toBe('agent-a');
+      expect(command.ttlMinutes).toBe(30);
+      expect(command.reason).toBe('并行认领');
+    }
+    expect(plan.items.map((item) => item.status)).toEqual(['planned', 'planned']);
+    expect(plan.items.every((item) => item.leaseId === null)).toBe(true);
+    expect(new Set(plan.items.map((item) => item.itemId)).size).toBe(plan.items.length);
+    expect(plan.items.every((item) => item.itemId === plan.commands.find(
+      (command) => command.nodeId === item.itemId,
+    )?.nodeId)).toBe(true);
+    expect(plan.boundary).toBe(WORK_PARALLEL_WAVE_BOUNDARY_STATEMENT);
+    expect(plan.boundary).toContain('租约是事实不是门禁');
+    expect(plan.boundary).toContain('并行只是建议');
+  });
+
+  it('波次不存在或不是正整数：INVALID_ARGUMENT，details 给出可用波次', () => {
+    const { svc, version } = setup();
+    addNode(svc, version, 'A');
+
+    const missing = catchDomainError(() => claimPlan(svc, 'V0.3', 9));
+    expect(missing.code).toBe('INVALID_ARGUMENT');
+    expect(missing.details['wave']).toBe(9);
+    expect(missing.details['waves']).toEqual([1]);
+
+    expect(catchDomainError(() => claimPlan(svc, 'V0.3', 0)).code).toBe('INVALID_ARGUMENT');
+    expect(catchDomainError(() => releasePlan(svc, 'V0.3', 1.5)).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+  });
+
+  it('事项已被他人持有：WORK_LEASED 整批拒绝，错误里保留边界声明', () => {
+    const { svc, version } = setup();
+    const held = addNode(svc, version, '被持有');
+    addNode(svc, version, '空闲');
+    svc.dispatch({
+      type: 'claim_work',
+      nodeId: held,
+      session: 'agent-other',
+      reason: '别的会话',
+    });
+
+    const error = catchDomainError(() => claimPlan(svc, 'V0.3', 1, { session: 'agent-a' }));
+    expect(error.code).toBe('WORK_LEASED');
+    expect(error.details['nodeId']).toBe(held);
+    expect(error.details['session']).toBe('agent-other');
+    expect(error.details['leaseId']).toBeTruthy();
+    expect(error.message).toContain('整批拒绝');
+    expect(error.message).toContain('租约是事实不是门禁');
+    expect(error.message).toContain('并行只是建议');
+  });
+
+  it('重复认领同一批：明确 already_claimed，不再生成命令，也不写事件', () => {
+    const { svc, version } = setup();
+    addNode(svc, version, 'A');
+    addNode(svc, version, 'B');
+    const first = claimPlan(svc);
+    for (const command of first.commands) svc.dispatch(command);
+    const eventCount = svc.state.events.length;
+    const revision = svc.revision;
+
+    const again = claimPlan(svc);
+    expect(again.commands).toEqual([]);
+    expect(again.items.map((item) => item.status)).toEqual([
+      'already_claimed',
+      'already_claimed',
+    ]);
+    for (const item of again.items) {
+      expect(item.leaseId).toBeTruthy();
+      expect(item.expiresAt).toBeTruthy();
+      expect(item.session).toBe('agent-a');
+    }
+    expect(svc.state.events).toHaveLength(eventCount);
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('成功认领只追加 work.claimed：不改事项、进度或验收，输出 leaseId / expiresAt', () => {
+    const { svc, version } = setup();
+    addNode(svc, version, 'A');
+    addNode(svc, version, 'B');
+    const plan = claimPlan(svc);
+    const beforeItems = JSON.stringify(svc.state.items);
+    const beforeProgress = JSON.stringify(svc.state.progressRecords);
+    const beforeParents = JSON.stringify(svc.state.itemParents);
+    const beforeDependencies = JSON.stringify(svc.state.dependencies);
+    const beforeEvents = svc.state.events.length;
+    const beforeRevision = svc.revision;
+
+    for (const command of plan.commands) svc.dispatch(command);
+
+    const added = svc.state.events.slice(beforeEvents);
+    expect(added.map((event) => event.type)).toEqual(['work.claimed', 'work.claimed']);
+    for (const event of added) {
+      expect(typeof event.payload['leaseId']).toBe('string');
+      expect(typeof event.payload['expiresAt']).toBe('string');
+      expect(event.payload['session']).toBe('agent-a');
+    }
+    expect(JSON.stringify(svc.state.items)).toBe(beforeItems);
+    expect(JSON.stringify(svc.state.progressRecords)).toBe(beforeProgress);
+    expect(JSON.stringify(svc.state.itemParents)).toBe(beforeParents);
+    expect(JSON.stringify(svc.state.dependencies)).toBe(beforeDependencies);
+    expect(svc.revision).toBe(beforeRevision + plan.commands.length);
+  });
+
+  it('交还计划只生成 release_work；无有效租约时整批拒绝', () => {
+    const { svc, version } = setup();
+    addNode(svc, version, 'A');
+    addNode(svc, version, 'B');
+
+    const missing = catchDomainError(() => releasePlan(svc));
+    expect(missing.code).toBe('WORK_LEASE_NOT_FOUND');
+    expect(missing.message).toContain('整批拒绝');
+    expect(missing.message).toContain('租约是事实不是门禁');
+
+    const claim = claimPlan(svc);
+    for (const command of claim.commands) svc.dispatch(command);
+
+    const release = releasePlan(svc);
+    expect(release.commands).toHaveLength(2);
+    for (const command of release.commands) {
+      expect(command.type).toBe('release_work');
+      expect(command.reason).toBe('并行交还');
+    }
+    expect(release.items.every((item) => item.leaseId !== null)).toBe(true);
+
+    const beforeEvents = svc.state.events.length;
+    for (const command of release.commands) svc.dispatch(command);
+    expect(svc.state.events.slice(beforeEvents).map((event) => event.type)).toEqual([
+      'work.lease_released',
+      'work.lease_released',
+    ]);
+  });
+
+  it('计划构建是只读的：不写 state、不产生事件、不改 revision', () => {
+    const { svc, version } = setup();
+    addNode(svc, version, 'A');
+    const before = JSON.stringify(svc.state);
+    const revision = svc.revision;
+
+    claimPlan(svc);
+    expect(() => releasePlan(svc)).toThrowError();
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(svc.revision).toBe(revision);
   });
 });

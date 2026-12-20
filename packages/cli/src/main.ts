@@ -37,6 +37,7 @@ import {
   SCOPE_RESOLUTIONS,
   SCOPE_TARGET_KINDS,
   WORK_RECONCILE_CODES,
+  activeWorkLease,
   ProjectCalculator,
   assertDecisionResolution,
   assertDecisionRevisit,
@@ -117,6 +118,8 @@ import {
   buildScope,
   buildVersionRetro,
   buildWorkContract,
+  buildWaveClaimCommands,
+  buildWaveReleaseCommands,
   buildWorkAssignment,
   buildWorkEpisode,
   buildWorkParallel,
@@ -448,6 +451,13 @@ const HELP = `研发中台 CLI（rdhub）
                                        并行建议 work-parallel/v1：依赖分层后按声明路径冲突与未知足迹串行；
                                        review 单列待判断，租约 / 开放回合单列 occupied
                                        （只读；并行是建议不是锁，路径声明是意图不是覆盖证明，租约不是门禁）
+  parallel claim <版本> --wave <n> --session <标签> [--ttl <分钟>] [--reason <原因>] [--dry-run] [--json]
+                                       整批认领一个波次：只生成既有 claim_work，同批原子；
+                                       已由本会话持有时只报告不重复写事件；任一事项被别人持有则整批拒绝
+                                       （租约是事实不是门禁；并行只是建议）
+  parallel release <版本> --wave <n> [--reason <原因>] [--dry-run] [--json]
+                                       整批交还一个波次的租约：只生成既有 release_work，同批原子；
+                                       归属仍由 release_work 判断（Agent 只能交还自己的租约）
   case [<提案>] [--version <版本>] [--narrative <文件>] [--json]
                                        判断案件：下一条待判断提案（或指定提案）的最小充分案件：
                                        提案事实、按序命令与不可逆标记、检查、diff、判断台严重度与
@@ -8575,6 +8585,248 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 整批认领一个波次：只生成既有 claim_work，整批走 commandBatch。
+   * --dry-run 走同一条批量命令预演，不落库；租约是事实不是门禁，并行只是建议。
+   */
+  async 'parallel claim'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub parallel claim <版本> --wave <n> --session <标签> [--ttl <分钟>] [--reason <原因>] [--dry-run] [--json]',
+      );
+    }
+    if (args.positionals.length > 1) {
+      fail(`多余参数：${args.positionals.slice(1).join(' ')}`);
+    }
+    const waveRaw = flagString(args.flags, 'wave');
+    if (waveRaw === undefined) fail('必须给出 --wave <n>');
+    const wave = Number(waveRaw);
+    if (!Number.isInteger(wave) || wave < 1) fail(`--wave 必须是正整数：${waveRaw}`);
+    const session = flagString(args.flags, 'session');
+    if (session === undefined || session.trim().length === 0) {
+      fail('必须给出 --session <标签>');
+    }
+    const rawTtl = flagString(args.flags, 'ttl');
+    if (args.flags['ttl'] !== undefined && rawTtl === undefined) fail('--ttl 需要分钟数');
+    let ttlMinutes: number | undefined;
+    if (rawTtl !== undefined) {
+      const parsed = Number(rawTtl);
+      if (!Number.isInteger(parsed)) fail('--ttl 必须是 5–1440 分钟的整数');
+      ttlMinutes = parsed;
+    }
+    const rawReason = flagString(args.flags, 'reason');
+    if (args.flags['reason'] !== undefined && rawReason === undefined) {
+      fail('--reason 需要原因文本');
+    }
+    const reason = rawReason?.trim() || `并行认领波次 ${wave}`;
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const json = flagBool(args.flags, 'json');
+    const now = new Date().toISOString();
+
+    const { project, state } = await loadModel(ctx, args);
+    let plan: ReturnType<typeof buildWaveClaimCommands>;
+    try {
+      plan = buildWaveClaimCommands(state, ref, wave, {
+        session,
+        reason,
+        now,
+        ...(ttlMinutes === undefined ? {} : { ttlMinutes }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    // 全部已由本会话持有：只给明确状态，不重复写事件，也不调用批量命令。
+    if (plan.commands.length === 0) {
+      if (json) {
+        print({
+          ok: true,
+          dryRun,
+          noop: true,
+          version: plan.version,
+          wave: plan.wave,
+          session: session.trim(),
+          reason,
+          revision: state.project.revision,
+          commands: [],
+          items: plan.items,
+          boundary: plan.boundary,
+        });
+        return;
+      }
+      const lines = [
+        `并行认领：波次 ${plan.wave} · 版本 ${plan.version.name}（${plan.version.id}） · revision ${state.project.revision}`,
+        `  无需写入：该波次 ${plan.items.length} 个事项都已由会话 ${session.trim()} 持有`,
+        ...plan.items.map(
+          (item) =>
+            `    - ${item.itemName}（${item.itemId}） · ${item.leaseId ?? '（未知）'} · 过期 ${
+              item.expiresAt ?? '（未知）'
+            }`,
+        ),
+        '租约是事实不是门禁；并行只是建议。读回：rdhub work leases',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const planId = `parallel-claim:${randomUUID()}`;
+    const request = {
+      commands: plan.commands,
+      expectedRevision: state.project.revision,
+      dryRun,
+      planId,
+      reason,
+    };
+    const result = await ctx.client.commandBatch(project.id, request);
+
+    // 真实执行后读回租约事实：leaseId / expiresAt 由命令层生成，不能凭空预测。
+    let items = plan.items;
+    if (!dryRun) {
+      const fresh = await ctx.client.getState(project.id);
+      const nowAfter = new Date().toISOString();
+      items = plan.items.map((item) => {
+        const lease = activeWorkLease(fresh, item.itemId, nowAfter);
+        return lease === null
+          ? item
+          : {
+              ...item,
+              leaseId: lease.leaseId,
+              expiresAt: lease.expiresAt,
+              session: lease.session,
+            };
+      });
+    }
+
+    if (json) {
+      print({
+        ok: true,
+        dryRun,
+        version: plan.version,
+        wave: plan.wave,
+        session: session.trim(),
+        reason,
+        planId,
+        startRevision: result.startRevision,
+        revision: result.revision,
+        commands: result.commands,
+        items,
+        boundary: plan.boundary,
+      });
+      return;
+    }
+
+    const lines = [
+      `并行认领${dryRun ? '预演（不落库）' : ''}：波次 ${plan.wave} · 版本 ${plan.version.name}（${plan.version.id}）`,
+      `  会话：${session.trim()} · 原因：${reason}`,
+      `  命令：${plan.commands.length} 条（同批原子；任一失败整批回滚）`,
+      `  revision：${result.startRevision} → ${result.revision}${dryRun ? '（未写入）' : ''}`,
+      '  事项：',
+    ];
+    for (const item of items) {
+      const status =
+        item.status === 'already_claimed' ? '已由本会话持有' : dryRun ? '将认领' : '已认领';
+      lines.push(
+        `    - ${item.itemName}（${item.itemId}） · ${status}` +
+          (item.leaseId === null
+            ? ''
+            : ` · ${item.leaseId} · 过期 ${item.expiresAt ?? '（未知）'}`),
+      );
+    }
+    lines.push('  执行：');
+    for (const step of result.commands) {
+      const events = step.events.map((event) => event.type).join('、') || '无事件';
+      lines.push(`    ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+    }
+    lines.push('租约是事实不是门禁；并行只是建议。读回：rdhub work leases');
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 整批交还一个波次的租约：只生成既有 release_work，整批走 commandBatch。
+   * 归属与 --force 仍由 release_work 命令层判断；--dry-run 走同一条批量命令预演。
+   */
+  async 'parallel release'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub parallel release <版本> --wave <n> [--reason <原因>] [--dry-run] [--json]',
+      );
+    }
+    if (args.positionals.length > 1) {
+      fail(`多余参数：${args.positionals.slice(1).join(' ')}`);
+    }
+    const waveRaw = flagString(args.flags, 'wave');
+    if (waveRaw === undefined) fail('必须给出 --wave <n>');
+    const wave = Number(waveRaw);
+    if (!Number.isInteger(wave) || wave < 1) fail(`--wave 必须是正整数：${waveRaw}`);
+    const rawReason = flagString(args.flags, 'reason');
+    if (args.flags['reason'] !== undefined && rawReason === undefined) {
+      fail('--reason 需要原因文本');
+    }
+    const reason = rawReason?.trim() || `并行交还波次 ${wave}`;
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const json = flagBool(args.flags, 'json');
+    const now = new Date().toISOString();
+
+    const { project, state } = await loadModel(ctx, args);
+    let plan: ReturnType<typeof buildWaveReleaseCommands>;
+    try {
+      plan = buildWaveReleaseCommands(state, ref, wave, { reason, now });
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    const planId = `parallel-release:${randomUUID()}`;
+    const request = {
+      commands: plan.commands,
+      expectedRevision: state.project.revision,
+      dryRun,
+      planId,
+      reason,
+    };
+    const result = await ctx.client.commandBatch(project.id, request);
+
+    if (json) {
+      print({
+        ok: true,
+        dryRun,
+        version: plan.version,
+        wave: plan.wave,
+        reason,
+        planId,
+        startRevision: result.startRevision,
+        revision: result.revision,
+        commands: result.commands,
+        items: plan.items,
+        boundary: plan.boundary,
+      });
+      return;
+    }
+
+    const lines = [
+      `并行交还${dryRun ? '预演（不落库）' : ''}：波次 ${plan.wave} · 版本 ${plan.version.name}（${plan.version.id}）`,
+      `  原因：${reason}`,
+      `  命令：${plan.commands.length} 条（同批原子；任一失败整批回滚）`,
+      `  revision：${result.startRevision} → ${result.revision}${dryRun ? '（未写入）' : ''}`,
+      '  事项：',
+    ];
+    for (const item of plan.items) {
+      lines.push(
+        `    - ${item.itemName}（${item.itemId}） · ${item.leaseId ?? '（未知）'} · 过期 ${
+          item.expiresAt ?? '（未知）'
+        }`,
+      );
+    }
+    lines.push('  执行：');
+    for (const step of result.commands) {
+      const events = step.events.map((event) => event.type).join('、') || '无事件';
+      lines.push(`    ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+    }
+    lines.push('租约是事实不是门禁；并行只是建议。读回：rdhub work leases');
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
    * 判断案件：下一条待判断提案（或指定提案）的最小充分案件。
    * --version 只在不带目标时参与下一条选择；generatedAt 注入 project.updatedAt。
    * 只读：不写事件、不改 revision。
@@ -15098,6 +15350,10 @@ async function main(): Promise<void> {
     (second === 'claim' || second === 'release' || second === 'leases')
   ) {
     key = `work ${second}`;
+  }
+  // parallel 默认是只读波次视图（parallel <版本>）；claim / release 是整批租约子命令。
+  if (first === 'parallel' && (second === 'claim' || second === 'release')) {
+    key = `parallel ${second}`;
   }
   // capture 默认是单段只读命令（capture <事项>）；只有 capture propose 才是写入子命令。
   if (first === 'capture' && second === 'propose') key = 'capture propose';

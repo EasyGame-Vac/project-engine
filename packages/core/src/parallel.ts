@@ -11,9 +11,16 @@
  * - 不读系统时钟：generatedAt 必须由调用方注入，now 缺省等于 generatedAt；
  * - 不写 state、不产生事件、不改 revision；同一 revision 与同一 now 输出稳定。
  *
+ * 批量认领 / 交还只生成既有的 claim_work / release_work 命令：
+ * - 波次视角忽略租约事件：租约是事实层，不改变「这一批」的成员，
+ *   否则重复认领会漂移到别的事项；
+ * - 任一事项已被他人持有、波次不存在、事项不属于该波：整批拒绝，不返回半批；
+ * - 不新增领域命令或事件，也不把租约变成并发锁。
+ *
  * 边界：并行只是建议，不是锁，也不是门禁；路径声明是意图，不是覆盖证明；
  * 租约只是事实，不是门禁。
  */
+import type { Command } from './commands.js';
 import { findCycle } from './dependencies.js';
 import { DomainError } from './errors.js';
 import { childItemIds, descendantItemIds, systemIdsOf } from './graph.js';
@@ -26,7 +33,12 @@ import type {
   ProjectState,
   VersionRecord,
 } from './types.js';
-import { activeWorkLease, type WorkLeaseRecord } from './work-lease.js';
+import {
+  WORK_CLAIMED_EVENT_TYPE,
+  WORK_LEASE_RELEASED_EVENT_TYPE,
+  activeWorkLease,
+  type WorkLeaseRecord,
+} from './work-lease.js';
 
 /** 并行建议的协议版本；字段一旦发布就向后兼容，只能新增。 */
 export const WORK_PARALLEL_SCHEMA_VERSION = 'work-parallel/v1' as const;
@@ -820,5 +832,279 @@ export function buildWorkParallel(
     conflicts: sectionOf(conflictPairs, limit),
     warnings: sectionOf(warnings, limit),
     limit,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 波次批量租约：只生成既有的 claim_work / release_work
+// ---------------------------------------------------------------------------
+
+/** 批量租约计划的固定边界：租约是事实层，永不变成并发锁。 */
+export const WORK_PARALLEL_WAVE_BOUNDARY_STATEMENT =
+  '租约是事实不是门禁；并行只是建议，不是锁。' as const;
+
+/** 单个事项在批量租约计划里的状态。 */
+export type WorkParallelWaveItemStatus = 'planned' | 'already_claimed';
+
+/** 批量租约计划里的单个事项；lease 字段只描述已有事实，不预测未来。 */
+export interface WorkParallelWaveItem {
+  itemId: string;
+  itemName: string;
+  status: WorkParallelWaveItemStatus;
+  /** 已有有效租约时的 leaseId；尚未执行的事项为 null。 */
+  leaseId: string | null;
+  expiresAt: string | null;
+  holder: string | null;
+  holderType: ActorType | null;
+  session: string | null;
+}
+
+/**
+ * 一次波次批量租约计划。
+ *
+ * commands 只包含既有的 claim_work / release_work；items 与 commands 同序，
+ * 已经由本会话持有的认领事项只出现在 items 里，不重复生成命令。
+ */
+export interface WorkParallelWavePlan<C extends Command = Command> {
+  boundary: typeof WORK_PARALLEL_WAVE_BOUNDARY_STATEMENT;
+  version: { id: string; name: string };
+  revision: number;
+  now: string;
+  wave: number;
+  commands: C[];
+  items: WorkParallelWaveItem[];
+}
+
+/** 认领计划只生成 claim_work。 */
+export type WorkClaimCommand = Extract<Command, { type: 'claim_work' }>;
+
+/** 交还计划只生成 release_work。 */
+export type WorkReleaseCommand = Extract<Command, { type: 'release_work' }>;
+
+export interface BuildWaveClaimOptions {
+  /** 会话标签；同一波次重复认领时凭它识别「已经是我的租约」。 */
+  session: string;
+  /** 租约时长（分钟），由 claim_work 命令层校验 5–1440。 */
+  ttlMinutes?: number;
+  reason: string;
+  /** 租约过期判断时间；缺省等于 state.project.updatedAt，保证可复现。 */
+  now?: string;
+}
+
+export interface BuildWaveReleaseOptions {
+  reason: string;
+  /** 租约过期判断时间；缺省等于 state.project.updatedAt，保证可复现。 */
+  now?: string;
+}
+
+interface WaveSelection {
+  version: { id: string; name: string };
+  now: string;
+  wave: WorkParallelWave;
+}
+
+function normalizeWaveIndex(waveIndex: number): number {
+  if (!Number.isInteger(waveIndex) || waveIndex < 1) {
+    throw new DomainError('INVALID_ARGUMENT', `波次必须是正整数：${String(waveIndex)}`, {
+      wave: waveIndex,
+    });
+  }
+  return waveIndex;
+}
+
+/**
+ * 批量租约的波次视角：去掉租约事件后复用 work-parallel/v1。
+ *
+ * 租约是事实层，不参与「这一批」的成员划分：否则一次认领就会把事项移入
+ * occupied，下一次同一波次会指向别的事项。只做浅拷贝，不写回，也不改 revision。
+ */
+function stateWithoutLeaseEvents(state: ProjectState): ProjectState {
+  const events = Array.isArray(state.events) ? state.events : [];
+  return {
+    ...state,
+    events: events.filter(
+      (event) =>
+        event.type !== WORK_CLAIMED_EVENT_TYPE && event.type !== WORK_LEASE_RELEASED_EVENT_TYPE,
+    ),
+  };
+}
+
+/** 解析版本、定位波次并校验成员：不存在 / 截断 / 不属于该波 / 重复都 Fail Fast。 */
+function selectWave(
+  state: ProjectState,
+  versionRef: string,
+  waveIndex: number,
+  nowInput: string | undefined,
+): WaveSelection {
+  const index = normalizeWaveIndex(waveIndex);
+  const now = normalizeTime(nowInput ?? state.project.updatedAt, 'now');
+  const projection = buildWorkParallel(stateWithoutLeaseEvents(state), versionRef, {
+    generatedAt: now,
+    now,
+    limit: WORK_PARALLEL_LIMIT_MAX,
+  });
+  const wave = projection.waves.find((candidate) => candidate.wave === index);
+  if (wave === undefined) {
+    const waves = projection.waves.map((candidate) => candidate.wave);
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `波次不存在：第 ${index} 波（可用波次：${waves.length === 0 ? '无' : waves.join(', ')}）`,
+      { wave: index, waves },
+    );
+  }
+  if (wave.truncated) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `波次 ${index} 有 ${wave.total} 个事项，超过单批上限 ${WORK_PARALLEL_LIMIT_MAX}；拒绝只处理一部分`,
+      { wave: index, total: wave.total, limit: WORK_PARALLEL_LIMIT_MAX },
+    );
+  }
+  const seen = new Set<string>();
+  for (const item of wave.items) {
+    if (item.wave !== index || !item.assignable) {
+      throw new DomainError(
+        'INVARIANT_VIOLATION',
+        `波次 ${index} 含有不属于该波或不可开工的事项：${item.itemId}`,
+        { wave: index, itemId: item.itemId, itemWave: item.wave, assignable: item.assignable },
+      );
+    }
+    if (seen.has(item.itemId)) {
+      throw new DomainError('INVARIANT_VIOLATION', `波次 ${index} 内事项重复：${item.itemId}`, {
+        wave: index,
+        itemId: item.itemId,
+      });
+    }
+    seen.add(item.itemId);
+  }
+  return { version: projection.version, now, wave };
+}
+
+function leaseItem(
+  item: WorkParallelItem,
+  lease: WorkLeaseRecord | null,
+  status: WorkParallelWaveItemStatus,
+): WorkParallelWaveItem {
+  return {
+    itemId: item.itemId,
+    itemName: item.itemName,
+    status,
+    leaseId: lease?.leaseId ?? null,
+    expiresAt: lease?.expiresAt ?? null,
+    holder: lease?.actorId ?? null,
+    holderType: lease?.actorType ?? null,
+    session: lease?.session ?? null,
+  };
+}
+
+function trimmedText(value: unknown, field: string): string {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (text.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', `${field}不能为空`, { [field]: value });
+  }
+  return text;
+}
+
+/**
+ * 整批认领一个波次：只生成既有 claim_work 命令。
+ *
+ * - 波次成员按「忽略租约」的 work-parallel/v1 视角计算，同一批不会因认领而漂移；
+ * - 事项已有有效租约且会话相同：状态 already_claimed，不重复生成命令、不续租；
+ * - 事项已被其它会话持有：WORK_LEASED，整批拒绝，不返回半批；
+ * - 不写 state、不产生事件；真正写入仍走命令层（CLI 用 commandBatch 原子提交）。
+ */
+export function buildWaveClaimCommands(
+  state: ProjectState,
+  versionRef: string,
+  waveIndex: number,
+  options: BuildWaveClaimOptions,
+): WorkParallelWavePlan<WorkClaimCommand> {
+  const session = trimmedText(options.session, 'session');
+  const reason = trimmedText(options.reason, 'reason');
+  const selection = selectWave(state, versionRef, waveIndex, options.now);
+
+  const commands: WorkClaimCommand[] = [];
+  const items: WorkParallelWaveItem[] = [];
+  for (const item of selection.wave.items) {
+    const lease = activeWorkLease(state, item.itemId, selection.now);
+    if (lease !== null && lease.session !== session) {
+      throw new DomainError(
+        'WORK_LEASED',
+        `事项已被他人持有：${item.itemName}（${lease.leaseId}）由 ${lease.actorId} 持有，` +
+          `会话 ${lease.session}，过期 ${lease.expiresAt}；整批拒绝。` +
+          '租约是事实不是门禁；并行只是建议。',
+        {
+          wave: selection.wave.wave,
+          nodeId: item.itemId,
+          leaseId: lease.leaseId,
+          holder: lease.actorId,
+          holderType: lease.actorType,
+          session: lease.session,
+          expiresAt: lease.expiresAt,
+        },
+      );
+    }
+    items.push(leaseItem(item, lease, lease === null ? 'planned' : 'already_claimed'));
+    if (lease !== null) continue;
+    commands.push({
+      type: 'claim_work',
+      nodeId: item.itemId,
+      session,
+      ...(options.ttlMinutes === undefined ? {} : { ttlMinutes: options.ttlMinutes }),
+      reason,
+    });
+  }
+
+  return {
+    boundary: WORK_PARALLEL_WAVE_BOUNDARY_STATEMENT,
+    version: selection.version,
+    revision: state.project.revision,
+    now: selection.now,
+    wave: selection.wave.wave,
+    commands,
+    items,
+  };
+}
+
+/**
+ * 整批交还一个波次的租约：只生成既有 release_work 命令。
+ *
+ * - 波次成员同样按忽略租约的视角计算，和认领计划一一对应；
+ * - 任一事项没有有效租约：WORK_LEASE_NOT_FOUND，整批拒绝，不生成半批；
+ * - 归属与 --force 仍由 release_work 命令层判断：Agent 只能交还自己的租约；
+ * - 不写 state、不产生事件，也不把租约变成并发锁。
+ */
+export function buildWaveReleaseCommands(
+  state: ProjectState,
+  versionRef: string,
+  waveIndex: number,
+  options: BuildWaveReleaseOptions,
+): WorkParallelWavePlan<WorkReleaseCommand> {
+  const reason = trimmedText(options.reason, 'reason');
+  const selection = selectWave(state, versionRef, waveIndex, options.now);
+
+  const commands: WorkReleaseCommand[] = [];
+  const items: WorkParallelWaveItem[] = [];
+  for (const item of selection.wave.items) {
+    const lease = activeWorkLease(state, item.itemId, selection.now);
+    if (lease === null) {
+      throw new DomainError(
+        'WORK_LEASE_NOT_FOUND',
+        `事项没有有效租约，整批拒绝交还：${item.itemName}（${item.itemId}）；` +
+          '租约是事实不是门禁；并行只是建议。',
+        { wave: selection.wave.wave, nodeId: item.itemId },
+      );
+    }
+    items.push(leaseItem(item, lease, 'planned'));
+    commands.push({ type: 'release_work', nodeId: item.itemId, reason });
+  }
+
+  return {
+    boundary: WORK_PARALLEL_WAVE_BOUNDARY_STATEMENT,
+    version: selection.version,
+    revision: state.project.revision,
+    now: selection.now,
+    wave: selection.wave.wave,
+    commands,
+    items,
   };
 }

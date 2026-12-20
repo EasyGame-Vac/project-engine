@@ -1,9 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { flagBool, flagString, parseArgv } from '../src/args.js';
 
 /**
- * CLI 处理器是 core 的薄接线：并行建议的行为在 core 测试里端到端覆盖。
- * 这里只锁定 parallel 的 CLI 语法，防止接线漂移。
+ * CLI 处理器是 core 的薄接线：并行建议与波次批量租约的行为在 core 测试里端到端覆盖。
+ * 这里只锁定 parallel 的 CLI 语法与注册，防止接线漂移。
  */
 describe('parallel 参数', () => {
   it('parallel <版本>：--limit / --json 正确解析', () => {
@@ -23,5 +25,68 @@ describe('parallel 参数', () => {
     const args = parseArgv(['parallel', 'V0.3', '--limit']);
     expect(flagString(args.flags, 'limit')).toBeUndefined();
     expect(args.flags['limit']).toBe(true);
+  });
+
+  it('parallel claim：版本保持 positional，--wave / --session / --ttl / --reason / --dry-run 正确解析', () => {
+    const args = parseArgv([
+      'parallel',
+      'claim',
+      'V0.3',
+      '--wave',
+      '2',
+      '--session',
+      'agent-a',
+      '--ttl',
+      '30',
+      '--reason',
+      '并行认领',
+      '--dry-run',
+      '--json',
+    ]);
+    expect(args.positionals).toEqual(['parallel', 'claim', 'V0.3']);
+    expect(flagString(args.flags, 'wave')).toBe('2');
+    expect(flagString(args.flags, 'session')).toBe('agent-a');
+    expect(flagString(args.flags, 'ttl')).toBe('30');
+    expect(flagString(args.flags, 'reason')).toBe('并行认领');
+    expect(flagBool(args.flags, 'dry-run')).toBe(true);
+    expect(flagBool(args.flags, 'json')).toBe(true);
+  });
+
+  it('parallel release：--wave / --reason= 形式 / --dry-run 正确解析', () => {
+    const args = parseArgv([
+      'parallel',
+      'release',
+      'V0.3',
+      '--wave=1',
+      '--reason=并行交还',
+      '--dry-run',
+    ]);
+    expect(args.positionals).toEqual(['parallel', 'release', 'V0.3']);
+    expect(flagString(args.flags, 'wave')).toBe('1');
+    expect(flagString(args.flags, 'reason')).toBe('并行交还');
+    expect(flagBool(args.flags, 'dry-run')).toBe(true);
+    expect(flagBool(args.flags, 'json')).toBe(false);
+  });
+
+  it('缺值 flag 保持 boolean：claim / release 的 --wave 与 --session 由处理器显式报错', () => {
+    const claim = parseArgv(['parallel', 'claim', 'V0.3', '--wave', '--session']);
+    expect(flagString(claim.flags, 'wave')).toBeUndefined();
+    expect(flagString(claim.flags, 'session')).toBeUndefined();
+    const release = parseArgv(['parallel', 'release', 'V0.3', '--wave']);
+    expect(flagString(release.flags, 'wave')).toBeUndefined();
+  });
+
+  it('接线：帮助与子命令分派都注册了 parallel claim / release', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/main.ts', import.meta.url)),
+      'utf8',
+    );
+    for (const command of ['parallel claim', 'parallel release']) {
+      expect(source).toContain(`async '${command}'(`);
+      expect(source).toContain(command);
+    }
+    expect(source).toContain(
+      "if (first === 'parallel' && (second === 'claim' || second === 'release'))",
+    );
   });
 });
