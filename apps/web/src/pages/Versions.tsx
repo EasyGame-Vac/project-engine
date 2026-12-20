@@ -173,6 +173,7 @@ import {
   groupExperienceHints,
   parseExperienceDraftText,
 } from './experience';
+import { experienceCoverView, type ExperienceCoverView } from './experience-cover';
 import {
   groupRequirementEntries,
   parseRequirementDraftText,
@@ -866,6 +867,28 @@ export function VersionsPage({
     () => (experienceContext === null ? [] : groupExperienceHints(experienceContext.hints)),
     [experienceContext],
   );
+
+  // 体验覆盖与 CLI `rdhub cover` 同源：直接调用 core 的 buildExperienceCoverage。
+  // 页面只按场景分组展示，不重算 gap、严重度或进度；场景未加载完不计算，避免把加载中当成空场景。
+  const experienceCoverState = useMemo((): {
+    view: ExperienceCoverView | null;
+    error: string | null;
+  } => {
+    if (!selected || tab !== 'experience' || relatedState !== 'ready') {
+      return { view: null, error: null };
+    }
+    try {
+      return {
+        view: experienceCoverView(state, selected.id, scenarios, {
+          generatedAt: state.project.updatedAt,
+        }),
+        error: null,
+      };
+    } catch (caught) {
+      return { view: null, error: experienceErrorSummary(caught) };
+    }
+  }, [tab, state, selected?.id, scenarios, relatedState]);
+  const experienceCover = experienceCoverState.view;
 
   // 需求论证只读上下文直接消费 core requirement-context/v1；页面不重算提示、上限或版本归属。
   const requirementState = useMemo((): {
@@ -4002,6 +4025,251 @@ export function VersionsPage({
                           </ul>
                         </div>
                       ))
+                    )}
+
+                    <h3 className="scenario-section-title">体验覆盖</h3>
+                    <p className="muted small">
+                      只读消费 core 的 experience-cover/v1（与 CLI <code>rdhub cover</code>{' '}
+                      同源）：按场景分组缺口、观察与未绑定观察，不重算 gap、严重度或进度。
+                      这里不提供记录、批准或应用按钮。
+                    </p>
+                    {experienceCoverState.error !== null ? (
+                      <div className="notice notice-warn">
+                        <b>无法构建体验覆盖</b>
+                        <p>{experienceCoverState.error}</p>
+                      </div>
+                    ) : !relatedReady ? (
+                      <p className="muted small">
+                        {relatedState === 'error'
+                          ? `体验场景加载失败：${relatedError ?? '未知错误'}`
+                          : '体验场景加载中：覆盖要等场景就绪后再计算，不把加载中当成空场景。'}
+                      </p>
+                    ) : experienceCover === null ? (
+                      <p className="muted small">还没有选中版本。</p>
+                    ) : (
+                      <>
+                        {experienceCover.summaryLines.map((line, index) => (
+                          <p key={index} className={index === 0 ? 'small' : 'muted small'}>
+                            {line}
+                          </p>
+                        ))}
+                        <div className="proposal-actions">
+                          <button type="button" onClick={() => setTab('scenarios')}>
+                            打开体验场景
+                          </button>
+                          <button type="button" onClick={() => onNavigate('inbox')}>
+                            打开判断台（问询）
+                          </button>
+                          <span className="muted small">
+                            未答问询 {experienceCover.counts.byGap.open_inquiry} 条
+                          </span>
+                        </div>
+
+                        {experienceCover.empty.scenarios === null ? null : (
+                          <p className="muted small">{experienceCover.empty.scenarios}</p>
+                        )}
+                        {experienceCover.empty.observations === null ? null : (
+                          <p className="muted small">{experienceCover.empty.observations}</p>
+                        )}
+                        {experienceCover.counts.observations.fail > 0 ? (
+                          <p className="notice notice-warn">
+                            {experienceCover.empty.failedObservations}
+                          </p>
+                        ) : (
+                          <p className="muted small">{experienceCover.empty.failedObservations}</p>
+                        )}
+                        {experienceCover.empty.gaps === null ? null : (
+                          <p className="muted small">{experienceCover.empty.gaps}</p>
+                        )}
+
+                        {experienceCover.scenarios.length === 0 ? null : (
+                          <ul className="mission-list">
+                            {experienceCover.scenarios.map((scenario) => (
+                              <li key={scenario.scenarioId}>
+                                <Tag tone={scenario.complete ? 'ok' : 'warn'}>
+                                  {scenario.complete ? '无缺口' : '有缺口'}
+                                </Tag>
+                                <b>{scenario.title}</b>
+                                <code>{scenario.scenarioId}</code>
+                                <span className="muted small">{scenario.coverageLine}</span>
+                                {scenario.itemsTruncated || scenario.checksTruncated ? (
+                                  <span className="muted small">详情已按上限截断</span>
+                                ) : null}
+                                {scenario.observation === null ? (
+                                  <span className="muted small">
+                                    {scenario.observationEmptyText}
+                                  </span>
+                                ) : (
+                                  <span>
+                                    <Tag tone={scenario.observation.outcomeTone}>
+                                      {scenario.observation.outcomeLabel}
+                                    </Tag>
+                                    <code>{scenario.observation.scenarioKey}</code>
+                                    <span>{scenario.observation.title}</span>
+                                    {scenario.observationStale ? (
+                                      <Tag tone="warn">可能过期</Tag>
+                                    ) : null}
+                                    <span className="muted small">
+                                      revision {scenario.observation.projectRevision} ·{' '}
+                                      {formatDateTime(scenario.observation.recordedAt)}
+                                    </span>
+                                  </span>
+                                )}
+                                {scenario.gaps.length === 0 ? (
+                                  <span className="muted small">{scenario.gapEmptyText}</span>
+                                ) : (
+                                  <ul className="version-ready-notes">
+                                    {scenario.gaps.map((gap) => (
+                                      <li key={gap.code}>
+                                        <b>{gap.label}</b> <code>{gap.code}</code>{' '}
+                                        <span className="muted small">
+                                          引用：{gap.refsText}
+                                        </span>
+                                        <p className="muted small">{gap.closeHint}</p>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                                {scenario.titleCandidates.length === 0 ? null : (
+                                  <div>
+                                    <span className="muted small">
+                                      标题候选（启发式，不是绑定）
+                                    </span>
+                                    <ul className="version-ready-notes">
+                                      {scenario.titleCandidates.map((candidate) => (
+                                        <li key={candidate.observation.eventId}>
+                                          <Tag tone={candidate.observation.outcomeTone}>
+                                            {candidate.observation.outcomeLabel}
+                                          </Tag>
+                                          <code>{candidate.observation.scenarioKey}</code>
+                                          <span>{candidate.observation.title}</span>
+                                          {candidate.stale ? (
+                                            <Tag tone="warn">可能过期</Tag>
+                                          ) : null}
+                                          <span className="muted small">
+                                            {candidate.bindingLabel}
+                                          </span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        <h4>
+                          未绑定观察（{experienceCover.counts.unboundObservations}）
+                        </h4>
+                        {experienceCover.empty.unboundObservations === null ? (
+                          <ul className="mission-list">
+                            {experienceCover.unboundObservations.map((observation) => (
+                              <li key={observation.eventId}>
+                                <Tag tone={observation.outcomeTone}>
+                                  {observation.outcomeLabel}
+                                </Tag>
+                                <code>{observation.scenarioKey}</code>
+                                <span>{observation.title}</span>
+                                <span className="muted small">
+                                  revision {observation.projectRevision} ·{' '}
+                                  {formatDateTime(observation.recordedAt)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="muted small">
+                            {experienceCover.empty.unboundObservations}
+                          </p>
+                        )}
+
+                        <h4>失败观察（{experienceCover.counts.observations.fail}）</h4>
+                        {experienceCover.failedObservations.length === 0 ? (
+                          <p className="muted small">{experienceCover.empty.failedObservations}</p>
+                        ) : (
+                          <ul className="mission-list">
+                            {experienceCover.failedObservations.map((failed) => (
+                              <li key={failed.observation.eventId}>
+                                <Tag tone="danger">{failed.observation.outcomeLabel}</Tag>
+                                <Tag tone="neutral">{failed.source}</Tag>
+                                <code>{failed.observation.scenarioKey}</code>
+                                <span>{failed.observation.title}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        <h4>承诺子句（{experienceCover.clauses.length}）</h4>
+                        {experienceCover.empty.clauses !== null ? (
+                          <p className="muted small">{experienceCover.empty.clauses}</p>
+                        ) : (
+                          <ul className="mission-list">
+                            {experienceCover.clauses.map((clause) => (
+                              <li key={clause.key}>
+                                <Tag
+                                  tone={
+                                    clause.status === 'covered'
+                                      ? 'ok'
+                                      : clause.status === 'explained'
+                                        ? 'neutral'
+                                        : 'warn'
+                                  }
+                                >
+                                  {clause.statusLabel}
+                                </Tag>
+                                <code>{clause.key}</code>
+                                <span>{clause.text}</span>
+                                {clause.goalIds.length === 0 ? null : (
+                                  <span className="muted small">
+                                    目标：{clause.goalIds.join('、')}
+                                  </span>
+                                )}
+                                {clause.closeHint === null ? null : (
+                                  <p className="muted small">{clause.closeHint}</p>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        <h4>未答问询（{experienceCover.inquiries.length}）</h4>
+                        {experienceCover.empty.inquiries !== null ? (
+                          <p className="muted small">{experienceCover.empty.inquiries}</p>
+                        ) : (
+                          <ul className="mission-list">
+                            {experienceCover.inquiries.map((inquiry) => (
+                              <li key={inquiry.id}>
+                                <Tag tone={inquiry.blocking ? 'danger' : 'neutral'}>
+                                  {inquiry.blockingLabel}
+                                </Tag>
+                                <code>{inquiry.id}</code>
+                                <span>{inquiry.question}</span>
+                                <span className="muted small">
+                                  选项：{inquiry.optionsText}
+                                </span>
+                                <p className="muted small">{inquiry.closeHint}</p>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        {experienceCover.truncationLines.map((line, index) => (
+                          <p key={index} className="muted small">
+                            截断：{line}
+                          </p>
+                        ))}
+                        <details className="version-expect-history">
+                          <summary>边界与说明</summary>
+                          {experienceCover.notes.map((note, index) => (
+                            <p key={index} className="muted small">
+                              {note}
+                            </p>
+                          ))}
+                          <p className="muted small">{experienceCover.gateText}</p>
+                          <p className="muted small">{experienceCover.coverageBoundaryText}</p>
+                        </details>
+                      </>
                     )}
 
                     <h3 className="scenario-section-title">草案框</h3>
