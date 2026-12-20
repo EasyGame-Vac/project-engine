@@ -1326,6 +1326,82 @@ node packages/cli/bin/rdhub.mjs round close <事项> --summary "登录已修复"
 
 协议口径见 [实现决策](docs/实现决策.md) §59、§60。
 
+### 并行开工：波次是建议，不是锁
+
+`work-parallel/v1` 回答「版本子树里哪些未完成叶子可以同时开工」，是只读投影：
+版本子树内的未删除叶子先按终态 / 占用 / 待审查分类，再按未完成前置分层，
+同层内按声明路径冲突与未知足迹规则串行成波次。它不新增表、列或事件类型，
+也不改变 `ready / complete / work close / ship`。
+
+```bash
+# 1. 读并行建议（只读）：波次、冲突、occupied / review / blocked / excluded、
+#    计数与截断；--limit 1..100（默认 10），只截断分节，counts 仍是全量
+node packages/cli/bin/rdhub.mjs parallel <版本>
+node packages/cli/bin/rdhub.mjs parallel <版本> --limit 20 --json
+
+# 2. 整批认领一个波次：只生成既有 claim_work，同批原子提交
+#    --ttl 5–1440 分钟（默认 60）；--dry-run 走同一批量预演，不落库
+node packages/cli/bin/rdhub.mjs parallel claim <版本> --wave 1 \
+  --session "agent-a" --ttl 120 --reason "开工" --dry-run
+node packages/cli/bin/rdhub.mjs parallel claim <版本> --wave 1 \
+  --session "agent-a" --ttl 120 --reason "开工"
+
+# 3. 整批交还一个波次：只生成既有 release_work；归属与 --force 仍由命令层判断
+node packages/cli/bin/rdhub.mjs parallel release <版本> --wave 1 --reason "收工" --dry-run
+node packages/cli/bin/rdhub.mjs parallel release <版本> --wave 1 --reason "收工"
+
+# 4. 并行上下文（只读）：work-parallel/v1 全部字段 + 稳定事实 ref +
+#    parallel-draft/v1 合同（CLI 暂不支持 --limit；MCP parallel_context 支持）
+node packages/cli/bin/rdhub.mjs parallel context <版本> --json
+
+# 5. 成案：parallel-draft/v1 → 一条 record_proposal（内嵌 declare_item_paths /
+#    record_inquiry）；baseRevision 必须等于当前 revision，refs 必须命中上下文事实
+cat > parallel-draft.json <<'JSON'
+{
+  "schemaVersion": "parallel-draft/v1",
+  "version": "<版本>",
+  "baseRevision": 12,
+  "reason": "补齐并行足迹",
+  "operations": [
+    {
+      "type": "declare_item_paths",
+      "item": "<事项>",
+      "paths": ["packages/core/src"],
+      "reason": "核心代码",
+      "refs": ["item:<事项>", "wave:1"]
+    }
+  ]
+}
+JSON
+node packages/cli/bin/rdhub.mjs parallel propose --from parallel-draft.json --dry-run
+node packages/cli/bin/rdhub.mjs parallel propose --from parallel-draft.json
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+```
+
+- **边界：并行是建议，不是锁；路径声明是意图，不是覆盖证明；租约不是门禁。**
+  `work-parallel/v1` 的 `boundary` 恒为 `advisory: true / lock: false / gate: false`；
+  它不写 state、不产生事件、不改 revision，也不改变 `ready / complete / work close / ship`。
+- **波次算法**：先按未完成前置做拓扑分层（层级是下界，前置必须严格更早）；
+  再按事项顺序逐个落波：候选波次从层级开始，若该波已有与它冲突的成员就加一波。
+  冲突来自声明路径相等或目录前缀重叠，或任一方未声明路径但双方同系统。
+  同一波次只表示没有已知冲突，不保证现实不冲突：贪心分层不是最优调度，
+  跨系统的未知足迹也只提示。
+- **未知足迹**：双方都声明路径时看路径重叠；任一方未声明时，同系统保守串行，
+  跨系统只给 warning 并明确「不声称安全」；已声明但为空同样只提示。
+  **空声明不等于没有足迹，未知永远不当作安全。**
+- **租约**：`parallel claim|release` 只生成既有 `claim_work|release_work`，
+  不新增领域命令或事件；波次成员按「忽略租约」的视角计算，同一批不会因认领而漂移。
+  本会话已持有的条目只报 `already_claimed`（不续租）；任一事项被他人持有则整批拒绝；
+  交还同样整批校验，Agent 只能交还自己的租约。租约只是事实，不是并发锁。
+- **Agent 与 Web**：MCP `parallel_context`（只读）与 `propose_parallel`（只成案）；
+  Web 版本页「并行开工」分节与 CLI 同源，只读分组，不提供认领 / 交还 / 批准 / 应用。
+- **已知缺口**：Web 不能认领或交还；MCP 没有认领 / 交还工具；CLI `parallel context`
+  没有 `--limit`（MCP 有）；只按声明路径与系统关联估计足迹，不读改动记录推断真实足迹，
+  也没有 glob / 语义归属；租约不会自动续期，也没有跨版本调度。
+
+协议口径见 [实现决策](docs/实现决策.md) §63。
+
 ### 判断会话：案件是材料，不是裁决
 
 ```bash
