@@ -3471,6 +3471,7 @@ const MEMORY_KIND_LABEL: Record<MemoryEntry['kind'], string> = {
   proposal_rejection: '提案驳回',
   goal_removal: '目标移除',
   inquiry_answer: '问询回答',
+  decision_record: '决策记录',
   conclusion: '显式结论',
 };
 

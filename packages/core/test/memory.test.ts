@@ -788,4 +788,127 @@ describe('项目记忆 memory/v1', () => {
     expect(replaced.status).toBe('superseded');
     expect(replaced.supersededBy).toBe(conclusionId);
   });
+
+  it('决策记录：一条决定一个条目，文本含标题 / 问题；裁决后同一条目读回裁决', () => {
+    const svc = makeService();
+    const recorded = svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:memory',
+      title: '选择推进方式',
+      question: '先做哪条路径？',
+      reason: '需要人裁决',
+      options: [
+        { key: 'start', label: '直接开始', commands: [] },
+        { key: 'wait', label: '暂缓', commands: [] },
+      ],
+    })[0]!;
+
+    const open = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const openEntries = open.entries.filter((entry) => entry.kind === 'decision_record');
+    expect(openEntries).toHaveLength(1);
+    const openEntry = openEntries[0]!;
+    expect(openEntry.id).toBe(`decision_record:decision:memory:${recorded.projectRevision}`);
+    expect(openEntry.text).toContain('选择推进方式');
+    expect(openEntry.text).toContain('先做哪条路径？');
+    expect(openEntry.status).toBe('active');
+    expect(openEntry.scope).toBe('project');
+    expect(openEntry.conclusionKind).toBe('decision');
+    expect(openEntry.reason).toBeNull();
+    expect(openEntry.source).toEqual({
+      type: 'decision_record',
+      id: 'decision:memory',
+      revision: recorded.projectRevision,
+      time: recorded.occurredAt,
+    });
+
+    const resolved = svc.dispatch({
+      type: 'resolve_decision',
+      decisionId: 'decision:memory',
+      optionKey: 'start',
+      reason: '先跑通核心循环',
+    })[0]!;
+    const after = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const sameDecision = after.entries.filter(
+      (entry) => entry.kind === 'decision_record' && entry.source.id === 'decision:memory',
+    );
+    expect(sameDecision).toHaveLength(1);
+    const entry = sameDecision[0]!;
+    expect(entry.text).toContain('选择推进方式');
+    expect(entry.text).toContain('先做哪条路径？');
+    expect(entry.text).toContain('直接开始');
+    expect(entry.reason).toBe('先跑通核心循环');
+    expect(entry.source.revision).toBe(resolved.projectRevision);
+    expect(entry.source.time).toBe(resolved.occurredAt);
+  });
+
+  it('决策 supersedes 链：旧决定标为 superseded，新决定保持 active', () => {
+    const svc = makeService();
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:old',
+      title: '旧决定',
+      reason: '旧原因',
+      options: [{ key: 'keep', label: '保留', commands: [] }],
+    });
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:new',
+      title: '新决定',
+      reason: '新原因',
+      supersedes: ['decision:old'],
+      options: [{ key: 'change', label: '调整', commands: [] }],
+    });
+
+    const all = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+    const oldEntry = all.entries.find(
+      (entry) => entry.kind === 'decision_record' && entry.source.id === 'decision:old',
+    )!;
+    const newEntry = all.entries.find(
+      (entry) => entry.kind === 'decision_record' && entry.source.id === 'decision:new',
+    )!;
+    expect(oldEntry.status).toBe('superseded');
+    expect(oldEntry.supersededBy).toBe(newEntry.id);
+    expect(newEntry.status).toBe('active');
+    expect(newEntry.supersededBy).toBeNull();
+
+    const active = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'active',
+    });
+    expect(active.entries.some((entry) => entry.source.id === 'decision:old')).toBe(false);
+    expect(active.entries.some((entry) => entry.source.id === 'decision:new')).toBe(true);
+  });
+
+  it('决策记录只派生：不修改 state、不产生事件、revision 不变', () => {
+    const svc = makeService();
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:readonly',
+      title: '只读决策',
+      reason: '验证只读',
+      options: [{ key: 'go', label: '执行', commands: [] }],
+    });
+    const before = JSON.parse(JSON.stringify(svc.state)) as typeof svc.state;
+    const eventCount = svc.state.events.length;
+    const revision = svc.state.project.revision;
+
+    const memory = buildProjectMemory(svc.state, {
+      generatedAt: svc.state.project.updatedAt,
+      status: 'all',
+    });
+
+    expect(memory.entries.some((entry) => entry.kind === 'decision_record')).toBe(true);
+    expect(svc.state).toEqual(before);
+    expect(svc.state.events).toHaveLength(eventCount);
+    expect(svc.state.project.revision).toBe(revision);
+  });
 });

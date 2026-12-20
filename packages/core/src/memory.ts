@@ -8,6 +8,7 @@
  * - generatedAt 由调用方注入，同一 revision 输出稳定。
  */
 import { containingVersionId } from './brief.js';
+import { projectDecisions } from './decision.js';
 import { DomainError } from './errors.js';
 import { listProgressRecords } from './evolution.js';
 import { buildInquiries } from './inquiry.js';
@@ -46,6 +47,7 @@ export type MemoryKind =
   | 'proposal_rejection'
   | 'goal_removal'
   | 'inquiry_answer'
+  | 'decision_record'
   | 'conclusion';
 
 /** 来源元信息：类型、来源 id、来源自身 revision 与事实时间。 */
@@ -58,6 +60,7 @@ export interface MemorySource {
    * 来源自身的修订序号：
    * - 方向 / 预期：历史条目从 1 开始，当前值为 history.length + 1；
    * - 问询回答：回答事件的项目 revision；
+   * - 决策记录：该决定最近一条事件（记录或裁决）的项目 revision；
    * - 其它来源：事实落库时的项目 revision；旧数据缺事件时为 0。
    */
   revision: number;
@@ -77,7 +80,7 @@ export interface MemoryEntry {
   source: MemorySource;
   /** 被哪条结论取代；active / retracted 条目为 null。 */
   supersededBy: string | null;
-  /** 结论的语义类型；问询回答固定为 decision，其它派生条目或旧事件缺失时为 null。 */
+  /** 结论的语义类型；问询回答 / 决策记录固定为 decision，其它派生条目或旧事件缺失时为 null。 */
   conclusionKind: ConclusionKind | null;
   /** 结论指向的实体 id；project 范围或旧事件缺失时为 null。 */
   scopeId: string | null;
@@ -142,7 +145,7 @@ interface MemoryCandidate {
   versionId: string | null;
 }
 
-/** 固定语义顺序：方向 / 预期最通用，其次回合、推进、提案、目标移除、问询回答、显式结论。 */
+/** 固定语义顺序：方向 / 预期最通用，其次回合、推进、提案、目标移除、问询回答、决策记录、显式结论。 */
 const KIND_RANK: Record<MemoryKind, number> = {
   project_direction: 0,
   version_expectation: 1,
@@ -153,7 +156,8 @@ const KIND_RANK: Record<MemoryKind, number> = {
   proposal_rejection: 6,
   goal_removal: 7,
   inquiry_answer: 8,
-  conclusion: 9,
+  decision_record: 9,
+  conclusion: 10,
 };
 
 /** 版本解析：先按 id，再按唯一名称；不存在 / 重名都 fail fast。 */
@@ -500,6 +504,51 @@ function inquiryAnswerCandidates(state: ProjectState): MemoryCandidate[] {
   return out;
 }
 
+/**
+ * 决策记录：每条决定派生为一个条目，文本按原文拼接标题 / 问题 / 裁决选项。
+ *
+ * 来源 id 使用 decisionId，因此同一条决定在记录与裁决后仍然只有一个条目；
+ * revision / time 取该决定最近一条事件（记录或裁决），不另算 revision。
+ * 新决定声明的 supersedes 直接指向旧决定的条目，交给统一状态推导。
+ */
+function decisionCandidates(state: ProjectState): MemoryCandidate[] {
+  const out: MemoryCandidate[] = [];
+  const decisions = projectDecisions(state);
+  const byDecisionId = new Map<string, MemoryEntry>();
+
+  for (const decision of decisions) {
+    const resolution = decision.resolution;
+    const text = [decision.title, decision.question, resolution?.optionLabel ?? null]
+      .filter((part): part is string => part !== null && part.length > 0)
+      .join(' ');
+    const entry = entryOf(
+      'decision_record',
+      text,
+      'project',
+      sourceOf(
+        'decision_record',
+        decision.decisionId,
+        resolution?.projectRevision ?? decision.projectRevision,
+        resolution?.resolvedAt ?? decision.recordedAt,
+      ),
+    );
+    entry.conclusionKind = 'decision';
+    entry.reason = resolution?.reason ?? null;
+    byDecisionId.set(decision.decisionId, entry);
+    out.push({ entry, versionId: null });
+  }
+
+  for (const decision of decisions) {
+    const entry = byDecisionId.get(decision.decisionId);
+    if (entry === undefined) continue;
+    for (const target of decision.supersedes) {
+      const superseded = byDecisionId.get(target);
+      if (superseded !== undefined) superseded.supersededBy = entry.id;
+    }
+  }
+  return out;
+}
+
 const CONCLUSION_KINDS: readonly ConclusionKind[] = ['decision', 'note', 'assumption'];
 const CONCLUSION_SCOPES: readonly MemoryScope[] = ['project', 'version', 'goal', 'item', 'system'];
 
@@ -671,6 +720,7 @@ function memoryCandidates(state: ProjectState): MemoryCandidate[] {
   candidates.push(...proposalCandidates(state));
   candidates.push(...goalRemovalCandidates(state));
   candidates.push(...inquiryAnswerCandidates(state));
+  candidates.push(...decisionCandidates(state));
 
   const explicit = explicitConclusions(state);
   for (const conclusion of explicit) {
@@ -728,7 +778,7 @@ function compareMemoryEntries(left: MemoryEntry, right: MemoryEntry): number {
  *
  * 纯函数、只读：
  * - 来源固定：项目方向、版本预期、推进记录 decisions / cognition、提案 intent / 驳回原因、
- *   工作回合裁决 reason、目标 removalReason、已回答问询、显式结论事件；
+ *   工作回合裁决 reason、目标 removalReason、已回答问询、决策记录、显式结论事件；
  * - 方向 / 预期的历史链与显式 supersedes 在统一图上推导状态，不猜测其它语义取代；
  * - 所有列表固定排序，不写回 state、不产生事件、不改 revision。
  */

@@ -252,6 +252,64 @@ describe('接手包 handoff/v1', () => {
       ).code,
     ).toBe('NODE_NOT_FOUND');
   });
+
+  it('决策记录进入记忆分节：裁决后读回裁决，supersedes 旧决定标为 superseded', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V1');
+    svc.dispatch({
+      type: 'set_version_expectation',
+      versionId: version,
+      expectation: 'V1 预期',
+    });
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:old',
+      title: '旧决定',
+      question: '是否保留旧方案？',
+      reason: '需要裁决',
+      options: [
+        { key: 'keep', label: '保留旧方案', commands: [] },
+        { key: 'drop', label: '放弃旧方案', commands: [] },
+      ],
+    });
+
+    const open = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+    const openEntries = open.memory.entries.filter((entry) => entry.kind === 'decision_record');
+    expect(openEntries).toHaveLength(1);
+    expect(openEntries[0]!.text).toContain('旧决定');
+    expect(openEntries[0]!.text).toContain('是否保留旧方案？');
+    expect(openEntries[0]!.source.id).toBe('decision:old');
+
+    const resolved = svc.dispatch({
+      type: 'resolve_decision',
+      decisionId: 'decision:old',
+      optionKey: 'keep',
+      reason: '旧方案仍有效',
+    })[0]!;
+    const afterResolve = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+    const resolvedEntries = afterResolve.memory.entries.filter(
+      (entry) => entry.kind === 'decision_record' && entry.source.id === 'decision:old',
+    );
+    expect(resolvedEntries).toHaveLength(1);
+    expect(resolvedEntries[0]!.text).toContain('保留旧方案');
+    expect(resolvedEntries[0]!.reason).toBe('旧方案仍有效');
+    expect(resolvedEntries[0]!.source.revision).toBe(resolved.projectRevision);
+
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:new',
+      title: '新决定',
+      reason: '重新评估',
+      supersedes: ['decision:old'],
+      options: [{ key: 'new', label: '采用新方案', commands: [] }],
+    });
+    const afterSupersede = buildHandoff(svc.state, { generatedAt: GENERATED_AT, version });
+    const activeDecisions = afterSupersede.memory.entries.filter(
+      (entry) => entry.kind === 'decision_record',
+    );
+    expect(activeDecisions.map((entry) => entry.source.id)).toEqual(['decision:new']);
+    expect(activeDecisions[0]!.status).toBe('active');
+  });
 });
 
 
