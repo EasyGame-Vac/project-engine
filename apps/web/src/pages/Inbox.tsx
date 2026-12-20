@@ -97,6 +97,7 @@ const TYPE_LABEL: Record<InboxEntryType, string> = {
   inquiry: '待回答问询',
   contract_deviation: '契约偏差',
   scope_drift: '范围漂移',
+  decision: '决定',
 };
 
 const RESOLVED_LABEL: Record<InboxResolvedKind, string> = {

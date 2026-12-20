@@ -171,6 +171,88 @@ describe('决定简报 decision-context/v1', () => {
     expect(result.priorDecisions[0]!.ref).toBe(`decision:${existing.decisionId}`);
   });
 
+  it('决定目标：parse 接受 decision:<id>，ref 返回 decision:<id>，简报含稳定事实与选项', () => {
+    const svc = makeService();
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:ctx',
+      title: '选择路径',
+      reason: '需要裁决',
+      options: [
+        { key: 'a', label: '路径 A', commands: [] },
+        { key: 'b', label: '路径 B', commands: [] },
+      ],
+    });
+
+    expect(parseDecisionContextTarget('decision:decision:ctx')).toEqual({
+      kind: 'decision',
+      id: 'decision:ctx',
+    });
+    expect(decisionContextTargetRef({ kind: 'decision', id: 'decision:ctx' })).toBe(
+      'decision:decision:ctx',
+    );
+
+    const result = context(svc.state, { target: 'decision:decision:ctx' });
+    expect(result.status).toBe('ready');
+    expect(result.target).toEqual({
+      kind: 'decision',
+      id: 'decision:ctx',
+      name: '选择路径',
+      ref: 'decision:decision:ctx',
+    });
+    expect(result.facts).toHaveLength(1);
+    expect(result.facts[0]).toMatchObject({
+      ref: 'inbox:decision:ctx',
+      type: 'decision',
+      severity: 'info',
+    });
+    expect(result.facts[0]?.message).toContain('选择路径');
+    expect(result.options.map((option) => option.label)).toEqual(['打开简报', '裁决决定']);
+    expect(result.options[0]).toMatchObject({
+      ref: 'option:decision:ctx:0',
+      command: 'rdhub decide context --target decision:decision:ctx',
+      irreversible: false,
+    });
+    expect(result.options[1]).toMatchObject({
+      ref: 'option:decision:ctx:1',
+      command: null,
+      irreversible: true,
+    });
+    expect(result.options[1]?.note).toContain(
+      'rdhub decide resolve decision:ctx --option <key> --reason <原因>',
+    );
+    expect(result.recommendation).toMatchObject({
+      optionRef: 'option:decision:ctx:0',
+      command: 'rdhub decide context --target decision:decision:ctx',
+    });
+    expect(result.draftContract.references).toContain('decision:decision:ctx');
+    expect(result.draftContract.references).toContain('inbox:decision:ctx');
+    expect(result.hints.every((hint) => hint.heuristic === true)).toBe(true);
+
+    // 裁决后不再有 bundle：目标仍存在，名称来自决定投影。
+    svc.dispatch({
+      type: 'resolve_decision',
+      decisionId: 'decision:ctx',
+      optionKey: 'a',
+      reason: '选择路径 A',
+    });
+    const resolved = context(svc.state, { target: 'decision:decision:ctx' });
+    expect(resolved.status).toBe('empty');
+    expect(resolved.target).toEqual({
+      kind: 'decision',
+      id: 'decision:ctx',
+      name: '选择路径',
+      ref: 'decision:decision:ctx',
+    });
+
+    // 不存在的决定 fail fast。
+    const missing = catchDomainError(() =>
+      context(svc.state, { target: 'decision:missing' }),
+    );
+    expect(missing.code).toBe('NODE_NOT_FOUND');
+    expect(missing.message).toContain('decision:missing');
+  });
+
   it('分节固定上限并显式截断：kept + 剩余 = total，counts 等于保留数', () => {
     const { svc, item } = reviewRejectedProject();
     const full = context(svc.state, { target: `item:${item}` });

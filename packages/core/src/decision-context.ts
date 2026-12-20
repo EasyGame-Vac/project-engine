@@ -231,6 +231,8 @@ export function decisionContextTargetRef(target: InboxTarget): string {
       return `proposal:${target.id}`;
     case 'inquiry':
       return `inquiry:${target.id}`;
+    case 'decision':
+      return `decision:${target.id}`;
     case 'unknown':
       return `inbox:${target.id}`;
     default:
@@ -310,6 +312,10 @@ function projectedTargetName(
       buildInquiries(state, { generatedAt }).entries.find((entry) => entry.id === target.id)
         ?.question ?? null
     );
+  }
+  if (target.kind === 'decision') {
+    const decision = projectDecisions(state).find((entry) => entry.decisionId === target.id);
+    return decision === undefined ? null : (decision.title ?? decision.question ?? decision.decisionId);
   }
   if (target.kind === 'unknown') return target.id;
   return entityName(state, target);

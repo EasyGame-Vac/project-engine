@@ -102,6 +102,7 @@ function expectConsistent(result: Inbox): void {
     inquiry: 0,
     contract_deviation: 0,
     scope_drift: 0,
+    decision: 0,
   };
   for (const entry of result.entries) {
     expect(entry.closeHint.trim().length).toBeGreaterThan(0);
@@ -138,6 +139,7 @@ describe('判断队列 inbox/v1', () => {
         inquiry: 0,
         contract_deviation: 0,
         scope_drift: 0,
+        decision: 0,
       },
     });
     // 没有可归类的闭环事件时是显式空数组。
@@ -1808,5 +1810,89 @@ describe('判断队列范围漂移 scope_drift', () => {
     addVersionGoal(svc, version, '目标 A');
     const result = inbox(svc.state, { version });
     expect(result.entries.some((entry) => entry.type === 'scope_drift')).toBe(false);
+  });
+});
+
+describe('判断队列：未裁决决定 decision', () => {
+  function recordDecision(svc: ReturnType<typeof makeService>, decisionId: string): void {
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId,
+      title: '选择推进路径',
+      reason: '需要人裁决',
+      options: [
+        { key: 'a', label: '路径 A', commands: [] },
+        { key: 'b', label: '路径 B', commands: [] },
+      ],
+    });
+  }
+
+  it('只收 open 决定：info、项目级 target decision:<id>，消息含标题/选项数/revision/年龄', () => {
+    const svc = makeService();
+    recordDecision(svc, 'decision:open');
+    const revision = svc.state.project.revision;
+
+    const result = inbox(svc.state);
+    const entry = result.entries.find((candidate) => candidate.entityId === 'decision:open');
+    expect(entry).toMatchObject({
+      target: { kind: 'decision', id: 'decision:open' },
+      type: 'decision',
+      severity: 'info',
+      versionId: null,
+      versionName: INBOX_PROJECT_SCOPE_NAME,
+      sourceId: 'decision:open',
+    });
+    expect(entry?.since).not.toBeNull();
+    expect(entry?.ageDays).not.toBeNull();
+    expect(entry?.message).toContain('选择推进路径');
+    expect(entry?.message).toContain('选项 2 条');
+    expect(entry?.message).toContain(`revision ${revision}`);
+    expect(entry?.message).toMatch(/已记录 \d+ 天/);
+    expect(entry?.closeHint).toContain(
+      'rdhub decide resolve decision:open --option <key> --reason <原因>',
+    );
+    expect(entry?.closeHint).toContain('rdhub decide context --target decision:decision:open');
+    expect(result.counts.byType.decision).toBe(1);
+    expectConsistent(result);
+  });
+
+  it('裁决后条目消失并进入最近处理；superseded 决定也不进入条目', () => {
+    const svc = makeService();
+    recordDecision(svc, 'decision:resolved');
+    recordDecision(svc, 'decision:replaced');
+    svc.dispatch({
+      type: 'resolve_decision',
+      decisionId: 'decision:resolved',
+      optionKey: 'a',
+      reason: '选择路径 A',
+    });
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:replacement',
+      title: '替代决定',
+      reason: '取代旧决定',
+      options: [{ key: 'c', label: '路径 C', commands: [] }],
+      supersedes: ['decision:replaced'],
+    });
+
+    const result = inbox(svc.state);
+    expect(result.entries.some((entry) => entry.entityId === 'decision:resolved')).toBe(false);
+    expect(result.entries.some((entry) => entry.entityId === 'decision:replaced')).toBe(false);
+    expect(
+      result.entries.find((entry) => entry.entityId === 'decision:replacement'),
+    ).toMatchObject({ type: 'decision', severity: 'info' });
+
+    const resolved = result.resolved.find((entry) => entry.entityId === 'decision:resolved');
+    expect(resolved).toMatchObject({
+      kind: 'verdict',
+      entityId: 'decision:resolved',
+      entityName: '选择推进路径',
+      verdict: null,
+      planId: null,
+    });
+    expect(resolved?.message).toContain('决定已裁决');
+    expect(resolved?.message).toContain('路径 A');
+    expect(resolved?.message).toContain('选择路径 A');
+    expectConsistent(result);
   });
 });

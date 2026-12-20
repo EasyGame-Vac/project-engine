@@ -389,6 +389,70 @@ describe('判断议程 agenda/v1', () => {
     expect(agendaError.message).toBe(inboxError.message);
   });
 
+  it('决定：bundle target decision:<id>，原生选项为打开简报与不可逆裁决，裁决永不推荐', () => {
+    const svc = makeService();
+    svc.dispatch({
+      type: 'record_decision',
+      decisionId: 'decision:agenda',
+      title: '选择路径',
+      reason: '需要裁决',
+      options: [
+        { key: 'a', label: '路径 A', commands: [] },
+        { key: 'b', label: '路径 B', commands: [] },
+      ],
+    });
+
+    const result = agenda(svc.state);
+    const bundle = bundleOf(result, 'decision', 'decision:agenda')!;
+    expect(bundle).toMatchObject({
+      bundleId: 'agenda:decision:decision:agenda',
+      target: { kind: 'decision', id: 'decision:agenda' },
+      targetName: '选择路径',
+      title: '选择路径 · 决定',
+      type: 'decision',
+      severity: 'info',
+    });
+    expect(bundle.entries).toHaveLength(1);
+    expect(bundle.entries[0]).toMatchObject({
+      entityId: 'decision:agenda',
+      type: 'decision',
+      severity: 'info',
+    });
+    expect(bundle.options.map((option) => option.label)).toEqual(['打开简报', '裁决决定']);
+    expect(bundle.options[0]).toMatchObject({
+      command: 'rdhub decide context --target decision:decision:agenda',
+      irreversible: false,
+    });
+    expect(bundle.options[1]).toMatchObject({ command: null, irreversible: true });
+    expect(bundle.options[1]?.note).toContain(
+      'rdhub decide resolve decision:agenda --option <key> --reason <原因>',
+    );
+    expect(bundle.recommended).toEqual({
+      entityId: 'decision:agenda',
+      label: '打开简报',
+      command: 'rdhub decide context --target decision:decision:agenda',
+    });
+    expect(isIrreversibleAgendaCommand(bundle.recommended!.command)).toBe(false);
+    for (const option of bundle.options) {
+      if (option.irreversible) expect(bundle.recommended?.command).not.toBe(option.command);
+    }
+
+    // 裁决后决定条目消失：不再出现在任何 bundle 或 overflow。
+    svc.dispatch({
+      type: 'resolve_decision',
+      decisionId: 'decision:agenda',
+      optionKey: 'a',
+      reason: '选择路径 A',
+    });
+    const after = agenda(svc.state);
+    expect(bundleOf(after, 'decision', 'decision:agenda')).toBeUndefined();
+    expect(
+      [...after.bundles.flatMap((entry) => entry.entries), ...after.overflow].some(
+        (entry) => entry.entityId === 'decision:agenda',
+      ),
+    ).toBe(false);
+  });
+
   it('today 默认取 generatedAt 的日期：复核点当天有效，次日过期', () => {
     const svc = makeService();
     const version = addVersion(svc, 'V0.1');

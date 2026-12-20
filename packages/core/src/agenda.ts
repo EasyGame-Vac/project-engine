@@ -1,3 +1,4 @@
+import { projectDecisions } from './decision.js';
 import { DomainError } from './errors.js';
 import {
   INBOX_ENTRY_TYPES,
@@ -162,6 +163,7 @@ const TYPE_LABEL: Record<InboxEntryType, string> = {
   inquiry: '问询',
   contract_deviation: '契约偏差',
   scope_drift: '范围漂移',
+  decision: '决定',
 };
 
 const IRREVERSIBLE_COMMAND_WORDS: ReadonlySet<string> = new Set([
@@ -193,8 +195,15 @@ function targetKey(target: InboxTarget): string {
   return `${target.kind}\u0000${target.id}`;
 }
 
-/** 目标名称：先查实体名，查不到就用 id；不猜、不省略。 */
+/** 目标名称：先查实体名，决定目标从决定投影取标题 / 问题；查不到就用 id。 */
 function targetNameOf(state: ProjectState, target: InboxTarget): string {
+  if (target.kind === 'decision') {
+    const decision = projectDecisions(state).find((entry) => entry.decisionId === target.id);
+    if (decision !== undefined) {
+      return decision.title ?? decision.question ?? decision.decisionId;
+    }
+    return target.id;
+  }
   return (
     state.items[target.id]?.name ??
     state.goals?.[target.id]?.name ??
@@ -253,6 +262,8 @@ function judgmentPackageOf(entry: InboxEntry): string {
       return 'rdhub plan proposals';
     case 'inquiry':
       return 'rdhub inquiries --status open';
+    case 'decision':
+      return `rdhub decide context --target decision:${entry.target.id}`;
     case 'unknown':
       return 'rdhub inbox';
   }
@@ -375,6 +386,22 @@ function optionsOfEntry(entry: InboxEntry): AgendaOption[] {
           '记录范围决定',
           null,
           `缺文件：rdhub scope record ${entry.versionId ?? '<版本>'} --from <文件>`,
+        ),
+      ];
+    case 'decision':
+      return [
+        optionOf(
+          entry,
+          '打开简报',
+          `rdhub decide context --target decision:${id}`,
+          null,
+        ),
+        optionOf(
+          entry,
+          '裁决决定',
+          null,
+          `缺选项与原因且不可逆：rdhub decide resolve ${id} --option <key> --reason <原因>`,
+          true,
         ),
       ];
   }

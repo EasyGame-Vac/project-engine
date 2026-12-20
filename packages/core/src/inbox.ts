@@ -1,6 +1,7 @@
 import { effectiveScope } from './alignment.js';
 import { containingVersionId, type BriefVersionQa } from './brief.js';
 import { buildWorkReconcile, type WorkReconcileDeviation } from './contract.js';
+import { projectDecisions, type DecisionRecord } from './decision.js';
 import {
   deliveryShipStatus,
   projectDeliveryDecisions,
@@ -82,7 +83,8 @@ export const INBOX_PROJECT_SCOPE_NAME = '项目级' as const;
  * - contract_deviation：回合契约对账偏差（未确认 blocking → blocking，已确认 → info，
  *   未确认 warning → warning；contract_missing 只是提示，不进入队列）；
  * - scope_drift：对账漂移的范围决定状态（只有未解释漂移 → warning；
- *   失效决定 → warning 并提示重新决定；已解释漂移不进入队列）。
+ *   失效决定 → warning 并提示重新决定；已解释漂移不进入队列）；
+ * - decision：未裁决的开放决定（固定 info，只提示知晓，不阻断）。
  */
 export type InboxEntryType =
   | 'finding'
@@ -95,7 +97,8 @@ export type InboxEntryType =
   | 'proposal'
   | 'inquiry'
   | 'contract_deviation'
-  | 'scope_drift';
+  | 'scope_drift'
+  | 'decision';
 
 /** 固定类型顺序。 */
 export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
@@ -110,6 +113,7 @@ export const INBOX_ENTRY_TYPES: readonly InboxEntryType[] = [
   'inquiry',
   'contract_deviation',
   'scope_drift',
+  'decision',
 ];
 
 /**
@@ -127,6 +131,7 @@ export type InboxTargetKind =
   | 'round'
   | 'qa'
   | 'goal'
+  | 'decision'
   | 'unknown';
 
 /** 固定目标类型顺序：只用于稳定输出，不表示优先级。 */
@@ -139,6 +144,7 @@ export const INBOX_TARGET_KINDS: readonly InboxTargetKind[] = [
   'round',
   'qa',
   'goal',
+  'decision',
   'unknown',
 ];
 
@@ -493,6 +499,23 @@ function deliveryResolvedEntry(
   };
 }
 
+/** 决定裁决的最近处理条目：与提案 / 交付裁决同属「明确决定」，复用 verdict 事实种类。 */
+function decisionResolvedEntry(decision: DecisionRecord): InboxResolved {
+  const resolution = decision.resolution!;
+  const heading = decision.title ?? decision.question ?? decision.decisionId;
+  return {
+    kind: 'verdict',
+    revision: resolution.projectRevision,
+    eventId: resolution.eventId,
+    occurredAt: resolution.resolvedAt,
+    planId: resolution.planId,
+    entityId: decision.decisionId,
+    entityName: heading,
+    verdict: null,
+    message: `决定已裁决：${heading} · ${resolution.optionLabel}（${resolution.optionKey}）；原因：${resolution.reason}`,
+  };
+}
+
 /** 最近处理固定排序：revision 倒序，再按类型 / 变更集稳定收尾。 */
 function compareResolved(a: InboxResolved, b: InboxResolved): number {
   return (
@@ -519,6 +542,7 @@ function compareResolved(a: InboxResolved, b: InboxResolved): number {
 function collectResolved(
   state: ProjectState,
   proposals: readonly ProposalRecord[],
+  decisions: readonly DecisionRecord[],
 ): InboxResolved[] {
   const groups = new Map<string, DomainEvent[]>();
   for (const event of state.events) {
@@ -588,6 +612,12 @@ function collectResolved(
           ? `提案已批准：${proposal.proposalId}（${proposal.reason}）${reasonText}`
           : `提案已驳回：${proposal.proposalId}（${proposal.reason}）${reasonText}`,
     });
+  }
+
+  // 决定裁决：只回读已有 resolution 的决定；未裁决决定仍在 entries 里。
+  for (const decision of decisions) {
+    if (decision.resolution === null) continue;
+    resolved.push(decisionResolvedEntry(decision));
   }
 
   return resolved.sort(compareResolved).slice(0, INBOX_RESOLVED_LIMIT);
@@ -782,6 +812,32 @@ function qaEntry(
     closeHint: `rdhub qa confirm ${qa.id}`,
     since,
     ageDays,
+  };
+}
+
+/**
+ * 未裁决决定条目：只收 open 决定，固定 info（只提示，不阻断任何命令）。
+ *
+ * 决定不归属某个版本：版本为项目级（versionId null），同一决定只出现一条；
+ * 消息带标题 / 选项数 / 记录 revision / 年龄，关闭方式指向 decide resolve。
+ */
+function decisionEntry(decision: DecisionRecord, generatedAt: string): InboxEntry {
+  const heading = decision.title ?? decision.question ?? decision.decisionId;
+  const age = ageDaysOf(decision.recordedAt, generatedAt);
+  return {
+    entityId: decision.decisionId,
+    target: { kind: 'decision', id: decision.decisionId },
+    type: 'decision',
+    severity: 'info',
+    versionId: null,
+    versionName: INBOX_PROJECT_SCOPE_NAME,
+    sourceId: decision.decisionId,
+    message: `未裁决决定「${heading}」：选项 ${decision.options.length} 条，记录于 revision ${decision.projectRevision}，${
+      age === null ? '记录时间未知' : `已记录 ${age} 天`
+    }`,
+    closeHint: `rdhub decide resolve ${decision.decisionId} --option <key> --reason <原因>；查看简报：rdhub decide context --target decision:${decision.decisionId}`,
+    since: decision.recordedAt,
+    ageDays: age,
   };
 }
 
@@ -1491,6 +1547,7 @@ function countEntries(entries: readonly InboxEntry[]): InboxCounts {
     inquiry: 0,
     contract_deviation: 0,
     scope_drift: 0,
+    decision: 0,
   };
   for (const entry of entries) {
     bySeverity[entry.severity] += 1;
@@ -1581,6 +1638,13 @@ export function buildInbox(state: ProjectState, options: BuildInboxOptions): Inb
     entries.push(inquiryEntry(state, inquiry, options.generatedAt));
   }
 
+  // 未裁决决定独立于版本任务台收集一次：只收 open 决定，已裁决 / 被取代不进入。
+  const decisions = projectDecisions(state);
+  for (const decision of decisions) {
+    if (decision.status !== 'open') continue;
+    entries.push(decisionEntry(decision, options.generatedAt));
+  }
+
   const deduped = dedupeByEntity(entries.sort(compareEntries));
   const limited = deduped.slice(0, limit);
 
@@ -1594,6 +1658,6 @@ export function buildInbox(state: ProjectState, options: BuildInboxOptions): Inb
     truncated: limited.length < deduped.length,
     entries: limited,
     counts: countEntries(limited),
-    resolved: collectResolved(state, proposals),
+    resolved: collectResolved(state, proposals, decisions),
   };
 }
