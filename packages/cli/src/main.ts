@@ -127,6 +127,7 @@ import {
   buildWorkParallel,
   buildShiftContext,
   buildShiftPlan,
+  buildShiftStartProposal,
   parseShiftDraft,
   assertShiftDraftReferences,
   shiftDraftCommands,
@@ -488,6 +489,9 @@ const HELP = `研发中台 CLI（rdhub）
   shift check --from <文件> [--json]
                                        校验并预演 shift-draft/v1：只解析、校验、编译成既有命令并 simulatePlan，
                                        不落库；有 blocking 预演结论时退出码非 0 并显示原因
+  shift start --from <文件> [--dry-run] [--json]
+                                       把 shift-draft/v1 落成一条 record_proposal（提案 id 与变更集 id 都是班次 id，
+                                       基线为当前 revision）；--dry-run 只预演不写库；不批准、不应用、不执行内嵌命令
   case [<提案>] [--version <版本>] [--narrative <文件>] [--json]
                                        判断案件：下一条待判断提案（或指定提案）的最小充分案件：
                                        提案事实、按序命令与不可逆标记、检查、diff、判断台严重度与
@@ -9018,6 +9022,127 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 班次成案：已校验草案 → 一条 record_proposal。
+   * --dry-run 只预演；非 dry-run 只记录提案，不批准、不应用内嵌命令。
+   */
+  async 'shift start'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub shift start --from <文件> [--dry-run] [--json]');
+    }
+    if (args.positionals.length > 0) {
+      fail(`多余参数：${args.positionals.join(' ')}`);
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取班次草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const json = flagBool(args.flags, 'json');
+    const { project, state } = await loadModel(ctx, args);
+    let built: ReturnType<typeof buildShiftStartProposal>;
+    try {
+      built = buildShiftStartProposal(
+        state,
+        { draft: raw },
+        createSystemContext({ actor: { id: 'shift-start', type: 'agent' } }),
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (json) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          versionId: built.versionId,
+          wave: built.wave,
+          operationCount: built.operationCount,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where =
+            finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 shift start；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: built.versionId,
+      wave: built.wave,
+      commands: built.commands.length,
+      commandTypes: built.commands.map((command) => command.type),
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (json) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '班次草案可落成提案（未写入）：',
+        `  版本：${built.versionId} · 波次 ${built.wave}`,
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${built.commands.length} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      ];
+      built.commands.forEach((command, index) => {
+        lines.push(`    ${index + 1}. ${command.type}`);
+      });
+      lines.push(
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案；批准与应用仍需人操作。',
+      );
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (json) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  版本：${built.versionId} · 波次 ${built.wave}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${built.commands.length} 条（未批准、未应用、未执行）`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+      `  读回：rdhub shift context ${built.versionId} --wave ${built.wave}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
    * 整批认领一个波次：只生成既有 claim_work，整批走 commandBatch。
    * --dry-run 走同一条批量命令预演，不落库；租约是事实不是门禁，并行只是建议。
    */
@@ -15938,8 +16063,8 @@ async function main(): Promise<void> {
   if (first === 'parallel' && (second === 'context' || second === 'propose')) {
     key = `parallel ${second}`;
   }
-  // shift context 只读，shift check 只预演；都不写领域状态。
-  if (first === 'shift' && (second === 'context' || second === 'check')) {
+  // shift context 只读，shift check 只预演，shift start 只成案；都不直接执行内嵌命令。
+  if (first === 'shift' && (second === 'context' || second === 'check' || second === 'start')) {
     key = `shift ${second}`;
   }
   // capture 默认是单段只读命令（capture <事项>）；只有 capture propose 才是写入子命令。

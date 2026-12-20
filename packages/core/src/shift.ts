@@ -47,13 +47,17 @@ import {
   type WorkParallelSection,
   type WorkParallelWave,
 } from './parallel.js';
+import { type PlanCheckFinding } from './plan.js';
+import { buildRecordProposalCommand } from './proposal.js';
 import { resolveRealityItem } from './reality.js';
 import { openRoundOf } from './round.js';
+import type { CommandContext } from './runtime.js';
 import type {
   InquiryOptionInput,
   InquiryScope,
   LifecycleStatus,
   ProjectState,
+  ProposalDiffSummary,
 } from './types.js';
 import { activeWorkLease } from './work-lease.js';
 
@@ -1635,60 +1639,76 @@ export function assertShiftDraftReferences(
     );
   }
 
+  assertShiftDraftStructure(state, draft, context);
+  assertShiftDraftRefs(context, draft);
+  return context;
+}
+
+/** 事项归属、重复操作与条件归属：对照上下文，不判断状态机。 */
+function assertShiftDraftStructure(
+  state: ProjectState,
+  draft: ShiftDraft,
+  context: ShiftContext,
+): void {
   const members = new Set(context.shift.entries.map((entry) => entry.itemId));
-  const factRefs = new Set(context.facts.map((fact) => fact.ref));
   const subtree = new Set(descendantItemIds(state, context.version.id));
   const seen = new Set<string>();
 
   draft.operations.forEach((operation, index) => {
     if (operation.type === 'record_inquiry') {
       assertShiftInquiryScope(state, operation.scope, operation.scopeId, index, subtree);
-    } else {
-      const item = resolveRealityItem(state, operation.item);
-      if (!members.has(item.id)) {
-        const otherWave =
-          context.waves.find((wave) =>
-            wave.items.some((entry) => entry.itemId === item.id),
-          )?.wave ?? null;
-        throw new DomainError(
-          'INVALID_ARGUMENT',
-          context.shift.truncated
-            ? `事项不在选中波次（第 ${draft.wave} 波成员超过上限 ${WORK_SHIFT_LIMIT_MAX}，无法确认）：${item.name}（${item.id}）`
-            : `事项不在选中波次：${item.name}（${item.id}）${
-                otherWave === null ? '' : ` 属于第 ${otherWave} 波`
-              }，草案选中第 ${draft.wave} 波`,
-          {
-            itemId: item.id,
-            wave: draft.wave,
-            itemWave: otherWave,
-            operationIndex: index,
-          },
-        );
-      }
-      const key = `${operation.type}:${item.id}`;
-      if (seen.has(key)) {
-        throw new DomainError(
-          'DUPLICATE',
-          `草案重复操作：${operation.type} 已针对事项 ${item.name}（${item.id}）出现过`,
-          { itemId: item.id, operationType: operation.type, operationIndex: index },
-        );
-      }
-      seen.add(key);
-      if (operation.type === 'record_work_contract') {
-        const record = state.items[item.id]!;
-        const owned = new Set(record.criteria.map((criterion) => criterion.id));
-        for (const criterionId of operation.criteriaIds) {
-          if (!owned.has(criterionId)) {
-            throw new DomainError(
-              'INVALID_ARGUMENT',
-              `验收条件不属于该事项：${criterionId}（${item.name} / ${item.id}）`,
-              { itemId: item.id, criterionId, operationIndex: index },
-            );
-          }
+      return;
+    }
+    const item = resolveRealityItem(state, operation.item);
+    if (!members.has(item.id)) {
+      const otherWave =
+        context.waves.find((wave) =>
+          wave.items.some((entry) => entry.itemId === item.id),
+        )?.wave ?? null;
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        context.shift.truncated
+          ? `事项不在选中波次（第 ${draft.wave} 波成员超过上限 ${WORK_SHIFT_LIMIT_MAX}，无法确认）：${item.name}（${item.id}）`
+          : `事项不在选中波次：${item.name}（${item.id}）${
+              otherWave === null ? '' : ` 属于第 ${otherWave} 波`
+            }，草案选中第 ${draft.wave} 波`,
+        {
+          itemId: item.id,
+          wave: draft.wave,
+          itemWave: otherWave,
+          operationIndex: index,
+        },
+      );
+    }
+    const key = `${operation.type}:${item.id}`;
+    if (seen.has(key)) {
+      throw new DomainError(
+        'DUPLICATE',
+        `草案重复操作：${operation.type} 已针对事项 ${item.name}（${item.id}）出现过`,
+        { itemId: item.id, operationType: operation.type, operationIndex: index },
+      );
+    }
+    seen.add(key);
+    if (operation.type === 'record_work_contract') {
+      const record = state.items[item.id]!;
+      const owned = new Set(record.criteria.map((criterion) => criterion.id));
+      for (const criterionId of operation.criteriaIds) {
+        if (!owned.has(criterionId)) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `验收条件不属于该事项：${criterionId}（${item.name} / ${item.id}）`,
+            { itemId: item.id, criterionId, operationIndex: index },
+          );
         }
       }
     }
+  });
+}
 
+/** refs 必须命中事实索引；不修改 state。 */
+function assertShiftDraftRefs(context: ShiftContext, draft: ShiftDraft): void {
+  const factRefs = new Set(context.facts.map((fact) => fact.ref));
+  draft.operations.forEach((operation, index) => {
     for (const ref of operation.refs ?? []) {
       if (factRefs.has(ref)) continue;
       throw new DomainError(
@@ -1698,8 +1718,6 @@ export function assertShiftDraftReferences(
       );
     }
   });
-
-  return context;
 }
 
 /**
@@ -1772,4 +1790,239 @@ export function shiftDraftCommands(state: ProjectState, draft: ShiftDraft): Comm
   }
 
   return SHIFT_DRAFT_OPERATIONS.flatMap((type) => groups.get(type)!);
+}
+
+// ---------------------------------------------------------------------------
+// shift start：草案 → 一条 record_proposal（只成案，不批准、不应用）
+// ---------------------------------------------------------------------------
+
+/** 提案级 finding；code 固定小写，便于 CLI / Agent 稳定判断。 */
+export interface ShiftProposalFinding {
+  code: string;
+  severity: 'blocking' | 'warning';
+  message: string;
+  /** 0 开始的操作下标；草案级问题为 null。 */
+  operationIndex: number | null;
+  /** 相关 ref；无法定位时为 null。 */
+  ref: string | null;
+  commandIndex: number | null;
+  entityId: string | null;
+}
+
+/** 固定 finding code 顺序；同 code 保持产生顺序。 */
+export const SHIFT_PROPOSAL_FINDING_CODES = ['stale_base', 'unknown_ref'] as const;
+
+function shiftProposalFinding(
+  code: string,
+  severity: ShiftProposalFinding['severity'],
+  message: string,
+  extra: Partial<
+    Pick<ShiftProposalFinding, 'operationIndex' | 'ref' | 'commandIndex' | 'entityId'>
+  > = {},
+): ShiftProposalFinding {
+  return {
+    code,
+    severity,
+    message,
+    operationIndex: extra.operationIndex ?? null,
+    ref: extra.ref ?? null,
+    commandIndex: extra.commandIndex ?? null,
+    entityId: extra.entityId ?? null,
+  };
+}
+
+function sortShiftProposalFindings(
+  findings: readonly ShiftProposalFinding[],
+): ShiftProposalFinding[] {
+  const rank = new Map<string, number>(
+    SHIFT_PROPOSAL_FINDING_CODES.map((code, index) => [code, index]),
+  );
+  return findings
+    .map((finding, index) => ({ finding, index }))
+    .sort((left, right) => {
+      const leftRank =
+        rank.get(left.finding.code) ?? SHIFT_PROPOSAL_FINDING_CODES.length;
+      const rightRank =
+        rank.get(right.finding.code) ?? SHIFT_PROPOSAL_FINDING_CODES.length;
+      return leftRank - rightRank || left.index - right.index;
+    })
+    .map((entry) => entry.finding);
+}
+
+function planFindingToShift(finding: PlanCheckFinding): ShiftProposalFinding {
+  return {
+    code: finding.code,
+    severity: finding.severity,
+    message: finding.message,
+    operationIndex: null,
+    ref: null,
+    commandIndex: finding.commandIndex,
+    entityId: finding.entityId,
+  };
+}
+
+export interface BuildShiftStartProposalInput {
+  /** 草案 JSON；结构见 ShiftDraft。 */
+  draft: unknown;
+}
+
+export interface ShiftProposalSummary {
+  /** 提案 id = 班次 id。 */
+  proposalId: string;
+  /** 变更集 id = 班次 id。 */
+  planId: string;
+  baselineRevision: number;
+  versionId: string;
+  wave: number;
+  /** 草案编译出的命令条数。 */
+  operationCount: number;
+  blocking: number;
+  warning: number;
+  findings: ShiftProposalFinding[];
+}
+
+export type BuildShiftStartProposalResult =
+  | (ShiftProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** command 内嵌的草案命令，顺序与编译结果一致。 */
+      commands: Command[];
+      diff: ProposalDiffSummary;
+    })
+  | (ShiftProposalSummary & { ok: false });
+
+/**
+ * 把 shift-draft/v1 落成一条 record_proposal：提案 id 与变更集 id 都是班次 id。
+ *
+ * 分工：
+ * - 结构 / 长度 / 操作白名单由 parseShiftDraft 校验；
+ * - 上下文基于当前 state 重建：版本、波次、事项归属与 refs 必须仍然成立；
+ * - baseRevision 必须等于当前 revision，否则 stale_base（blocking）；
+ * - 领域语义（状态机、租约、回合、契约…）由 buildRecordProposalCommand 里的
+ *   checkPlan + simulatePlan 逐条复用命令层校验；
+ * - 只记录提案，不批准、不应用、不执行内嵌命令。
+ *
+ * 纯函数：不修改 state、不写事件；blocking 时只返回 findings，不构造半成品提案。
+ */
+export function buildShiftStartProposal(
+  state: ProjectState,
+  input: BuildShiftStartProposalInput,
+  context: CommandContext,
+): BuildShiftStartProposalResult {
+  const draft = parseShiftDraft(input.draft);
+  const shiftContext = buildShiftContext(state, draft.version, {
+    generatedAt: state.project.updatedAt,
+    now: state.project.updatedAt,
+    wave: draft.wave,
+  });
+  const shiftId = shiftContext.shiftId;
+  if (shiftId === null) {
+    throw shiftInvalid(
+      `班次为空：版本 ${shiftContext.version.name}（${shiftContext.version.id}）没有可开工波次，不能成案`,
+      { versionId: shiftContext.version.id, wave: draft.wave },
+    );
+  }
+  const baselineRevision = state.project.revision;
+
+  const findings: ShiftProposalFinding[] = [];
+  if (draft.baseRevision !== baselineRevision) {
+    findings.push(
+      shiftProposalFinding(
+        'stale_base',
+        'blocking',
+        `草案基线 revision ${draft.baseRevision} 已过期：当前 revision ${baselineRevision}，请重新读取 shift context`,
+        { entityId: shiftContext.version.id },
+      ),
+    );
+  }
+  const factRefs = new Set(shiftContext.facts.map((fact) => fact.ref));
+  draft.operations.forEach((operation, operationIndex) => {
+    for (const ref of operation.refs ?? []) {
+      if (factRefs.has(ref)) continue;
+      findings.push(
+        shiftProposalFinding(
+          'unknown_ref',
+          'blocking',
+          `operations[${operationIndex}].refs 未命中班次事实索引：${ref}（可能是上下文截断；提高 factLimit 后重试）`,
+          { operationIndex, ref },
+        ),
+      );
+    }
+  });
+
+  const ordered = sortShiftProposalFindings(findings);
+  const blocking = ordered.filter((finding) => finding.severity === 'blocking').length;
+  const warning = ordered.length - blocking;
+  if (blocking > 0) {
+    return {
+      ok: false,
+      proposalId: shiftId,
+      planId: shiftId,
+      baselineRevision,
+      versionId: shiftContext.version.id,
+      wave: draft.wave,
+      // 每个操作恰好编译成一条命令；blocking 时不构造半成品提案。
+      operationCount: draft.operations.length,
+      blocking,
+      warning,
+      findings: ordered,
+    };
+  }
+
+  // 归属与结构校验：与 `shift check` 同一套规则；非法引用直接 Fail Fast。
+  assertShiftDraftStructure(state, draft, shiftContext);
+  const commands = shiftDraftCommands(state, draft);
+
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId: shiftId,
+      planId: shiftId,
+      reason: `班次提案：${shiftId} · ${draft.operations.length} 个操作`,
+      commands,
+      expectedRevision: baselineRevision,
+    },
+    context,
+  );
+
+  const merged = sortShiftProposalFindings([
+    ...ordered,
+    ...built.findings.map(planFindingToShift),
+  ]);
+  const mergedBlocking = merged.filter(
+    (finding) => finding.severity === 'blocking',
+  ).length;
+  const mergedWarning = merged.length - mergedBlocking;
+
+  if (!built.ok) {
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: shiftContext.version.id,
+      wave: draft.wave,
+      operationCount: commands.length,
+      blocking: mergedBlocking,
+      warning: mergedWarning,
+      findings: merged,
+    };
+  }
+
+  return {
+    ok: true,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    versionId: shiftContext.version.id,
+    wave: draft.wave,
+    operationCount: commands.length,
+    blocking: mergedBlocking,
+    warning: mergedWarning,
+    findings: merged,
+    command: built.command,
+    commands,
+    diff: built.diff,
+  };
 }

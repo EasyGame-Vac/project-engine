@@ -15,14 +15,22 @@ import {
   assertShiftDraftReferences,
   buildShiftContext,
   buildShiftPlan,
+  buildShiftStartProposal,
+  callAgentTool,
+  DomainError,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  listAgentTools,
   parseShiftDraft,
   shiftDraftCommands,
   simulatePlan,
+  type AgentToolBackend,
   type BuildWorkShiftOptions,
+  type Command,
   type ProjectService,
+  type ProposeShiftOutput,
+  type ShiftContext,
 } from '../src/index.js';
 import {
   FIXED_START,
@@ -702,5 +710,211 @@ describe('班次草案 shift-draft/v1', () => {
     ]);
     expect(commands[0]).toMatchObject({ type: 'claim_work', nodeId: second });
     expect(commands[1]).toMatchObject({ type: 'claim_work', nodeId: first });
+  });
+});
+
+function memoryBackend(svc: ProjectService): AgentToolBackend {
+  return {
+    getState: async () => svc.state,
+    dispatch: async (command: Command, expectedRevision?: number) => {
+      if (expectedRevision !== undefined && expectedRevision !== svc.revision) {
+        throw new DomainError('VERSION_CONFLICT', '修订号冲突', {
+          expected: expectedRevision,
+          actual: svc.revision,
+        });
+      }
+      const events = svc.dispatch(command);
+      return { revision: svc.revision, events };
+    },
+    now: () => FIXED_START,
+  };
+}
+
+describe('班次成案 shift start', () => {
+  function fullDraft(svc: ProjectService, version: string) {
+    const first = addNode(svc, version, 'A');
+    const second = addNode(svc, version, 'B');
+    const criterion = addCriterion(svc, first);
+    const draft = draftOf(svc, version, [
+      {
+        type: 'claim_work',
+        item: first,
+        session: '班次-1',
+        reason: '开工 A',
+        refs: [`item:${first}`],
+      },
+      {
+        type: 'open_round',
+        item: first,
+        intent: '实现 A',
+        reason: '开工 A',
+        refs: [`item:${first}`],
+      },
+      {
+        type: 'claim_work',
+        item: second,
+        session: '班次-1',
+        reason: '开工 B',
+        refs: [`item:${second}`],
+      },
+      {
+        type: 'open_round',
+        item: second,
+        intent: '实现 B',
+        reason: '开工 B',
+        refs: [`item:${second}`],
+      },
+      {
+        type: 'record_work_contract',
+        item: first,
+        criteriaIds: [criterion],
+        intent: '完成 A',
+        stopConditions: ['测试通过'],
+        reason: '记录契约',
+        refs: [`criterion:${first}:${criterion}`],
+      },
+      {
+        type: 'record_inquiry',
+        scope: 'version',
+        scopeId: version,
+        question: 'A 与 B 是否可以并行？',
+        options: [{ label: '并行' }, { label: '串行', tradeoff: '更慢但安全' }],
+        blocking: true,
+        refs: [`item:${first}`],
+      },
+    ]);
+    return { draft, first, second, criterion };
+  }
+
+  it('Demo：落成一条 record_proposal；提案 id 与变更集 id 都是班次 id，命令与 shift check 完全一致', () => {
+    const { svc, version } = setup();
+    const { draft } = fullDraft(svc, version);
+    const checked = shiftDraftCommands(svc.state, draft);
+    const shift = build(svc, 'V0.3', { wave: 1 });
+    const before = JSON.stringify(svc.state);
+
+    const built = buildShiftStartProposal(svc.state, { draft }, checkContext());
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+
+    expect(shift.shiftId).not.toBeNull();
+    expect(built.proposalId).toBe(shift.shiftId);
+    expect(built.planId).toBe(shift.shiftId);
+    expect(built.baselineRevision).toBe(svc.revision);
+    expect(built.versionId).toBe(version);
+    expect(built.wave).toBe(1);
+    expect(built.operationCount).toBe(6);
+
+    expect(built.command.type).toBe('record_proposal');
+    expect(built.command.proposalId).toBe(shift.shiftId);
+    expect(built.command.planId).toBe(shift.shiftId);
+    expect(built.command.baselineRevision).toBe(svc.revision);
+    expect(built.commands).toEqual(checked);
+    expect(built.command.commands).toEqual(checked);
+    expect(built.command.diff).toEqual(built.diff);
+    expect(built.command.check.blocking).toBe(built.blocking);
+    expect(built.command.check.warning).toBe(built.warning);
+    expect(built.findings.every((finding) => finding.severity === 'warning')).toBe(true);
+
+    // 成案不写 state：没有新事件，也没有新 revision。
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(svc.state.events.some((event) => event.type === 'plan.proposed')).toBe(false);
+  });
+
+  it('基线过期：stale_base blocking，不构造半成品提案', () => {
+    const { svc, version } = setup();
+    const item = addNode(svc, version, 'A');
+    const draft = draftOf(
+      svc,
+      version,
+      [{ type: 'claim_work', item, reason: '开工' }],
+      svc.revision - 1,
+    );
+    const built = buildShiftStartProposal(svc.state, { draft }, checkContext());
+    expect(built.ok).toBe(false);
+    expect(built.blocking).toBeGreaterThan(0);
+    expect(built.findings.map((finding) => finding.code)).toContain('stale_base');
+    expect(built.proposalId).toBe(`shift:${version}:w1:r${svc.revision}`);
+    expect(built.planId).toBe(built.proposalId);
+    expect('command' in built).toBe(false);
+  });
+
+  it('refs 未命中：unknown_ref blocking，不构造提案', () => {
+    const { svc, version } = setup();
+    const first = addNode(svc, version, 'A');
+    const second = addNode(svc, version, 'B');
+    const draft = draftOf(svc, version, [
+      { type: 'claim_work', item: first, reason: '开工', refs: [`item:${second}`] },
+    ]);
+    svc.dispatch({ type: 'delete_node', nodeId: second });
+    const refreshed = parseShiftDraft({ ...draft, baseRevision: svc.revision });
+
+    const built = buildShiftStartProposal(svc.state, { draft: refreshed }, checkContext());
+    expect(built.ok).toBe(false);
+    expect(built.findings.map((finding) => finding.code)).toContain('unknown_ref');
+    expect('command' in built).toBe(false);
+  });
+
+  it('命令层预演 blocking：返回 findings，不构造提案，也不写库', () => {
+    const { svc, version } = setup();
+    const item = addNode(svc, version, 'A');
+    const draft = draftOf(svc, version, [
+      { type: 'claim_work', item, reason: 'TODO: 待补原因' },
+    ]);
+    const before = JSON.stringify(svc.state);
+    const built = buildShiftStartProposal(svc.state, { draft }, checkContext());
+    expect(built.ok).toBe(false);
+    expect(built.findings.map((finding) => finding.code)).toContain('todo_placeholder');
+    expect('command' in built).toBe(false);
+    expect(JSON.stringify(svc.state)).toBe(before);
+  });
+
+  it('Agent 工具：shift_context 只读；propose_shift dryRun 不写，写入只产生 plan.proposed', async () => {
+    const { svc, version } = setup();
+    const item = addNode(svc, version, 'A');
+    const backend = memoryBackend(svc);
+    const before = JSON.stringify(svc.state);
+
+    const context = (await callAgentTool(backend, 'shift_context', {
+      version: 'V0.3',
+      wave: 1,
+    })) as ShiftContext;
+    expect(context.schemaVersion).toBe(SHIFT_CONTEXT_SCHEMA_VERSION);
+    expect(context.wave).toBe(1);
+    expect(context.boundary.readOnly).toBe(true);
+    expect(JSON.stringify(svc.state)).toBe(before);
+
+    const draft = draftOf(svc, version, [
+      { type: 'open_round', item, intent: '实现 A', reason: '开工 A' },
+    ]);
+    const revision = svc.revision;
+    const dry = (await callAgentTool(backend, 'propose_shift', {
+      draft,
+      dryRun: true,
+    })) as ProposeShiftOutput;
+    expect(dry.proposalOnly).toBe(true);
+    expect(dry.dryRun).toBe(true);
+    expect(dry.revision).toBeNull();
+    expect(dry.eventIds).toEqual([]);
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.some((event) => event.type === 'plan.proposed')).toBe(false);
+
+    const written = (await callAgentTool(backend, 'propose_shift', {
+      draft,
+    })) as ProposeShiftOutput;
+    expect(written.dryRun).toBe(false);
+    expect(written.revision).toBe(svc.revision);
+    expect(written.eventIds).toHaveLength(1);
+    expect(written.proposalId).toBe(written.planId);
+    const proposed = svc.state.events.filter((event) => event.type === 'plan.proposed');
+    expect(proposed).toHaveLength(1);
+    // 只成案：不批准、不应用，也不执行内嵌命令。
+    expect(svc.state.events.filter((event) => event.type === 'plan.approved')).toHaveLength(0);
+    expect(svc.state.events.filter((event) => event.type === 'round.opened')).toHaveLength(0);
+    expect(svc.state.events.filter((event) => event.type === 'work.claimed')).toHaveLength(0);
+
+    const names = listAgentTools().map((tool) => tool.name);
+    expect(names).toContain('shift_context');
+    expect(names).toContain('propose_shift');
   });
 });

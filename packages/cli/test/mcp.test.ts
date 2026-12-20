@@ -404,6 +404,8 @@ describe('MCP stdio 协议帧', () => {
       'propose_cover',
       'parallel_context',
       'propose_parallel',
+      'shift_context',
+      'propose_shift',
       'get_scope_context',
       'record_scope_decision',
       'review_draft',
