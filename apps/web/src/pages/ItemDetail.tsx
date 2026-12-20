@@ -26,14 +26,15 @@ import {
   isItemActive,
   listGoals,
   listProgressRecords,
-  projectRounds,
   type BuildAuditProposalResult,
   type BuildCaptureProposalResult,
   type BuildVerificationProposalResult,
   type CaptureContext,
   type Command,
+  type CommandContext,
   type GoalRecord,
   type ItemReadModel,
+  type ProjectState,
   type ProposalRecord,
   type VerificationMethod,
   type VerificationOutcome,
@@ -121,14 +122,20 @@ import {
 } from './inquiry';
 import {
   EMPTY_ROUND_CLOSE_FORM,
+  EMPTY_ROUND_FINISH_FORM,
   EMPTY_ROUND_OPEN_FORM,
+  buildRoundPackageView,
   closeRoundCommand,
   openRoundCommand,
+  previewRoundFinishProposal,
   roundErrorText,
-  roundListView,
+  roundFinishPreviewView,
+  roundFinishProposalCommands,
   type RoundCloseForm,
-  type RoundListView,
+  type RoundFinishForm,
+  type RoundFinishPreview,
   type RoundOpenForm,
+  type RoundPackageView,
   type RoundView,
 } from './round';
 import {
@@ -948,14 +955,17 @@ function RoundCard({ round }: { round: RoundView }) {
 }
 
 /**
- * 推进回合分节：当前回合、事实计数、最近关闭与 open / close 表单。
+ * 推进回合分节：回合包、契约 / 作业单摘要、下一步命令与开 / 关 / 收口表单。
  *
- * 数据来自 core round/v1 投影；两个表单只构造既有 open_round / close_round 命令，
- * 经 onRunCommands 提交，成功后由工作区刷新重新投影，不做乐观更新。
+ * 回合、契约、作业单与收口提案全部来自 core（buildRound / roundStart /
+ * roundFinishProposalCommand）；页面只做展示与输入。收口确认后只提交一条
+ * record_proposal，不批准、不应用、不执行任何内嵌命令。
  */
 function RoundPanel({
   itemId,
   revision,
+  state,
+  context,
   view,
   projectionError,
   writable,
@@ -963,13 +973,21 @@ function RoundPanel({
 }: {
   itemId: string;
   revision: number;
-  view: RoundListView | null;
+  state: ProjectState;
+  context: CommandContext;
+  view: RoundPackageView | null;
   projectionError: string | null;
   writable: boolean;
   onRunCommands: (commands: readonly Command[]) => Promise<void>;
 }) {
   const [openForm, setOpenForm] = useState<RoundOpenForm>(EMPTY_ROUND_OPEN_FORM);
   const [closeForm, setCloseForm] = useState<RoundCloseForm>(EMPTY_ROUND_CLOSE_FORM);
+  const [finishForm, setFinishForm] = useState<RoundFinishForm>(EMPTY_ROUND_FINISH_FORM);
+  const [finishPreview, setFinishPreview] = useState<RoundFinishPreview | null>(null);
+  const [finishError, setFinishError] = useState<string | null>(null);
+  const [finishNotice, setFinishNotice] = useState<string | null>(null);
+  const [finishSubmitting, setFinishSubmitting] = useState(false);
+  const finishLock = useRef(createReviewSubmitLock());
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -984,6 +1002,13 @@ function RoundPanel({
     setCloseForm((current) => ({ ...current, ...next }));
     setError(null);
     setNotice(null);
+  };
+
+  const patchFinish = (next: Partial<RoundFinishForm>) => {
+    setFinishForm((current) => ({ ...current, ...next }));
+    setFinishPreview(null);
+    setFinishError(null);
+    setFinishNotice(null);
   };
 
   const run = (build: () => readonly Command[], success: string, reset: () => void) => {
@@ -1030,17 +1055,85 @@ function RoundPanel({
     );
   };
 
+  /** 预演收口：直接调用 core roundFinishProposalCommand，不写库、不执行内嵌命令。 */
+  const previewFinish = () => {
+    if (finishSubmitting) return;
+    try {
+      const preview = previewRoundFinishProposal(state, itemId, finishForm, context);
+      setFinishPreview(preview);
+      if (preview.result.ok) {
+        setFinishError(null);
+      } else {
+        const codes = [...new Set(preview.result.findings.map((finding) => finding.code))];
+        setFinishError(
+          codes.length === 0 ? '预览未通过' : `预览未通过：${codes.join(' / ')}`,
+        );
+      }
+      setFinishNotice(null);
+    } catch (caught) {
+      setFinishPreview(null);
+      setFinishError(roundErrorText(caught));
+      setFinishNotice(null);
+    }
+  };
+
+  /** 确认收口：只提交预演得到的一条 record_proposal；批准 / 应用仍在预审提案。 */
+  const submitFinish = () => {
+    if (busy || finishSubmitting || !writable) return;
+    const preview = finishPreview;
+    if (preview === null || !preview.result.ok) return;
+    if (preview.revision !== revision) {
+      setFinishError(
+        `revision 已从 ${preview.revision} 前进到 ${revision}，请重新预演`,
+      );
+      return;
+    }
+    if (!finishLock.current.tryLock()) return;
+    const commands = roundFinishProposalCommands(preview);
+    if (commands.length !== 1 || commands[0]?.type !== 'record_proposal') {
+      finishLock.current.unlock();
+      setFinishError('收口提案必须且只能提交一条 record_proposal');
+      return;
+    }
+    const proposalId = preview.result.proposalId;
+    setFinishSubmitting(true);
+    setFinishError(null);
+    setFinishNotice(null);
+    void (async () => {
+      try {
+        await onRunCommands(commands);
+        setFinishNotice(
+          `已提交提案 ${proposalId}；批准与应用在「预审提案」中进行，Web 不执行内嵌命令。`,
+        );
+        setFinishPreview(null);
+        setFinishForm(EMPTY_ROUND_FINISH_FORM);
+      } catch (caught) {
+        setFinishError(roundErrorText(caught));
+      } finally {
+        finishLock.current.unlock();
+        setFinishSubmitting(false);
+      }
+    })();
+  };
+
   const open = view?.open ?? null;
+  const finishView =
+    finishPreview === null ? null : roundFinishPreviewView(finishPreview.result);
 
   return (
     <div className="panel">
       <div className="between">
         <h2>推进回合</h2>
-        <span className="muted small">round/v1 · revision {revision}</span>
+        <span className="muted small">
+          {view === null
+            ? `round/v1 · revision ${revision}`
+            : `${view.schemaVersion} · revision ${view.revision}`}
+        </span>
       </div>
       <p className="muted small">
-        当前回合、事实计数与最近关闭来自 core 的 round/v1 投影；开启 / 关闭只提交既有命令，
-        不在页面重算规则或门禁。
+        回合、契约、作业单摘要与下一步命令来自 core 的 round/v1 / round-start/v1 投影；
+        收口提案由 roundFinishProposalCommand 构建，确认后只提交一条 record_proposal，
+        不在页面重算规则、不批准、不应用、不执行内嵌命令。
       </p>
 
       {projectionError === null ? null : (
@@ -1048,87 +1141,346 @@ function RoundPanel({
       )}
       {view === null ? (
         <p className="muted small">回合投影不可用。</p>
-      ) : view.empty ? (
-        <p className="muted small">该事项还没有回合：开启一轮后，窗口内的事实会在这里计数。</p>
       ) : (
         <>
-          {open === null ? (
-            <p className="muted small">当前没有开放回合。</p>
+          {view.empty ? (
+            <p className="muted small">
+              该事项还没有回合：开启一轮后，窗口内的事实会在这里计数。
+            </p>
           ) : (
-            <RoundCard round={open} />
+            <>
+              {open === null ? (
+                <p className="muted small">当前没有开放回合。</p>
+              ) : (
+                <RoundCard round={open} />
+              )}
+              {view.latestClosed === null ? (
+                <p className="muted small">还没有已关闭回合。</p>
+              ) : (
+                <RoundCard round={view.latestClosed} />
+              )}
+              <p className="muted small">
+                已关闭回合共 {view.closedTotal} 个（各节最多 {view.limit} 条）。
+              </p>
+            </>
           )}
-          {view.latestClosed === null ? (
-            <p className="muted small">还没有已关闭回合。</p>
+
+          <h4>契约（{view.contract.statusText}）</h4>
+          {!view.contract.hasContract ? (
+            <p className="muted small">尚未记录回合契约。</p>
           ) : (
-            <RoundCard round={view.latestClosed} />
+            <>
+              <p className="muted small">意图：{view.contract.intent ?? '（无）'}</p>
+              <p className="muted small">
+                契约：{view.contract.contractId ?? '（未知）'} · revision{' '}
+                {view.contract.revision ?? '?'}
+                {view.contract.recordedAt === null
+                  ? ''
+                  : ` · ${stamp(view.contract.recordedAt)}`}
+              </p>
+              <p className="muted small">
+                停止条件：
+                {view.contract.stopConditions.length === 0
+                  ? '无'
+                  : view.contract.stopConditions.join('、')}
+              </p>
+              <p className="muted small">
+                假设：
+                {view.contract.assumptions.length === 0
+                  ? '无'
+                  : view.contract.assumptions.join('、')}
+              </p>
+            </>
           )}
-          <p className="muted small">已关闭回合共 {view.closedTotal} 个。</p>
+          <p className="muted small">
+            blocking 偏差：
+            {view.contract.blocking.total === 0
+              ? '无'
+              : `${view.contract.blocking.total} 条（${view.contract.readyText}）`}
+          </p>
+          {view.contract.blocking.entries.length === 0 ? null : (
+            <ul className="finding-list">
+              {view.contract.blocking.entries.map((deviation) => (
+                <li key={`${deviation.code}-${deviation.entityId}`} className="muted small">
+                  <code>{deviation.code}</code> {deviation.message}
+                  {deviation.acknowledged
+                    ? `（已确认：${deviation.ackReason ?? '无理由'}）`
+                    : '（未确认）'}
+                </li>
+              ))}
+            </ul>
+          )}
+          {view.contract.blocking.truncatedText === null ? null : (
+            <p className="muted small">{view.contract.blocking.truncatedText}</p>
+          )}
+
+          <h4>作业单摘要</h4>
+          <p className="muted small">
+            裁决 {view.assignment.verdict}：{view.assignment.verdictReason} ·{' '}
+            {view.assignment.readyText} · 条件 {view.assignment.criteria} · 缺口{' '}
+            {view.assignment.gaps} · 检查 {view.assignment.checks} · 提交操作{' '}
+            {view.assignment.submissionOperations}
+          </p>
+          <p className="muted small">
+            阻断原因 {view.assignment.blockingReasons.entries.length}/
+            {view.assignment.blockingReasons.total}：
+            {view.assignment.blockingReasons.entries.length === 0
+              ? '无'
+              : view.assignment.blockingReasons.entries.join('；')}
+          </p>
+          {view.assignment.blockingReasons.truncatedText === null ? null : (
+            <p className="muted small">{view.assignment.blockingReasons.truncatedText}</p>
+          )}
+          <p className="muted small">
+            未决问题 {view.assignment.openQuestions.entries.length}/
+            {view.assignment.openQuestions.total}：
+            {view.assignment.openQuestions.entries.length === 0 ? '无' : ''}
+          </p>
+          {view.assignment.openQuestions.entries.length === 0 ? null : (
+            <ul className="finding-list">
+              {view.assignment.openQuestions.entries.map((question) => (
+                <li
+                  key={`${question.source}:${question.id}:${question.entityId}`}
+                  className="muted small"
+                >
+                  [{question.source}] {question.question}（entity={question.entityId}）
+                </li>
+              ))}
+            </ul>
+          )}
+          {view.assignment.openQuestions.truncatedText === null ? null : (
+            <p className="muted small">{view.assignment.openQuestions.truncatedText}</p>
+          )}
+
+          <h4>下一步命令</h4>
+          {view.next.length === 0 ? (
+            <p className="muted small">没有下一步命令。</p>
+          ) : (
+            <ul className="finding-list">
+              {view.next.map((line) => (
+                <li key={line} className="muted small">
+                  <code>{line}</code>
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="muted small">以上命令只作提示，Web 不执行任何内嵌命令。</p>
         </>
       )}
 
       {!writable ? (
-        <p className="muted small">只读成员可以查看回合，不能开启或关闭。</p>
-      ) : view === null ? (
+        <p className="muted small">
+          只读成员可以查看回合与预演收口提案，不能开启、关闭或提交提案。
+        </p>
+      ) : null}
+      {view === null ? (
         <p className="muted small">回合投影不可用时不能提交回合命令。</p>
       ) : open === null ? (
-        <form className="evo-form" onSubmit={submitOpen}>
-          <h4>开启回合</h4>
-          <div className="form-row">
-            <label>
-              意图<em className="required">必填</em>
-              <input
-                value={openForm.intent}
-                disabled={busy}
-                placeholder="这一轮要做什么"
-                onChange={(event) => patchOpen({ intent: event.target.value })}
-              />
-            </label>
-            <label>
-              原因<em className="required">必填</em>
-              <input
-                value={openForm.reason}
-                disabled={busy}
-                placeholder="为什么开启这一轮"
-                onChange={(event) => patchOpen({ reason: event.target.value })}
-              />
-            </label>
-          </div>
-          <div className="form-row">
-            <button type="submit" disabled={busy}>
-              {busy ? '提交中…' : '开启回合'}
-            </button>
-          </div>
-        </form>
+        writable ? (
+          <form className="evo-form" onSubmit={submitOpen}>
+            <h4>开启回合</h4>
+            <div className="form-row">
+              <label>
+                意图<em className="required">必填</em>
+                <input
+                  value={openForm.intent}
+                  disabled={busy}
+                  placeholder="这一轮要做什么"
+                  onChange={(event) => patchOpen({ intent: event.target.value })}
+                />
+              </label>
+              <label>
+                原因<em className="required">必填</em>
+                <input
+                  value={openForm.reason}
+                  disabled={busy}
+                  placeholder="为什么开启这一轮"
+                  onChange={(event) => patchOpen({ reason: event.target.value })}
+                />
+              </label>
+            </div>
+            <div className="form-row">
+              <button type="submit" disabled={busy}>
+                {busy ? '提交中…' : '开启回合'}
+              </button>
+            </div>
+          </form>
+        ) : null
       ) : (
-        <form className="evo-form" onSubmit={submitClose}>
-          <h4>关闭回合 {open.roundId}</h4>
-          <div className="form-row">
+        <>
+          {writable ? (
+            <form className="evo-form" onSubmit={submitClose}>
+              <h4>关闭回合 {open.roundId}</h4>
+              <div className="form-row">
+                <label>
+                  摘要<em className="required">必填</em>
+                  <textarea
+                    rows={2}
+                    value={closeForm.summary}
+                    disabled={busy}
+                    placeholder="这一轮实际发生了什么"
+                    onChange={(event) => patchClose({ summary: event.target.value })}
+                  />
+                </label>
+                <label>
+                  原因<em className="required">必填</em>
+                  <input
+                    value={closeForm.reason}
+                    disabled={busy}
+                    placeholder="为什么结束这一轮"
+                    onChange={(event) => patchClose({ reason: event.target.value })}
+                  />
+                </label>
+              </div>
+              <div className="form-row">
+                <button type="submit" disabled={busy}>
+                  {busy ? '提交中…' : '关闭回合'}
+                </button>
+              </div>
+            </form>
+          ) : null}
+
+          <div className="evo-form">
+            <h4>收口提案（submission/v1 + 摘要）</h4>
+            <p className="muted small">
+              先预演再记录提案：submission/v1 的结构、槽位、基线与引用由 core 校验，
+              提案末尾自动附带 close_round；确认后只提交一条 record_proposal，
+              批准与应用在「预审提案」中进行，Web 不批准、不应用、不执行内嵌命令。
+            </p>
             <label>
-              摘要<em className="required">必填</em>
+              结果 JSON（submission/v1）<em className="required">必填</em>
               <textarea
-                rows={2}
-                value={closeForm.summary}
-                disabled={busy}
-                placeholder="这一轮实际发生了什么"
-                onChange={(event) => patchClose({ summary: event.target.value })}
+                rows={8}
+                value={finishForm.submissionText}
+                disabled={finishSubmitting}
+                placeholder={`{"schemaVersion":"submission/v1","item":"${itemId}","reason":"本次提交解决了什么","baseRevision":${revision},"operations":[{"type":"add_progress_record","kind":"implementation","content":"做了什么"}]}`}
+                onChange={(event) => patchFinish({ submissionText: event.target.value })}
               />
             </label>
-            <label>
-              原因<em className="required">必填</em>
-              <input
-                value={closeForm.reason}
-                disabled={busy}
-                placeholder="为什么结束这一轮"
-                onChange={(event) => patchClose({ reason: event.target.value })}
-              />
-            </label>
+            <p className="muted small">
+              预览：{submissionTextPreview(finishForm.submissionText)}
+            </p>
+            <div className="form-row">
+              <label>
+                摘要<em className="required">必填</em>
+                <textarea
+                  rows={2}
+                  value={finishForm.summary}
+                  disabled={finishSubmitting}
+                  placeholder="这一轮实际发生了什么（去空白后 1–2000 字）"
+                  onChange={(event) => patchFinish({ summary: event.target.value })}
+                />
+              </label>
+              <label>
+                关闭原因（可选）
+                <input
+                  value={finishForm.reason}
+                  disabled={finishSubmitting}
+                  placeholder="留空则复用 submission.reason"
+                  onChange={(event) => patchFinish({ reason: event.target.value })}
+                />
+              </label>
+            </div>
+            <div className="proposal-actions">
+              <button
+                type="button"
+                disabled={finishSubmitting || finishForm.submissionText.trim().length === 0}
+                onClick={previewFinish}
+              >
+                预演收口提案
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={
+                  !writable ||
+                  busy ||
+                  finishSubmitting ||
+                  finishPreview === null ||
+                  !finishPreview.result.ok ||
+                  finishPreview.revision !== revision
+                }
+                onClick={submitFinish}
+              >
+                {finishSubmitting ? '提交中…' : '确认记录提案'}
+              </button>
+            </div>
+            {finishError === null ? null : (
+              <p className="notice notice-warn">{finishError}</p>
+            )}
+            {finishNotice === null ? null : (
+              <p className="notice notice-ok">{finishNotice}</p>
+            )}
+            {finishPreview === null || finishView === null ? null : (
+              <section className="plan-result">
+                <div className="panel-head">
+                  <h3>预演：{finishView.proposalId}</h3>
+                  <span
+                    className={`plan-badge${finishView.ok ? ' is-applied' : ''}`}
+                  >
+                    {finishView.ok ? '可记录' : '未通过'}
+                  </span>
+                </div>
+                <p className="muted small">
+                  回合 {finishView.roundId} · 变更集 {finishView.planId} · 基线 revision{' '}
+                  {finishView.baselineRevision} · 预演时当前 {finishPreview.revision} ·
+                  现在 {revision} · blocking {finishView.blocking} / warning{' '}
+                  {finishView.warning}
+                  {finishView.diffText === null
+                    ? ''
+                    : ` · 差异 ${finishView.diffText}`}
+                </p>
+                {finishPreview.revision === revision ? null : (
+                  <p className="notice notice-warn">revision 已变化：重新预演后再记录。</p>
+                )}
+                <p className="muted small">
+                  内嵌命令 {finishView.commandCount} 条（确认后只提交 1 条
+                  record_proposal，不执行内嵌命令）：
+                </p>
+                {finishView.commandLines.length === 0 ? (
+                  <p className="muted small">没有编译出命令。</p>
+                ) : (
+                  <ul className="proposal-findings">
+                    {finishView.commandLines.map((line, index) => (
+                      <li key={`finish-command-${index}`} className="proposal-finding">
+                        <span>{line}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {finishView.commandLinesTruncatedText === null ? null : (
+                  <p className="muted small">{finishView.commandLinesTruncatedText}</p>
+                )}
+                <h4>检查发现</h4>
+                {finishView.findings.length === 0 ? (
+                  <p className="muted small">没有检查发现。</p>
+                ) : (
+                  <ul className="proposal-findings">
+                    {finishView.findings.map((finding, index) => (
+                      <li
+                        key={`${finding.code}-${finding.commandIndex ?? 'plan'}-${index}`}
+                        className={`proposal-finding is-${
+                          finding.severity === 'blocking' ? 'blocking' : 'warning'
+                        }`}
+                      >
+                        <Tag tone={finding.severity === 'blocking' ? 'danger' : 'warn'}>
+                          {finding.severity}
+                        </Tag>
+                        <span>{finding.code}</span>
+                        {finding.commandIndex === null ? null : (
+                          <span className="muted small">
+                            第 {finding.commandIndex + 1} 条
+                          </span>
+                        )}
+                        <span>{finding.message}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )}
           </div>
-          <div className="form-row">
-            <button type="submit" disabled={busy}>
-              {busy ? '提交中…' : '关闭回合'}
-            </button>
-          </div>
-        </form>
+        </>
       )}
       {error === null ? null : <p className="notice notice-warn">{error}</p>}
       {notice === null ? null : <p className="notice notice-ok">{notice}</p>}
@@ -1179,10 +1531,10 @@ export function ItemDetailPage({
   );
   // 回合来自 core 的 round/v1 投影：窗口事实与开放 / 关闭状态都由 core 计算；
   // 这里只捕获投影错误并展示，不在页面重判回合或门禁。
-  const roundData = useMemo((): { view: RoundListView | null; error: string | null } => {
+  const roundData = useMemo((): { view: RoundPackageView | null; error: string | null } => {
     if (!selectedNodeId) return { view: null, error: null };
     try {
-      return { view: roundListView(projectRounds(state, selectedNodeId)), error: null };
+      return { view: buildRoundPackageView(state, selectedNodeId), error: null };
     } catch (caught) {
       return { view: null, error: roundErrorText(caught) };
     }
@@ -4214,6 +4566,8 @@ export function ItemDetailPage({
             key={node.id}
             itemId={node.id}
             revision={state.project.revision}
+            state={state}
+            context={proposalContext}
             view={roundData.view}
             projectionError={roundData.error}
             writable={writable}
