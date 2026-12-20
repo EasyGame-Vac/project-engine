@@ -1,14 +1,28 @@
 import { describe, expect, it } from 'vitest';
 import {
+  COVER_CONTEXT_SCHEMA_VERSION,
+  COVER_DRAFT_OPERATIONS,
+  COVER_DRAFT_SCHEMA_VERSION,
+  COVER_FACT_KINDS,
   EXPERIENCE_COVER_GAP_CODES,
   EXPERIENCE_COVER_GAP_HINTS,
   EXPERIENCE_COVER_SCENARIO_LIMIT,
   EXPERIENCE_COVER_SCHEMA_VERSION,
+  PROPOSAL_COMMAND_LIMIT,
+  buildCoverContext,
+  buildCoverProposalCommand,
   buildExperienceCoverage,
+  coverDraftCommands,
+  createSequentialIds,
+  createSteppingClock,
+  createSystemContext,
+  parseCoverDraft,
+  type CoverContext,
+  type CoverDraft,
   type ExperienceCover,
   type ExperienceScenarioInput,
 } from '../src/index.js';
-import { addNode, catchDomainError, completeLeaf, makeService } from './helpers.js';
+import { FIXED_START, addNode, catchDomainError, completeLeaf, makeService } from './helpers.js';
 
 const GENERATED_AT = '2026-12-01T00:00:00.000Z';
 
@@ -540,5 +554,419 @@ describe('体验覆盖 experience-cover/v1', () => {
       cover(svc, version, [scenario(version, { id: ' ' })]),
     );
     expect(invalid.code).toBe('INVALID_ARGUMENT');
+  });
+});
+
+function proposalContext() {
+  return createSystemContext({
+    ids: createSequentialIds(7000),
+    clock: createSteppingClock(FIXED_START),
+    actor: { id: 'cover-propose', type: 'agent' },
+  });
+}
+
+function coverContext(
+  svc: Svc,
+  versionRef: string,
+  scenarios: ExperienceScenarioInput[],
+  options: { limit?: number } = {},
+): CoverContext {
+  return buildCoverContext(svc.state, versionRef, scenarios, {
+    generatedAt: GENERATED_AT,
+    ...(options.limit === undefined ? {} : { limit: options.limit }),
+  });
+}
+
+function coverDraft(
+  versionId: string,
+  baseRevision: number,
+  operations: unknown[],
+): Record<string, unknown> {
+  return {
+    schemaVersion: COVER_DRAFT_SCHEMA_VERSION,
+    version: versionId,
+    baseRevision,
+    reason: '补齐体验覆盖缺口',
+    operations,
+  };
+}
+
+function experienceOp(scenarioKey = 'sc-login'): Record<string, unknown> {
+  return {
+    type: 'record_experience',
+    scenarioKey,
+    title: '登录',
+    expectation: '能登录',
+    description: '实际登录成功',
+    outcome: 'pass',
+  };
+}
+
+function requirementOp(
+  refs?: string[],
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    type: 'record_requirement',
+    kind: 'boundary',
+    text: '需要补齐体验覆盖',
+    ...(refs === undefined ? {} : { refs }),
+    ...overrides,
+  };
+}
+
+function inquiryOp(versionId: string): Record<string, unknown> {
+  return {
+    type: 'record_inquiry',
+    scope: 'version',
+    scopeId: versionId,
+    question: '要不要补齐？',
+    options: [{ label: '是' }, { label: '否' }],
+    blocking: false,
+  };
+}
+
+describe('体验覆盖上下文 cover-context/v1', () => {
+  function setup() {
+    const svc = makeService('覆盖上下文');
+    const version = addVersion(svc);
+    const item = addItem(svc, version, '登录页');
+    const criterion = addCriterion(svc, item, '登录可用');
+    const goal = addGoal(svc, version, '登录目标', [item]);
+    recordObservation(svc, version, 'sc-login', 'pass');
+    recordAlignment(svc, version, [
+      { key: 'c-login', text: '可以登录', goalIds: [goal] },
+    ]);
+    const inquiryId = recordInquiry(svc, version, '登录方式？');
+    return { svc, version, item, criterion, goal, inquiryId };
+  }
+
+  it('事实索引使用稳定 ref：版本 / 场景 / 目标 / 事项 / 检查 / 子句 / 问询 / 观察都可引用', () => {
+    const { svc, version, item, criterion, goal, inquiryId } = setup();
+    const input = [scenario(version, { id: 'sc-login', title: '登录', goalIds: [goal] })];
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const context = coverContext(svc, version, input);
+
+    expect(context.schemaVersion).toBe(COVER_CONTEXT_SCHEMA_VERSION);
+    expect(context.baseRevision).toBe(revision);
+    expect(context.generatedAt).toBe(GENERATED_AT);
+    expect(context.eventSourced).toBe(false);
+    const refs = context.facts.map((fact) => fact.ref);
+    expect(refs).toEqual(
+      expect.arrayContaining([
+        `version:${version}`,
+        'scenario:sc-login',
+        `goal:${goal}`,
+        `item:${item}`,
+        `check:${item}:${criterion}`,
+        'clause:c-login',
+        `inquiry:${inquiryId}`,
+        'experience:sc-login',
+      ]),
+    );
+    expect(new Set(refs).size).toBe(refs.length);
+    expect(context.facts.map((fact) => fact.kind)).toEqual(
+      [...context.facts.map((fact) => fact.kind)].sort(
+        (left, right) => COVER_FACT_KINDS.indexOf(left) - COVER_FACT_KINDS.indexOf(right),
+      ),
+    );
+    expect(context.factCounts.total).toBe(context.facts.length);
+    expect(context.factCounts.kept).toBe(context.facts.length);
+    expect(context.factTruncation.truncated).toBe(false);
+
+    // 合同只列白名单，不是自动生成的草案。
+    expect(context.draft.schemaVersion).toBe(COVER_DRAFT_SCHEMA_VERSION);
+    expect(context.draft.operations).toEqual([...COVER_DRAFT_OPERATIONS]);
+    expect(COVER_DRAFT_OPERATIONS).toEqual([
+      'record_inquiry',
+      'record_experience',
+      'record_requirement',
+    ]);
+
+    expect(coverContext(svc, version, input)).toEqual(context);
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('缺失目标与未绑定观察仍给出稳定事实；--limit 显式截断每种事实', () => {
+    const { svc, version, goal } = setup();
+    const input = [
+      scenario(version, {
+        id: 'sc-login',
+        title: '登录',
+        goalIds: [goal, 'aaa-missing'],
+      }),
+    ];
+    const context = coverContext(svc, version, input, { limit: 1 });
+
+    expect(context.facts.find((fact) => fact.ref === 'goal:aaa-missing')?.detail).toContain(
+      '目标缺失',
+    );
+    const goalSection = context.factTruncation.sections.find(
+      (section) => section.kind === 'goal',
+    );
+    expect(goalSection).toMatchObject({ total: 2, kept: 1, limit: 1, truncated: true });
+    expect(context.factTruncation.truncated).toBe(true);
+    expect(context.factCounts.kept).toBeLessThan(context.factCounts.total);
+  });
+});
+
+describe('覆盖草案 cover-draft/v1', () => {
+  function setup() {
+    const svc = makeService('覆盖草案');
+    const version = addVersion(svc);
+    const item = addItem(svc, version, '登录页');
+    const criterion = addCriterion(svc, item, '登录可用');
+    const goal = addGoal(svc, version, '登录目标', [item]);
+    recordObservation(svc, version, 'sc-login', 'pass');
+    recordAlignment(svc, version, [
+      { key: 'c-login', text: '可以登录', goalIds: [goal] },
+    ]);
+    const scenarios = [
+      scenario(version, { id: 'sc-login', title: '登录', goalIds: [goal] }),
+    ];
+    return { svc, version, item, criterion, goal, scenarios };
+  }
+
+  it('合法草案只编译白名单命令：record_inquiry / record_experience / record_requirement', () => {
+    const { svc, version, item, criterion } = setup();
+    const raw = coverDraft(version, svc.revision, [
+      inquiryOp(version),
+      experienceOp(),
+      requirementOp(['scenario:sc-login', `check:${item}:${criterion}`]),
+    ]);
+
+    const draft: CoverDraft = parseCoverDraft(raw);
+    expect(draft.schemaVersion).toBe(COVER_DRAFT_SCHEMA_VERSION);
+    expect(draft.operations.map((operation) => operation.type)).toEqual([
+      'record_inquiry',
+      'record_experience',
+      'record_requirement',
+    ]);
+
+    const commands = coverDraftCommands(version, draft);
+    expect(commands.map((command) => command.type)).toEqual([
+      'record_inquiry',
+      'record_experience',
+      'record_requirement',
+    ]);
+    const experience = commands[1];
+    expect(experience).toMatchObject({ type: 'record_experience', versionId: version });
+    if (experience?.type === 'record_experience') {
+      expect(experience.reason).toBe(draft.reason);
+    }
+  });
+
+  it('未知字段、非白名单操作、超限、同上限的 refs 与非法值都整份拒绝', () => {
+    const { svc, version } = setup();
+    const base = svc.revision;
+    const parseError = (value: unknown) => catchDomainError(() => parseCoverDraft(value));
+
+    expect(parseError({ ...coverDraft(version, base, [experienceOp()]), extra: 1 }).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(
+      parseError(coverDraft(version, base, [{ ...experienceOp(), extra: 1 }])).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(parseError(coverDraft(version, base, [{ type: 'complete_node', nodeId: 'x' }])).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(
+      parseError(coverDraft(version, base, [{ type: 'record_proposal', commands: [] }])).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      parseError(
+        coverDraft(
+          version,
+          base,
+          Array.from({ length: PROPOSAL_COMMAND_LIMIT + 1 }, () => inquiryOp(version)),
+        ),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      parseError(
+        coverDraft(version, base, [
+          requirementOp(Array.from({ length: 21 }, (_, index) => `ref-${index}`)),
+        ]),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      parseError(
+        coverDraft(version, base, [
+          { type: 'record_requirement', kind: 'assumption', text: '假设' },
+        ]),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      parseError(
+        coverDraft(version, base, [
+          {
+            ...inquiryOp(version),
+            options: [{ label: '是' }, { label: '是' }],
+          },
+        ]),
+      ).code,
+    ).toBe('DUPLICATE');
+    expect(
+      parseError(
+        coverDraft(version, base, [
+          { ...inquiryOp(version), blocking: undefined },
+        ]),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(parseError({ ...coverDraft(version, base, [experienceOp()]), baseRevision: -1 }).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(
+      parseError({ ...coverDraft(version, base, [experienceOp()]), schemaVersion: 'other/v1' }).code,
+    ).toBe('INVALID_ARGUMENT');
+  });
+});
+
+describe('覆盖提案 cover propose', () => {
+  function setup() {
+    const svc = makeService('覆盖提案');
+    const version = addVersion(svc);
+    const item = addItem(svc, version, '登录页');
+    const criterion = addCriterion(svc, item, '登录可用');
+    const goal = addGoal(svc, version, '登录目标', [item]);
+    recordObservation(svc, version, 'sc-login', 'pass');
+    recordAlignment(svc, version, [
+      { key: 'c-login', text: '可以登录', goalIds: [goal] },
+    ]);
+    const scenarios = [
+      scenario(version, { id: 'sc-login', title: '登录', goalIds: [goal] }),
+    ];
+    return { svc, version, item, criterion, goal, scenarios };
+  }
+
+  function build(
+    svc: Svc,
+    scenarios: ExperienceScenarioInput[],
+    draft: unknown,
+    proposalId = 'proposal:cover-test',
+  ) {
+    return buildCoverProposalCommand(
+      svc.state,
+      { draft, proposalId, scenarios },
+      proposalContext(),
+    );
+  }
+
+  function eventCount(svc: Svc, type: string): number {
+    return svc.state.events.filter((event) => event.type === type).length;
+  }
+
+  it('只构造一条 record_proposal：不写 state、不批准、不应用内嵌命令', () => {
+    const { svc, version, item, criterion, scenarios } = setup();
+    const draft = coverDraft(version, svc.revision, [
+      inquiryOp(version),
+      experienceOp(),
+      requirementOp([`check:${item}:${criterion}`]),
+    ]);
+    const revision = svc.revision;
+    const eventCountBefore = svc.state.events.length;
+    const experienceBefore = eventCount(svc, 'experience.recorded');
+    const requirementBefore = eventCount(svc, 'requirement.recorded');
+    const inquiryBefore = eventCount(svc, 'inquiry.recorded');
+
+    const built = build(svc, scenarios, draft);
+    expect(built.ok).toBe(true);
+    if (!built.ok) throw new Error('期望提案可记录');
+    expect(built.command.type).toBe('record_proposal');
+    expect(built.command.commands.map((command) => command.type)).toEqual([
+      'record_inquiry',
+      'record_experience',
+      'record_requirement',
+    ]);
+    expect(built.blocking).toBe(0);
+    expect(built.warning).toBe(0);
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCountBefore);
+
+    // 落库的只有提案本身；内嵌命令在批准并应用前不产生任何领域事件。
+    svc.dispatch(built.command);
+    expect(svc.state.events.length).toBe(eventCountBefore + 1);
+    expect(svc.state.events[eventCountBefore]?.type).toBe('plan.proposed');
+    expect(eventCount(svc, 'experience.recorded')).toBe(experienceBefore);
+    expect(eventCount(svc, 'requirement.recorded')).toBe(requirementBefore);
+    expect(eventCount(svc, 'inquiry.recorded')).toBe(inquiryBefore);
+  });
+
+  it('基线过期与未知 ref 是 blocking：整份拒绝，不生成命令', () => {
+    const { svc, version, scenarios } = setup();
+    const stale = build(
+      svc,
+      scenarios,
+      coverDraft(version, svc.revision - 1, [experienceOp()]),
+    );
+    expect(stale.ok).toBe(false);
+    if (stale.ok) throw new Error('期望基线过期被拒绝');
+    expect(stale.findings.map((finding) => finding.code)).toContain('stale_base');
+    expect(stale.blocking).toBeGreaterThan(0);
+
+    const unknown = build(
+      svc,
+      scenarios,
+      coverDraft(version, svc.revision, [requirementOp(['goal:missing'])]),
+    );
+    expect(unknown.ok).toBe(false);
+    if (unknown.ok) throw new Error('期望未知 ref 被拒绝');
+    expect(unknown.findings.map((finding) => finding.code)).toContain('unknown_ref');
+    expect(unknown.blocking).toBeGreaterThan(0);
+  });
+
+  it('scenarioKey 不强制绑定场景表：未命中只警告；命中场景 id 不警告', () => {
+    const { svc, version, scenarios } = setup();
+
+    const unbound = build(svc, scenarios, coverDraft(version, svc.revision, [experienceOp('ghost')]));
+    expect(unbound.ok).toBe(true);
+    if (!unbound.ok) throw new Error('未绑定场景不应阻断');
+    expect(unbound.warning).toBe(1);
+    expect(unbound.findings[0]).toMatchObject({
+      code: 'unbound_scenario',
+      severity: 'warning',
+      operationIndex: 0,
+    });
+
+    const bound = build(svc, scenarios, coverDraft(version, svc.revision, [experienceOp('sc-login')]));
+    expect(bound.ok).toBe(true);
+    if (!bound.ok) throw new Error('命中场景应可记录');
+    expect(bound.findings).toEqual([]);
+    expect(bound.warning).toBe(0);
+  });
+
+  it('标题唯一时只提示启发式候选，不当作绑定', () => {
+    const svc = makeService('覆盖提案');
+    const version = addVersion(svc);
+    const scenarios = [scenario(version, { id: 'sc-checkout', title: 'checkout' })];
+    const built = build(
+      svc,
+      scenarios,
+      coverDraft(version, svc.revision, [experienceOp('checkout')]),
+    );
+    expect(built.ok).toBe(true);
+    if (!built.ok) throw new Error('标题候选不应阻断');
+    expect(built.findings[0]?.message).toContain('标题候选');
+    expect(built.findings[0]?.severity).toBe('warning');
+  });
+
+  it('命令层预演失败同样整份拒绝，不落半成品提案', () => {
+    const { svc, version, scenarios } = setup();
+    const revision = svc.revision;
+    const built = build(
+      svc,
+      scenarios,
+      coverDraft(version, svc.revision, [
+        requirementOp(undefined, { supersedes: ['requirement:missing'] }),
+      ]),
+    );
+    expect(built.ok).toBe(false);
+    if (built.ok) throw new Error('期望命令层拒绝');
+    expect(built.blocking).toBeGreaterThan(0);
+    expect(built.findings.length).toBeGreaterThan(0);
+    expect(svc.revision).toBe(revision);
+    expect(eventCount(svc, 'plan.proposed')).toBe(0);
   });
 });

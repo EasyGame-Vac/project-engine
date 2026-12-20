@@ -12,18 +12,61 @@
  */
 import { buildAlignment } from './alignment.js';
 import { projectChecks, type CheckOutcome } from './checks.js';
+import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
 import {
+  EXPERIENCE_DESCRIPTION_MAX_LENGTH,
+  EXPERIENCE_EXPECTATION_MAX_LENGTH,
+  EXPERIENCE_INTENT_MAX_LENGTH,
+  EXPERIENCE_OUTCOMES,
+  EXPERIENCE_PROPOSAL_ID_LIMIT,
+  EXPERIENCE_PROPOSAL_REASON_LIMIT,
+  EXPERIENCE_SCENARIO_KEY_MAX_LENGTH,
+  EXPERIENCE_SCENARIO_KEY_PATTERN,
+  EXPERIENCE_TITLE_MAX_LENGTH,
+  EXPERIENCE_VERSION_REF_MAX_LENGTH,
   buildExperienceContext,
+  isExperienceOutcome,
   type ExperienceObservation,
 } from './experience.js';
+import {
+  INQUIRY_OPTION_LABEL_MAX_LENGTH,
+  INQUIRY_OPTION_LIMIT,
+  INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
+  INQUIRY_QUESTION_MAX_LENGTH,
+  INQUIRY_SCOPES,
+} from './inquiry.js';
+import {
+  assertDraftFields,
+  draftIdArray,
+  optionalDraftText,
+  parseDraftObject,
+  requiredDraftText,
+} from './memory-review.js';
+import type { PlanCheckFinding } from './plan.js';
+import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand } from './proposal.js';
+import {
+  REQUIREMENT_FALSIFY_MAX_LENGTH,
+  REQUIREMENT_KINDS,
+  REQUIREMENT_REASON_MAX_LENGTH,
+  REQUIREMENT_REFS_LIMIT,
+  REQUIREMENT_REF_MAX_LENGTH,
+  REQUIREMENT_SUPERSEDES_LIMIT,
+  REQUIREMENT_TEXT_MAX_LENGTH,
+  isRequirementKind,
+} from './requirement.js';
+import type { CommandContext } from './runtime.js';
 import type {
   CriterionStatus,
   ExperienceOutcome,
   GoalRecord,
+  InquiryOptionInput,
+  InquiryScope,
   ItemRecord,
   LifecycleStatus,
   ProjectState,
+  ProposalDiffSummary,
+  RequirementKind,
 } from './types.js';
 
 /** 体验覆盖协议版本；字段一旦发布就向后兼容，只能新增。 */
@@ -920,5 +963,1018 @@ export function buildExperienceCoverage(
     truncation,
     notes,
     boundary: boundaryOf(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// cover-context/v1：覆盖 + 事实索引 + 草案合同
+// ---------------------------------------------------------------------------
+
+/** 覆盖上下文协议版本；字段一旦发布就向后兼容，只能新增。 */
+export const COVER_CONTEXT_SCHEMA_VERSION = 'cover-context/v1' as const;
+
+/** 覆盖草案协议版本；与上下文合同使用同一个常量。 */
+export const COVER_DRAFT_SCHEMA_VERSION = 'cover-draft/v1' as const;
+
+/**
+ * 事实索引的固定前缀顺序。新增种类只能追加到末尾，保证既有 ref 与顺序不变。
+ *
+ * ref 统一是 `kind:id`：kind 来自本表，id 只用现有实体 id、条件 id 或它们的
+ * 确定组合，不生成随机 id。
+ */
+export const COVER_FACT_KINDS = [
+  'version',
+  'scenario',
+  'goal',
+  'item',
+  'check',
+  'clause',
+  'inquiry',
+  'experience',
+] as const;
+
+export type CoverFactKind = (typeof COVER_FACT_KINDS)[number];
+
+/** 每种事实默认最多保留多少条；--limit 可以收紧或放大，但受覆盖上限约束。 */
+export const COVER_FACT_KIND_LIMIT = 100;
+
+/** 问询 scopeId 的长度上限；与其它实体引用同一口径。 */
+export const COVER_SCOPE_ID_MAX_LENGTH = 200;
+
+/** 一条稳定事实：ref 是草案 refs 唯一可引用的字符串。 */
+export interface CoverFact {
+  ref: string;
+  kind: CoverFactKind;
+  id: string;
+  label: string;
+  detail: string | null;
+}
+
+/** 单种事实的计数：total 是截断前全量，kept 是实际输出。 */
+export interface CoverFactKindCount {
+  total: number;
+  kept: number;
+}
+
+export interface CoverFactCounts {
+  total: number;
+  kept: number;
+  byKind: Record<CoverFactKind, CoverFactKindCount>;
+}
+
+/** 单种事实的显式截断：不静默丢。 */
+export interface CoverFactSectionTruncation {
+  kind: CoverFactKind;
+  total: number;
+  kept: number;
+  limit: number;
+  truncated: boolean;
+}
+
+export interface CoverFactTruncation {
+  limit: number;
+  truncated: boolean;
+  /** 固定 COVER_FACT_KINDS 顺序。 */
+  sections: CoverFactSectionTruncation[];
+}
+
+/** 草案合同：给 Agent 的同一份约定，不随项目变化。 */
+export interface CoverDraftContract {
+  schemaVersion: typeof COVER_DRAFT_SCHEMA_VERSION;
+  operations: readonly CoverDraftOperationType[];
+  limits: {
+    operations: number;
+    refs: number;
+    ref: number;
+    text: number;
+    falsify: number;
+    supersedes: number;
+    reason: number;
+    intent: number;
+    inquiryOptions: number;
+  };
+  envelope: string;
+  reference: string;
+  scenario: string;
+  check: string;
+  propose: string;
+  approve: string;
+  apply: string;
+  readBack: string;
+}
+
+/**
+ * cover-context/v1：experience-cover/v1 的全部字段 + 事实索引 + 草案合同。
+ *
+ * 只是只读输入：不自动生成草案、不调用 LLM、不写 state。
+ */
+export interface CoverContext extends Omit<ExperienceCover, 'schemaVersion'> {
+  schemaVersion: typeof COVER_CONTEXT_SCHEMA_VERSION;
+  /** 稳定事实索引：草案 refs 只能引用这里的 ref。 */
+  facts: CoverFact[];
+  factCounts: CoverFactCounts;
+  factTruncation: CoverFactTruncation;
+  draft: CoverDraftContract;
+}
+
+interface CoverFactBuckets {
+  byKind: Record<CoverFactKind, CoverFact[]>;
+}
+
+function emptyFactBuckets(): CoverFactBuckets {
+  return {
+    byKind: {
+      version: [],
+      scenario: [],
+      goal: [],
+      item: [],
+      check: [],
+      clause: [],
+      inquiry: [],
+      experience: [],
+    },
+  };
+}
+
+/** 从覆盖投影收集事实候选：只搬运已存在的字段，不重算任何规则。 */
+function coverFactBuckets(state: ProjectState, cover: ExperienceCover): CoverFactBuckets {
+  const buckets = emptyFactBuckets();
+  const seen = new Set<string>();
+  const push = (
+    kind: CoverFactKind,
+    id: string,
+    label: string,
+    detail: string | null = null,
+  ): void => {
+    const ref = `${kind}:${id}`;
+    if (seen.has(ref)) return;
+    seen.add(ref);
+    buckets.byKind[kind].push({ ref, kind, id, label, detail });
+  };
+
+  push(
+    'version',
+    cover.version.id,
+    cover.version.name,
+    `版本 · ${cover.version.status} · revision ${cover.baseRevision}`,
+  );
+  for (const scenario of cover.scenarios) {
+    push(
+      'scenario',
+      scenario.scenarioId,
+      scenario.title,
+      `场景 · 目标 ${scenario.goalIds.length} · 事项 ${scenario.itemIds.length} · 缺口 ${scenario.gaps.length}`,
+    );
+    for (const goalId of scenario.goalIds) {
+      const goal = state.goals[goalId];
+      if (goal === undefined) {
+        push('goal', goalId, goalId, '目标缺失：场景引用但当前不存在');
+      } else {
+        push('goal', goalId, goal.name, `目标 · ${goal.status} · ${goal.kind}`);
+      }
+    }
+    for (const item of scenario.items) {
+      push(
+        'item',
+        item.id,
+        item.name,
+        `事项 · ${item.status}${item.unfinished ? ' · 未完成' : ''}`,
+      );
+    }
+    for (const check of scenario.checks) {
+      push(
+        'check',
+        `${check.itemId}:${check.criterionId}`,
+        check.criterionDescription,
+        `事项=${check.itemId} · 必需=${check.required} · 条件=${check.criterionStatus} · 检查=${check.outcome} · 证据=${check.evidenceCount}`,
+      );
+    }
+    if (scenario.latestObservation !== null) {
+      const observation = scenario.latestObservation;
+      push(
+        'experience',
+        observation.scenarioKey,
+        observation.title,
+        `观察 · outcome=${observation.outcome} · event=${observation.eventId} · r${observation.projectRevision}${
+          scenario.latestObservationStale ? ' · stale' : ''
+        }`,
+      );
+    }
+    for (const candidate of scenario.titleCandidates) {
+      const observation = candidate.observation;
+      push(
+        'experience',
+        observation.scenarioKey,
+        observation.title,
+        `观察（标题候选，非绑定） · outcome=${observation.outcome} · event=${observation.eventId} · r${observation.projectRevision}${
+          candidate.stale ? ' · stale' : ''
+        }`,
+      );
+    }
+  }
+  for (const observation of cover.unboundObservations) {
+    push(
+      'experience',
+      observation.scenarioKey,
+      observation.title,
+      `未绑定观察 · outcome=${observation.outcome} · event=${observation.eventId} · r${observation.projectRevision}`,
+    );
+  }
+  for (const clause of cover.clauses) {
+    push(
+      'clause',
+      clause.key,
+      clause.text.length === 0 ? '（子句为空）' : clause.text,
+      `子句 · covered=${clause.covered} · explained=${clause.explained}${
+        clause.unserved ? ' · unserved' : ''
+      }`,
+    );
+  }
+  for (const inquiry of cover.inquiries) {
+    push(
+      'inquiry',
+      inquiry.id,
+      inquiry.question,
+      `问询 · blocking=${inquiry.blocking} · 选项=${inquiry.options.length}`,
+    );
+  }
+  return buckets;
+}
+
+function buildCoverFacts(
+  state: ProjectState,
+  cover: ExperienceCover,
+  limit: number,
+): { facts: CoverFact[]; counts: CoverFactCounts; truncation: CoverFactTruncation } {
+  const buckets = coverFactBuckets(state, cover);
+  const facts: CoverFact[] = [];
+  const byKind = {} as Record<CoverFactKind, CoverFactKindCount>;
+  const sections: CoverFactSectionTruncation[] = [];
+  let total = 0;
+  for (const kind of COVER_FACT_KINDS) {
+    const all = buckets.byKind[kind];
+    const kept = all.slice(0, limit);
+    total += all.length;
+    byKind[kind] = { total: all.length, kept: kept.length };
+    sections.push({
+      kind,
+      total: all.length,
+      kept: kept.length,
+      limit,
+      truncated: all.length > kept.length,
+    });
+    facts.push(...kept);
+  }
+  return {
+    facts,
+    counts: { total, kept: facts.length, byKind },
+    truncation: { limit, truncated: sections.some((section) => section.truncated), sections },
+  };
+}
+
+function coverDraftContractOf(): CoverDraftContract {
+  return {
+    schemaVersion: COVER_DRAFT_SCHEMA_VERSION,
+    operations: [...COVER_DRAFT_OPERATIONS],
+    limits: {
+      operations: PROPOSAL_COMMAND_LIMIT,
+      refs: REQUIREMENT_REFS_LIMIT,
+      ref: REQUIREMENT_REF_MAX_LENGTH,
+      text: REQUIREMENT_TEXT_MAX_LENGTH,
+      falsify: REQUIREMENT_FALSIFY_MAX_LENGTH,
+      supersedes: REQUIREMENT_SUPERSEDES_LIMIT,
+      reason: EXPERIENCE_PROPOSAL_REASON_LIMIT,
+      intent: EXPERIENCE_INTENT_MAX_LENGTH,
+      inquiryOptions: INQUIRY_OPTION_LIMIT,
+    },
+    envelope:
+      '信封：schemaVersion / version（或 versionId）/ baseRevision / reason / intent? / proposalId? / planId? / operations（1–49）。',
+    reference:
+      'record_requirement.refs 只能引用本上下文 facts[].ref（如 scenario:<id>、goal:<id>、item:<id>、check:<事项>:<条件>、clause:<key>、inquiry:<id>、experience:<scenarioKey>）；未知 ref 直接阻断。',
+    scenario:
+      'record_experience.scenarioKey 不绑定场景表：命中场景 id 才进入覆盖；未命中只给 unbound_scenario 警告，不阻断（§46.12，不制造假门禁）。',
+    check: 'rdhub cover propose --from <文件> --dry-run：解析草案、校验基线 / refs 并逐条命令预演，不落库。',
+    propose: 'rdhub cover propose --from <文件>：校验通过后只记录一条 record_proposal（plan.proposed）。',
+    approve: 'rdhub plan approve <提案 id>：只裁决，不执行草案命令。',
+    apply: 'rdhub plan apply <提案 id>：整批原子应用草案命令。',
+    readBack: 'rdhub cover <版本>：应用后读回覆盖、观察与缺口。',
+  };
+}
+
+/**
+ * 构建 cover-context/v1。
+ *
+ * 纯函数、只读：同一 state / scenarios / generatedAt / limit 输出完全一致。
+ * 不自动生成草案，也不调用 LLM；草案由人或 Agent 编写。
+ */
+export function buildCoverContext(
+  state: ProjectState,
+  versionRef: string,
+  scenarios: readonly ExperienceScenarioInput[],
+  options: BuildExperienceCoverOptions,
+): CoverContext {
+  const cover = buildExperienceCoverage(state, versionRef, scenarios, options);
+  const factLimit = limitOf(options.limit, COVER_FACT_KIND_LIMIT);
+  const built = buildCoverFacts(state, cover, factLimit);
+  return {
+    ...cover,
+    schemaVersion: COVER_CONTEXT_SCHEMA_VERSION,
+    facts: built.facts,
+    factCounts: built.counts,
+    factTruncation: built.truncation,
+    draft: coverDraftContractOf(),
+    notes: [
+      ...cover.notes,
+      'cover-context 只增加事实索引与草案合同：不自动生成草案，也不调用 LLM。',
+      '草案只允许 record_inquiry / record_experience / record_requirement；cover propose 只记录提案，不批准、不应用。',
+    ],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// cover-draft/v1：结构校验 + 引用校验 + 命令编译
+// ---------------------------------------------------------------------------
+
+/** 草案白名单操作；顺序即合同里的固定顺序。 */
+export const COVER_DRAFT_OPERATIONS = [
+  'record_inquiry',
+  'record_experience',
+  'record_requirement',
+] as const;
+
+export type CoverDraftOperationType = (typeof COVER_DRAFT_OPERATIONS)[number];
+
+export interface CoverInquiryOperation {
+  type: 'record_inquiry';
+  scope: InquiryScope;
+  scopeId?: string;
+  question: string;
+  options: InquiryOptionInput[];
+  recommendationIndex?: number;
+  blocking: boolean;
+}
+
+export interface CoverExperienceOperation {
+  type: 'record_experience';
+  scenarioKey: string;
+  title: string;
+  expectation: string;
+  description: string;
+  outcome: ExperienceOutcome;
+}
+
+export interface CoverRequirementOperation {
+  type: 'record_requirement';
+  kind: RequirementKind;
+  text: string;
+  refs?: string[];
+  falsify?: string;
+  supersedes?: string[];
+  reason?: string;
+}
+
+export type CoverDraftOperation =
+  | CoverInquiryOperation
+  | CoverExperienceOperation
+  | CoverRequirementOperation;
+
+/** 草案信封 + 操作列表；只描述要提交什么，不描述领域规则。 */
+export interface CoverDraft {
+  schemaVersion: typeof COVER_DRAFT_SCHEMA_VERSION;
+  version: string;
+  baseRevision: number;
+  reason: string;
+  intent?: string;
+  proposalId?: string;
+  planId?: string;
+  operations: CoverDraftOperation[];
+}
+
+const COVER_DRAFT_FIELDS = [
+  'schemaVersion',
+  'version',
+  'versionId',
+  'baseRevision',
+  'reason',
+  'intent',
+  'proposalId',
+  'planId',
+  'operations',
+] as const;
+
+const COVER_INQUIRY_FIELDS = [
+  'type',
+  'scope',
+  'scopeId',
+  'question',
+  'options',
+  'recommendationIndex',
+  'blocking',
+] as const;
+
+const COVER_EXPERIENCE_FIELDS = [
+  'type',
+  'scenarioKey',
+  'title',
+  'expectation',
+  'description',
+  'outcome',
+] as const;
+
+const COVER_REQUIREMENT_FIELDS = [
+  'type',
+  'kind',
+  'text',
+  'refs',
+  'falsify',
+  'supersedes',
+  'reason',
+] as const;
+
+function requiredBoolean(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+): boolean {
+  const value = record[key];
+  if (typeof value !== 'boolean') {
+    throw invalid(`${field} 必须是布尔值`, { field, value });
+  }
+  return value;
+}
+
+function optionalIndex(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  max: number,
+): number | undefined {
+  const value = record[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value >= max) {
+    throw invalid(`${field} 必须是 0..${max - 1} 的整数：${String(value)}`, { field, value });
+  }
+  return value;
+}
+
+function parseInquiryOptions(value: unknown, field: string): InquiryOptionInput[] {
+  if (!Array.isArray(value)) {
+    throw invalid(`${field} 必须是数组`, { field });
+  }
+  if (value.length < 1 || value.length > INQUIRY_OPTION_LIMIT) {
+    throw invalid(`${field} 必须是 1–${INQUIRY_OPTION_LIMIT} 条：${value.length}`, {
+      field,
+      count: value.length,
+      limit: INQUIRY_OPTION_LIMIT,
+    });
+  }
+  const seen = new Set<string>();
+  return value.map((entry, index) => {
+    const itemField = `${field}[${index}]`;
+    const record = parseDraftObject(entry, itemField);
+    assertDraftFields(record, ['label', 'tradeoff'], itemField);
+    const label = requiredDraftText(
+      record,
+      'label',
+      `${itemField}.label`,
+      INQUIRY_OPTION_LABEL_MAX_LENGTH,
+    );
+    if (seen.has(label)) {
+      throw new DomainError('DUPLICATE', `${field} 选项重复：${label}`, {
+        field,
+        index,
+        label,
+      });
+    }
+    seen.add(label);
+    const tradeoff = optionalDraftText(
+      record,
+      'tradeoff',
+      `${itemField}.tradeoff`,
+      INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
+    );
+    return { label, ...(tradeoff === undefined ? {} : { tradeoff }) };
+  });
+}
+
+function parseInquiryScope(
+  record: Record<string, unknown>,
+  field: string,
+): { scope: InquiryScope; scopeId: string | undefined } {
+  const scope = record['scope'];
+  if (!INQUIRY_SCOPES.includes(scope as InquiryScope)) {
+    throw invalid(
+      `${field}.scope 非法：${String(scope)}（可选 ${INQUIRY_SCOPES.join(' / ')}）`,
+      { field, scope },
+    );
+  }
+  const scopeId = optionalDraftText(record, 'scopeId', `${field}.scopeId`, COVER_SCOPE_ID_MAX_LENGTH);
+  if (scope === 'project' && scopeId !== undefined) {
+    throw invalid(`${field}：project 范围不接受 scopeId`, { field, scopeId });
+  }
+  if (scope !== 'project' && scopeId === undefined) {
+    throw invalid(`${field}：${String(scope)} 范围必须指定 scopeId`, { field, scope });
+  }
+  return { scope: scope as InquiryScope, scopeId };
+}
+
+function parseCoverOperation(value: unknown, index: number): CoverDraftOperation {
+  const field = `operations[${index}]`;
+  const record = parseDraftObject(value, field);
+  const type = record['type'];
+  if (typeof type !== 'string' || !(COVER_DRAFT_OPERATIONS as readonly string[]).includes(type)) {
+    throw invalid(
+      `${field}.type 非法：${String(type)}（可选 ${COVER_DRAFT_OPERATIONS.join(' / ')}）`,
+      { field, type },
+    );
+  }
+
+  if (type === 'record_requirement') {
+    assertDraftFields(record, COVER_REQUIREMENT_FIELDS, field);
+    const kind = record['kind'];
+    if (!isRequirementKind(kind)) {
+      throw invalid(
+        `${field}.kind 非法：${String(kind)}（可选 ${REQUIREMENT_KINDS.join(' / ')}）`,
+        { field, kind },
+      );
+    }
+    const text = requiredDraftText(record, 'text', `${field}.text`, REQUIREMENT_TEXT_MAX_LENGTH);
+    const refs =
+      record['refs'] === undefined
+        ? undefined
+        : draftIdArray(record['refs'], `${field}.refs`, REQUIREMENT_REFS_LIMIT, false);
+    const falsify = optionalDraftText(
+      record,
+      'falsify',
+      `${field}.falsify`,
+      REQUIREMENT_FALSIFY_MAX_LENGTH,
+    );
+    if (kind === 'assumption' && falsify === undefined) {
+      throw invalid(`${field}.falsify：assumption 必须给出可证伪条件`, {
+        field: `${field}.falsify`,
+        kind,
+      });
+    }
+    const supersedes =
+      record['supersedes'] === undefined
+        ? undefined
+        : draftIdArray(
+            record['supersedes'],
+            `${field}.supersedes`,
+            REQUIREMENT_SUPERSEDES_LIMIT,
+            false,
+          );
+    const reason = optionalDraftText(
+      record,
+      'reason',
+      `${field}.reason`,
+      REQUIREMENT_REASON_MAX_LENGTH,
+    );
+    return {
+      type,
+      kind,
+      text,
+      ...(refs === undefined ? {} : { refs }),
+      ...(falsify === undefined ? {} : { falsify }),
+      ...(supersedes === undefined ? {} : { supersedes }),
+      ...(reason === undefined ? {} : { reason }),
+    };
+  }
+
+  if (type === 'record_experience') {
+    assertDraftFields(record, COVER_EXPERIENCE_FIELDS, field);
+    const scenarioKey = requiredDraftText(
+      record,
+      'scenarioKey',
+      `${field}.scenarioKey`,
+      EXPERIENCE_SCENARIO_KEY_MAX_LENGTH,
+    );
+    if (!EXPERIENCE_SCENARIO_KEY_PATTERN.test(scenarioKey)) {
+      throw invalid(
+        `${field}.scenarioKey 只能包含字母、数字、点、下划线、连字符：${scenarioKey}`,
+        { field: `${field}.scenarioKey`, scenarioKey },
+      );
+    }
+    const title = requiredDraftText(record, 'title', `${field}.title`, EXPERIENCE_TITLE_MAX_LENGTH);
+    const expectation = requiredDraftText(
+      record,
+      'expectation',
+      `${field}.expectation`,
+      EXPERIENCE_EXPECTATION_MAX_LENGTH,
+    );
+    const description = requiredDraftText(
+      record,
+      'description',
+      `${field}.description`,
+      EXPERIENCE_DESCRIPTION_MAX_LENGTH,
+    );
+    const outcome = record['outcome'];
+    if (!isExperienceOutcome(outcome)) {
+      throw invalid(
+        `${field}.outcome 非法：${String(outcome)}（可选 ${EXPERIENCE_OUTCOMES.join(' / ')}）`,
+        { field: `${field}.outcome`, outcome },
+      );
+    }
+    return { type, scenarioKey, title, expectation, description, outcome };
+  }
+
+  assertDraftFields(record, COVER_INQUIRY_FIELDS, field);
+  const { scope, scopeId } = parseInquiryScope(record, field);
+  const question = requiredDraftText(
+    record,
+    'question',
+    `${field}.question`,
+    INQUIRY_QUESTION_MAX_LENGTH,
+  );
+  const options = parseInquiryOptions(record['options'], `${field}.options`);
+  const recommendationIndex = optionalIndex(
+    record,
+    'recommendationIndex',
+    `${field}.recommendationIndex`,
+    options.length,
+  );
+  const blocking = requiredBoolean(record, 'blocking', `${field}.blocking`);
+  return {
+    type: 'record_inquiry',
+    scope,
+    ...(scopeId === undefined ? {} : { scopeId }),
+    question,
+    options,
+    ...(recommendationIndex === undefined ? {} : { recommendationIndex }),
+    blocking,
+  };
+}
+
+/**
+ * 解析 cover-draft/v1 的结构。
+ *
+ * 只做形状 / 类型 / 长度 / 数组上限校验；baseRevision 与 refs 命中由
+ * buildCoverProposalCommand 对照当前 cover-context/v1 校验。
+ */
+export function parseCoverDraft(value: unknown): CoverDraft {
+  const record = parseDraftObject(value, '草案');
+  assertDraftFields(record, COVER_DRAFT_FIELDS, '草案');
+  const schemaVersion = record['schemaVersion'];
+  if (schemaVersion !== COVER_DRAFT_SCHEMA_VERSION) {
+    throw invalid(`schemaVersion 必须是 ${COVER_DRAFT_SCHEMA_VERSION}：${String(schemaVersion)}`, {
+      field: 'schemaVersion',
+    });
+  }
+  if (record['version'] !== undefined && record['versionId'] !== undefined) {
+    throw invalid('version 与 versionId 只能提供一个', { field: 'version' });
+  }
+  const versionKey = record['version'] !== undefined ? 'version' : 'versionId';
+  const version = requiredDraftText(
+    record,
+    versionKey,
+    'version',
+    EXPERIENCE_VERSION_REF_MAX_LENGTH,
+  );
+  const rawBaseRevision = record['baseRevision'];
+  if (
+    typeof rawBaseRevision !== 'number' ||
+    !Number.isInteger(rawBaseRevision) ||
+    rawBaseRevision < 0
+  ) {
+    throw invalid('baseRevision 必须是非负整数', {
+      field: 'baseRevision',
+      value: rawBaseRevision,
+    });
+  }
+  const reason = requiredDraftText(record, 'reason', 'reason', EXPERIENCE_PROPOSAL_REASON_LIMIT);
+  const intent = optionalDraftText(record, 'intent', 'intent', EXPERIENCE_INTENT_MAX_LENGTH);
+  const proposalId = optionalDraftText(
+    record,
+    'proposalId',
+    'proposalId',
+    EXPERIENCE_PROPOSAL_ID_LIMIT,
+  );
+  const planId = optionalDraftText(record, 'planId', 'planId', EXPERIENCE_PROPOSAL_ID_LIMIT);
+
+  const rawOperations = record['operations'];
+  if (!Array.isArray(rawOperations)) {
+    throw invalid('operations 必须是数组', { field: 'operations' });
+  }
+  if (rawOperations.length === 0) {
+    throw invalid('operations 不能为空：至少 1 个操作', { field: 'operations' });
+  }
+  if (rawOperations.length > PROPOSAL_COMMAND_LIMIT) {
+    throw invalid(
+      `operations 不能超过 ${PROPOSAL_COMMAND_LIMIT} 个：${rawOperations.length}`,
+      { field: 'operations', count: rawOperations.length, limit: PROPOSAL_COMMAND_LIMIT },
+    );
+  }
+  const operations = rawOperations.map(parseCoverOperation);
+
+  return {
+    schemaVersion: COVER_DRAFT_SCHEMA_VERSION,
+    version,
+    baseRevision: rawBaseRevision,
+    reason,
+    ...(intent === undefined ? {} : { intent }),
+    ...(proposalId === undefined ? {} : { proposalId }),
+    ...(planId === undefined ? {} : { planId }),
+    operations,
+  };
+}
+
+/**
+ * 草案 → 命令。
+ *
+ * 只编译白名单命令 record_inquiry / record_experience / record_requirement；
+ * 不执行命令，也不检查版本或实体是否存在。
+ */
+export function coverDraftCommands(versionId: string, draft: CoverDraft): Command[] {
+  return draft.operations.map((operation) => {
+    switch (operation.type) {
+      case 'record_inquiry':
+        return {
+          type: 'record_inquiry',
+          scope: operation.scope,
+          ...(operation.scopeId === undefined ? {} : { scopeId: operation.scopeId }),
+          question: operation.question,
+          options: operation.options.map((option) => ({ ...option })),
+          ...(operation.recommendationIndex === undefined
+            ? {}
+            : { recommendationIndex: operation.recommendationIndex }),
+          blocking: operation.blocking,
+        };
+      case 'record_experience':
+        return {
+          type: 'record_experience',
+          versionId,
+          scenarioKey: operation.scenarioKey,
+          title: operation.title,
+          expectation: operation.expectation,
+          description: operation.description,
+          outcome: operation.outcome,
+          reason: draft.reason,
+        };
+      case 'record_requirement':
+        return {
+          type: 'record_requirement',
+          versionId,
+          kind: operation.kind,
+          text: operation.text,
+          ...(operation.refs === undefined ? {} : { refs: operation.refs }),
+          ...(operation.falsify === undefined ? {} : { falsify: operation.falsify }),
+          ...(operation.supersedes === undefined ? {} : { supersedes: operation.supersedes }),
+          ...(operation.reason === undefined ? {} : { reason: operation.reason }),
+        };
+      default: {
+        const exhaustive: never = operation;
+        throw invalid('未知覆盖草案操作', { operation: exhaustive });
+      }
+    }
+  });
+}
+
+/** 草案级 finding；code 固定小写，便于 CLI / Agent 稳定判断。 */
+export interface CoverProposalFinding {
+  code: string;
+  severity: 'blocking' | 'warning';
+  message: string;
+  /** 0 开始的操作下标；草案级问题为 null。 */
+  operationIndex: number | null;
+  /** 相关 ref；无法定位时为 null。 */
+  ref: string | null;
+  commandIndex: number | null;
+  entityId: string | null;
+}
+
+/** 固定 finding code 顺序；同 code 保持产生顺序。 */
+export const COVER_PROPOSAL_FINDING_CODES = [
+  'stale_base',
+  'unknown_ref',
+  'unbound_scenario',
+] as const;
+
+function coverFinding(
+  code: string,
+  severity: CoverProposalFinding['severity'],
+  message: string,
+  extra: Partial<
+    Pick<CoverProposalFinding, 'operationIndex' | 'ref' | 'commandIndex' | 'entityId'>
+  > = {},
+): CoverProposalFinding {
+  return {
+    code,
+    severity,
+    message,
+    operationIndex: extra.operationIndex ?? null,
+    ref: extra.ref ?? null,
+    commandIndex: extra.commandIndex ?? null,
+    entityId: extra.entityId ?? null,
+  };
+}
+
+function sortCoverFindings(
+  findings: readonly CoverProposalFinding[],
+): CoverProposalFinding[] {
+  const rank = new Map<string, number>(
+    COVER_PROPOSAL_FINDING_CODES.map((code, index) => [code, index]),
+  );
+  return findings
+    .map((finding, index) => ({ finding, index }))
+    .sort((left, right) => {
+      const leftRank = rank.get(left.finding.code) ?? COVER_PROPOSAL_FINDING_CODES.length;
+      const rightRank = rank.get(right.finding.code) ?? COVER_PROPOSAL_FINDING_CODES.length;
+      return leftRank - rightRank || left.index - right.index;
+    })
+    .map((entry) => entry.finding);
+}
+
+function planFindingToCover(finding: PlanCheckFinding): CoverProposalFinding {
+  return {
+    code: finding.code,
+    severity: finding.severity,
+    message: finding.message,
+    operationIndex: null,
+    ref: null,
+    commandIndex: finding.commandIndex,
+    entityId: finding.entityId,
+  };
+}
+
+export interface BuildCoverProposalInput {
+  /** 草案 JSON；结构见 CoverDraft。 */
+  draft: unknown;
+  /** 草案没有 proposalId 时使用；两者都没有则拒绝。 */
+  proposalId?: string;
+  /** 版本体验场景；与 rdhub cover 使用同一份外部描述性数据。 */
+  scenarios?: readonly ExperienceScenarioInput[];
+}
+
+export interface CoverProposalSummary {
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  /** 草案解析出的目标版本。 */
+  versionId: string;
+  /** 内嵌的草案命令条数。 */
+  operationCount: number;
+  blocking: number;
+  warning: number;
+  findings: CoverProposalFinding[];
+}
+
+export type BuildCoverProposalResult =
+  | (CoverProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** command 内嵌的草案命令，顺序与 operations 一致。 */
+      commands: Command[];
+      diff: ProposalDiffSummary;
+    })
+  | (CoverProposalSummary & { ok: false });
+
+/**
+ * 把 cover-draft/v1 落成一条 record_proposal。
+ *
+ * 分工：
+ * - 结构 / 长度由 parseCoverDraft 校验；
+ * - baseRevision 必须等于当前 revision，否则 stale_base（blocking）；
+ * - record_requirement.refs 必须命中 cover-context/v1 的 facts[].ref，
+ *   否则 unknown_ref（blocking）；
+ * - record_experience.scenarioKey 不强制绑定场景表：未命中只给 unbound_scenario
+ *   警告（§46.12），命中场景 id 时应用后自然进入覆盖；
+ * - 其余领域语义由命令层 checkPlan / simulatePlan 预演；
+ * - 只记录提案，不批准、不执行内嵌命令。
+ *
+ * 纯函数：不修改 state、不写事件；最终落库仍由 record_proposal 命令层把关。
+ */
+export function buildCoverProposalCommand(
+  state: ProjectState,
+  input: BuildCoverProposalInput,
+  context: CommandContext,
+): BuildCoverProposalResult {
+  const draft = parseCoverDraft(input.draft);
+  const coverContext = buildCoverContext(
+    state,
+    draft.version,
+    input.scenarios ?? [],
+    { generatedAt: state.project.updatedAt },
+  );
+  const versionId = coverContext.version.id;
+  const proposalId = (draft.proposalId ?? input.proposalId ?? '').trim();
+  if (proposalId.length === 0) {
+    throw invalid('缺少提案 id：草案 proposalId 或调用方生成的 proposalId');
+  }
+  const planId = draft.planId ?? proposalId;
+  const commands = coverDraftCommands(versionId, draft);
+
+  const findings: CoverProposalFinding[] = [];
+  if (draft.baseRevision !== coverContext.baseRevision) {
+    findings.push(
+      coverFinding(
+        'stale_base',
+        'blocking',
+        `草案基线 revision ${draft.baseRevision} 已过期：当前 revision ${coverContext.baseRevision}，请重新读取 cover context`,
+        { entityId: versionId },
+      ),
+    );
+  }
+
+  const factRefs = new Set(coverContext.facts.map((fact) => fact.ref));
+  const scenarioIds = new Set(coverContext.scenarios.map((scenario) => scenario.scenarioId));
+  const titleCounts = new Map<string, number>();
+  for (const scenario of coverContext.scenarios) {
+    titleCounts.set(scenario.title, (titleCounts.get(scenario.title) ?? 0) + 1);
+  }
+
+  draft.operations.forEach((operation, operationIndex) => {
+    if (operation.type === 'record_requirement') {
+      for (const ref of operation.refs ?? []) {
+        if (factRefs.has(ref)) continue;
+        findings.push(
+          coverFinding(
+            'unknown_ref',
+            'blocking',
+            `operations[${operationIndex}].refs 未命中 cover 事实索引：${ref}（可能是上下文截断；提高 --limit 后重试）`,
+            { operationIndex, ref },
+          ),
+        );
+      }
+    }
+    if (operation.type === 'record_experience' && !scenarioIds.has(operation.scenarioKey)) {
+      const titleCandidate = titleCounts.get(operation.scenarioKey) === 1;
+      findings.push(
+        coverFinding(
+          'unbound_scenario',
+          'warning',
+          `operations[${operationIndex}].scenarioKey 未命中当前版本场景：${operation.scenarioKey}；仍允许记录（§46.12：不按场景表强绑），但不会进入覆盖${
+            titleCandidate ? '，只会列为唯一标题候选' : ''
+          }`,
+          { operationIndex, ref: `scenario:${operation.scenarioKey}` },
+        ),
+      );
+    }
+  });
+
+  const ordered = sortCoverFindings(findings);
+  const blocking = ordered.filter((finding) => finding.severity === 'blocking').length;
+  const warning = ordered.length - blocking;
+  if (blocking > 0) {
+    return {
+      ok: false,
+      proposalId,
+      planId,
+      baselineRevision: draft.baseRevision,
+      versionId,
+      operationCount: commands.length,
+      blocking,
+      warning,
+      findings: ordered,
+    };
+  }
+
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason: draft.reason,
+      ...(draft.intent === undefined ? {} : { intent: draft.intent }),
+      commands,
+      expectedRevision: draft.baseRevision,
+    },
+    context,
+  );
+
+  const merged = sortCoverFindings([
+    ...ordered,
+    ...built.findings.map(planFindingToCover),
+  ]);
+  const mergedBlocking = merged.filter((finding) => finding.severity === 'blocking').length;
+  const mergedWarning = merged.length - mergedBlocking;
+
+  if (!built.ok) {
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId,
+      operationCount: commands.length,
+      blocking: mergedBlocking,
+      warning: mergedWarning,
+      findings: merged,
+    };
+  }
+
+  return {
+    ok: true,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    versionId,
+    operationCount: commands.length,
+    blocking: mergedBlocking,
+    warning: mergedWarning,
+    findings: merged,
+    command: built.command,
+    commands,
+    diff: built.diff,
   };
 }

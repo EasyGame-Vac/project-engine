@@ -18,6 +18,8 @@ import {
   DomainError,
   EXPERIENCE_HINT_CODES,
   EXPERIENCE_COVER_GAP_CODES,
+  EXPERIENCE_COVER_SCHEMA_VERSION,
+  COVER_FACT_KINDS,
   INBOX_SEVERITIES,
   INQUIRY_ANSWER_TEXT_MAX_LENGTH,
   INQUIRY_OPTION_LABEL_MAX_LENGTH,
@@ -79,6 +81,8 @@ import {
   buildDraftContext,
   buildExperienceContext,
   buildExperienceCoverage,
+  buildCoverContext,
+  buildCoverProposalCommand,
   buildExperienceProposalCommand,
   buildRequirementContext,
   buildRequirementProposalCommand,
@@ -194,6 +198,7 @@ import {
   type DraftContext,
   type ExperienceContext,
   type ExperienceCover,
+  type CoverContext,
   type RequirementContext,
   type NodeStatus,
   type PlanCheckFinding,
@@ -575,6 +580,15 @@ const HELP = `研发中台 CLI（rdhub）
                                         每个场景给出缺口、关闭提示与检查；版本级列出承诺子句与未答问询
                                         （每节独立上限并显式截断；场景是外部描述性数据，
                                         eventSourced=false；覆盖不是事实、不是门禁）
+  cover context <版本> [--limit N] [--json]
+                                        cover-context/v1：在覆盖之上给出稳定事实索引（草案 refs
+                                        只能引用 facts[].ref）与 cover-draft/v1 草案合同；
+                                        不自动生成草案，也不调用 LLM（只读）
+  cover propose --from <文件> [--dry-run] [--json]
+                                        把 cover-draft/v1 落成一条 record_proposal：只允许
+                                        record_inquiry / record_experience / record_requirement；
+                                        基线过期 / 未知 ref 阻断，未绑定 scenarioKey 只警告；
+                                        --dry-run 只校验与预演，不落库；批准与应用仍由人完成
   requirement <版本> [--json] [--limit N]
                                         需求论证上下文：版本承诺 / 预期、对账子句、现有活动论证、
                                         来源事实索引、草案合同与固定提示（只读）
@@ -3004,6 +3018,47 @@ function renderExperienceCover(cover: ExperienceCover): string {
   lines.push(
     '  边界：只读投影，不写 state、不产生事件；缺口只是启发式提示，覆盖不是事实，也不是门禁。',
   );
+  return lines.join('\n');
+}
+
+/** 覆盖上下文的人读输出：先复用覆盖投影，再列事实索引与草案合同。 */
+function renderCoverContext(context: CoverContext): string {
+  const lines = [
+    renderExperienceCover({ ...context, schemaVersion: EXPERIENCE_COVER_SCHEMA_VERSION }),
+    '',
+    `  事实索引：${context.factCounts.kept}/${context.factCounts.total} 条（每种上限 ${context.factTruncation.limit}；refs 只能引用这里）`,
+  ];
+  for (const kind of COVER_FACT_KINDS) {
+    const count = context.factCounts.byKind[kind];
+    if (count.kept === 0 && count.total === 0) continue;
+    lines.push(`    ${kind}：${count.kept}/${count.total}`);
+    for (const fact of context.facts.filter((entry) => entry.kind === kind)) {
+      lines.push(
+        `      · ${fact.ref}  ${fact.label}${fact.detail === null ? '' : `  ${fact.detail}`}`,
+      );
+    }
+  }
+  const truncatedFacts = context.factTruncation.sections.filter((section) => section.truncated);
+  if (truncatedFacts.length > 0) {
+    lines.push(
+      `  事实截断：${truncatedFacts
+        .map((section) => `${section.kind} ${section.kept}/${section.total}（上限 ${section.limit}）`)
+        .join(' · ')}`,
+    );
+  }
+  lines.push('');
+  lines.push(
+    `  草案合同：${context.draft.schemaVersion} · 只允许 ${context.draft.operations.join(' / ')}`,
+  );
+  lines.push(`    信封：${context.draft.envelope}`);
+  lines.push(`    引用：${context.draft.reference}`);
+  lines.push(`    场景键：${context.draft.scenario}`);
+  lines.push(`    校验：${context.draft.check}`);
+  lines.push(`    提案：${context.draft.propose}`);
+  lines.push(`    批准：${context.draft.approve}`);
+  lines.push(`    应用：${context.draft.apply}`);
+  lines.push(`    读回：${context.draft.readBack}`);
+  lines.push('  边界：上下文不自动生成草案，也不调用 LLM；草案由人或 Agent 编写。');
   return lines.join('\n');
 }
 
@@ -11905,6 +11960,165 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 覆盖上下文：experience-cover/v1 + 稳定事实索引 + cover-draft/v1 合同（只读）。
+   * 不自动生成草案，也不调用 LLM；同一 revision 输出稳定。
+   */
+  async 'cover context'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub cover context <版本> [--limit N] [--json]');
+    const { project, state } = await loadModel(ctx, args);
+    let limit: number | undefined;
+    if (args.flags['limit'] !== undefined) {
+      const parsed = flagNumber(args.flags, 'limit');
+      if (parsed === undefined || !Number.isInteger(parsed) || parsed < 1) {
+        fail('--limit 必须是正整数');
+      }
+      limit = parsed;
+    }
+    const scenarios = await ctx.client.listExperienceScenarios(project.id);
+    if (!Array.isArray(scenarios)) {
+      fail('体验场景响应不是数组：拒绝当作空场景');
+    }
+    let context: CoverContext;
+    try {
+      context = buildCoverContext(state, ref, scenarios, {
+        generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderCoverContext(context)}\n`);
+  },
+
+  /**
+   * 覆盖提案：cover-draft/v1 → 一条 record_proposal。
+   * 白名单只有 record_inquiry / record_experience / record_requirement；
+   * 基线过期 / 未知 ref 阻断，未绑定 scenarioKey 只警告；--dry-run 不落库。
+   */
+  async 'cover propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub cover propose --from <文件> [--dry-run] [--json]');
+    }
+    let draftValue: unknown;
+    try {
+      draftValue = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取覆盖草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const scenarios = await ctx.client.listExperienceScenarios(project.id);
+    if (!Array.isArray(scenarios)) {
+      fail('体验场景响应不是数组：拒绝当作空场景');
+    }
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof buildCoverProposalCommand>;
+    try {
+      built = buildCoverProposalCommand(
+        state,
+        {
+          draft: draftValue,
+          proposalId: `proposal:${randomUUID()}`,
+          scenarios,
+        },
+        createSystemContext({ actor: { id: 'cover-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          versionId: built.versionId,
+          operationCount: built.operationCount,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where =
+            finding.operationIndex === null ? '' : `  第 ${finding.operationIndex + 1} 个操作`;
+          const ref = finding.ref === null ? '' : `  ${finding.ref}`;
+          const command = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条命令`;
+          lines.push(
+            `  [${finding.severity}] ${finding.code}${where}${ref}${command}  ${finding.message}`,
+          );
+        }
+        lines.push('修正后重新运行 cover propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: built.versionId,
+      operationCount: built.operationCount,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '覆盖草案可落成提案（未写入）：',
+        `  版本：${built.versionId}`,
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  操作：${built.operationCount} 个  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  版本：${built.versionId}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  操作：${built.operationCount} 个  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+      `  读回：rdhub cover ${built.versionId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
    * 体验提案：experience-draft/v1 → 一条 record_proposal（只含 record_experience）。
    * 结构 / 长度由 core 校验；版本存在性与状态复用命令层预演；--dry-run 不落库。
    */
@@ -14747,6 +14961,10 @@ async function main(): Promise<void> {
   if (first === 'ask' && second === 'propose') key = 'ask propose';
   // experience 默认是单段只读命令（experience <版本>）；只有 experience propose 才是写入子命令。
   if (first === 'experience' && second === 'propose') key = 'experience propose';
+  // cover 默认是单段只读命令（cover <版本>）；cover context / cover propose 才是子命令。
+  if (first === 'cover' && (second === 'context' || second === 'propose')) {
+    key = `cover ${second}`;
+  }
   // requirement 默认是单段只读命令（requirement <版本>）；只有 requirement propose 才是写入子命令。
   if (first === 'requirement' && second === 'propose') key = 'requirement propose';
   // policy 默认是单段只读命令（policy <版本|事项>）；只有 policy record 才是写入子命令。
