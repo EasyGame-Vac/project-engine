@@ -31,4 +31,17 @@ describe('case 参数', () => {
     expect(flagString(args.flags, 'version')).toBeUndefined();
     expect(args.flags['version']).toBe(true);
   });
+
+  it('--narrative：可选叙事文件路径；缺值时保持 boolean 由处理器报错', () => {
+    const args = parseArgv(['case', 'proposal-1', '--narrative', 'narrative.json']);
+    expect(args.positionals).toEqual(['case', 'proposal-1']);
+    expect(flagString(args.flags, 'narrative')).toBe('narrative.json');
+
+    const inline = parseArgv(['case', '--narrative=narrative.json']);
+    expect(flagString(inline.flags, 'narrative')).toBe('narrative.json');
+
+    const missing = parseArgv(['case', '--narrative']);
+    expect(flagString(missing.flags, 'narrative')).toBeUndefined();
+    expect(missing.flags['narrative']).toBe(true);
+  });
 });

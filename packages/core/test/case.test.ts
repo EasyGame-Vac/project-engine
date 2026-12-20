@@ -3,14 +3,24 @@ import {
   CASE_AGENDA_ENTRY_LIMIT,
   CASE_CHECK_LIMIT,
   CASE_COMMAND_LIMIT,
+  CASE_NARRATIVE_CLAIM_LIMIT,
+  CASE_NARRATIVE_CITE_MAX,
+  CASE_NARRATIVE_IRREVERSIBLE_WARNING,
+  CASE_NARRATIVE_NOTICE,
+  CASE_NARRATIVE_SCHEMA_VERSION,
+  CASE_NARRATIVE_TEXT_LIMIT,
   CASE_SCHEMA_VERSION,
   buildCase,
   buildCaseForProposal,
+  buildCaseNarrative,
+  caseFactIds,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
   execute,
   nextCase,
+  parseCaseNarrative,
+  parseCaseNarrativeText,
   type Case,
   type Command,
   type ProjectState,
@@ -610,5 +620,229 @@ describe('判断案件 case/v1', () => {
     const decisionSvc = makeService();
     const decisionId = recordDecision(decisionSvc);
     expect(next(decisionSvc.state).target).toEqual({ kind: 'decision', id: decisionId });
+  });
+});
+
+describe('案件叙事 case-narrative/v1', () => {
+  it('合法叙事：claim 按序保留、每条带已命中引用，推荐既有可逆选项', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc, { proposalId: 'proposal-narrative' });
+    const result = caseFor(svc.state, proposalId);
+
+    const factIds = caseFactIds(result);
+    expect(factIds).toContain(`proposal:${proposalId}`);
+    expect(factIds).toContain('command:0:set_project_direction');
+    expect(new Set(factIds).size).toBe(factIds.length);
+
+    const before = JSON.stringify(result);
+    const report = buildCaseNarrative(result, {
+      schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+      claims: [
+        {
+          text: '为什么选这个：提案未过期',
+          cites: [`proposal:${proposalId}`, `revision:current:${result.revision}`],
+        },
+        { text: '最强反方：命令只有一条', cites: ['command:0:set_project_direction'] },
+      ],
+      recommendedOptionKey: 'reject',
+      unknowns: ['缺少执行后的回滚证据'],
+    });
+
+    expect(report.schemaVersion).toBe(CASE_NARRATIVE_SCHEMA_VERSION);
+    expect(report.notice).toBe(CASE_NARRATIVE_NOTICE);
+    expect(report.claims.map((claim) => [claim.index, claim.text])).toEqual([
+      [0, '为什么选这个：提案未过期'],
+      [1, '最强反方：命令只有一条'],
+    ]);
+    expect(report.claims[0]!.cites).toEqual([
+      `proposal:${proposalId}`,
+      `revision:current:${result.revision}`,
+    ]);
+    expect(report.claims[1]!.cites).toEqual(['command:0:set_project_direction']);
+    expect(report.recommendedOptionKey).toBe('reject');
+    expect(report.warning).toBeNull();
+    expect(report.unknowns).toEqual(['缺少执行后的回滚证据']);
+
+    // 只读：不改变案件、选项或建议。
+    expect(JSON.stringify(result)).toBe(before);
+    expect(result.recommendation!.option).toBe('approve');
+  });
+
+  it('未知引用：逐条收集、整份拒绝并指出位置', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc, { proposalId: 'proposal-cite' });
+    const result = caseFor(svc.state, proposalId);
+
+    const error = catchDomainError(() =>
+      buildCaseNarrative(result, {
+        schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+        claims: [
+          { text: '第一条', cites: [`proposal:${proposalId}`, 'command:9:missing'] },
+          { text: '第二条', cites: ['agenda:nope'] },
+        ],
+      }),
+    );
+    expect(error.code).toBe('INVALID_ARGUMENT');
+    expect(error.details['reason']).toBe('unknown_cite');
+    expect(error.details['path']).toBe('$.claims[0].cites[1]');
+    expect(error.details['rejected']).toEqual([
+      { path: '$.claims[0].cites[1]', cite: 'command:9:missing' },
+      { path: '$.claims[1].cites[0]', cite: 'agenda:nope' },
+    ]);
+    expect(error.message).toContain('$.claims[0].cites[1]');
+  });
+
+  it('跨案件引用：别的案件的事实 id 也按未知引用拒绝', () => {
+    const svc = makeService();
+    const first = recordProposal(svc, { proposalId: 'proposal-first' });
+    const second = recordProposal(svc, { proposalId: 'proposal-second' });
+    const firstCase = caseFor(svc.state, first);
+
+    const error = catchDomainError(() =>
+      buildCaseNarrative(firstCase, {
+        schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+        claims: [{ text: '借用另一案件', cites: [`proposal:${second}`] }],
+      }),
+    );
+    expect(error.details['reason']).toBe('unknown_cite');
+    expect(error.details['rejected']).toEqual([
+      { path: '$.claims[0].cites[0]', cite: `proposal:${second}` },
+    ]);
+  });
+
+  it('坏 JSON / 空引用 / 超长 / 未知字段：固定原因码并指出位置', () => {
+    const badJson = catchDomainError(() => parseCaseNarrativeText('{"claims":'));
+    expect(badJson.code).toBe('INVALID_ARGUMENT');
+    expect(badJson.details['reason']).toBe('bad_json');
+    expect(badJson.details['path']).toBe('$');
+    expect(typeof badJson.details['position']).toBe('number');
+    expect(badJson.details['position']).toBe('{"claims":'.length);
+    expect(badJson.details['line']).toBe(1);
+    expect(badJson.details['column']).toBe('{"claims":'.length + 1);
+
+    const base = { schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION };
+    const emptyCite = catchDomainError(() =>
+      parseCaseNarrative({ ...base, claims: [{ text: 'x', cites: [''] }] }),
+    );
+    expect(emptyCite.details).toMatchObject({
+      reason: 'empty_cite',
+      path: '$.claims[0].cites[0]',
+    });
+
+    const noCites = catchDomainError(() =>
+      parseCaseNarrative({ ...base, claims: [{ text: 'x', cites: [] }] }),
+    );
+    expect(noCites.details).toMatchObject({
+      reason: 'empty_cite',
+      path: '$.claims[0].cites',
+    });
+
+    const tooManyCites = catchDomainError(() =>
+      parseCaseNarrative({
+        ...base,
+        claims: [
+          {
+            text: 'x',
+            cites: Array.from({ length: CASE_NARRATIVE_CITE_MAX + 1 }, (_, index) => `f${index}`),
+          },
+        ],
+      }),
+    );
+    expect(tooManyCites.details).toMatchObject({
+      reason: 'too_long',
+      path: '$.claims[0].cites',
+    });
+
+    const longText = catchDomainError(() =>
+      parseCaseNarrative({
+        ...base,
+        claims: [{ text: 'x'.repeat(CASE_NARRATIVE_TEXT_LIMIT + 1), cites: ['f'] }],
+      }),
+    );
+    expect(longText.details).toMatchObject({ reason: 'too_long', path: '$.claims[0].text' });
+
+    const tooManyClaims = catchDomainError(() =>
+      parseCaseNarrative({
+        ...base,
+        claims: Array.from({ length: CASE_NARRATIVE_CLAIM_LIMIT + 1 }, () => ({
+          text: 'x',
+          cites: ['f'],
+        })),
+      }),
+    );
+    expect(tooManyClaims.details).toMatchObject({ reason: 'too_long', path: '$.claims' });
+
+    const unknownField = catchDomainError(() =>
+      parseCaseNarrative({
+        ...base,
+        claims: [{ text: 'x', cites: ['f'] }],
+        verdict: 'approve',
+      }),
+    );
+    expect(unknownField.details).toMatchObject({
+      reason: 'invalid_shape',
+      path: '$.verdict',
+    });
+
+    const wrongVersion = catchDomainError(() =>
+      parseCaseNarrative({
+        schemaVersion: 'case-narrative/v2',
+        claims: [{ text: 'x', cites: ['f'] }],
+      }),
+    );
+    expect(wrongVersion.details).toMatchObject({
+      reason: 'invalid_shape',
+      path: '$.schemaVersion',
+    });
+  });
+
+  it('未知推荐选项：固定原因码并指出位置，不新增选项', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc, { proposalId: 'proposal-option' });
+    const result = caseFor(svc.state, proposalId);
+    const optionsBefore = JSON.stringify(result.options);
+
+    const error = catchDomainError(() =>
+      buildCaseNarrative(result, {
+        schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+        claims: [{ text: '论证', cites: [`proposal:${proposalId}`] }],
+        recommendedOptionKey: 'invented-option',
+      }),
+    );
+    expect(error.code).toBe('INVALID_ARGUMENT');
+    expect(error.details).toMatchObject({
+      reason: 'unknown_option',
+      path: '$.recommendedOptionKey',
+      optionKey: 'invented-option',
+    });
+    expect(JSON.stringify(result.options)).toBe(optionsBefore);
+  });
+
+  it('不可逆选项：不采纳叙事推荐，保留核心建议并给固定 warning', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项', { status: 'in_progress' });
+    const proposalId = recordProposal(svc, {
+      proposalId: 'proposal-irreversible-narrative',
+      commands: [{ type: 'complete_node', nodeId: item }],
+    });
+    const result = caseFor(svc.state, proposalId);
+    expect(result.recommendation!.option).toBe('hold');
+    expect(result.options.find((option) => option.key === 'approve')!.irreversible).toBe(true);
+
+    const report = buildCaseNarrative(result, {
+      schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+      claims: [{ text: '快速完成', cites: ['command:0:complete_node'] }],
+      recommendedOptionKey: 'approve',
+    });
+    expect(report.recommendedOptionKey).toBeNull();
+    expect(report.warning).toEqual({
+      code: 'irreversible_recommendation',
+      message: CASE_NARRATIVE_IRREVERSIBLE_WARNING,
+      optionKey: 'approve',
+      optionLabel: '批准',
+      coreRecommendation: 'hold',
+    });
+    // 核心建议不被叙事改变。
+    expect(result.recommendation!.option).toBe('hold');
   });
 });

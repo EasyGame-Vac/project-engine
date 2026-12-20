@@ -84,7 +84,9 @@ import {
   buildInbox,
   buildAgenda,
   buildCaseForProposal,
+  buildCaseNarrative,
   nextCase,
+  parseCaseNarrativeText,
   buildInquiries,
   buildIntakeContext,
   buildJudgment,
@@ -220,6 +222,8 @@ import {
   type Agenda,
   type AgendaOverflowReason,
   type Case,
+  type CaseNarrativeDraft,
+  type CaseNarrativeReport,
   type DecisionContext,
   type DecisionDraft,
   type Inbox,
@@ -430,10 +434,11 @@ const HELP = `研发中台 CLI（rdhub）
   agenda [--version <版本>] [--limit N] [--json]
                                        判断议程：把判断队列按目标合并成决定 bundle，固定优先级、
                                        原生选项、推荐与理由、上限与截断（只读）
-  case [<提案>] [--version <版本>] [--json]
+  case [<提案>] [--version <版本>] [--narrative <文件>] [--json]
                                        判断案件：下一条待判断提案（或指定提案）的最小充分案件：
                                        提案事实、按序命令与不可逆标记、检查、diff、判断台严重度与
-                                       关闭方式、选项与后果、未知项、保守建议（只读）
+                                       关闭方式、选项与后果、未知项、保守建议（只读）；
+                                       --narrative 附 case-narrative/v1 论证（材料，不是裁决）
   intake <文本> [--version <版本>] [--json]
                                        意图上下文：命中事项/系统/版本/目标/风险与版本上下文（只读）
   ask <文本> [--version <版本>] [--json]
@@ -3605,6 +3610,33 @@ function renderCase(judgment: Case): string {
     );
     lines.push(`  理由：${recommendation.reason}`);
     lines.push(`  依据：${recommendation.factIds.join(', ')}`);
+  }
+  return lines.join('\n');
+}
+
+/** 案件叙事的人读分节：固定标注「材料，不是裁决」，每条论证都带引用。 */
+function renderCaseNarrative(narrative: CaseNarrativeReport): string {
+  const lines: string[] = [];
+  lines.push('');
+  lines.push(`【论证】${narrative.notice}（${narrative.schemaVersion}）`);
+  narrative.claims.forEach((claim, index) => {
+    lines.push(`  ${index + 1}. ${claim.text}`);
+    lines.push(`      引用：${claim.cites.join(', ')}`);
+  });
+  if (narrative.warning !== null) {
+    lines.push(`  叙事推荐：不采纳 ${narrative.warning.optionKey}（${narrative.warning.optionLabel}）`);
+    lines.push(`  警告：${narrative.warning.message}`);
+    lines.push(
+      `  核心建议保持不变：${narrative.warning.coreRecommendation ?? '无'}`,
+    );
+  } else {
+    lines.push(
+      `  叙事推荐：${narrative.recommendedOptionKey ?? '无'}（不替代核心建议）`,
+    );
+  }
+  if (narrative.unknowns.length > 0) {
+    lines.push(`  叙事未知：${narrative.unknowns.length} 项`);
+    for (const unknown of narrative.unknowns) lines.push(`    - ${unknown}`);
   }
   return lines.join('\n');
 }
@@ -8204,8 +8236,26 @@ const handlers: Record<string, Handler> = {
     if (args.flags['version'] !== undefined && version === undefined) {
       fail('--version 需要版本 id 或名称');
     }
+    const narrativeFile = flagString(args.flags, 'narrative');
+    if (args.flags['narrative'] !== undefined && narrativeFile === undefined) {
+      fail('--narrative 需要文件路径');
+    }
     if (args.positionals.length > 1) {
-      fail('用法：rdhub case [<提案>] [--version <版本>] [--json]');
+      fail('用法：rdhub case [<提案>] [--version <版本>] [--narrative <文件>] [--json]');
+    }
+    let narrativeDraft: CaseNarrativeDraft | null = null;
+    if (narrativeFile !== undefined) {
+      let text: string;
+      try {
+        text = readFileSync(narrativeFile, 'utf8');
+      } catch (error) {
+        fail(`无法读取叙事文件：${error instanceof Error ? error.message : String(error)}`);
+      }
+      try {
+        narrativeDraft = parseCaseNarrativeText(text);
+      } catch (error) {
+        return failDomain(error);
+      }
     }
     const ref = args.positionals[0];
     const { state } = await loadModel(ctx, args);
@@ -8221,11 +8271,23 @@ const handlers: Record<string, Handler> = {
     } catch (error) {
       return failDomain(error);
     }
+    // 叙事是附加材料：坏叙事整份拒绝，绝不半信半疑地渲染。
+    let narrative: CaseNarrativeReport | null = null;
+    if (narrativeDraft !== null) {
+      try {
+        narrative = buildCaseNarrative(result, narrativeDraft);
+      } catch (error) {
+        return failDomain(error);
+      }
+    }
     if (flagBool(args.flags, 'json')) {
-      print(result);
+      print(narrative === null ? result : { ...result, narrative });
       return;
     }
     process.stdout.write(`${renderCase(result)}\n`);
+    if (narrative !== null) {
+      process.stdout.write(`${renderCaseNarrative(narrative)}\n`);
+    }
   },
 
   /**

@@ -2108,3 +2108,438 @@ export function nextCase(state: ProjectState, options: NextCaseOptions): Case {
       : `待判断事实中没有可成案的目标：支持 ${CASE_TARGET_KINDS.join(' / ')}`,
   );
 }
+
+// ---------------------------------------------------------------------------
+// T3：案件叙事 case-narrative/v1（论证必须逐句引用）
+// ---------------------------------------------------------------------------
+
+/**
+ * 案件叙事协议版本。
+ *
+ * 叙事只是材料：外部模型写「为什么选这个、最强反方、还缺什么」，
+ * 每条论证都必须逐句落到本案已有的事实 id；它不改变事实、选项、命令或任何门禁。
+ */
+export const CASE_NARRATIVE_SCHEMA_VERSION = 'case-narrative/v1' as const;
+
+/** 固定标注：论证是材料，不是裁决。 */
+export const CASE_NARRATIVE_NOTICE = '论证是材料，不是裁决' as const;
+
+/** 叙事源文本上限：超过时整份拒绝，不静默截断。 */
+export const CASE_NARRATIVE_SOURCE_LIMIT = 64 * 1024;
+
+/** 叙事最多列出的论证条数。 */
+export const CASE_NARRATIVE_CLAIM_LIMIT = 12;
+
+/** 单条论证文本上限。 */
+export const CASE_NARRATIVE_TEXT_LIMIT = 500;
+
+/** 每条论证的引用数下限 / 上限。 */
+export const CASE_NARRATIVE_CITE_MIN = 1;
+export const CASE_NARRATIVE_CITE_MAX = 8;
+
+/** 单个引用 id 的长度上限。 */
+export const CASE_NARRATIVE_CITE_LIMIT = 200;
+
+/** 叙事 unknowns 的条数与单条文本上限。 */
+export const CASE_NARRATIVE_UNKNOWN_LIMIT = 8;
+export const CASE_NARRATIVE_UNKNOWN_TEXT_LIMIT = 300;
+
+/** 叙事推荐选项 key 的长度上限。 */
+export const CASE_NARRATIVE_OPTION_KEY_LIMIT = 200;
+
+/** 叙事推荐与不可逆选项冲突时的固定警告文案。 */
+export const CASE_NARRATIVE_IRREVERSIBLE_WARNING =
+  '叙事推荐了不可逆选项：不采纳叙事推荐，保留核心建议';
+
+/**
+ * 叙事校验的固定原因码；DomainError.code 统一为 INVALID_ARGUMENT，
+ * details.reason 给出这里的具体分类，details.path 指出位置。
+ */
+export const CASE_NARRATIVE_ERROR_REASONS = [
+  'bad_json',
+  'invalid_shape',
+  'too_long',
+  'empty_cite',
+  'unknown_cite',
+  'unknown_option',
+] as const;
+
+export type CaseNarrativeErrorReason = (typeof CASE_NARRATIVE_ERROR_REASONS)[number];
+
+/** 叙事里的一条论证：文本 + 至少一条、至多八条引用。 */
+export interface CaseNarrativeClaimDraft {
+  text: string;
+  cites: string[];
+}
+
+/** 解析后的 case-narrative/v1：只含形状，引用是否命中由 buildCaseNarrative 校验。 */
+export interface CaseNarrativeDraft {
+  schemaVersion: typeof CASE_NARRATIVE_SCHEMA_VERSION;
+  claims: CaseNarrativeClaimDraft[];
+  /** 叙事想推荐的既有选项 key；未给出为 null。 */
+  recommendedOptionKey: string | null;
+  /** 叙事自己声明的未知：只是材料，不并入案件的 unknowns。 */
+  unknowns: string[];
+}
+
+/** 通过校验的一条论证：顺序与输入一致，引用全部命中本案事实 id。 */
+export interface CaseNarrativeClaim {
+  /** 0 基下标，对应输入 claims 的顺序。 */
+  index: number;
+  text: string;
+  cites: string[];
+}
+
+/** 叙事推荐被忽略时的固定警告；案件自己的保守建议保持不变。 */
+export interface CaseNarrativeWarning {
+  code: 'irreversible_recommendation';
+  message: typeof CASE_NARRATIVE_IRREVERSIBLE_WARNING;
+  optionKey: CaseOptionKey;
+  optionLabel: string;
+  /** 案件自己的保守建议；不被叙事改变。 */
+  coreRecommendation: CaseOptionKey | null;
+}
+
+/** 校验后的叙事材料：只读，不改变案件。 */
+export interface CaseNarrativeReport {
+  schemaVersion: typeof CASE_NARRATIVE_SCHEMA_VERSION;
+  /** 固定标注：论证是材料，不是裁决。 */
+  notice: typeof CASE_NARRATIVE_NOTICE;
+  claims: CaseNarrativeClaim[];
+  /** 采纳的叙事推荐；未给出或与不可逆选项冲突时为 null。 */
+  recommendedOptionKey: CaseOptionKey | null;
+  warning: CaseNarrativeWarning | null;
+  unknowns: string[];
+}
+
+/** 叙事里一条被拒绝的引用：path 是 JSON 位置，cite 是原始引用。 */
+export interface CaseNarrativeRejectedCite {
+  path: string;
+  cite: string;
+}
+
+function narrativeError(
+  reason: CaseNarrativeErrorReason,
+  path: string,
+  message: string,
+  details: Record<string, unknown> = {},
+): DomainError {
+  return new DomainError('INVALID_ARGUMENT', message, { reason, path, ...details });
+}
+
+function narrativeRecord(value: unknown, path: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw narrativeError('invalid_shape', path, `${path} 必须是对象`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertNarrativeFields(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  path: string,
+): void {
+  const known = new Set(allowed);
+  for (const key of Object.keys(record)) {
+    if (!known.has(key)) {
+      throw narrativeError(
+        'invalid_shape',
+        `${path}.${key}`,
+        `${path} 含未知字段：${key}（可用：${allowed.join(' / ')}）`,
+        { field: key },
+      );
+    }
+  }
+}
+
+function narrativeText(value: unknown, path: string, limit: number): string {
+  if (typeof value !== 'string') {
+    throw narrativeError('invalid_shape', path, `${path} 必须是字符串`);
+  }
+  const text = value.trim();
+  if (text.length === 0) {
+    throw narrativeError('invalid_shape', path, `${path} 不能为空`);
+  }
+  if (text.length > limit) {
+    throw narrativeError('too_long', path, `${path} 不能超过 ${limit} 字：${text.length}`, {
+      limit,
+      length: text.length,
+    });
+  }
+  return text;
+}
+
+function parseNarrativeClaim(value: unknown, index: number): CaseNarrativeClaimDraft {
+  const path = `$.claims[${index}]`;
+  const record = narrativeRecord(value, path);
+  assertNarrativeFields(record, ['text', 'cites'], path);
+  const text = narrativeText(record['text'], `${path}.text`, CASE_NARRATIVE_TEXT_LIMIT);
+
+  const citesValue = record['cites'];
+  if (!Array.isArray(citesValue)) {
+    throw narrativeError('invalid_shape', `${path}.cites`, `${path}.cites 必须是数组`);
+  }
+  if (citesValue.length < CASE_NARRATIVE_CITE_MIN) {
+    throw narrativeError(
+      'empty_cite',
+      `${path}.cites`,
+      `${path}.cites 至少需要 ${CASE_NARRATIVE_CITE_MIN} 条引用`,
+    );
+  }
+  if (citesValue.length > CASE_NARRATIVE_CITE_MAX) {
+    throw narrativeError(
+      'too_long',
+      `${path}.cites`,
+      `${path}.cites 不能超过 ${CASE_NARRATIVE_CITE_MAX} 条：${citesValue.length}`,
+      { limit: CASE_NARRATIVE_CITE_MAX, length: citesValue.length },
+    );
+  }
+
+  const cites: string[] = [];
+  const seen = new Set<string>();
+  citesValue.forEach((entry, citeIndex) => {
+    const citePath = `${path}.cites[${citeIndex}]`;
+    if (typeof entry !== 'string') {
+      throw narrativeError('invalid_shape', citePath, `${citePath} 必须是字符串`);
+    }
+    const cite = entry.trim();
+    if (cite.length === 0) {
+      throw narrativeError('empty_cite', citePath, `${citePath} 不能为空`);
+    }
+    if (cite.length > CASE_NARRATIVE_CITE_LIMIT) {
+      throw narrativeError(
+        'too_long',
+        citePath,
+        `${citePath} 不能超过 ${CASE_NARRATIVE_CITE_LIMIT} 字：${cite.length}`,
+        { limit: CASE_NARRATIVE_CITE_LIMIT, length: cite.length },
+      );
+    }
+    // 重复引用只保留第一次：不改变顺序，也不让重复占满 8 条上限。
+    if (seen.has(cite)) return;
+    seen.add(cite);
+    cites.push(cite);
+  });
+
+  return { text, cites };
+}
+
+/**
+ * 解析 case-narrative/v1 的结构。
+ *
+ * 只做形状 / 类型 / 长度 / 上限校验；引用是否存在需要本案的事实 id，
+ * 见 buildCaseNarrative。未知字段一律拒绝，避免悄悄引入新语义。
+ */
+export function parseCaseNarrative(value: unknown): CaseNarrativeDraft {
+  const path = '$';
+  const record = narrativeRecord(value, path);
+  assertNarrativeFields(
+    record,
+    ['schemaVersion', 'claims', 'recommendedOptionKey', 'unknowns'],
+    path,
+  );
+  const schemaVersion = record['schemaVersion'];
+  if (schemaVersion !== CASE_NARRATIVE_SCHEMA_VERSION) {
+    throw narrativeError(
+      'invalid_shape',
+      '$.schemaVersion',
+      `schemaVersion 必须是 ${CASE_NARRATIVE_SCHEMA_VERSION}：${String(schemaVersion)}`,
+    );
+  }
+
+  const claimsValue = record['claims'];
+  if (!Array.isArray(claimsValue)) {
+    throw narrativeError('invalid_shape', '$.claims', '$.claims 必须是数组');
+  }
+  if (claimsValue.length === 0) {
+    throw narrativeError('invalid_shape', '$.claims', '$.claims 至少需要 1 条论证');
+  }
+  if (claimsValue.length > CASE_NARRATIVE_CLAIM_LIMIT) {
+    throw narrativeError(
+      'too_long',
+      '$.claims',
+      `$.claims 不能超过 ${CASE_NARRATIVE_CLAIM_LIMIT} 条：${claimsValue.length}`,
+      { limit: CASE_NARRATIVE_CLAIM_LIMIT, length: claimsValue.length },
+    );
+  }
+  const claims = claimsValue.map(parseNarrativeClaim);
+
+  let recommendedOptionKey: string | null = null;
+  const optionValue = record['recommendedOptionKey'];
+  if (optionValue !== undefined && optionValue !== null) {
+    recommendedOptionKey = narrativeText(
+      optionValue,
+      '$.recommendedOptionKey',
+      CASE_NARRATIVE_OPTION_KEY_LIMIT,
+    );
+  }
+
+  let unknowns: string[] = [];
+  const unknownsValue = record['unknowns'];
+  if (unknownsValue !== undefined) {
+    if (!Array.isArray(unknownsValue)) {
+      throw narrativeError('invalid_shape', '$.unknowns', '$.unknowns 必须是数组');
+    }
+    if (unknownsValue.length > CASE_NARRATIVE_UNKNOWN_LIMIT) {
+      throw narrativeError(
+        'too_long',
+        '$.unknowns',
+        `$.unknowns 不能超过 ${CASE_NARRATIVE_UNKNOWN_LIMIT} 条：${unknownsValue.length}`,
+        { limit: CASE_NARRATIVE_UNKNOWN_LIMIT, length: unknownsValue.length },
+      );
+    }
+    unknowns = unknownsValue.map((entry, index) =>
+      narrativeText(entry, `$.unknowns[${index}]`, CASE_NARRATIVE_UNKNOWN_TEXT_LIMIT),
+    );
+  }
+
+  return {
+    schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+    claims,
+    recommendedOptionKey,
+    unknowns,
+  };
+}
+
+/**
+ * 解析叙事 JSON 文本。
+ *
+ * 坏 JSON 固定 bad_json，并在能取到位置时给出 position / line / column；
+ * 源文本超过上限时整份拒绝，不再尝试解析。
+ */
+export function parseCaseNarrativeText(text: string): CaseNarrativeDraft {
+  if (text.length > CASE_NARRATIVE_SOURCE_LIMIT) {
+    throw narrativeError(
+      'too_long',
+      '$',
+      `叙事文本不能超过 ${CASE_NARRATIVE_SOURCE_LIMIT} 字符：${text.length}`,
+      { limit: CASE_NARRATIVE_SOURCE_LIMIT, length: text.length },
+    );
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text) as unknown;
+  } catch (error) {
+    const raw = error instanceof Error ? error.message : String(error);
+    const details: Record<string, unknown> = {};
+    const match = /position (\d+)/.exec(raw);
+    // 新版 V8 的截断错误不带 position：输入末尾就是解析失败的位置。
+    const position =
+      match !== null
+        ? Number(match[1])
+        : /Unexpected end of JSON input/.test(raw)
+          ? text.length
+          : null;
+    if (position !== null) {
+      const before = text.slice(0, position);
+      details['position'] = position;
+      details['line'] = before.split('\n').length;
+      details['column'] = position - before.lastIndexOf('\n');
+    }
+    throw narrativeError('bad_json', '$', `叙事不是合法 JSON：${raw}`, details);
+  }
+  return parseCaseNarrative(value);
+}
+
+/**
+ * 案件里全部稳定事实 id：递归收集 factId 字段，按首次出现顺序去重。
+ *
+ * 叙事只能引用这里列出的 id；新增分节只要带 factId 就自动可用，
+ * 不需要在叙事校验里逐个分节枚举。
+ */
+export function caseFactIds(judgment: Case): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const entry of value) visit(entry);
+      return;
+    }
+    if (value === null || typeof value !== 'object') return;
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (key === 'factId' && typeof entry === 'string') {
+        if (!seen.has(entry)) {
+          seen.add(entry);
+          ids.push(entry);
+        }
+        continue;
+      }
+      visit(entry);
+    }
+  };
+  visit(judgment);
+  return ids;
+}
+
+/**
+ * 把 case-narrative/v1 校验成可渲染的材料。
+ *
+ * - 每条 cite 必须命中本案事实 id；不命中时逐条收集、整份拒绝并指出位置；
+ * - recommendedOptionKey 必须是本案既有选项；
+ * - 推荐不可逆选项时不采纳，保留案件核心建议并给固定 warning；
+ * - 纯函数：不修改案件、不新增选项、不改命令、不写事件。
+ */
+export function buildCaseNarrative(judgment: Case, value: unknown): CaseNarrativeReport {
+  const draft = parseCaseNarrative(value);
+
+  const factIds = new Set(caseFactIds(judgment));
+  const rejected: CaseNarrativeRejectedCite[] = [];
+  draft.claims.forEach((claim, claimIndex) => {
+    claim.cites.forEach((cite, citeIndex) => {
+      if (!factIds.has(cite)) {
+        rejected.push({ path: `$.claims[${claimIndex}].cites[${citeIndex}]`, cite });
+      }
+    });
+  });
+  if (rejected.length > 0) {
+    const first = rejected[0]!;
+    throw narrativeError(
+      'unknown_cite',
+      first.path,
+      `叙事引用了本案不存在的事实 id：${rejected.length} 条（首个：${first.path} = ${first.cite}）`,
+      { rejected },
+    );
+  }
+
+  let recommendedOptionKey: CaseOptionKey | null = null;
+  let warning: CaseNarrativeWarning | null = null;
+  if (draft.recommendedOptionKey !== null) {
+    const option = judgment.options.find((entry) => entry.key === draft.recommendedOptionKey);
+    if (option === undefined) {
+      throw narrativeError(
+        'unknown_option',
+        '$.recommendedOptionKey',
+        `叙事推荐的选项不存在：${draft.recommendedOptionKey}（可用：${
+          judgment.options.map((entry) => entry.key).join(' / ') || '无'
+        }）`,
+        {
+          optionKey: draft.recommendedOptionKey,
+          options: judgment.options.map((entry) => entry.key),
+        },
+      );
+    }
+    if (option.irreversible) {
+      warning = {
+        code: 'irreversible_recommendation',
+        message: CASE_NARRATIVE_IRREVERSIBLE_WARNING,
+        optionKey: option.key,
+        optionLabel: option.label,
+        coreRecommendation: judgment.recommendation?.option ?? null,
+      };
+    } else {
+      recommendedOptionKey = option.key;
+    }
+  }
+
+  return {
+    schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+    notice: CASE_NARRATIVE_NOTICE,
+    claims: draft.claims.map((claim, index) => ({
+      index,
+      text: claim.text,
+      cites: claim.cites,
+    })),
+    recommendedOptionKey,
+    warning,
+    unknowns: draft.unknowns,
+  };
+}
