@@ -89,4 +89,43 @@ describe('parallel 参数', () => {
       "if (first === 'parallel' && (second === 'claim' || second === 'release'))",
     );
   });
+
+  it('parallel context：版本保持 positional，--json 正确解析', () => {
+    const args = parseArgv(['parallel', 'context', 'V0.3', '--json']);
+    expect(args.positionals).toEqual(['parallel', 'context', 'V0.3']);
+    expect(flagBool(args.flags, 'json')).toBe(true);
+  });
+
+  it('parallel propose：--from 支持空格与 = 形式，--dry-run / --json 是布尔', () => {
+    const spaced = parseArgv(['parallel', 'propose', '--from', 'draft.json', '--dry-run']);
+    expect(spaced.positionals).toEqual(['parallel', 'propose']);
+    expect(flagString(spaced.flags, 'from')).toBe('draft.json');
+    expect(flagBool(spaced.flags, 'dry-run')).toBe(true);
+    expect(flagBool(spaced.flags, 'json')).toBe(false);
+
+    const inline = parseArgv(['parallel', 'propose', '--from=draft.json', '--json']);
+    expect(flagString(inline.flags, 'from')).toBe('draft.json');
+    expect(flagBool(inline.flags, 'json')).toBe(true);
+    expect(flagBool(inline.flags, 'dry-run')).toBe(false);
+  });
+
+  it('缺值 flag 保持 boolean：propose 的 --from 由处理器显式报错', () => {
+    const propose = parseArgv(['parallel', 'propose', '--from']);
+    expect(flagString(propose.flags, 'from')).toBeUndefined();
+    expect(propose.flags['from']).toBe(true);
+  });
+
+  it('接线：帮助与子命令分派都注册了 parallel context / propose', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/main.ts', import.meta.url)),
+      'utf8',
+    );
+    for (const command of ['parallel context', 'parallel propose']) {
+      expect(source).toContain(`async '${command}'(`);
+      expect(source).toContain(command);
+    }
+    expect(source).toContain(
+      "if (first === 'parallel' && (second === 'context' || second === 'propose'))",
+    );
+  });
 });

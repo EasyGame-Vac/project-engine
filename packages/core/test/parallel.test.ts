@@ -1,14 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DECLARED_PATHS_LIMIT,
+  PARALLEL_CONTEXT_SCHEMA_VERSION,
+  PARALLEL_DRAFT_OPERATION_LIMIT,
+  PARALLEL_DRAFT_OPERATIONS,
+  PARALLEL_DRAFT_SCHEMA_VERSION,
+  PROPOSAL_COMMAND_LIMIT,
+  REALITY_REASON_MAX_LENGTH,
   WORK_PARALLEL_BOUNDARY_STATEMENT,
   WORK_PARALLEL_LIMIT,
   WORK_PARALLEL_LIMIT_MAX,
   WORK_PARALLEL_REASON_CODES,
   WORK_PARALLEL_SCHEMA_VERSION,
   WORK_PARALLEL_WAVE_BOUNDARY_STATEMENT,
+  buildParallelContext,
+  buildParallelProposalCommand,
   buildWaveClaimCommands,
   buildWaveReleaseCommands,
   buildWorkParallel,
+  createSystemContext,
+  parseParallelDraft,
+  parallelDraftCommands,
+  projectProposals,
   type BuildWaveClaimOptions,
   type BuildWaveReleaseOptions,
   type BuildWorkParallelOptions,
@@ -531,5 +544,466 @@ describe('波次批量认领与交还', () => {
     expect(() => releasePlan(svc)).toThrowError();
     expect(JSON.stringify(svc.state)).toBe(before);
     expect(svc.revision).toBe(revision);
+  });
+});
+
+describe('并行上下文 parallel-context/v1', () => {
+  function context(
+    svc: ProjectService,
+    ref = 'V0.3',
+    options: Partial<BuildWorkParallelOptions> = {},
+  ) {
+    return buildParallelContext(svc.state, ref, {
+      generatedAt: FIXED_START,
+      now: FIXED_START,
+      ...options,
+    });
+  }
+
+  it('只读给出版本 / 事项 / 波次 / 已声明路径 / 冲突 / 稳定事实 ref / 计数与截断 / 草案合同', () => {
+    const { svc, version } = setup();
+    const first = addNode(svc, version, 'A 核心');
+    const second = addNode(svc, version, 'B 并行');
+    declare(svc, first, ['packages/core/src']);
+    declare(svc, second, ['packages/core/src/parallel.ts']);
+    const before = JSON.stringify(svc.state);
+
+    const projection = context(svc);
+    expect(projection.schemaVersion).toBe(PARALLEL_CONTEXT_SCHEMA_VERSION);
+    expect(projection.baseRevision).toBe(svc.revision);
+    expect(projection.revision).toBe(svc.revision);
+    expect(projection.version).toMatchObject({
+      id: version,
+      name: 'V0.3',
+      status: svc.state.versions[version]!.status,
+      description: svc.state.versions[version]!.description,
+    });
+    expect(projection.waves.map((wave) => wave.wave)).toEqual([1, 2]);
+    expect(projection.conflicts.entries).toHaveLength(1);
+
+    const refs = projection.facts.map((fact) => fact.ref);
+    expect(refs).toContain(`version:${version}`);
+    expect(refs).toContain(`item:${first}`);
+    expect(refs).toContain(`item:${second}`);
+    expect(refs).toContain('wave:1');
+    expect(refs).toContain(`conflict:${[first, second].sort().join(':')}`);
+    expect(refs).toContain(`path:${first}:packages/core/src`);
+    expect(new Set(refs).size).toBe(refs.length);
+    expect(projection.factCounts.total).toBe(refs.length);
+    expect(projection.factTruncation.truncated).toBe(false);
+
+    expect(projection.draft.schemaVersion).toBe(PARALLEL_DRAFT_SCHEMA_VERSION);
+    expect(projection.draft.operations).toEqual([...PARALLEL_DRAFT_OPERATIONS]);
+    expect(projection.draft.forbidden).toEqual(
+      expect.arrayContaining([
+        'completion',
+        'cancellation',
+        'deletion',
+        'status_transition',
+        'lease',
+        'proposal_resolution',
+      ]),
+    );
+    expect(projection.boundary).toMatchObject({
+      advisory: true,
+      lock: false,
+      gate: false,
+      readOnly: true,
+      writes: [],
+    });
+    expect(projection.boundary.pathIntent).toContain('不是覆盖证明');
+
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(context(svc)).toEqual(projection);
+  });
+
+  it('上限显式截断：分节与事实都保留全量计数', () => {
+    const { svc, version } = setup();
+    for (const name of ['A', 'B', 'C']) addNode(svc, version, name);
+
+    const projection = context(svc, 'V0.3', { limit: 1 });
+    expect(projection.limit).toBe(1);
+    expect(projection.waves[0]!.items).toHaveLength(1);
+    expect(projection.waves[0]!.total).toBe(3);
+    expect(projection.waves[0]!.truncated).toBe(true);
+    expect(projection.counts.assignable).toBe(3);
+    expect(projection.factCounts.byKind.item).toEqual({ total: 3, kept: 1 });
+    expect(projection.factTruncation.truncated).toBe(true);
+    expect(
+      projection.factTruncation.sections.find((section) => section.kind === 'item'),
+    ).toMatchObject({ total: 3, kept: 1, limit: 1, truncated: true });
+  });
+
+  it('版本不存在 / 已删除 / 重名与非法 limit 都 Fail Fast', () => {
+    const { svc, version } = setup();
+    expect(catchDomainError(() => context(svc, '不存在')).code).toBe('NODE_NOT_FOUND');
+    expect(catchDomainError(() => context(svc, 'V0.3', { limit: 0 })).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+
+    addNode(svc, svc.rootId, '同名', { type: 'version' });
+    addNode(svc, svc.rootId, '同名', { type: 'version' });
+    expect(catchDomainError(() => context(svc, '同名')).code).toBe('DUPLICATE');
+
+    svc.dispatch({ type: 'delete_node', nodeId: version });
+    expect(catchDomainError(() => context(svc, version)).code).toBe('NODE_NOT_FOUND');
+  });
+});
+
+describe('并行草案 parallel-draft/v1', () => {
+  function proposalContext() {
+    return createSystemContext({ actor: { id: 'parallel-test', type: 'agent' } });
+  }
+
+  it('白名单固定：只有 declare_item_paths / record_inquiry；操作上限与提案命令上限一致', () => {
+    expect(PARALLEL_DRAFT_OPERATIONS).toEqual(['declare_item_paths', 'record_inquiry']);
+    expect(PARALLEL_DRAFT_OPERATION_LIMIT).toBe(PROPOSAL_COMMAND_LIMIT);
+  });
+
+  it('解析：去空白、路径与选项规范化、refs 去重；未知字段 / 非法类型 / 超限整份拒绝', () => {
+    const svc = makeService();
+    const version = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+    const item = addNode(svc, version, '事项');
+
+    const draft = parseParallelDraft({
+      schemaVersion: PARALLEL_DRAFT_SCHEMA_VERSION,
+      version: ` ${version} `,
+      baseRevision: svc.revision,
+      reason: ' 补足迹 ',
+      intent: ' 并行 ',
+      operations: [
+        {
+          type: 'declare_item_paths',
+          item: ` ${item} `,
+          paths: ['./src//a.ts'],
+          reason: ' 拥有路径 ',
+          refs: [` item:${item} `],
+        },
+        {
+          type: 'record_inquiry',
+          scope: 'item',
+          scopeId: item,
+          question: ' 是否需要拆分？ ',
+          options: [{ label: ' 是 ' }, { label: '否', tradeoff: ' 保持串行 ' }],
+          recommendationIndex: 0,
+          blocking: true,
+          refs: ['wave:1'],
+        },
+      ],
+    });
+    expect(draft).toMatchObject({
+      schemaVersion: PARALLEL_DRAFT_SCHEMA_VERSION,
+      version,
+      baseRevision: svc.revision,
+      reason: '补足迹',
+      intent: '并行',
+    });
+    expect(draft.operations[0]).toEqual({
+      type: 'declare_item_paths',
+      item,
+      paths: ['src/a.ts'],
+      reason: '拥有路径',
+      refs: [`item:${item}`],
+    });
+    expect(draft.operations[1]).toMatchObject({
+      type: 'record_inquiry',
+      scope: 'item',
+      scopeId: item,
+      question: '是否需要拆分？',
+      recommendationIndex: 0,
+      blocking: true,
+      refs: ['wave:1'],
+    });
+
+    const base = {
+      schemaVersion: PARALLEL_DRAFT_SCHEMA_VERSION,
+      version,
+      baseRevision: svc.revision,
+      reason: '原因',
+      operations: [{ type: 'declare_item_paths', item, paths: [], reason: '声明' }],
+    };
+    expect(() => parseParallelDraft({ ...base, extra: 1 })).toThrowError(/未知字段/);
+    expect(() => parseParallelDraft({ ...base, schemaVersion: 'parallel-draft/v2' })).toThrowError(
+      /schemaVersion/,
+    );
+    for (const type of [
+      'complete_node',
+      'cancel_node',
+      'delete_node',
+      'claim_work',
+      'release_work',
+      'resolve_proposal',
+    ]) {
+      expect(() =>
+        parseParallelDraft({ ...base, operations: [{ type, item }] }),
+      ).toThrowError(/type 非法/);
+    }
+    expect(() =>
+      parseParallelDraft({
+        ...base,
+        operations: Array.from(
+          { length: PARALLEL_DRAFT_OPERATION_LIMIT + 1 },
+          () => base.operations[0],
+        ),
+      }),
+    ).toThrowError(/不能超过/);
+    expect(() =>
+      parseParallelDraft({
+        ...base,
+        operations: [
+          {
+            type: 'declare_item_paths',
+            item,
+            paths: Array.from({ length: DECLARED_PATHS_LIMIT + 1 }, (_, index) => `p/${index}`),
+            reason: '声明',
+          },
+        ],
+      }),
+    ).toThrowError(/最多 20/);
+    expect(() =>
+      parseParallelDraft({
+        ...base,
+        operations: [
+          { type: 'declare_item_paths', item, paths: ['../escape'], reason: '声明' },
+        ],
+      }),
+    ).toThrowError(/相对路径/);
+    expect(() =>
+      parseParallelDraft({
+        ...base,
+        operations: [
+          {
+            type: 'declare_item_paths',
+            item,
+            paths: [],
+            reason: 'x'.repeat(REALITY_REASON_MAX_LENGTH + 1),
+          },
+        ],
+      }),
+    ).toThrowError(/不能超过/);
+    expect(() =>
+      parseParallelDraft({
+        ...base,
+        operations: [
+          {
+            type: 'record_inquiry',
+            scope: 'project',
+            scopeId: item,
+            question: 'q',
+            options: [{ label: 'a' }],
+            blocking: false,
+          },
+        ],
+      }),
+    ).toThrowError(/不接受 scopeId/);
+    expect(() =>
+      parseParallelDraft({
+        ...base,
+        operations: [
+          {
+            type: 'record_inquiry',
+            scope: 'item',
+            question: 'q',
+            options: [{ label: 'a' }],
+            blocking: false,
+          },
+        ],
+      }),
+    ).toThrowError(/必须指定 scopeId/);
+    expect(() =>
+      parseParallelDraft({
+        ...base,
+        operations: [
+          {
+            type: 'record_inquiry',
+            scope: 'project',
+            question: 'q',
+            options: [{ label: 'a' }, { label: 'a' }],
+            blocking: false,
+          },
+        ],
+      }),
+    ).toThrowError(/选项重复/);
+  });
+
+  it('引用必须存在且归属：事项属于版本子树；问询范围实体必须存在', () => {
+    const { svc, version } = setup();
+    const inner = addNode(svc, version, '版本内');
+    const outer = addNode(svc, svc.rootId, '版本外');
+    const draftOf = (operations: unknown[]) =>
+      parseParallelDraft({
+        schemaVersion: PARALLEL_DRAFT_SCHEMA_VERSION,
+        version,
+        baseRevision: svc.revision,
+        reason: '校验引用',
+        operations,
+      });
+    const build = (operations: unknown[]) =>
+      buildParallelProposalCommand(
+        svc.state,
+        { draft: draftOf(operations), proposalId: 'proposal:refs' },
+        proposalContext(),
+      );
+
+    expect(() =>
+      build([{ type: 'declare_item_paths', item: outer, paths: [], reason: 'x' }]),
+    ).toThrowError(/不属于该版本/);
+    expect(() =>
+      build([{ type: 'declare_item_paths', item: 'missing', paths: [], reason: 'x' }]),
+    ).toThrowError(/事项不存在/);
+    expect(() =>
+      build([
+        {
+          type: 'record_inquiry',
+          scope: 'item',
+          scopeId: 'missing',
+          question: '问题',
+          options: [{ label: 'a' }],
+          blocking: false,
+        },
+      ]),
+    ).toThrowError(/事项不存在/);
+
+    const commands = parallelDraftCommands(
+      svc.state,
+      draftOf([
+        { type: 'declare_item_paths', item: inner, paths: ['src'], reason: '拥有路径' },
+        {
+          type: 'record_inquiry',
+          scope: 'item',
+          scopeId: inner,
+          question: '是否需要拆分？',
+          options: [{ label: '是' }, { label: '否' }],
+          blocking: true,
+        },
+      ]),
+    );
+    expect(commands[0]).toMatchObject({
+      type: 'declare_item_paths',
+      itemId: inner,
+      paths: ['src'],
+      reason: '拥有路径',
+    });
+    expect(commands[1]).toMatchObject({
+      type: 'record_inquiry',
+      scope: 'item',
+      scopeId: inner,
+      blocking: true,
+    });
+    expect('refs' in commands[0]!).toBe(false);
+  });
+
+  it('refs 必须命中上下文事实：未知 ref 整份拒绝，不构造提案', () => {
+    const { svc, version } = setup();
+    const item = addNode(svc, version, '事项');
+    const draftOf = (refs: string[]) => ({
+      schemaVersion: PARALLEL_DRAFT_SCHEMA_VERSION,
+      version,
+      baseRevision: svc.revision,
+      reason: '补足迹',
+      operations: [
+        { type: 'declare_item_paths', item, paths: ['src'], reason: '拥有路径', refs },
+      ],
+    });
+
+    const known = buildParallelProposalCommand(
+      svc.state,
+      { draft: draftOf([`item:${item}`]), proposalId: 'proposal:known' },
+      proposalContext(),
+    );
+    expect(known.ok).toBe(true);
+
+    const unknown = buildParallelProposalCommand(
+      svc.state,
+      { draft: draftOf(['item:missing']), proposalId: 'proposal:unknown' },
+      proposalContext(),
+    );
+    expect(unknown.ok).toBe(false);
+    if (unknown.ok) return;
+    expect(unknown.findings.map((finding) => finding.code)).toContain('unknown_ref');
+    expect(unknown.findings.find((finding) => finding.code === 'unknown_ref')).toMatchObject({
+      severity: 'blocking',
+      ref: 'item:missing',
+    });
+    expect(svc.state.events.some((event) => event.type === 'plan.proposed')).toBe(false);
+  });
+
+  it('baseRevision 必须等于当前 revision：过期给 stale_base 并整份拒绝', () => {
+    const { svc, version } = setup();
+    const item = addNode(svc, version, '事项');
+    const stale = buildParallelProposalCommand(
+      svc.state,
+      {
+        draft: {
+          schemaVersion: PARALLEL_DRAFT_SCHEMA_VERSION,
+          version,
+          baseRevision: svc.revision - 1,
+          reason: '补足迹',
+          operations: [
+            { type: 'declare_item_paths', item, paths: ['src'], reason: '拥有路径' },
+          ],
+        },
+        proposalId: 'proposal:stale',
+      },
+      proposalContext(),
+    );
+    expect(stale.ok).toBe(false);
+    if (stale.ok) return;
+    expect(stale.findings.map((finding) => finding.code)).toContain('stale_base');
+    expect(stale.baselineRevision).toBe(svc.revision - 1);
+    expect(svc.state.events.some((event) => event.type === 'plan.proposed')).toBe(false);
+  });
+
+  it('parallel propose：只记录一条 record_proposal；应用前不出现内嵌事件', () => {
+    const { svc, version } = setup();
+    const item = addNode(svc, version, '事项');
+    const before = svc.revision;
+    const built = buildParallelProposalCommand(
+      svc.state,
+      {
+        draft: {
+          schemaVersion: PARALLEL_DRAFT_SCHEMA_VERSION,
+          version,
+          baseRevision: svc.revision,
+          reason: '补足迹并提问',
+          operations: [
+            {
+              type: 'declare_item_paths',
+              item,
+              paths: ['packages/core/src/parallel.ts'],
+              reason: '拥有并行模块',
+              refs: [`item:${item}`],
+            },
+            {
+              type: 'record_inquiry',
+              scope: 'item',
+              scopeId: item,
+              question: '与另一事项是否重叠？',
+              options: [{ label: '重叠，串行' }, { label: '不重叠，可并行' }],
+              blocking: true,
+              refs: [`item:${item}`],
+            },
+          ],
+        },
+        proposalId: 'proposal:p1',
+      },
+      proposalContext(),
+    );
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.command.type).toBe('record_proposal');
+    expect(built.command.commands.map((command) => command.type)).toEqual([
+      'declare_item_paths',
+      'record_inquiry',
+    ]);
+
+    const events = svc.dispatch(built.command);
+    expect(events.map((event) => event.type)).toEqual(['plan.proposed']);
+    expect(svc.revision).toBe(before + 1);
+    expect(svc.state.events.some((event) => event.type === 'item.paths_declared')).toBe(false);
+    expect(svc.state.events.some((event) => event.type === 'inquiry.recorded')).toBe(false);
+    expect(projectProposals(svc.state).map((proposal) => proposal.proposalId)).toEqual([
+      'proposal:p1',
+    ]);
   });
 });

@@ -104,6 +104,8 @@ import {
   buildRiskProposalCommand,
   buildRiskReview,
   buildMissionBoard,
+  buildParallelContext,
+  buildParallelProposalCommand,
   buildProjectMemory,
   buildPromiseProof,
   buildPromiseProposalCommand,
@@ -254,6 +256,7 @@ import {
   type PromiseReview,
   type RealityProjection,
   type RealityContext,
+  type ParallelContext,
   type ChangeAttributionProjection,
   type MissionBoard,
   type MissionFinding,
@@ -458,6 +461,14 @@ const HELP = `研发中台 CLI（rdhub）
   parallel release <版本> --wave <n> [--reason <原因>] [--dry-run] [--json]
                                        整批交还一个波次的租约：只生成既有 release_work，同批原子；
                                        归属仍由 release_work 判断（Agent 只能交还自己的租约）
+  parallel context <版本> [--json]
+                                       并行上下文 parallel-context/v1：版本、事项、波次、已声明路径、冲突、
+                                       稳定事实 ref、计数与截断、parallel-draft/v1 合同
+                                       （只读；不自动生成草案、不调用 LLM；路径是意图不是覆盖证明）
+  parallel propose --from <文件> [--dry-run] [--json]
+                                       把 parallel-draft/v1 草案落成一条 record_proposal（内嵌
+                                       declare_item_paths / record_inquiry）；baseRevision 必须等于
+                                       当前 revision，refs 必须命中上下文事实；不批准、不应用
   case [<提案>] [--version <版本>] [--narrative <文件>] [--json]
                                        判断案件：下一条待判断提案（或指定提案）的最小充分案件：
                                        提案事实、按序命令与不可逆标记、检查、diff、判断台严重度与
@@ -3788,6 +3799,66 @@ function renderParallel(projection: WorkParallelProjection): string {
   pushSection('warnings', projection.warnings, (warning) => [
     `  - [${warning.code}] ${warning.message}`,
   ]);
+  return lines.join('\n');
+}
+
+/** 并行上下文的人读摘要；--json 时才输出完整协议。 */
+function renderParallelContext(context: ParallelContext): string {
+  const lines: string[] = [];
+  lines.push(
+    `并行上下文：${context.version.name}（${context.version.id}）  (${context.schemaVersion})`,
+  );
+  lines.push(
+    `  revision：${context.revision}（草案基线必须是 ${context.baseRevision}）  生成：${context.generatedAt}`,
+  );
+  lines.push(
+    `  交付：${context.version.description.length === 0 ? '（为空）' : context.version.description}`,
+  );
+  lines.push(`  边界：${context.boundary.statement}`);
+  lines.push(`  路径：${context.boundary.pathIntent}`);
+  const counts = context.counts;
+  lines.push(
+    `  计数：叶子 ${counts.leaves} · 排除 ${counts.excluded} · review ${counts.review} · occupied ${counts.occupied} · blocked ${counts.blocked} · 可开工 ${counts.assignable} · 冲突事项 ${counts.conflicted} · 未声明路径 ${counts.undeclared} · 波次 ${counts.waves}`,
+  );
+  for (const wave of context.waves) {
+    lines.push(
+      `  波次 ${wave.wave}（${wave.items.length}/${wave.total}${wave.truncated ? '，已截断' : ''}）`,
+    );
+    for (const item of wave.items) {
+      const paths = item.pathsDeclared
+        ? item.paths.length === 0
+          ? '已声明但为空'
+          : item.paths.join(', ')
+        : '未声明';
+      lines.push(`    - ${item.itemName}（${item.itemId}） · 路径：${paths}`);
+    }
+  }
+  if (context.conflicts.total > 0) {
+    lines.push(
+      `  冲突（${context.conflicts.entries.length}/${context.conflicts.total}${context.conflicts.truncated ? '，已截断' : ''}）：`,
+    );
+    for (const conflict of context.conflicts.entries) {
+      lines.push(
+        `    - [${conflict.kind}] ${conflict.itemIds[0]} ↔ ${conflict.itemIds[1]}${
+          conflict.paths.length === 0 ? '' : ` · ${conflict.paths.join(', ')}`
+        }`,
+      );
+    }
+  }
+  lines.push(
+    `  事实 ref：${context.factCounts.kept}/${context.factCounts.total}${context.factTruncation.truncated ? '（已截断）' : ''}`,
+  );
+  for (const fact of context.facts) {
+    lines.push(
+      `    - ${fact.ref}  ${fact.label}${fact.detail === null ? '' : ` · ${fact.detail}`}`,
+    );
+  }
+  lines.push(
+    `  草案合同：${context.draft.schemaVersion} · 只允许 ${context.draft.operations.join(' / ')}`,
+  );
+  lines.push(`  禁止：${context.draft.forbidden.join(' / ')}`);
+  lines.push(`  预演：${context.draft.check}`);
+  lines.push(`  成案：${context.draft.propose}`);
   return lines.join('\n');
 }
 
@@ -8823,6 +8894,152 @@ const handlers: Record<string, Handler> = {
       lines.push(`    ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
     }
     lines.push('租约是事实不是门禁；并行只是建议。读回：rdhub work leases');
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 并行上下文：只读 parallel-context/v1，不产生事件。
+   * generatedAt / now 注入 project.updatedAt，同一 revision 输出稳定。
+   */
+  async 'parallel context'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub parallel context <版本> [--json]');
+    if (args.positionals.length > 1) {
+      fail(`多余参数：${args.positionals.slice(1).join(' ')}`);
+    }
+    const { state } = await loadModel(ctx, args);
+    let context: ParallelContext;
+    try {
+      context = buildParallelContext(state, ref, {
+        generatedAt: state.project.updatedAt,
+        now: state.project.updatedAt,
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderParallelContext(context)}\n`);
+  },
+
+  /**
+   * 并行提案：parallel-draft/v1 → 一条 record_proposal（内嵌
+   * declare_item_paths / record_inquiry）。结构 / 基线 / refs 由 core 校验；
+   * 领域规则复用命令层逐条预演；--dry-run 不落库，非 dry-run 只写提案。
+   */
+  async 'parallel propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub parallel propose --from <文件> [--dry-run] [--json]');
+    }
+    let draft: unknown;
+    try {
+      draft = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取并行草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof buildParallelProposalCommand>;
+    try {
+      built = buildParallelProposalCommand(
+        state,
+        { draft, proposalId: `proposal:${randomUUID()}` },
+        createSystemContext({ actor: { id: 'parallel-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          versionId: built.versionId,
+          operationCount: built.operationCount,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where =
+            finding.operationIndex === null ? '' : `  第 ${finding.operationIndex + 1} 个操作`;
+          const ref = finding.ref === null ? '' : `  ${finding.ref}`;
+          const command =
+            finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条命令`;
+          lines.push(
+            `  [${finding.severity}] ${finding.code}${where}${ref}${command}  ${finding.message}`,
+          );
+        }
+        lines.push('修正后重新运行 parallel propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: built.versionId,
+      operationCount: built.operationCount,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '并行草案可落成提案（未写入）：',
+        `  版本：${built.versionId}`,
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  操作：${built.operationCount} 个  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      for (const [index, command] of built.commands.entries()) {
+        lines.push(`    ${index + 1}. ${command.type}`);
+      }
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  版本：${built.versionId}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  操作：${built.operationCount} 个  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+      `  读回：rdhub parallel context <版本>`,
+    ];
     process.stdout.write(`${lines.join('\n')}\n`);
   },
 
@@ -15353,6 +15570,10 @@ async function main(): Promise<void> {
   }
   // parallel 默认是只读波次视图（parallel <版本>）；claim / release 是整批租约子命令。
   if (first === 'parallel' && (second === 'claim' || second === 'release')) {
+    key = `parallel ${second}`;
+  }
+  // parallel context 只读，parallel propose 只记录提案；都不直接改领域状态。
+  if (first === 'parallel' && (second === 'context' || second === 'propose')) {
     key = `parallel ${second}`;
   }
   // capture 默认是单段只读命令（capture <事项>）；只有 capture propose 才是写入子命令。
