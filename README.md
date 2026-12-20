@@ -813,6 +813,79 @@ blocking / ready。只有 `delivery.recorded` 的裁决事实才是版本 `ship`
 也不替代验收门禁。MCP 对应工具为 `experience_context`（只读）与 `propose_experience`（只写提案，
 不批准、不应用）；Web 版本页有同源「体验验收」分节。协议口径见 [实现决策](docs/实现决策.md) §46。
 
+### 体验覆盖：覆盖是投影，不是验收
+
+```bash
+# 1. 读覆盖（只读）：场景 → 目标 → 事项 → 条件 / 检查 → 观察，附缺口与关闭提示；
+#    版本级还列出承诺子句与未答问询。每节独立上限（--limit 1..500），--json 输出完整协议
+node packages/cli/bin/rdhub.mjs cover <版本>
+node packages/cli/bin/rdhub.mjs cover <版本> --limit 50 --json
+
+# 2. 读覆盖上下文（只读）：覆盖 + 稳定事实索引 + cover-draft/v1 合同
+node packages/cli/bin/rdhub.mjs cover context <版本>
+node packages/cli/bin/rdhub.mjs cover context <版本> --json
+
+# 3. 写 cover-draft/v1：baseRevision 取上下文的 baseRevision，
+#    record_requirement.refs 只能引用上下文 facts[].ref
+cat > cover-draft.json <<'JSON'
+{
+  "schemaVersion": "cover-draft/v1",
+  "version": "<版本 id 或唯一名称>",
+  "baseRevision": 3,
+  "reason": "补齐覆盖缺口",
+  "operations": [
+    {
+      "type": "record_experience",
+      "scenarioKey": "login",
+      "title": "登录",
+      "expectation": "正确账号能进入首页",
+      "description": "实际进入首页，无报错",
+      "outcome": "pass"
+    },
+    {
+      "type": "record_inquiry",
+      "scope": "version",
+      "scopeId": "<版本 id>",
+      "question": "结算失败是否属于本版范围？",
+      "options": [{ "label": "属于", "tradeoff": "本版修复" }, { "label": "下版处理" }],
+      "blocking": false
+    },
+    {
+      "type": "record_requirement",
+      "kind": "assumption",
+      "text": "登录场景只覆盖主路径",
+      "refs": ["scenario:<场景 id>", "goal:<目标 id>"],
+      "falsify": "出现子路径失败但主路径通过"
+    }
+  ]
+}
+JSON
+
+# 4. 预演 / 成案：只写一条 record_proposal，内嵌命令不执行；
+#    基线过期 / 未知 ref 阻断，未绑定 scenarioKey 只警告
+node packages/cli/bin/rdhub.mjs cover propose --from cover-draft.json --dry-run
+node packages/cli/bin/rdhub.mjs cover propose --from cover-draft.json
+
+# 5. 人批准并应用后才追加 record_* 事件
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意补齐覆盖"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+
+# 6. 读回
+node packages/cli/bin/rdhub.mjs cover <版本>
+```
+
+场景是 experience-scenarios 的描述性数据（`eventSourced: false`），不是事件账本事实，可能比事件旧；
+观察只来自 `experience.recorded` 事件：`scenarioKey === scenario.id` 才是确定绑定，同版本唯一标题只列为
+启发式候选，**绝不按前缀 / 相似度猜测**；两者都不命中的观察单独列为未绑定，不并入任何场景。
+缺口 code 固定顺序，每条 `heuristic: true` 且带关闭提示；每节独立截断，计数仍按完整数据。
+
+**覆盖是投影，不是验收。** 覆盖由场景 / 目标 / 事项 / 条件 / 检查 / 最新观察派生，只读、不写 state、
+不产生事件、不改 revision；`complete` 只表示「没有已知缺口」，不是验收通过。它不改变
+`complete` / `work close` / `ship` 的判定，也不改变事项状态、验收条件、证据或进度。
+`scenarioKey` 不强制绑定场景表：未绑定只警告，不制造假门禁。MCP 对应工具为 `cover_context`（只读）与
+`propose_cover`（只写提案，不批准、不应用）；Web 版本页有同源「体验覆盖」分节。协议口径见
+[实现决策](docs/实现决策.md) §62。
+
 ### 有据问答：回答不是决定，引用不是真实性证明
 
 ```bash
