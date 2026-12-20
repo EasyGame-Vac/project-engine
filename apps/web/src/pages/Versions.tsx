@@ -1,5 +1,5 @@
 import { createPortal } from 'react-dom';
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   COMPLETION_POLICY_REASON_MAX_LENGTH,
   COMPLETION_REQUIREMENT_CODES,
@@ -67,6 +67,7 @@ import {
 import { learnHintTone, learnSectionLabel, readLearnContext } from './learn';
 import { deliveryJudgmentView } from './delivery';
 import { parallelView, type ParallelView } from './parallel';
+import { shiftView, type ShiftView } from './shift';
 import {
   EMPTY_REALITY_DECLARATION_FORM,
   REALITY_HEURISTIC_LABEL,
@@ -194,7 +195,7 @@ import {
   requirementTruncationLines,
 } from './requirement';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'reality' | 'parallel' | 'completion' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'reality' | 'parallel' | 'shift' | 'completion' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -319,6 +320,8 @@ export function VersionsPage({
   const [completionError, setCompletionError] = useState<string | null>(null);
   const [completionNotice, setCompletionNotice] = useState<string | null>(null);
   const [completionBusy, setCompletionBusy] = useState(false);
+  // 班次页签的波次选择：null 表示交给 core 选第一个可开工波次；切换版本时重置。
+  const [shiftWave, setShiftWave] = useState<number | null>(null);
   const writable = canWrite(me.role);
 
   const selected = versions.find((v) => v.id === versionId) ?? versions[0] ?? null;
@@ -519,6 +522,23 @@ export function VersionsPage({
     }
   }, [tab, state, selected?.id]);
   const parallel = parallelState.view;
+  // 班次与 CLI `rdhub shift` / `rdhub shift report` 同源：只读 work-shift/v1 与 shift-report/v1，
+  // 页面只做标签、分组与文案；generatedAt 注入项目更新时间，不读浏览器时钟；只在当前页签构建。
+  const shiftState = useMemo((): { view: ShiftView | null; error: string | null } => {
+    if (!selected || tab !== 'shift') return { view: null, error: null };
+    try {
+      return {
+        view: shiftView(state, selected.id, {
+          generatedAt: state.project.updatedAt,
+          ...(shiftWave === null ? {} : { wave: shiftWave }),
+        }),
+        error: null,
+      };
+    } catch (caught) {
+      return { view: null, error: describePromiseError(caught) };
+    }
+  }, [tab, state, selected?.id, shiftWave]);
+  const shift = shiftState.view;
   const completionFormError = completionPolicyFormError(completionForm);
   useEffect(() => {
     if (!scope) return;
@@ -746,6 +766,11 @@ export function VersionsPage({
     setCompletionPreview(null);
     setCompletionError(null);
     setCompletionNotice(null);
+  }, [selected?.id]);
+
+  useEffect(() => {
+    // 班次波次编号属于当前版本的投影；切换版本只清选择，不改服务端事实。
+    setShiftWave(null);
   }, [selected?.id]);
 
   // 承诺答辩只读上下文直接消费 core promise-review/v1；Q&A 来自本页已加载的版本数据。
@@ -1807,6 +1832,7 @@ export function VersionsPage({
       tab === 'requirement' ||
       tab === 'reality' ||
       tab === 'parallel' ||
+      tab === 'shift' ||
       tab === 'completion' ||
       tab === 'draft'
     ) {
@@ -1835,6 +1861,7 @@ export function VersionsPage({
           tab !== 'requirement' &&
           tab !== 'reality' &&
           tab !== 'parallel' &&
+          tab !== 'shift' &&
           tab !== 'completion' &&
           tab !== 'draft'
         }
@@ -1978,6 +2005,12 @@ export function VersionsPage({
                 并行开工{' '}
                 <span className={`tab-count${(parallel?.counts.conflicted ?? 0) > 0 ? ' is-warn' : ''}`}>
                   {parallel ? parallel.counts.assignable : '—'}
+                </span>
+              </button>
+              <button type="button" className={tab === 'shift' ? 'tab active' : 'tab'} onClick={() => setTab('shift')}>
+                班次{' '}
+                <span className={`tab-count${(shift?.plan.counts.memberConflicted ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {shift ? shift.plan.counts.members : '—'}
                 </span>
               </button>
               <button type="button" className={tab === 'completion' ? 'tab active' : 'tab'} onClick={() => setTab('completion')}>
@@ -5739,6 +5772,539 @@ export function VersionsPage({
               </section>
             ) : null}
 
+            {tab === 'shift' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>班次</h2>
+                    <p className="muted small">
+                      与 CLI `rdhub shift` / `rdhub shift report` 同源：只读 work-shift/v1 与
+                      shift-report/v1；页面只做标签、分组与文案，不重算波次、门禁或 closeout。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <Tag tone="neutral">只读</Tag>
+                    {shift ? (
+                      <span className="muted small">
+                        revision {shift.plan.revision} · limit {shift.plan.limit}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+
+                {shiftState.error !== null ? (
+                  <div className="notice notice-warn">
+                    <b>班次投影不可用</b>
+                    <p className="muted small">{shiftState.error}</p>
+                    {shiftWave !== null ? (
+                      <button type="button" className="ghost" onClick={() => setShiftWave(null)}>
+                        重置波次选择
+                      </button>
+                    ) : null}
+                  </div>
+                ) : shift === null ? (
+                  <p className="muted small">正在读取班次投影…</p>
+                ) : (
+                  <>
+                    <div className="version-accept-gaps">
+                      <span>波次选择</span>
+                      <label className="version-switch">
+                        波次
+                        <select
+                          value={shift.plan.wave ?? ''}
+                          onChange={(event) => setShiftWave(Number(event.target.value))}
+                          disabled={shift.plan.waveOptions.length === 0}
+                        >
+                          {shift.plan.waveOptions.length === 0 ? (
+                            <option value="">没有可开工波次</option>
+                          ) : (
+                            shift.plan.waveOptions.map((option) => (
+                              <option key={option.wave} value={option.wave}>
+                                {option.label}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </label>
+                      <p className="muted small">
+                        生成于 {formatDateTime(shift.plan.generatedAt)} · 租约判断时间{' '}
+                        {formatDateTime(shift.plan.now)}（注入项目更新时间，不读浏览器时钟）
+                      </p>
+                    </div>
+
+                    <div className="version-accept-gaps">
+                      <div className="version-goal-summary-head">
+                        <b>班次头</b>
+                        <span>
+                          {shift.plan.statusLabel} · {shift.plan.waveText}
+                        </span>
+                      </div>
+                      <p className="muted small">班次：{shift.plan.shiftIdText}</p>
+                      <p className="muted small">{shift.plan.countsSummary}</p>
+                      <p className="muted small">边界：{shift.plan.boundaryStatement}</p>
+                      <p className="muted small">{shift.plan.readOnlyNote}</p>
+                    </div>
+
+                    {shift.plan.empty !== null ? (
+                      <div className="notice">
+                        <b>{shift.plan.empty.title}</b>
+                        <p className="muted small">{shift.plan.empty.detail}</p>
+                      </div>
+                    ) : null}
+
+                    <ShiftSection
+                      title="成员"
+                      kept={shift.plan.members.kept}
+                      total={shift.plan.members.total}
+                      truncationText={shift.plan.members.truncationText}
+                    >
+                      {shift.plan.members.entries.length === 0 ? (
+                        <p className="muted small">（没有班次成员）</p>
+                      ) : (
+                        <ul className="mission-list">
+                          {shift.plan.members.entries.map((member) => (
+                            <li key={member.itemId}>
+                              <EntityLink
+                                state={state}
+                                id={member.itemId}
+                                label={member.itemName}
+                                onNavigate={onNavigate}
+                                onOpenSystem={onOpenSystem}
+                              />
+                              <StatusPill status={member.status} />
+                              <span className="muted small">
+                                波次 {member.wave} · 路径：{member.pathsText}
+                              </span>
+                              <span className="muted small">
+                                门禁：{member.gateText} · {member.acceptanceText}
+                              </span>
+                              {member.leaseText !== null ? (
+                                <span className="muted small">{member.leaseText}</span>
+                              ) : null}
+                              {member.roundText !== null ? (
+                                <span className="muted small">{member.roundText}</span>
+                              ) : null}
+                              <span className="muted small">
+                                契约：{member.contractText} · 人判断：{member.decisionLabel}
+                              </span>
+                              <span className="muted small">
+                                原因：
+                                {member.reasonLabels.length === 0
+                                  ? '未知'
+                                  : member.reasonLabels.join('、')}
+                              </span>
+                              {member.stopLabels.length > 0 ? (
+                                <span className="muted small">
+                                  停止：{member.stopLabels.join('、')}
+                                </span>
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </ShiftSection>
+
+                    <ShiftSection
+                      title="预期人判断"
+                      kept={shift.plan.decisions.kept}
+                      total={shift.plan.decisions.total}
+                      truncationText={shift.plan.decisions.truncationText}
+                    >
+                      {shift.plan.decisions.entries.length === 0 ? (
+                        <p className="muted small">（没有需要人判断的条目）</p>
+                      ) : (
+                        <ul className="mission-list">
+                          {shift.plan.decisions.entries.map((decision) => (
+                            <li key={decision.code}>
+                              <Tag tone="neutral">{decision.label}</Tag>
+                              <span className="muted small">{decision.message}</span>
+                              {decision.itemIds.length > 0 ? (
+                                <EntityLinks
+                                  state={state}
+                                  ids={decision.itemIds}
+                                  onNavigate={onNavigate}
+                                  onOpenSystem={onOpenSystem}
+                                />
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </ShiftSection>
+
+                    <ShiftSection
+                      title="原因"
+                      kept={shift.plan.reasons.kept}
+                      total={shift.plan.reasons.total}
+                      truncationText={shift.plan.reasons.truncationText}
+                    >
+                      {shift.plan.reasons.entries.length === 0 ? (
+                        <p className="muted small">（没有原因）</p>
+                      ) : (
+                        <ul className="mission-list">
+                          {shift.plan.reasons.entries.map((reason) => (
+                            <li key={reason.code}>
+                              <Tag tone="neutral">{reason.label}</Tag>
+                              <span className="muted small">{reason.message}</span>
+                              {reason.itemIds.length > 0 ? (
+                                <EntityLinks
+                                  state={state}
+                                  ids={reason.itemIds}
+                                  onNavigate={onNavigate}
+                                  onOpenSystem={onOpenSystem}
+                                />
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </ShiftSection>
+
+                    <ShiftSection
+                      title="停止条件"
+                      kept={shift.plan.stops.kept}
+                      total={shift.plan.stops.total}
+                      truncationText={shift.plan.stops.truncationText}
+                    >
+                      {shift.plan.stops.entries.length === 0 ? (
+                        <p className="muted small">（没有停止条件）</p>
+                      ) : (
+                        <ul className="mission-list">
+                          {shift.plan.stops.entries.map((stop) => (
+                            <li key={stop.code}>
+                              <Tag tone="warn">{stop.label}</Tag>
+                              <span className="muted small">{stop.message}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </ShiftSection>
+
+                    <ShiftSection
+                      title="冲突"
+                      kept={shift.plan.conflicts.kept}
+                      total={shift.plan.conflicts.total}
+                      truncationText={shift.plan.conflicts.truncationText}
+                    >
+                      {shift.plan.conflicts.entries.length === 0 ? (
+                        <p className="muted small">（没有路径重叠或未知足迹冲突）</p>
+                      ) : (
+                        <ul className="mission-list">
+                          {shift.plan.conflicts.entries.map((conflict) => (
+                            <li key={conflict.key}>
+                              <Tag tone={conflict.kind === 'path_overlap' ? 'warn' : 'neutral'}>
+                                {conflict.kindLabel}
+                              </Tag>
+                              <EntityLinks
+                                state={state}
+                                ids={conflict.itemIds}
+                                onNavigate={onNavigate}
+                                onOpenSystem={onOpenSystem}
+                              />
+                              {conflict.paths.length > 0 ? (
+                                <span className="muted small">共享路径：{conflict.pathsText}</span>
+                              ) : null}
+                              {conflict.systemIds.length > 0 ? (
+                                <span className="muted small">系统：{conflict.systemsText}</span>
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </ShiftSection>
+
+                    <ShiftSection
+                      title="已租 / 回合"
+                      kept={shift.plan.occupied.kept}
+                      total={shift.plan.occupied.total}
+                      truncationText={shift.plan.occupied.truncationText}
+                    >
+                      {shift.plan.occupied.entries.length === 0 ? (
+                        <p className="muted small">（没有已租或开放回合的事项）</p>
+                      ) : (
+                        <ul className="mission-list">
+                          {shift.plan.occupied.entries.map((item) => (
+                            <li key={item.itemId}>
+                              <EntityLink
+                                state={state}
+                                id={item.itemId}
+                                label={item.itemName}
+                                onNavigate={onNavigate}
+                                onOpenSystem={onOpenSystem}
+                              />
+                              <StatusPill status={item.status} />
+                              {item.leaseText !== null ? (
+                                <span className="muted small">{item.leaseText}</span>
+                              ) : null}
+                              {item.roundText !== null ? (
+                                <span className="muted small">{item.roundText}</span>
+                              ) : null}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </ShiftSection>
+
+                    {shift.plan.truncations.length > 0 ? (
+                      <div className="notice notice-warn">
+                        <b>班次已截断（显式）</b>
+                        <ul>
+                          {shift.plan.truncations.map((entry) => (
+                            <li key={entry.key}>{entry.text}</li>
+                          ))}
+                        </ul>
+                        <p className="muted small">截断只影响展示；计数来自全量投影。</p>
+                      </div>
+                    ) : null}
+
+                    <div className="version-accept-gaps">
+                      <div className="version-goal-summary-head">
+                        <b>班次回执</b>
+                        <span>
+                          {shift.report.statusLabel} · {shift.report.versionText} ·{' '}
+                          {shift.report.waveText}
+                        </span>
+                      </div>
+                      <p className="muted small">
+                        班次：{shift.report.shiftIdText} · {shift.report.appliedRevisionText}
+                      </p>
+                      <p className="muted small">边界：{shift.report.boundaryStatement}</p>
+                      <p className="muted small">{shift.report.readOnlyNote}</p>
+                      {shift.report.note !== null ? (
+                        <p className="muted small">说明：{shift.report.note}</p>
+                      ) : null}
+                      {shift.report.proposal !== null ? (
+                        <>
+                          <p className="muted small">提案：{shift.report.proposal.text}</p>
+                          <p className="muted small">
+                            原因：{shift.report.proposal.reason} · 意图：
+                            {shift.report.proposal.intent}
+                          </p>
+                        </>
+                      ) : null}
+                      {shift.report.status === 'applied' ? (
+                        <p className="muted small">{shift.report.countsSummary}</p>
+                      ) : null}
+                    </div>
+
+                    {shift.report.empty !== null ? (
+                      <div className="notice">
+                        <b>{shift.report.empty.title}</b>
+                        <p className="muted small">{shift.report.empty.detail}</p>
+                      </div>
+                    ) : null}
+
+                    {shift.report.status === 'applied' ? (
+                      <>
+                        <ShiftSection
+                          title="回执成员"
+                          kept={shift.report.items.kept}
+                          total={shift.report.items.total}
+                          truncationText={shift.report.items.truncationText}
+                        >
+                          {shift.report.items.entries.length === 0 ? (
+                            <p className="muted small">（没有回执成员）</p>
+                          ) : (
+                            <ul className="mission-list">
+                              {shift.report.items.entries.map((item) => (
+                                <li key={item.itemId}>
+                                  <EntityLink
+                                    state={state}
+                                    id={item.itemId}
+                                    label={item.nameText}
+                                    onNavigate={onNavigate}
+                                    onOpenSystem={onOpenSystem}
+                                  />
+                                  <span className="muted small">
+                                    {item.statusText} · 来源 {item.sourcesText}
+                                  </span>
+                                  <span className="muted small">回合：{item.roundsText}</span>
+                                  <span className="muted small">
+                                    未决：{item.pendingText} · 偏差：{item.deviationsText} · 验收：
+                                    {item.acceptanceText}
+                                  </span>
+                                  <span className="muted small">
+                                    租约：{item.leaseText} · 发现 {item.findings} · 问询{' '}
+                                    {item.inquiries} · 后续提案 {item.proposalsAfter}
+                                  </span>
+                                  {item.roundEntries.length > 0 ? (
+                                    <ul className="mission-list">
+                                      {item.roundEntries.map((round) => (
+                                        <li key={round.roundId}>
+                                          <span className="muted small">
+                                            回合 {round.roundId} · {round.stateText} ·{' '}
+                                            {round.revisionText} · 窗口事实 {round.facts}
+                                          </span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  ) : null}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </ShiftSection>
+
+                        {shift.report.pending.total > 0 ? (
+                          <ShiftSection
+                            title="未决问题"
+                            kept={shift.report.pending.kept}
+                            total={shift.report.pending.total}
+                            truncationText={shift.report.pending.truncationText}
+                          >
+                            {shift.report.pending.entries.map((entry) => (
+                              <p
+                                className="muted small"
+                                key={`${entry.itemId}:${entry.source}:${entry.id}`}
+                              >
+                                [{entry.sourceLabel}] {entry.question}（事项 {entry.itemId} ·{' '}
+                                {entry.id}）
+                              </p>
+                            ))}
+                          </ShiftSection>
+                        ) : null}
+
+                        {shift.report.deviations.total > 0 ? (
+                          <ShiftSection
+                            title="未确认契约偏差"
+                            kept={shift.report.deviations.kept}
+                            total={shift.report.deviations.total}
+                            truncationText={shift.report.deviations.truncationText}
+                          >
+                            {shift.report.deviations.entries.map((entry) => (
+                              <div key={`${entry.itemId}:${entry.code}:${entry.entityId}`}>
+                                <p className="muted small">
+                                  <Tag tone={entry.severity === 'blocking' ? 'warn' : 'neutral'}>
+                                    {entry.severityLabel}
+                                  </Tag>
+                                  {entry.code} · 事项 {entry.itemId} · {entry.entityId}
+                                </p>
+                                <p className="muted small">{entry.message}</p>
+                                <p className="muted small">关闭：{entry.closeHint}</p>
+                              </div>
+                            ))}
+                          </ShiftSection>
+                        ) : null}
+
+                        {shift.report.findings.total > 0 ? (
+                          <ShiftSection
+                            title="开放发现"
+                            kept={shift.report.findings.kept}
+                            total={shift.report.findings.total}
+                            truncationText={shift.report.findings.truncationText}
+                          >
+                            {shift.report.findings.entries.map((entry) => (
+                              <p
+                                className="muted small"
+                                key={`${entry.itemId}:${entry.findingId}`}
+                              >
+                                {entry.findingId} · 事项 {entry.itemId} · 条件{' '}
+                                {entry.criterionId} · {entry.findingStatus}
+                                <br />
+                                {entry.note}
+                              </p>
+                            ))}
+                          </ShiftSection>
+                        ) : null}
+
+                        {shift.report.inquiries.total > 0 ? (
+                          <ShiftSection
+                            title="开放问询"
+                            kept={shift.report.inquiries.kept}
+                            total={shift.report.inquiries.total}
+                            truncationText={shift.report.inquiries.truncationText}
+                          >
+                            {shift.report.inquiries.entries.map((entry) => (
+                              <p className="muted small" key={entry.inquiryId}>
+                                {entry.inquiryId} · {entry.scopeLabel} {entry.scopeIdText} ·{' '}
+                                {entry.blockingText}
+                                <br />
+                                {entry.question}
+                              </p>
+                            ))}
+                          </ShiftSection>
+                        ) : null}
+
+                        {shift.report.leases.total > 0 ? (
+                          <ShiftSection
+                            title="有效租约"
+                            kept={shift.report.leases.kept}
+                            total={shift.report.leases.total}
+                            truncationText={shift.report.leases.truncationText}
+                          >
+                            {shift.report.leases.entries.map((entry) => (
+                              <p className="muted small" key={`${entry.itemId}:${entry.leaseId}`}>
+                                {entry.itemId} · {entry.text}
+                              </p>
+                            ))}
+                          </ShiftSection>
+                        ) : null}
+
+                        {shift.report.after.total > 0 ? (
+                          <ShiftSection
+                            title="班次之后的提案"
+                            kept={shift.report.after.kept}
+                            total={shift.report.after.total}
+                            truncationText={shift.report.after.truncationText}
+                          >
+                            {shift.report.after.entries.map((entry) => (
+                              <p className="muted small" key={entry.proposalId}>
+                                {entry.proposalId} · {entry.status} · 变更集 {entry.planId} · 基线{' '}
+                                {entry.baselineRevision} · 提出于 {entry.projectRevision} ·{' '}
+                                {entry.appliedRevisionText}
+                              </p>
+                            ))}
+                          </ShiftSection>
+                        ) : null}
+
+                        <ShiftSection
+                          title="closeout（只提示可逆命令）"
+                          kept={shift.report.closeout.kept}
+                          total={shift.report.closeout.total}
+                          truncationText={shift.report.closeout.truncationText}
+                        >
+                          {shift.report.closeout.entries.length === 0 ? (
+                            <p className="muted small">（没有 closeout 提示）</p>
+                          ) : (
+                            shift.report.closeout.entries.map((entry) => (
+                              <div key={entry.code}>
+                                <p className="muted small">
+                                  <Tag tone="neutral">{entry.codeLabel}</Tag>
+                                  {entry.message}
+                                </p>
+                                {entry.commands.length > 0 ? (
+                                  <ul>
+                                    {entry.commands.map((command) => (
+                                      <li key={command}>
+                                        <code>{command}</code>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : null}
+                                <p className="muted small">{entry.commandNote}</p>
+                              </div>
+                            ))
+                          )}
+                        </ShiftSection>
+
+                        {shift.report.truncations.length > 0 ? (
+                          <div className="notice notice-warn">
+                            <b>回执已截断（显式）</b>
+                            <ul>
+                              {shift.report.truncations.map((entry) => (
+                                <li key={entry.key}>{entry.text}</li>
+                              ))}
+                            </ul>
+                            <p className="muted small">截断只影响展示；计数来自全量投影。</p>
+                          </div>
+                        ) : null}
+                      </>
+                    ) : null}
+                  </>
+                )}
+              </section>
+            ) : null}
+
             {tab === 'draft' ? (
               <section className="version-panel">
                 <div className="version-panel-head">
@@ -6145,6 +6711,31 @@ export function VersionsPage({
         />
       ) : null}
     </>
+  );
+}
+
+/** 班次分节的统一外壳：只显示 core 给出的 kept / total 与截断说明。 */
+function ShiftSection({
+  title,
+  kept,
+  total,
+  truncationText,
+  children,
+}: {
+  title: string;
+  kept: number;
+  total: number;
+  truncationText: string | null;
+  children: ReactNode;
+}) {
+  return (
+    <div className="version-accept-gaps">
+      <span>
+        {title} · {kept}/{total}
+      </span>
+      {children}
+      {truncationText ? <p className="muted small">{truncationText}</p> : null}
+    </div>
   );
 }
 
