@@ -102,8 +102,10 @@ node packages/cli/bin/rdhub.mjs reality context <版本> --limit 5
 node packages/cli/bin/rdhub.mjs reality propose --from reality-draft.json
 node packages/cli/bin/rdhub.mjs work assign <事项> --json > assignment.json
 node packages/cli/bin/rdhub.mjs work submit <事项> --from result.json
+node packages/cli/bin/rdhub.mjs round start <事项> --intent "排查登录失败" --reason "用户反馈"
 node packages/cli/bin/rdhub.mjs round open <事项> --intent "排查登录失败" --reason "用户反馈"
 node packages/cli/bin/rdhub.mjs round show <事项> --json
+node packages/cli/bin/rdhub.mjs round finish <事项> --from result.json --summary "登录已修复" --reason "已验证"
 node packages/cli/bin/rdhub.mjs round close <事项> --summary "登录已修复" --reason "已验证"
 node packages/cli/bin/rdhub.mjs policy <版本>
 node packages/cli/bin/rdhub.mjs policy record <版本> --require require_check --reason "本版本完成标准"
@@ -1204,7 +1206,12 @@ node packages/cli/bin/rdhub.mjs round start <事项> --intent "排查登录失�
 node packages/cli/bin/rdhub.mjs round show <事项>
 node packages/cli/bin/rdhub.mjs round show <事项> --json
 
-# 3. 结束回合：只追加 round.closed，窗口由 roundId 配对固定；没有开放回合时拒绝
+# 3. 收口提案：submission/v1 结果 + close_round 合成一条 record_proposal；
+#    --dry-run 只校验与预演，批准并应用后提交事实与 round.closed 同时出现
+node packages/cli/bin/rdhub.mjs round finish <事项> \
+  --from result.json --summary "登录已修复" --reason "已验证"
+
+# 4. 或直接结束回合：只追加 round.closed，窗口由 roundId 配对固定；没有开放回合时拒绝
 node packages/cli/bin/rdhub.mjs round close <事项> --summary "登录已修复" --reason "已验证"
 ```
 
@@ -1227,13 +1234,22 @@ node packages/cli/bin/rdhub.mjs round close <事项> --summary "登录已修复"
   契约与 `ack`、收工草案、作业单 / 提交合同仍各自独立：`round open` / `round close` 不写契约、
   不生成收工草案、不完成事项，也不产生 `work` 裁决或 handoff。
   `handoff/v1` 与 `assignment/v1` 的 `round` 分节只是读取 `round/v1` 的当前 / 上一回合与遗留项。
-- **Agent 面**：MCP 回合工具只有 `round_context`（只读，与 `round show` 同源）与
-  `propose_round_close`（只写一条 `record_proposal`，内嵌 `close_round`；不批准、不应用、
-  不执行）。批准并应用后才出现 `round.closed`。
-- **已知缺口**：Web 只有事项详情的推进回合分节（开启 / 关闭表单），没有收口提案入口；
-  CLI 没有 `round propose`，`round show` 也不暴露 `--limit`（MCP 才有）。
+- **回合包与收口提案**：`round start` 输出的 `round-start/v1` 是只读投影，不是作业单：
+  它只把回合 id、契约状态、作业单裁决、阻断原因、提交操作数与下一步命令收成定长切片，
+  完整明细仍看 `round show`。`round finish` / `propose_round_finish` 只把「提交结果 + 关闭」
+  合成一条 `record_proposal`；`propose_round_close` 只把关闭结论成案。一条提案是一个
+  **审查批次**，不是验收结论。批准并应用后才会出现提交事实与 `round.closed`。关闭回合
+  只是结束工作事实窗口，**不是完成事项**：完成仍要过验收门禁与 `complete_node`。
+- **Agent 面**：MCP 回合工具为 `round_context`（只读，与 `round show` 同源）、
+  `round_start`（无开放回合时写 `open_round`，已有开放回合只读；不写契约）、
+  `propose_round_close`（只写一条 `record_proposal`，内嵌 `close_round`）与
+  `propose_round_finish`（把 `submission/v1` 提交命令与 `close_round` 合成一条提案）。
+  四个工具都不批准、不应用、不执行内嵌命令；批准并应用后才出现对应事实。
+- **已知缺口**：Web 事项详情有推进回合分节与收口提案预演 / 提交，但只提交一条
+  `record_proposal`，批准与应用仍在预审提案页；CLI 没有通用 `round propose`，
+  `round show` 也不暴露 `--limit`（MCP 才有）。
 
-协议口径见 [实现决策](docs/实现决策.md) §59。
+协议口径见 [实现决策](docs/实现决策.md) §59、§60。
 
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
@@ -1299,6 +1315,10 @@ node packages/cli/bin/rdhub.mjs mcp --project <项目 id 或名称>
 | 提案 | `propose_reality` | `draft`、`dryRun?` | 工程现实草案 `reality-draft/v1` 只落一条提案；不批准、不应用、不暴露裁决入口 |
 | 只读 | `work_assignment` | `item`、`limit?` | 作业单 `assignment/v1`：brief / work / verification / capture 定长切片 + 提交合同；不写库 |
 | 提案 | `propose_submission` | `item`、`submission`、`dryRun?` | 作业提交 `submission/v1` 只落一条提案；不批准、不应用、不执行内嵌命令 |
+| 只读 | `round_context` | `item`、`limit?` | 回合上下文 `round/v1`：当前开放 / 最近关闭、窗口计数与租约 / 契约 / 作业单 / 收尾上下文切片；不写库 |
+| 安全写 | `round_start` | `item`、`intent?`、`reason?`、`limit?` | 开局包 `round-start/v1`；无开放回合时写 `open_round`，已有开放回合只读；不记契约、不批准、不应用 |
+| 提案 | `propose_round_close` | `item`、`summary`、`reason`、`proposalId?`、`planId?`、`intent?`、`expectedRevision?`、`dryRun?` | 只落一条 `record_proposal`（内嵌 `close_round`）；不批准、不应用 |
+| 提案 | `propose_round_finish` | `item`、`submission`、`summary`、`reason?`、`proposalId?`、`planId?`、`intent?`、`expectedRevision?`、`dryRun?` | `submission/v1` 提交命令 + `close_round` 合成一条提案；不批准、不应用、不执行内嵌命令 |
 | 只读 | `delegation_context` | 无 | 委派授权上下文 `delegation/v1`：当前授权 / 上限 / 预算 / 代批历史 / 不可代批命令；不记录或撤销授权 |
 | 只读 | `decision_context` | `target?`、`version?`、`limit?` | 决定简报 `decision-context/v1`：目标 / 事实（稳定引用）/ 可逆与不可逆选项 / 推荐 / 既有决定 / 开放问询与提案 / 草案合同 / 截断；不写库 |
 | 提案 | `propose_decision` | `draft`、`dryRun?` | 把 `decision-draft/v1` 转成一条 `record_proposal`（内嵌 `record_decision`）；只成案，不批准、不应用、不裁决 |
