@@ -18,6 +18,7 @@ import { DevelopmentPage } from './pages/Development';
 import { EvolutionPage } from './pages/Evolution';
 import { GoalDetailPage } from './pages/GoalDetail';
 import { InboxPage } from './pages/Inbox';
+import { CaseSessionPage } from './pages/CaseSession';
 import { ItemsPage } from './pages/Items';
 import { AskPage } from './pages/Ask';
 import { BriefPage } from './pages/Brief';
@@ -50,6 +51,7 @@ const DETAIL_PAGES = new Set<PageKey>([
   'planReview',
   'brief',
   'work',
+  'caseSession',
 ]);
 
 interface NavEntry {
@@ -750,6 +752,8 @@ export default function App() {
         return <MissionPage {...pageProps} />;
       case 'inbox':
         return <InboxPage {...pageProps} />;
+      case 'caseSession':
+        return <CaseSessionPage {...pageProps} />;
       case 'memory':
         return <MemoryPage {...pageProps} />;
       case 'ask':

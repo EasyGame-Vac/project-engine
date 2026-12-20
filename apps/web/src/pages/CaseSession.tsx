@@ -1,0 +1,1082 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  DomainError,
+  buildCase,
+  draftWorkVerdictPlan,
+  nextCase,
+  projectDecisions,
+  type Case,
+  type CaseDecisionSection,
+  type CaseFindingSection,
+  type CaseInquirySection,
+  type CaseOption,
+  type CaseOptionKey,
+  type CaseProposalSection,
+  type CaseRoundSection,
+  type CaseTargetKind,
+  type Command,
+  type FindingResolution,
+  type ProjectState,
+  type WorkVerdictAction,
+} from '@project-engine/core';
+import { PageHeader } from '../components/PageHeader';
+import { Tag } from '../components/Pills';
+import { formatDateTime } from '../lib/format';
+import type { PageKey } from '../pages';
+import {
+  answerInquiryCommand,
+  inquiryAnswerFormError,
+  inquiryAnsweredText,
+  inquiryScopeText,
+} from './inquiry';
+import { inboxErrorText, proposalActionCommand, proposalActionError } from './Inbox';
+import {
+  findingResolutionFormError,
+  findingResolutionLabel,
+  resolveFindingCommand,
+} from './findings';
+import { closeRoundCommand, roundCloseFormError } from './round';
+import { canWrite, type PageProps } from './shared';
+
+/**
+ * 判断会话：一次只处理一个 case/v1 案件。
+ *
+ * 边界：
+ * - 案件由 core 的 nextCase / buildCase 生成，页面不重算严重度、选项或推荐；
+ * - 每个按钮只把 core 选项翻译成既有命令，再经 onRunCommands 写入；
+ * - 打开页面只读，不写库；失败保留当前案件并显示固定 code。
+ */
+
+const TARGET_KIND_LABEL: Record<CaseTargetKind, string> = {
+  proposal: '提案',
+  inquiry: '问询',
+  finding: '发现',
+  decision: '决定',
+  round: '回合',
+};
+
+export interface CaseSessionInput {
+  reason: string;
+  /** answer-text 的自由回答正文。 */
+  answerText: string;
+  /** round-close 的回合摘要。 */
+  roundSummary: string;
+  /** work:redirect 的新目标。 */
+  workGoal: string;
+  /** resolve:deferred 的复核日期。 */
+  reviewAt: string;
+}
+
+export const EMPTY_CASE_SESSION_INPUT: CaseSessionInput = {
+  reason: '',
+  answerText: '',
+  roundSummary: '',
+  workGoal: '',
+  reviewAt: '',
+};
+
+/** 统一错误文案：DomainError / ApiError 都保留 code；批量失败保留已执行步数。 */
+export function caseErrorText(caught: unknown): string {
+  return inboxErrorText(caught);
+}
+
+/**
+ * 当前案件：给了 ref 就 buildCase，否则 nextCase。
+ * generatedAt 注入 project.updatedAt，与 CLI 同口径、同 revision 输出稳定。
+ */
+export function buildCaseSession(state: ProjectState, ref?: string | null): Case {
+  const generatedAt = state.project.updatedAt;
+  const target = ref?.trim() ?? '';
+  return target.length === 0
+    ? nextCase(state, { generatedAt })
+    : buildCase(state, target, { generatedAt });
+}
+
+/** 空态说明；正常案件返回 null。 */
+export function caseEmptyText(judgement: Case): string | null {
+  return judgement.status === 'empty' ? (judgement.note ?? '没有待判断事实') : null;
+}
+
+/** 该选项是否会写入命令；open / hold 只读。 */
+export function caseOptionWrites(option: CaseOption): boolean {
+  return option.command !== null && option.key !== 'open' && option.key !== 'hold';
+}
+
+/** 需要理由的写选项；批准是唯一理由可选的写选项。 */
+export function caseOptionReasonRequired(option: CaseOption): boolean {
+  return caseOptionWrites(option) && option.key !== 'approve';
+}
+
+/** 按钮禁用提示：缺哪些输入才能执行；齐全时为 null。 */
+export function caseOptionRequirementText(
+  option: CaseOption,
+  input: CaseSessionInput,
+): string | null {
+  if (!caseOptionWrites(option)) return null;
+  const missing: string[] = [];
+  if (caseOptionReasonRequired(option) && input.reason.trim().length === 0) missing.push('理由');
+  if (option.key === 'answer-text' && input.answerText.trim().length === 0) {
+    missing.push('回答正文');
+  }
+  if (option.key === 'round-close' && input.roundSummary.trim().length === 0) {
+    missing.push('回合摘要');
+  }
+  if (option.key === 'work:redirect' && input.workGoal.trim().length === 0) {
+    missing.push('新目标');
+  }
+  return missing.length === 0 ? null : `需要${missing.join('、')}`;
+}
+
+/**
+ * 本地输入校验：只复用既有表单校验，不替代命令层。
+ * 返回 null 表示可以构造命令。
+ */
+export function caseOptionError(
+  state: ProjectState,
+  judgement: Case,
+  option: CaseOption,
+  input: CaseSessionInput,
+): string | null {
+  if (!caseOptionWrites(option)) return null;
+  const reason = input.reason.trim();
+
+  if (judgement.proposal !== null && (option.key === 'approve' || option.key === 'reject')) {
+    return proposalActionError(option.key, reason);
+  }
+
+  if (judgement.inquiry !== null && option.key.startsWith('answer:')) {
+    const index = Number(option.key.slice('answer:'.length));
+    return inquiryAnswerFormError(
+      { optionIndex: index, text: '', reason },
+      judgement.inquiry.options,
+    );
+  }
+  if (judgement.inquiry !== null && option.key === 'answer-text') {
+    return inquiryAnswerFormError(
+      { optionIndex: null, text: input.answerText, reason },
+      judgement.inquiry.options,
+    );
+  }
+
+  if (judgement.finding !== null && option.key.startsWith('resolve:')) {
+    return findingResolutionFormError({
+      resolution: option.key.slice('resolve:'.length) as FindingResolution,
+      reason,
+      reviewAt: input.reviewAt,
+      evidenceId: '',
+      changeId: '',
+    });
+  }
+
+  if (judgement.decision !== null && option.key.startsWith('decide:')) {
+    if (reason.length === 0) return 'INVALID_ARGUMENT：裁决必须说明原因';
+    if (reason.length > 500) {
+      return `INVALID_ARGUMENT：裁决原因不能超过 500 字（当前 ${reason.length} 字）`;
+    }
+    const optionKey = option.key.slice('decide:'.length);
+    const record = projectDecisions(state).find(
+      (entry) => entry.decisionId === judgement.decision!.decisionId,
+    );
+    if (record === undefined || !record.options.some((entry) => entry.key === optionKey)) {
+      return `NODE_NOT_FOUND：决定选项不存在：${judgement.decision.decisionId} / ${optionKey}`;
+    }
+    if (record.status !== 'open') {
+      return `INVALID_TRANSITION：决定已${
+        record.status === 'resolved' ? '裁决' : '被取代'
+      }：不能再执行选项 ${optionKey}`;
+    }
+    return null;
+  }
+
+  if (judgement.round !== null) {
+    if (option.key === 'round-close') {
+      return roundCloseFormError({ summary: input.roundSummary, reason });
+    }
+    if (option.key.startsWith('work:')) {
+      if (reason.length === 0) return 'INVALID_ARGUMENT：最终裁决必须说明原因';
+      if (option.key === 'work:redirect' && input.workGoal.trim().length === 0) {
+        return 'INVALID_ARGUMENT：改向必须给出新目标（goal）';
+      }
+    }
+  }
+
+  if (caseOptionReasonRequired(option) && reason.length === 0) {
+    return 'INVALID_ARGUMENT：该选项必须填写理由';
+  }
+  return null;
+}
+
+/**
+ * 把 core 选项翻译成既有命令。
+ *
+ * 只按 option.key 分派，不重新决定选项是否存在、顺序或推荐；
+ * 不可执行（open / hold / command === null）返回空数组。
+ */
+export function caseOptionCommand(
+  state: ProjectState,
+  judgement: Case,
+  option: CaseOption,
+  input: CaseSessionInput,
+): Command[] {
+  if (!caseOptionWrites(option)) return [];
+  const reason = input.reason.trim();
+
+  if (judgement.proposal !== null) {
+    if (option.key !== 'approve' && option.key !== 'reject') {
+      throw new Error(`INVALID_ARGUMENT：提案案件不支持选项 ${option.key}`);
+    }
+    return [proposalActionCommand(judgement.proposal.proposalId, option.key, reason)];
+  }
+
+  if (judgement.inquiry !== null) {
+    if (option.key === 'answer-text') {
+      return [
+        answerInquiryCommand(judgement.inquiry.inquiryId, {
+          optionIndex: null,
+          text: input.answerText,
+          reason,
+        }),
+      ];
+    }
+    if (option.key.startsWith('answer:')) {
+      const index = Number(option.key.slice('answer:'.length));
+      if (!Number.isInteger(index)) {
+        throw new Error(`INVALID_ARGUMENT：选项下标不是整数：${option.key}`);
+      }
+      return [
+        answerInquiryCommand(judgement.inquiry.inquiryId, {
+          optionIndex: index,
+          text: '',
+          reason,
+        }),
+      ];
+    }
+    throw new Error(`INVALID_ARGUMENT：问询案件不支持选项 ${option.key}`);
+  }
+
+  if (judgement.finding !== null) {
+    if (!option.key.startsWith('resolve:')) {
+      throw new Error(`INVALID_ARGUMENT：发现案件不支持选项 ${option.key}`);
+    }
+    return [
+      resolveFindingCommand(judgement.finding.findingId, {
+        resolution: option.key.slice('resolve:'.length) as FindingResolution,
+        reason,
+        reviewAt: input.reviewAt,
+        evidenceId: '',
+        changeId: '',
+      }),
+    ];
+  }
+
+  if (judgement.decision !== null) {
+    if (!option.key.startsWith('decide:')) {
+      throw new Error(`INVALID_ARGUMENT：决定案件不支持选项 ${option.key}`);
+    }
+    const optionKey = option.key.slice('decide:'.length);
+    const record = projectDecisions(state).find(
+      (entry) => entry.decisionId === judgement.decision!.decisionId,
+    );
+    const decisionOption = record?.options.find((entry) => entry.key === optionKey);
+    if (record === undefined || decisionOption === undefined) {
+      throw new DomainError(
+        'NODE_NOT_FOUND',
+        `决定选项不存在：${judgement.decision.decisionId} / ${optionKey}`,
+      );
+    }
+    if (record.status !== 'open') {
+      throw new DomainError(
+        'INVALID_TRANSITION',
+        `决定已${record.status === 'resolved' ? '裁决' : '被取代'}：不能再执行选项 ${optionKey}`,
+      );
+    }
+    return [
+      {
+        type: 'resolve_decision',
+        decisionId: record.decisionId,
+        optionKey,
+        reason,
+      },
+      ...decisionOption.commands,
+    ];
+  }
+
+  if (judgement.round !== null) {
+    if (option.key === 'round-close') {
+      return [
+        closeRoundCommand(judgement.round.itemId, {
+          summary: input.roundSummary,
+          reason,
+        }),
+      ];
+    }
+    if (option.key.startsWith('work:')) {
+      const verdict = option.key.slice('work:'.length) as WorkVerdictAction;
+      if (verdict !== 'accept' && verdict !== 'rework' && verdict !== 'redirect') {
+        throw new Error(`INVALID_ARGUMENT：未知裁决：${option.key}`);
+      }
+      return draftWorkVerdictPlan(state, judgement.round.itemId, {
+        verdict,
+        reason,
+        ...(verdict === 'redirect' ? { goal: input.workGoal.trim() } : {}),
+      });
+    }
+    throw new Error(`INVALID_ARGUMENT：回合案件不支持选项 ${option.key}`);
+  }
+
+  throw new Error(`INVALID_ARGUMENT：案件没有可执行的选项 ${option.key}`);
+}
+
+/** 不可逆操作的 dry-run 摘要；真正执行前必须先展示。 */
+export interface CaseDryRunSummary {
+  commands: string[];
+  note: string;
+}
+
+export function caseOptionDryRun(
+  judgement: Case,
+  option: CaseOption,
+  commands: readonly Command[],
+): CaseDryRunSummary {
+  if (judgement.proposal !== null && option.key === 'approve') {
+    const proposal = judgement.proposal;
+    return {
+      commands:
+        proposal.commands.length === 0
+          ? ['（提案没有命令）']
+          : proposal.commands.map(
+              (command) =>
+                `${command.index + 1}. [${command.type}]${
+                  command.irreversible ? '（不可逆）' : ''
+                } ${command.summary}`,
+            ),
+      note: `批准只记录批准，不会应用这些命令；应用仍是独立动作（rdhub plan apply ${proposal.proposalId}）。${
+        proposal.commandTruncated ? '命令摘要已截断。' : ''
+      }`,
+    };
+  }
+  return {
+    commands: commands.map(
+      (command, index) => `${index + 1}. [${command.type}] ${JSON.stringify(command)}`,
+    ),
+    note: '确认后只提交这一批命令；失败会保留当前案件。',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 只读分节：字段全部原样来自 case/v1
+// ---------------------------------------------------------------------------
+
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <span>
+      <span className="muted small">{label}：</span>
+      {children}
+    </span>
+  );
+}
+
+function ProposalPanel({ proposal }: { proposal: CaseProposalSection }) {
+  return (
+    <section className="inbox-group">
+      <header className="inbox-group-head">
+        <h2>提案</h2>
+        <code>{proposal.factId}</code>
+      </header>
+      <p>{proposal.reason}</p>
+      <div className="brief-meta">
+        <Field label="意图">{proposal.intent ?? '（未记录）'}</Field>
+        <Field label="状态">
+          {proposal.status}
+          {proposal.expired ? ' · 基线已过期' : ''}
+          {proposal.approvedNotApplied ? ' · 已批准未应用' : ''}
+        </Field>
+        <Field label="基线">revision {proposal.baselineRevision}</Field>
+        <Field label="记录于">revision {proposal.proposedRevision}</Field>
+        <Field label="当前">revision {proposal.currentRevision}</Field>
+        <Field label="记录时间">{formatDateTime(proposal.proposedAt)}</Field>
+      </div>
+      {proposal.approvedNotApplied ? (
+        <p className="notice notice-warn">
+          已批准未应用：应用是独立动作，请在变更审阅页或 CLI 执行 rdhub plan apply{' '}
+          {proposal.proposalId}。
+        </p>
+      ) : null}
+
+      <h4>
+        命令 {proposal.commands.length}/{proposal.commandTotal}
+        {proposal.commandTruncated ? '（已截断）' : ''}
+      </h4>
+      {proposal.commands.length === 0 ? (
+        <p className="muted small">（无）</p>
+      ) : (
+        <ol>
+          {proposal.commands.map((command) => (
+            <li key={command.factId}>
+              <code>{command.type}</code>
+              {command.irreversible ? <Tag tone="danger">不可逆</Tag> : null}
+              <span className="muted small"> {command.summary}</span>
+            </li>
+          ))}
+        </ol>
+      )}
+
+      <h4>
+        检查 blocking {proposal.checks.blocking} / warning {proposal.checks.warning} · 明细{' '}
+        {proposal.checks.kept}/{proposal.checks.total}
+        {proposal.checks.truncated ? '（已截断）' : ''}
+      </h4>
+      {proposal.checks.findings.length === 0 ? (
+        <p className="muted small">（无）</p>
+      ) : (
+        <ul>
+          {proposal.checks.findings.map((finding) => (
+            <li key={finding.factId} className={`inbox-entry is-${finding.severity}`}>
+              <Tag tone={finding.severity === 'blocking' ? 'danger' : 'warn'}>
+                {finding.severity}
+              </Tag>
+              <code>{finding.code}</code> {finding.message}
+              {finding.commandIndex === null ? null : (
+                <span className="muted small">（命令 {finding.commandIndex + 1}）</span>
+              )}
+              {finding.entityId === null ? null : (
+                <span className="muted small">（{finding.entityId}）</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <h4>
+        diff +{proposal.diff.added} ~{proposal.diff.updated} -{proposal.diff.removed}
+      </h4>
+      <p className="muted small">
+        {proposal.diff.facts.map((fact) => fact.factId).join(' / ') || '（无）'}
+      </p>
+    </section>
+  );
+}
+
+function InquiryPanel({ inquiry }: { inquiry: CaseInquirySection }) {
+  const answered = inquiryAnsweredText({ answer: inquiry.answer });
+  return (
+    <section className="inbox-group">
+      <header className="inbox-group-head">
+        <h2>问询</h2>
+        <code>{inquiry.factId}</code>
+      </header>
+      <p>{inquiry.question}</p>
+      <div className="brief-meta">
+        <Field label="状态">{inquiry.status}</Field>
+        <Field label="注意力">{inquiry.blocking ? '阻塞问询' : '非阻塞'}</Field>
+        <Field label="范围">
+          {inquiryScopeText({
+            scope: inquiry.scope,
+            scopeId: inquiry.scopeId,
+            scopeName: inquiry.scopeName,
+            staleScope: inquiry.staleScope,
+          })}
+        </Field>
+        <Field label="提问者">{inquiry.askedBy}</Field>
+        <Field label="提问 revision">{inquiry.askedRevision}</Field>
+        <Field label="提出时间">{formatDateTime(inquiry.askedAt)}</Field>
+        <Field label="年龄">
+          {inquiry.age === null ? '未知' : `${inquiry.age} 天`}
+        </Field>
+      </div>
+      {inquiry.options.length === 0 ? (
+        <p className="muted small">（没有选项）</p>
+      ) : (
+        <ol>
+          {inquiry.options.map((option) => (
+            <li key={option.factId}>
+              {option.index}. {option.label}
+              {option.tradeoff === null ? null : (
+                <span className="muted small">（{option.tradeoff}）</span>
+              )}
+              {option.recommended ? <Tag tone="accent">建议</Tag> : null}
+            </li>
+          ))}
+        </ol>
+      )}
+      <p className="muted small">
+        记录的建议下标：
+        {inquiry.recommendationIndex === null ? '无' : inquiry.recommendationIndex}
+      </p>
+      {answered === null ? null : <p className="notice notice-ok">已回答：{answered}</p>}
+    </section>
+  );
+}
+
+function FindingPanel({ finding }: { finding: CaseFindingSection }) {
+  return (
+    <section className="inbox-group">
+      <header className="inbox-group-head">
+        <h2>发现</h2>
+        <code>{finding.factId}</code>
+      </header>
+      <p>{finding.note}</p>
+      <div className="brief-meta">
+        <Field label="发现状态">{finding.findingStatus}</Field>
+        <Field label="处置状态">{finding.status}</Field>
+        <Field label="事项">{finding.itemId ?? '（无）'}</Field>
+        <Field label="条件">{finding.criterionId}</Field>
+        <Field label="kind">{finding.kind}</Field>
+        <Field label="记录 revision">{finding.recordedRevision}</Field>
+      </div>
+      <h4>
+        处置历史 {finding.resolutions.length}/{finding.resolutionTotal}
+        {finding.truncated ? '（已截断）' : ''}
+      </h4>
+      {finding.resolutions.length === 0 ? (
+        <p className="muted small">（无）</p>
+      ) : (
+        <ul>
+          {finding.resolutions.map((resolution) => (
+            <li key={resolution.factId}>
+              <code>{resolution.factId}</code>{' '}
+              {findingResolutionLabel(resolution.resolution)}
+              {resolution.reason === null ? null : `：${resolution.reason}`}
+              {resolution.reviewAt === null ? null : `（复核 ${resolution.reviewAt}）`}
+              <span className="muted small">
+                {' '}
+                r{resolution.projectRevision} · {resolution.actorType}:{resolution.actorId}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="muted small">处置只记录结论，不等于事项完成或验收通过。</p>
+    </section>
+  );
+}
+
+function DecisionPanel({ decision }: { decision: CaseDecisionSection }) {
+  return (
+    <section className="inbox-group">
+      <header className="inbox-group-head">
+        <h2>决定</h2>
+        <code>{decision.factId}</code>
+      </header>
+      <p>{decision.title ?? decision.question ?? decision.decisionId}</p>
+      {decision.title !== null && decision.question !== null ? (
+        <p className="muted small">{decision.question}</p>
+      ) : null}
+      <p>原因：{decision.reason}</p>
+      <div className="brief-meta">
+        <Field label="状态">{decision.status}</Field>
+        <Field label="记录推荐">{decision.recommendation ?? '无'}</Field>
+        <Field label="记录 revision">{decision.recordedRevision}</Field>
+        <Field label="基准 revision">{decision.baseRevision}</Field>
+        {decision.revisitWhen === null ? null : (
+          <Field label="回访条件">{decision.revisitWhen}</Field>
+        )}
+      </div>
+      <h4>
+        选项 {decision.options.length}/{decision.optionTotal}
+      </h4>
+      <ul>
+        {decision.options.map((option) => (
+          <li key={option.factId}>
+            <strong>{option.label}</strong> <code>{option.key}</code>
+            {option.recommended ? <Tag tone="accent">建议</Tag> : null}
+            {option.irreversible ? <Tag tone="danger">不可逆</Tag> : null}
+            <span className="muted small">
+              {' '}
+              · 命令 {option.commandCount} 条
+              {option.commandTypes.length === 0 ? '' : `（${option.commandTypes.join(' / ')}）`}
+            </span>
+            {option.tradeoff === null ? null : (
+              <div className="muted small">权衡：{option.tradeoff}</div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function RoundPanel({ round }: { round: CaseRoundSection }) {
+  return (
+    <section className="inbox-group">
+      <header className="inbox-group-head">
+        <h2>回合</h2>
+        <code>{round.factId}</code>
+      </header>
+      <p>{round.itemName}</p>
+      <div className="brief-meta">
+        <Field label="工作裁决">{round.verdict}</Field>
+        <Field label="回合">
+          {round.rounds.length}/{round.roundTotal}
+          {round.truncated ? '（已截断）' : ''}
+        </Field>
+        <Field label="开放回合">{round.openRound?.roundId ?? '无'}</Field>
+        <Field label="待回流">{round.pendingHandoffs.length}</Field>
+        <Field label="blocking 已确认">{round.blockingAcknowledged}</Field>
+        <Field label="blocking 未确认">{round.blockingUnacknowledged}</Field>
+      </div>
+      <p className="muted small">裁决理由：{round.verdictReason}</p>
+      {round.judgments.length === 0 ? (
+        <p className="muted small">（没有判断事实）</p>
+      ) : (
+        <ul>
+          {round.judgments.map((judgment) => (
+            <li key={judgment.factId} className="inbox-entry is-warning">
+              <code>{judgment.kind}</code> {judgment.message}
+              {judgment.acknowledged === null ? null : (
+                <Tag tone={judgment.acknowledged ? 'ok' : 'danger'}>
+                  {judgment.acknowledged ? '已确认' : '未确认'}
+                </Tag>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function AgendaPanel({ judgement }: { judgement: Case }) {
+  const agenda = judgement.agenda;
+  if (agenda === null) {
+    return (
+      <p className="muted small">判断台：不在议程中（没有可复用的严重度与关闭方式）。</p>
+    );
+  }
+  return (
+    <section className="inbox-group">
+      <header className="inbox-group-head">
+        <h2>判断台</h2>
+        <code>{agenda.factId}</code>
+      </header>
+      <div className="brief-meta">
+        <Field label="严重度">{agenda.severity}</Field>
+        <Field label="类型">{agenda.type}</Field>
+        <Field label="标题">{agenda.title}</Field>
+        <Field label="条目">
+          {agenda.kept}/{agenda.entryTotal}
+          {agenda.truncated ? '（已截断）' : ''}
+        </Field>
+      </div>
+      <ul>
+        {agenda.entries.map((entry) => (
+          <li key={entry.factId}>
+            <Tag tone={entry.severity === 'blocking' ? 'danger' : 'muted'}>
+              {entry.type} · {entry.severity}
+            </Tag>{' '}
+            {entry.message}
+            <div className="muted small">关闭：{entry.closeHint}</div>
+          </li>
+        ))}
+      </ul>
+      <p className="muted small">
+        判断台推荐：
+        {agenda.recommended === null
+          ? `无（${agenda.recommendationReason}）`
+          : `${agenda.recommended.label} → ${agenda.recommended.command}`}
+      </p>
+    </section>
+  );
+}
+
+function UnknownsPanel({ judgement }: { judgement: Case }) {
+  if (judgement.unknowns.length === 0) return null;
+  return (
+    <section className="inbox-group">
+      <header className="inbox-group-head">
+        <h2>未知</h2>
+        <span className="muted small">{judgement.unknowns.length} 项</span>
+      </header>
+      <ul>
+        {judgement.unknowns.map((unknown) => (
+          <li key={unknown.code}>
+            <code>{unknown.code}</code> {unknown.message}
+            {unknown.factIds.length === 0 ? null : (
+              <span className="muted small">（依据：{unknown.factIds.join(', ')}）</span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function openNavigation(
+  judgement: Case,
+  option: CaseOption,
+): { page: PageKey; nodeId?: string } | null {
+  if (option.key !== 'open') return null;
+  if (judgement.finding !== null) {
+    return judgement.finding.itemId === null
+      ? { page: 'inbox' }
+      : { page: 'itemDetail', nodeId: judgement.finding.itemId };
+  }
+  if (judgement.round !== null) return { page: 'work', nodeId: judgement.round.itemId };
+  if (judgement.decision !== null || judgement.inquiry !== null) return { page: 'inbox' };
+  return null;
+}
+
+export function CaseSessionPage({
+  workspace,
+  me,
+  query,
+  onQuery,
+  onNavigate,
+  onRunCommands,
+  selectedNodeId,
+}: PageProps) {
+  const state = workspace.service.state;
+  const writable = canWrite(me.role);
+  const [pinnedRef, setPinnedRef] = useState<string | null>(selectedNodeId ?? null);
+  const [input, setInput] = useState<CaseSessionInput>(EMPTY_CASE_SESSION_INPUT);
+  const [busyKey, setBusyKey] = useState<CaseOptionKey | null>(null);
+  const [pending, setPending] = useState<{
+    option: CaseOption;
+    commands: Command[];
+    dryRun: CaseDryRunSummary;
+  } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPinnedRef(selectedNodeId ?? null);
+  }, [selectedNodeId]);
+
+  const result = useMemo<
+    { kind: 'ready'; judgement: Case } | { kind: 'error'; message: string }
+  >(() => {
+    try {
+      return { kind: 'ready', judgement: buildCaseSession(state, pinnedRef) };
+    } catch (caught) {
+      return { kind: 'error', message: caseErrorText(caught) };
+    }
+  }, [state, pinnedRef]);
+
+  const judgement = result.kind === 'ready' ? result.judgement : null;
+  const caseKey =
+    judgement === null
+      ? 'error'
+      : `${judgement.revision}:${judgement.target?.kind ?? 'empty'}:${
+          judgement.target?.id ?? ''
+        }`;
+
+  useEffect(() => {
+    setInput(EMPTY_CASE_SESSION_INPUT);
+    setPending(null);
+    setError(null);
+  }, [caseKey]);
+
+  const patchInput = (value: Partial<CaseSessionInput>) => {
+    setInput((current) => ({ ...current, ...value }));
+    setPending(null);
+    setError(null);
+  };
+
+  const run = (option: CaseOption, commands: readonly Command[]) => {
+    setBusyKey(option.key);
+    setError(null);
+    void (async () => {
+      try {
+        await onRunCommands(commands);
+        // 成功后工作区已刷新：清空输入并回到 nextCase，自动前进到下一条。
+        setInput(EMPTY_CASE_SESSION_INPUT);
+        setPending(null);
+        setPinnedRef(null);
+      } catch (caught) {
+        // 失败不前进：保留当前案件与输入，只展示固定 code。
+        setError(caseErrorText(caught));
+      } finally {
+        setBusyKey(null);
+      }
+    })();
+  };
+
+  const request = (option: CaseOption) => {
+    if (judgement === null || busyKey !== null || !writable) return;
+    const invalid = caseOptionError(state, judgement, option, input);
+    if (invalid !== null) {
+      setError(invalid);
+      return;
+    }
+    let commands: Command[];
+    try {
+      commands = caseOptionCommand(state, judgement, option, input);
+    } catch (caught) {
+      setError(caseErrorText(caught));
+      return;
+    }
+    if (commands.length === 0) {
+      setError('INVALID_ARGUMENT：该选项不写入任何命令');
+      return;
+    }
+    if (option.irreversible) {
+      setPending({
+        option,
+        commands,
+        dryRun: caseOptionDryRun(judgement, option, commands),
+      });
+      return;
+    }
+    run(option, commands);
+  };
+
+  return (
+    <>
+      <PageHeader
+        page="caseSession"
+        query={query}
+        onQuery={onQuery}
+        searchable={false}
+        note={judgement === null ? undefined : `revision ${judgement.revision}`}
+        actions={
+          pinnedRef === null ? undefined : (
+            <button type="button" className="ghost" onClick={() => setPinnedRef(null)}>
+              下一条
+            </button>
+          )
+        }
+      />
+
+      <div className="page-body inbox-page">
+        {result.kind === 'error' ? (
+          <p className="notice notice-warn">{result.message}</p>
+        ) : judgement === null ? null : judgement.status === 'empty' ? (
+          <section className="mission-empty">
+            <h2>没有待判断事实</h2>
+            <p className="muted">{caseEmptyText(judgement)}</p>
+            <p className="muted small">队列总数：{judgement.queueTotal}</p>
+          </section>
+        ) : (
+          <>
+            <section className="inbox-group">
+              <header className="inbox-group-head">
+                <h2>
+                  当前案件：
+                  {judgement.target === null
+                    ? '空'
+                    : `${TARGET_KIND_LABEL[judgement.target.kind]} ${judgement.target.id}`}
+                </h2>
+                <span className="muted small">
+                  {judgement.schemaVersion} · 队列 {judgement.queueTotal} ·{' '}
+                  {formatDateTime(judgement.generatedAt)}
+                </span>
+              </header>
+              <div className="brief-meta">
+                <Field label="状态">{judgement.status}</Field>
+                <Field label="项目">{judgement.projectId}</Field>
+                <Field label="revision">{judgement.revision}</Field>
+                {judgement.target === null ? null : (
+                  <Field label="目标">
+                    {judgement.target.kind}:{judgement.target.id}
+                  </Field>
+                )}
+              </div>
+              {judgement.recommendation === null ? (
+                <p className="muted small">保守建议：无</p>
+              ) : (
+                <div className="inbox-entry is-info">
+                  <strong>保守建议：{judgement.recommendation.label}</strong>
+                  <p>{judgement.recommendation.reason}</p>
+                  {judgement.recommendation.command === null ? null : (
+                    <code>{judgement.recommendation.command}</code>
+                  )}
+                  <div className="muted small">
+                    依据：{judgement.recommendation.factIds.join(', ') || '（无）'}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            <AgendaPanel judgement={judgement} />
+            {judgement.proposal === null ? null : (
+              <ProposalPanel proposal={judgement.proposal} />
+            )}
+            {judgement.inquiry === null ? null : (
+              <InquiryPanel inquiry={judgement.inquiry} />
+            )}
+            {judgement.finding === null ? null : (
+              <FindingPanel finding={judgement.finding} />
+            )}
+            {judgement.decision === null ? null : (
+              <DecisionPanel decision={judgement.decision} />
+            )}
+            {judgement.round === null ? null : <RoundPanel round={judgement.round} />}
+
+            <section className="inbox-group">
+              <header className="inbox-group-head">
+                <h2>处理</h2>
+                <span className="muted small">
+                  一次只提交一个选项；成功后自动取下一条
+                </span>
+              </header>
+
+              {!writable ? (
+                <p className="notice notice-warn">只读成员可以查看案件，但不能执行命令。</p>
+              ) : null}
+
+              <label className="field">
+                <span>
+                  理由
+                  {judgement.options.some(caseOptionReasonRequired) ? (
+                    <em className="required">（需要理由的选项必填）</em>
+                  ) : null}
+                </span>
+                <textarea
+                  rows={3}
+                  value={input.reason}
+                  disabled={busyKey !== null}
+                  placeholder="为什么这样判断…"
+                  onChange={(event) => patchInput({ reason: event.target.value })}
+                />
+              </label>
+
+              <ul className="inbox-entries">
+                {judgement.options.map((option) => {
+                  const writes = caseOptionWrites(option);
+                  const requirement = caseOptionRequirementText(option, input);
+                  const navigation = openNavigation(judgement, option);
+                  return (
+                    <li key={option.key} className="inbox-entry is-info">
+                      <div className="inbox-entry-head">
+                        <strong>{option.label}</strong>
+                        <code>{option.key}</code>
+                        {option.irreversible ? <Tag tone="danger">不可逆</Tag> : null}
+                        {option.humanOnly ? <Tag tone="warn">人专属</Tag> : null}
+                        {writes ? null : <Tag tone="muted">只读</Tag>}
+                      </div>
+                      <p className="inbox-entry-hint">{option.consequence}</p>
+                      {option.command === null ? null : (
+                        <p className="inbox-entry-hint">
+                          <code>{option.command}</code>
+                        </p>
+                      )}
+
+                      {option.key === 'answer-text' && writes ? (
+                        <label className="field">
+                          <span>回答正文</span>
+                          <textarea
+                            rows={2}
+                            value={input.answerText}
+                            disabled={busyKey !== null}
+                            onChange={(event) =>
+                              patchInput({ answerText: event.target.value })
+                            }
+                          />
+                        </label>
+                      ) : null}
+                      {option.key === 'round-close' && writes ? (
+                        <label className="field">
+                          <span>回合摘要</span>
+                          <textarea
+                            rows={2}
+                            value={input.roundSummary}
+                            disabled={busyKey !== null}
+                            onChange={(event) =>
+                              patchInput({ roundSummary: event.target.value })
+                            }
+                          />
+                        </label>
+                      ) : null}
+                      {option.key === 'work:redirect' && writes ? (
+                        <label className="field">
+                          <span>新目标</span>
+                          <input
+                            value={input.workGoal}
+                            disabled={busyKey !== null}
+                            onChange={(event) =>
+                              patchInput({ workGoal: event.target.value })
+                            }
+                          />
+                        </label>
+                      ) : null}
+                      {option.key === 'resolve:deferred' && writes ? (
+                        <label className="field">
+                          <span>复核日期（可选，YYYY-MM-DD）</span>
+                          <input
+                            value={input.reviewAt}
+                            disabled={busyKey !== null}
+                            onChange={(event) =>
+                              patchInput({ reviewAt: event.target.value })
+                            }
+                          />
+                        </label>
+                      ) : null}
+
+                      {writes ? (
+                        <div className="inbox-entry-actions">
+                          <button
+                            type="button"
+                            className={option.key === 'approve' ? 'primary' : 'ghost'}
+                            disabled={
+                              busyKey !== null ||
+                              !writable ||
+                              requirement !== null
+                            }
+                            title={requirement ?? undefined}
+                            onClick={() => request(option)}
+                          >
+                            {busyKey === option.key ? '提交中…' : option.label}
+                          </button>
+                          {requirement === null ? null : (
+                            <span className="muted small">{requirement}</span>
+                          )}
+                        </div>
+                      ) : navigation === null ? null : (
+                        <div className="inbox-entry-actions">
+                          <button
+                            type="button"
+                            className="ghost"
+                            onClick={() =>
+                              onNavigate(navigation.page, navigation.nodeId)
+                            }
+                          >
+                            打开
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+
+              {pending === null ? null : (
+                <div className="notice notice-warn">
+                  <strong>不可逆操作：{pending.option.label}</strong>
+                  <p>{pending.dryRun.note}</p>
+                  <ol>
+                    {pending.dryRun.commands.map((command, index) => (
+                      <li key={index}>
+                        <code>{command}</code>
+                      </li>
+                    ))}
+                  </ol>
+                  <div className="inbox-entry-actions">
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={busyKey !== null}
+                      onClick={() => run(pending.option, pending.commands)}
+                    >
+                      确认执行
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={busyKey !== null}
+                      onClick={() => setPending(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {error === null ? null : <p className="notice notice-warn">{error}</p>}
+            </section>
+
+            <UnknownsPanel judgement={judgement} />
+          </>
+        )}
+      </div>
+    </>
+  );
+}

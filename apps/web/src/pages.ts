@@ -7,6 +7,7 @@ export type PageKey =
   | 'versions'
   | 'mission'
   | 'inbox'
+  | 'caseSession'
   | 'memory'
   | 'ask'
   | 'goalDetail'
@@ -84,6 +85,15 @@ export const PAGES: readonly PageMeta[] = [
     icon: 'card',
     title: '判断台',
     subtitle: '跨版本待判断事实：按严重度分组，只读聚合',
+    tint: '#b45309',
+    group: 'work',
+  },
+  {
+    key: 'caseSession',
+    label: '判断会话',
+    icon: 'card',
+    title: '判断会话',
+    subtitle: '一次一个案件：同源于 case/v1，处理完自动前进',
     tint: '#b45309',
     group: 'work',
   },
