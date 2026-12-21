@@ -1,5 +1,9 @@
 import { containingVersionId } from './brief.js';
 import { changeOfEvent } from './changes.js';
+import {
+  deliveryDecisionOfEvent,
+  deliveryShipStatus,
+} from './delivery.js';
 import { DomainError } from './errors.js';
 import { findingResolutionOfEvent, projectFindings } from './findings.js';
 import { buildInquiries, type InquiryEntry } from './inquiry.js';
@@ -26,22 +30,32 @@ import type {
  * 增量包 catchup/v1：自某个 revision 以来「发生了什么」的只读投影。
  *
  * 只回答窗口 `(sinceRevision, currentRevision]` 内的增量：
- * - 固定分节顺序（work、judgment、acceptance、risk），固定 code；
+ * - 固定分节顺序（work、judgment、acceptance、risk、agent、delivery、promise），固定 code；
  * - 同一 `section + code + entityId` 合并一条，保留首末 revision；
  * - 读不懂的事件只计入 unknown，不推断语义；
  * - 不重算 inbox 的严重度或关闭方式：severity 是这里固定的注意力级别，
- *   nextStep 只搬运既有 CLI 命令。
+ *   next 只按固定优先级表搬运既有 CLI 出口。
  */
 export const CATCHUP_SCHEMA_VERSION = 'catchup/v1' as const;
 
 /** 固定分节顺序；后续分节只追加，不改变已有顺序。 */
-export type CatchupSection = 'work' | 'judgment' | 'acceptance' | 'risk';
+export type CatchupSection =
+  | 'work'
+  | 'judgment'
+  | 'acceptance'
+  | 'risk'
+  | 'agent'
+  | 'delivery'
+  | 'promise';
 
 export const CATCHUP_SECTIONS: readonly CatchupSection[] = [
   'work',
   'judgment',
   'acceptance',
   'risk',
+  'agent',
+  'delivery',
+  'promise',
 ];
 
 /** 注意力级别；只用于 next 排序，不是门禁。 */
@@ -125,11 +139,71 @@ export const CATCHUP_RISK_CODES: readonly CatchupRiskCode[] = [
   'risk_closed',
 ];
 
+/** agent 分节的固定 code：每个 actor 的每类动作一条。 */
+export type CatchupAgentCode =
+  | 'plan_proposed'
+  | 'plan_approved'
+  | 'plan_rejected'
+  | 'round_opened'
+  | 'round_closed'
+  | 'work_claimed'
+  | 'lease_released'
+  | 'change_recorded'
+  | 'verification_recorded'
+  | 'challenge_recorded';
+
+/** 固定 code 顺序即同一分节内的输出顺序。 */
+export const CATCHUP_AGENT_CODES: readonly CatchupAgentCode[] = [
+  'plan_proposed',
+  'plan_approved',
+  'plan_rejected',
+  'round_opened',
+  'round_closed',
+  'work_claimed',
+  'lease_released',
+  'change_recorded',
+  'verification_recorded',
+  'challenge_recorded',
+];
+
+/** delivery 分节的固定 code。 */
+export type CatchupDeliveryCode =
+  | 'ship_recorded'
+  | 'hold_recorded'
+  | 'ship_missing'
+  | 'ship_stale';
+
+/** 固定 code 顺序即同一分节内的输出顺序。 */
+export const CATCHUP_DELIVERY_CODES: readonly CatchupDeliveryCode[] = [
+  'ship_recorded',
+  'hold_recorded',
+  'ship_missing',
+  'ship_stale',
+];
+
+/** promise 分节的固定 code。 */
+export type CatchupPromiseCode =
+  | 'alignment_recorded'
+  | 'scope_changed'
+  | 'completion_policy_recorded'
+  | 'delegation_policy_recorded';
+
+/** 固定 code 顺序即同一分节内的输出顺序。 */
+export const CATCHUP_PROMISE_CODES: readonly CatchupPromiseCode[] = [
+  'alignment_recorded',
+  'scope_changed',
+  'completion_policy_recorded',
+  'delegation_policy_recorded',
+];
+
 export type CatchupCode =
   | CatchupWorkCode
   | CatchupJudgmentCode
   | CatchupAcceptanceCode
-  | CatchupRiskCode;
+  | CatchupRiskCode
+  | CatchupAgentCode
+  | CatchupDeliveryCode
+  | CatchupPromiseCode;
 
 /** 每个分节的固定 code 表。 */
 export const CATCHUP_CODES: Readonly<
@@ -139,10 +213,16 @@ export const CATCHUP_CODES: Readonly<
   judgment: CATCHUP_JUDGMENT_CODES,
   acceptance: CATCHUP_ACCEPTANCE_CODES,
   risk: CATCHUP_RISK_CODES,
+  agent: CATCHUP_AGENT_CODES,
+  delivery: CATCHUP_DELIVERY_CODES,
+  promise: CATCHUP_PROMISE_CODES,
 };
 
 /** next 最多条数：先看最需要关注的三条，完整增量仍在 entries 里。 */
 export const CATCHUP_NEXT_LIMIT = 3;
+
+/** agent 分节每条最多保留的 eventIds；超出时消息显式标注截断，计数不丢。 */
+export const CATCHUP_EVENT_IDS_LIMIT = 10;
 
 /**
  * 固定严重度映射：只表达注意力，不复刻 inbox 规则。
@@ -172,7 +252,59 @@ const CATCHUP_SEVERITY: Record<CatchupCode, CatchupSeverity> = {
   risk_disposed: 'info',
   risk_review_overdue: 'warning',
   risk_closed: 'info',
+  plan_proposed: 'info',
+  plan_approved: 'info',
+  plan_rejected: 'info',
+  round_opened: 'info',
+  round_closed: 'info',
+  work_claimed: 'info',
+  lease_released: 'info',
+  change_recorded: 'info',
+  verification_recorded: 'info',
+  challenge_recorded: 'info',
+  ship_recorded: 'info',
+  hold_recorded: 'warning',
+  ship_missing: 'blocking',
+  ship_stale: 'warning',
+  alignment_recorded: 'info',
+  scope_changed: 'warning',
+  completion_policy_recorded: 'info',
+  delegation_policy_recorded: 'info',
 };
+
+/** next 的一条固定优先级：severity → 分节顺序 → code 顺序。 */
+export interface CatchupNextPriority {
+  severity: CatchupSeverity;
+  section: CatchupSection;
+  code: CatchupCode;
+}
+
+/**
+ * next 的固定优先级表。
+ *
+ * 表由 severity、CATCHUP_SECTIONS 与各节 CATCHUP_CODES 机械生成：
+ * 先 severity，再分节，再 code；同一键内只按 lastRevision 倒序。
+ * 不在这里新增推荐语义，也不复制 inbox 规则。
+ */
+export const CATCHUP_NEXT_PRIORITY: readonly CatchupNextPriority[] = (() => {
+  const table: CatchupNextPriority[] = [];
+  for (const severity of CATCHUP_SEVERITIES) {
+    for (const section of CATCHUP_SECTIONS) {
+      for (const code of CATCHUP_CODES[section]) {
+        if (CATCHUP_SEVERITY[code] !== severity) continue;
+        table.push({ severity, section, code });
+      }
+    }
+  }
+  return table;
+})();
+
+const CATCHUP_NEXT_RANK: ReadonlyMap<string, number> = new Map(
+  CATCHUP_NEXT_PRIORITY.map((entry, index) => [
+    `${entry.section}\u0000${entry.code}`,
+    index,
+  ]),
+);
 
 /** 一条窗口内增量；id 即合并键 `section:code:entityId`。 */
 export interface CatchupEntry {
@@ -194,8 +326,13 @@ export interface CatchupEntry {
   nextStep: string;
 }
 
-/** next 条目与 entries 同构：优先级排序后的前几条。 */
-export type CatchupNext = CatchupEntry;
+/** next 条目：与 entries 同构，另给出 `command` / `todo` 恰好一个。 */
+export interface CatchupNext extends CatchupEntry {
+  /** 可执行且非不可逆的命令；没有时为 null。 */
+  command: string | null;
+  /** 没有可执行命令时的待办说明；有 command 时为 null。 */
+  todo: string | null;
+}
 
 /** 一个分节的截断结果；entries 为空时显式空数组。 */
 export interface CatchupSectionResult {
@@ -236,7 +373,7 @@ export interface Catchup {
   /** --version 过滤时为目标版本 id；否则 null。 */
   versionId: string | null;
   window: CatchupWindow;
-  /** 固定分节顺序 work、judgment、acceptance、risk。 */
+  /** 固定分节顺序 work、judgment、acceptance、risk、agent、delivery、promise。 */
   sections: Record<CatchupSection, CatchupSectionResult>;
   unknown: CatchupUnknown;
   /** 按严重度 / 分节 / code / lastRevision 取前 CATCHUP_NEXT_LIMIT 条。 */
@@ -281,18 +418,52 @@ interface CatchupCandidate {
   event: DomainEvent;
 }
 
-const SEVERITY_RANK: Record<CatchupSeverity, number> = {
-  blocking: 0,
-  warning: 1,
-  info: 2,
-};
+function nextRankOf(entry: Pick<CatchupEntry, 'section' | 'code'>): number {
+  return (
+    CATCHUP_NEXT_RANK.get(`${entry.section}\u0000${entry.code}`) ??
+    CATCHUP_NEXT_PRIORITY.length
+  );
+}
 
-const SECTION_RANK: Record<CatchupSection, number> = {
-  work: 0,
-  judgment: 1,
-  acceptance: 2,
-  risk: 3,
-};
+/** 已确立的不可逆 CLI 动作：next 永不把它们当推荐命令。 */
+const CATCHUP_IRREVERSIBLE_HINT = /\brdhub (?:complete|cancel|delete|reopen|apply)\b/;
+
+function isIrreversibleHint(text: string): boolean {
+  return CATCHUP_IRREVERSIBLE_HINT.test(text);
+}
+
+/** next 的提示先去掉不可逆命令，再决定 command / todo；不改分节里的原始提示。 */
+function safeNextStepOf(entry: CatchupEntry): string {
+  const segments = entry.nextStep
+    .split(/[；;]/)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0 && !isIrreversibleHint(segment));
+  return segments.length === 0
+    ? '由人在案件 / 判断台确认下一步'
+    : segments.join('；');
+}
+
+/** 只有第一段是完整、可执行且非不可逆的 rdhub 命令时才算 command。 */
+function commandOfNextStep(nextStep: string): string | null {
+  const first = nextStep.split('；')[0]?.trim() ?? '';
+  if (!first.startsWith('rdhub ')) return null;
+  if (/[<\[\]|]|\.\.\./.test(first)) return null;
+  if (isIrreversibleHint(first)) return null;
+  return first;
+}
+
+/** next 条目：command / todo 恰好一个非空，eventIds 独立复制。 */
+function nextEntryOf(entry: CatchupEntry): CatchupNext {
+  const nextStep = safeNextStepOf(entry);
+  const command = commandOfNextStep(nextStep);
+  return {
+    ...entry,
+    nextStep,
+    command,
+    todo: command === null ? nextStep : null,
+    eventIds: [...entry.eventIds],
+  };
+}
 
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -371,9 +542,9 @@ function nextStepOf(
   const ref = entityLabel(entityName, entityId);
   switch (code) {
     case 'item_completed':
-      return `rdhub brief ${ref}；如需返工：rdhub reopen ${ref} --reason <原因>`;
+      return `rdhub brief ${ref} 查看完成事实；返工由人决定：rdhub reopen ${ref} --reason <原因>`;
     case 'item_reopened':
-      return `rdhub brief ${ref} 查看返工范围；完成后 rdhub complete ${ref}`;
+      return `rdhub brief ${ref} 查看返工范围；完成后由人确认：rdhub complete ${ref}`;
     case 'item_cancelled':
       return `rdhub show ${entityId}`;
     case 'progress_regressed':
@@ -381,7 +552,7 @@ function nextStepOf(
     case 'proposal_pending':
       return `rdhub plan approve ${entityId} 或 rdhub plan reject ${entityId} --reason <原因>`;
     case 'proposal_approved':
-      return `rdhub plan apply ${entityId}`;
+      return `rdhub plan proposals 查看已批准提案；由人确认后应用：rdhub plan apply ${entityId}`;
     case 'proposal_rejected':
       return 'rdhub plan propose <计划文件> --reason <原因>';
     case 'proposal_applied':
@@ -393,7 +564,7 @@ function nextStepOf(
     case 'review_rejected':
       return `rdhub review ${ref}；修订后 rdhub review record ${ref} --verdict approve --reason <原因>`;
     case 'review_approved':
-      return `rdhub complete ${ref}`;
+      return `rdhub brief ${ref} 查看审查结论；完成由人确认：rdhub complete ${ref}`;
     case 'finding_resolved':
       return 'rdhub findings --status resolved';
     case 'criterion_reset':
@@ -414,6 +585,42 @@ function nextStepOf(
       return `rdhub risk dispose ${ref} accept|mitigate|watch --reason <原因> --review-at YYYY-MM-DD`;
     case 'risk_closed':
       return `rdhub show ${entityId}`;
+    case 'plan_proposed':
+      return 'rdhub plan proposals 查看待批准提案';
+    case 'plan_approved':
+      return 'rdhub plan proposals 查看已批准提案';
+    case 'plan_rejected':
+      return 'rdhub plan proposals 查看驳回原因';
+    case 'round_opened':
+      return 'rdhub inbox 查看开放回合';
+    case 'round_closed':
+      return 'rdhub inbox 查看回合摘要';
+    case 'work_claimed':
+      return 'rdhub work leases 查看有效租约';
+    case 'lease_released':
+      return 'rdhub work leases 查看租约状态';
+    case 'change_recorded':
+      return 'rdhub changes 查看最近改动';
+    case 'verification_recorded':
+      return 'rdhub inbox 查看验证结论';
+    case 'challenge_recorded':
+      return 'rdhub inbox 查看反证结论';
+    case 'ship_recorded':
+      return `rdhub delivery ${ref} 查看交付审查`;
+    case 'hold_recorded':
+      return `rdhub delivery ${ref} 查看交付审查；确认交付由人重新裁决：rdhub delivery record ${ref} ship --reason <原因>`;
+    case 'ship_missing':
+      return `rdhub delivery ${ref} 查看交付审查；由人裁决：rdhub delivery record ${ref} ship|hold --reason <原因>`;
+    case 'ship_stale':
+      return `rdhub delivery ${ref} 查看交付审查；针对当前 revision 重新裁决：rdhub delivery record ${ref} ship|hold --reason <原因>`;
+    case 'alignment_recorded':
+      return `rdhub align ${ref} 查看对账；修订：rdhub align record <文件>`;
+    case 'scope_changed':
+      return `rdhub scope ${ref} 查看范围决定；需要调整：rdhub scope record ${ref} --from <文件>`;
+    case 'completion_policy_recorded':
+      return `rdhub policy ${ref} 查看完成策略`;
+    case 'delegation_policy_recorded':
+      return 'rdhub authority 查看委派授权';
   }
 }
 
@@ -920,6 +1127,201 @@ function classifyRisk(
   }
 }
 
+// ---------------------------------------------------------------------------
+// agent：只按 actorId + action 归组，不评价做得对不对
+// ---------------------------------------------------------------------------
+
+const AGENT_ACTION_LABEL: Readonly<Record<CatchupAgentCode, string>> = {
+  plan_proposed: '提出计划',
+  plan_approved: '批准计划',
+  plan_rejected: '驳回计划',
+  round_opened: '开启回合',
+  round_closed: '关闭回合',
+  work_claimed: '认领工作',
+  lease_released: '交还租约',
+  change_recorded: '记录改动',
+  verification_recorded: '记录验证',
+  challenge_recorded: '记录反证',
+};
+
+/** agent 条目只有 actor id：没有既有名称投影时不猜名字。 */
+function agentCandidate(event: DomainEvent, code: CatchupAgentCode): CatchupCandidate {
+  const actorId = event.actorId.trim();
+  return {
+    section: 'agent',
+    code,
+    entityId: actorId.length === 0 ? 'unknown' : actorId,
+    entityName: null,
+    message: AGENT_ACTION_LABEL[code],
+    versionId: null,
+    event,
+  };
+}
+
+/** Agent 活动：只把窗口内事件按 actor 与动作归组，不判断好坏。 */
+function classifyAgent(event: DomainEvent): CatchupCandidate[] {
+  switch (event.type) {
+    case 'plan.proposed':
+      return [agentCandidate(event, 'plan_proposed')];
+    case 'plan.approved':
+      return [agentCandidate(event, 'plan_approved')];
+    case 'plan.rejected':
+      return [agentCandidate(event, 'plan_rejected')];
+    case 'round.opened':
+      return [agentCandidate(event, 'round_opened')];
+    case 'round.closed':
+      return [agentCandidate(event, 'round_closed')];
+    case 'work.claimed':
+      return [agentCandidate(event, 'work_claimed')];
+    case 'work.lease_released':
+      return [agentCandidate(event, 'lease_released')];
+    case 'change.recorded':
+      return [agentCandidate(event, 'change_recorded')];
+    case 'verification.recorded':
+      return [agentCandidate(event, 'verification_recorded')];
+    case 'challenge.recorded':
+      return [agentCandidate(event, 'challenge_recorded')];
+    default:
+      return [];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// delivery：裁决事件照实记录；缺失 / 过期只看窗口内的版本级写入
+// ---------------------------------------------------------------------------
+
+function classifyDelivery(state: ProjectState, event: DomainEvent): CatchupCandidate[] {
+  const record = deliveryDecisionOfEvent(event);
+  if (record === null || record.versionId === null || record.decision === null) return [];
+  const versionId = record.versionId;
+  const name = state.versions[versionId]?.name ?? null;
+  const label = entityLabel(name, versionId);
+  const reason = record.reason === null ? '' : `：${record.reason}`;
+  return [
+    {
+      section: 'delivery',
+      code: record.decision === 'ship' ? 'ship_recorded' : 'hold_recorded',
+      entityId: versionId,
+      entityName: name,
+      message: `版本「${label}」记录交付 ${record.decision}${reason}`,
+      versionId,
+      event,
+    },
+  ];
+}
+
+/**
+ * 事件涉及的版本：事件挂在版本实体上，或 payload 明确带 versionId / versionIds。
+ *
+ * 只认这些确定性字段，不从事项反推版本；delivery.recorded 是裁决本身，
+ * 在计算「版本级写入」时单独排除，避免一条 ship 立刻把自己判成 stale。
+ */
+function versionIdsOfEvent(state: ProjectState, event: DomainEvent): string[] {
+  const ids = new Set<string>();
+  if (event.nodeId !== null && state.versions[event.nodeId] !== undefined) {
+    ids.add(event.nodeId);
+  }
+  const single = nonEmptyText(event.payload['versionId']);
+  if (single !== null) ids.add(single);
+  const many = event.payload['versionIds'];
+  if (Array.isArray(many)) {
+    for (const value of many) {
+      const id = nonEmptyText(value);
+      if (id !== null) ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
+// ---------------------------------------------------------------------------
+// promise：对账、范围决定与两类策略
+// ---------------------------------------------------------------------------
+
+function classifyPromise(state: ProjectState, event: DomainEvent): CatchupCandidate[] {
+  switch (event.type) {
+    case 'alignment.recorded': {
+      const versionId = nonEmptyText(event.payload['versionId']);
+      if (versionId === null) return [];
+      const name = state.versions[versionId]?.name ?? null;
+      const alignmentId = nonEmptyText(event.payload['alignmentId']);
+      return [
+        {
+          section: 'promise',
+          code: 'alignment_recorded',
+          entityId: versionId,
+          entityName: name,
+          message: `版本「${entityLabel(name, versionId)}」记录对账${
+            alignmentId === null ? '' : ` ${alignmentId}`
+          }`,
+          versionId,
+          event,
+        },
+      ];
+    }
+    case 'scope.changed': {
+      const versionId = nonEmptyText(event.payload['versionId']);
+      if (versionId === null) return [];
+      const name = state.versions[versionId]?.name ?? null;
+      const targetKind = nonEmptyText(event.payload['targetKind']);
+      const targetId = nonEmptyText(event.payload['targetId']);
+      const resolution = nonEmptyText(event.payload['resolution']);
+      return [
+        {
+          section: 'promise',
+          code: 'scope_changed',
+          entityId: versionId,
+          entityName: name,
+          message: `版本「${entityLabel(name, versionId)}」范围决定${
+            targetKind === null || targetId === null
+              ? ''
+              : ` ${targetKind}:${targetId}`
+          }${resolution === null ? '' : ` → ${resolution}`}`,
+          versionId,
+          event,
+        },
+      ];
+    }
+    case 'completion.policy_recorded': {
+      const versionId = nonEmptyText(event.payload['versionId']);
+      if (versionId === null) return [];
+      const name = state.versions[versionId]?.name ?? null;
+      const requirements = event.payload['requirements'];
+      return [
+        {
+          section: 'promise',
+          code: 'completion_policy_recorded',
+          entityId: versionId,
+          entityName: name,
+          message: `版本「${entityLabel(name, versionId)}」记录完成策略${
+            Array.isArray(requirements) ? `（${requirements.length} 条要求）` : ''
+          }`,
+          versionId,
+          event,
+        },
+      ];
+    }
+    case 'delegation.policy_recorded': {
+      const policyId = nonEmptyText(event.payload['policyId']);
+      const grants = event.payload['grants'];
+      return [
+        {
+          section: 'promise',
+          code: 'delegation_policy_recorded',
+          entityId: state.project.id,
+          entityName: state.project.name,
+          message: `项目记录委派策略${policyId === null ? '' : ` ${policyId}`}${
+            Array.isArray(grants) ? `：授权 ${grants.length} 项` : ''
+          }`,
+          versionId: null,
+          event,
+        },
+      ];
+    }
+    default:
+      return [];
+  }
+}
+
 /**
  * 构建增量包。
  *
@@ -1019,6 +1421,10 @@ export function buildCatchup(
   const groups = new Map<string, CatchupGroup>();
   const classified = new Set<string>();
   const unclassifiedTypes = new Set<string>();
+  /** 窗口内每个版本最后一次版本级写入；delivery.recorded 是裁决本身，不计入。 */
+  const latestVersionWrite = new Map<string, DomainEvent>();
+  /** 窗口内每个版本最后一次版本级活动（含交付裁决），只用于判断 ship_missing。 */
+  const latestVersionActivity = new Map<string, DomainEvent>();
 
   const add = (candidate: CatchupCandidate): void => {
     classified.add(candidate.event.eventId);
@@ -1061,13 +1467,77 @@ export function buildCatchup(
     for (const acceptance of acceptances) add(acceptance);
     const riskCandidates = classifyRisk(state, event, riskContext, today);
     for (const riskCandidate of riskCandidates) add(riskCandidate);
+    const agentCandidates = classifyAgent(event);
+    for (const agentCandidate of agentCandidates) add(agentCandidate);
+    const deliveryCandidates = classifyDelivery(state, event);
+    for (const deliveryCandidate of deliveryCandidates) add(deliveryCandidate);
+    const promiseCandidates = classifyPromise(state, event);
+    for (const promiseCandidate of promiseCandidates) add(promiseCandidate);
+
+    const versionIds = versionIdsOfEvent(state, event);
+    if (event.type !== 'delivery.recorded') {
+      for (const versionId of versionIds) {
+        keepLater(latestVersionWrite, versionId, event);
+      }
+    }
+    for (const versionId of versionIds) {
+      keepLater(latestVersionActivity, versionId, event);
+    }
+
     if (
       work === null &&
       judgments.length === 0 &&
       acceptances.length === 0 &&
-      riskCandidates.length === 0
+      riskCandidates.length === 0 &&
+      agentCandidates.length === 0 &&
+      deliveryCandidates.length === 0 &&
+      promiseCandidates.length === 0
     ) {
       unclassifiedTypes.add(event.type);
+    }
+  }
+
+  // 有版本级活动才谈得上「缺 ship」；有版本级写入才谈得上「ship 过期」。
+  // 没有 ship 时只报 ship_missing，绝不混成 ship_stale。
+  for (const [versionId, anchor] of latestVersionActivity) {
+    const version = state.versions[versionId];
+    if (version === undefined || version.deletedAt !== null) continue;
+    const latest = deliveryShipStatus(state, versionId).latest;
+    if (version.status !== 'review' || latest?.decision === 'ship') continue;
+    add({
+      section: 'delivery',
+      code: 'ship_missing',
+      entityId: versionId,
+      entityName: version.name,
+      message:
+        latest?.decision === 'hold'
+          ? `版本「${version.name}」处于 review，交付被 hold 暂缓，尚无 ship 裁决`
+          : `版本「${version.name}」处于 review，尚未记录交付 ship 裁决`,
+      versionId,
+      event: anchor,
+    });
+  }
+
+  for (const [versionId, anchor] of latestVersionWrite) {
+    const version = state.versions[versionId];
+    if (version === undefined || version.deletedAt !== null) continue;
+    const shipStatus = deliveryShipStatus(state, versionId);
+    const latest = shipStatus.latest;
+    if (
+      shipStatus.state === 'stale' &&
+      latest?.decision === 'ship' &&
+      latest.reviewedRevision !== null &&
+      anchor.projectRevision > latest.reviewedRevision
+    ) {
+      add({
+        section: 'delivery',
+        code: 'ship_stale',
+        entityId: versionId,
+        entityName: version.name,
+        message: `版本「${version.name}」的 ship 裁决（revision ${latest.projectRevision}，审查基线 ${latest.reviewedRevision}）已被 revision ${anchor.projectRevision} 的版本级写入超越`,
+        versionId,
+        event: anchor,
+      });
     }
   }
 
@@ -1075,19 +1545,35 @@ export function buildCatchup(
     (event) => !classified.has(event.eventId),
   ).length;
 
-  const entries: CatchupEntry[] = [...groups.values()].map((group) => ({
-    id: `${group.section}:${group.code}:${group.entityId}`,
-    section: group.section,
-    code: group.code,
-    severity: CATCHUP_SEVERITY[group.code],
-    message: group.message,
-    entityId: group.entityId,
-    entityName: group.entityName,
-    eventIds: [...group.eventIds],
-    firstRevision: group.firstRevision,
-    lastRevision: group.lastRevision,
-    nextStep: nextStepOf(group.code, group.entityId, group.entityName),
-  }));
+  const entries: CatchupEntry[] = [...groups.values()].map((group) => {
+    const isAgent = group.section === 'agent';
+    const eventIds = isAgent
+      ? group.eventIds.slice(0, CATCHUP_EVENT_IDS_LIMIT)
+      : [...group.eventIds];
+    const total = group.eventIds.length;
+    const message = isAgent
+      ? `操作者「${group.entityId}」${
+          AGENT_ACTION_LABEL[group.code as CatchupAgentCode]
+        } × ${total}${
+          eventIds.length < total
+            ? `（eventIds 已截断：${eventIds.length}/${total}）`
+            : ''
+        }`
+      : group.message;
+    return {
+      id: `${group.section}:${group.code}:${group.entityId}`,
+      section: group.section,
+      code: group.code,
+      severity: CATCHUP_SEVERITY[group.code],
+      message,
+      entityId: group.entityId,
+      entityName: group.entityName,
+      eventIds,
+      firstRevision: group.firstRevision,
+      lastRevision: group.lastRevision,
+      nextStep: nextStepOf(group.code, group.entityId, group.entityName),
+    };
+  });
 
   const sections = {} as Record<CatchupSection, CatchupSectionResult>;
   for (const section of CATCHUP_SECTIONS) {
@@ -1111,15 +1597,13 @@ export function buildCatchup(
   const next = [...entries]
     .sort(
       (a, b) =>
-        SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] ||
-        SECTION_RANK[a.section] - SECTION_RANK[b.section] ||
-        codeRank(a.section, a.code) - codeRank(b.section, b.code) ||
+        nextRankOf(a) - nextRankOf(b) ||
         b.lastRevision - a.lastRevision ||
         compareText(a.entityId, b.entityId) ||
         compareText(a.id, b.id),
     )
     .slice(0, CATCHUP_NEXT_LIMIT)
-    .map((entry) => ({ ...entry, eventIds: [...entry.eventIds] }));
+    .map(nextEntryOf);
 
   return {
     schemaVersion: CATCHUP_SCHEMA_VERSION,

@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CATCHUP_CODES,
+  CATCHUP_EVENT_IDS_LIMIT,
+  CATCHUP_NEXT_PRIORITY,
   CATCHUP_SCHEMA_VERSION,
+  CATCHUP_SECTIONS,
   ProjectService,
   buildCatchup,
   createSequentialIds,
@@ -8,6 +12,7 @@ import {
   projectFindings,
   type BuildCatchupOptions,
   type Catchup,
+  type CatchupEntry,
   type ProjectState,
 } from '../src/index.js';
 import { FIXED_START, addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
@@ -65,6 +70,41 @@ function recordChange(svc: Service, itemId: string) {
     summary: '一次改动',
     files: [{ path: 'src/a.ts' }],
   });
+}
+
+/** 每次用不同的合法 commit，避免同一事项重复改动被拒绝。 */
+function recordCommit(svc: Service, itemId: string, index: number) {
+  return svc.dispatch({
+    type: 'record_change',
+    itemId,
+    commit: index.toString(16).padStart(40, '0'),
+    summary: `改动 ${index}`,
+    files: [{ path: 'src/a.ts' }],
+  });
+}
+
+function addVersionInReview(svc: Service, name: string): string {
+  const id = addNode(svc, svc.state.project.rootId, name, { type: 'version' });
+  svc.dispatch({ type: 'update_node', nodeId: id, patch: { goal: `${name} 的交付` } });
+  const status = svc.state.versions[id]!.status;
+  if (status === 'draft' || status === 'not_started') {
+    svc.dispatch({ type: 'change_status', nodeId: id, to: 'in_progress' });
+  }
+  if (svc.state.versions[id]!.status !== 'review') {
+    svc.dispatch({ type: 'change_status', nodeId: id, to: 'review' });
+  }
+  return id;
+}
+
+function addGoal(svc: Service, versionId: string, name: string): string {
+  return svc.dispatch({
+    type: 'create_goal',
+    name,
+    content: `${name} 的内容`,
+    scope: 'version',
+    versionId,
+    itemIds: [],
+  })[0]!.nodeId!;
 }
 
 function disposeRisk(svc: Service, riskId: string, reviewAt?: string) {
@@ -368,10 +408,19 @@ describe('增量包 catchup/v1', () => {
     }
   });
 
-  it('分节固定顺序追加 acceptance、risk，且 today 缺省取项目更新时间的日期', () => {
+  it('分节固定顺序追加 acceptance、risk、agent、delivery、promise，且 today 缺省取项目更新时间的日期', () => {
     const svc = makeService();
     const result = catchup(svc.state);
-    expect(Object.keys(result.sections)).toEqual(['work', 'judgment', 'acceptance', 'risk']);
+    expect(Object.keys(result.sections)).toEqual(CATCHUP_SECTIONS);
+    expect(CATCHUP_SECTIONS).toEqual([
+      'work',
+      'judgment',
+      'acceptance',
+      'risk',
+      'agent',
+      'delivery',
+      'promise',
+    ]);
     expect(result.today).toBe(svc.state.project.updatedAt.slice(0, 10));
     expect(catchup(svc.state, { today: '2030-01-02' }).today).toBe('2030-01-02');
 
@@ -648,5 +697,315 @@ describe('增量包 catchup/v1', () => {
     expect(codes).toContain('criterion_reset');
     expect(codes).toContain('check_regressed');
     expect(codes).toContain('risk_review_overdue');
+  });
+
+  it('agent 分节按 actorId + action 聚合：计数保留、eventIds 超上限显式截断、不评价好坏', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项', { status: 'in_progress' });
+    const since = svc.state.project.revision;
+    for (let index = 0; index < CATCHUP_EVENT_IDS_LIMIT + 1; index += 1) {
+      recordCommit(svc, item, index);
+    }
+
+    const result = catchup(svc.state, { sinceRevision: since });
+    const entries = result.sections.agent.entries.filter(
+      (entry) => entry.code === 'change_recorded',
+    );
+    expect(entries).toHaveLength(1);
+    const entry = entries[0]!;
+    expect(entry.entityId).toBe('tester');
+    expect(entry.entityName).toBeNull();
+    expect(entry.eventIds).toHaveLength(CATCHUP_EVENT_IDS_LIMIT);
+    expect(entry.message).toContain(`× ${CATCHUP_EVENT_IDS_LIMIT + 1}`);
+    expect(entry.message).toContain('eventIds 已截断');
+    expect(entry.firstRevision).toBeLessThan(entry.lastRevision);
+    // 只有事实与计数，没有「做得好 / 不好」的评价。
+    expect(entry.message).not.toMatch(/好|差|失败|成功/);
+  });
+
+  it('agent 分节同一 actor 的不同 action 分开归组，未知 actor 显式显示 id', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项', { status: 'in_progress' });
+    svc.dispatch({ type: 'claim_work', nodeId: item, reason: '开始' });
+    svc.dispatch({ type: 'release_work', nodeId: item, reason: '暂停' });
+
+    const entries = catchup(svc.state).sections.agent.entries;
+    expect(entries.find((entry) => entry.code === 'work_claimed')?.entityId).toBe('tester');
+    expect(entries.find((entry) => entry.code === 'lease_released')?.entityId).toBe(
+      'tester',
+    );
+  });
+
+  it('delivery：ship / hold 照实记录；没有 ship 时只报 ship_missing，不混成 stale', () => {
+    const svc = makeService();
+    const version = addVersionInReview(svc, 'V1');
+    const since = svc.state.project.revision;
+    svc.dispatch({
+      type: 'record_completion_policy',
+      versionId: version,
+      requirements: ['require_check'],
+      reason: '约束',
+    });
+
+    const missing = catchup(svc.state, { sinceRevision: since }).sections.delivery.entries;
+    expect(missing.map((entry) => entry.code)).toContain('ship_missing');
+    expect(missing.map((entry) => entry.code)).not.toContain('ship_stale');
+    expect(missing.find((entry) => entry.code === 'ship_missing')!.severity).toBe(
+      'blocking',
+    );
+
+    const shipEvents = svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '可交付',
+    });
+    const ship = catchup(svc.state, { sinceRevision: since }).sections.delivery.entries.find(
+      (entry) => entry.code === 'ship_recorded',
+    );
+    expect(ship?.entityId).toBe(version);
+    expect(ship?.eventIds).toEqual([shipEvents[0]!.eventId]);
+
+    const holdEvents = svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'hold',
+      reason: '暂缓',
+    });
+    const afterHold = catchup(svc.state, { sinceRevision: since }).sections.delivery.entries;
+    expect(afterHold.find((entry) => entry.code === 'hold_recorded')?.eventIds).toEqual([
+      holdEvents[0]!.eventId,
+    ]);
+  });
+
+  it('delivery：ship 之后窗口内版本级 revision 超过 reviewedRevision 才报 ship_stale', () => {
+    const svc = makeService();
+    const version = addVersionInReview(svc, 'V1');
+    const shipEvents = svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '可交付',
+    });
+    const shipEvent = shipEvents.find((event) => event.type === 'delivery.recorded')!;
+    const reviewedRevision = shipEvent.payload['reviewedRevision'] as number;
+    const since = svc.state.project.revision;
+
+    expect(
+      catchup(svc.state, { sinceRevision: since }).sections.delivery.entries.some(
+        (entry) => entry.code === 'ship_stale',
+      ),
+    ).toBe(false);
+
+    const policyEvents = svc.dispatch({
+      type: 'record_completion_policy',
+      versionId: version,
+      requirements: ['require_check'],
+      reason: '新约束',
+    });
+    const result = catchup(svc.state, { sinceRevision: since });
+    const stale = result.sections.delivery.entries.find(
+      (entry) => entry.code === 'ship_stale',
+    )!;
+    expect(stale).toBeDefined();
+    expect(stale.lastRevision).toBe(policyEvents[0]!.projectRevision);
+    expect(stale.lastRevision).toBeGreaterThan(reviewedRevision);
+    expect(
+      result.sections.delivery.entries.some((entry) => entry.code === 'ship_recorded'),
+    ).toBe(false);
+  });
+
+  it('promise：对账、范围决定与两类策略分别成条', () => {
+    const svc = makeService();
+    const version = addVersionInReview(svc, 'V1');
+    const goal = addGoal(svc, version, '目标');
+    const since = svc.state.project.revision;
+
+    svc.dispatch({
+      type: 'record_alignment',
+      versionId: version,
+      promise: svc.state.versions[version]!.description,
+      clauses: [{ key: 'clause-1', text: '第一子句', goalIds: [goal] }],
+      supportGoals: [],
+      reason: '记录对账',
+    });
+    svc.dispatch({
+      type: 'record_scope_change',
+      versionId: version,
+      targetKind: 'clause',
+      targetId: 'clause-1',
+      targetSnapshot: '第一子句',
+      resolution: 'keep',
+      reason: '保留',
+    });
+    svc.dispatch({
+      type: 'record_completion_policy',
+      versionId: version,
+      requirements: ['require_check'],
+      reason: '完成策略',
+    });
+    svc.dispatch({
+      type: 'record_delegation_policy',
+      grants: ['delegate_capture'],
+      maxCommands: 1,
+      maxApprovals: 1,
+      reason: '授权',
+    });
+
+    const promise = catchup(svc.state, { sinceRevision: since }).sections.promise.entries;
+    const codes = promise.map((entry) => entry.code);
+    expect(codes).toEqual(
+      expect.arrayContaining([
+        'alignment_recorded',
+        'scope_changed',
+        'completion_policy_recorded',
+        'delegation_policy_recorded',
+      ]),
+    );
+    expect(promise.find((entry) => entry.code === 'alignment_recorded')?.entityId).toBe(
+      version,
+    );
+    expect(promise.find((entry) => entry.code === 'scope_changed')?.message).toContain(
+      'keep',
+    );
+    expect(
+      promise.find((entry) => entry.code === 'delegation_policy_recorded')?.entityId,
+    ).toBe(svc.state.project.id);
+    for (const entry of promise) {
+      expect(entry.nextStep.trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  it('next 固定优先级表锁定 severity → 分节 → code，且 command / todo 恰好一个、不含不可逆命令', () => {
+    expect(CATCHUP_NEXT_PRIORITY.length).toBeGreaterThan(0);
+    const severityRank = ['blocking', 'warning', 'info'];
+    for (let index = 1; index < CATCHUP_NEXT_PRIORITY.length; index += 1) {
+      const previous = CATCHUP_NEXT_PRIORITY[index - 1]!;
+      const current = CATCHUP_NEXT_PRIORITY[index]!;
+      expect(severityRank.indexOf(previous.severity)).toBeLessThanOrEqual(
+        severityRank.indexOf(current.severity),
+      );
+      if (previous.severity === current.severity) {
+        expect(CATCHUP_SECTIONS.indexOf(previous.section)).toBeLessThanOrEqual(
+          CATCHUP_SECTIONS.indexOf(current.section),
+        );
+      }
+      if (previous.severity === current.severity && previous.section === current.section) {
+        expect(CATCHUP_CODES[previous.section].indexOf(previous.code)).toBeLessThanOrEqual(
+          CATCHUP_CODES[current.section].indexOf(current.code),
+        );
+      }
+    }
+
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项', { status: 'in_progress' });
+    toReview(svc, item);
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+    svc.dispatch({ type: 'reopen_node', nodeId: item, reason: '返工' });
+    recordChange(svc, item);
+
+    const result = catchup(svc.state);
+    expect(result.next.length).toBeGreaterThan(0);
+    expect(result.next.length).toBeLessThanOrEqual(3);
+    const rankOf = (entry: CatchupEntry): number =>
+      CATCHUP_NEXT_PRIORITY.findIndex(
+        (priority) => priority.section === entry.section && priority.code === entry.code,
+      );
+    for (let index = 1; index < result.next.length; index += 1) {
+      const previous = result.next[index - 1]!;
+      const current = result.next[index]!;
+      expect(rankOf(previous)).toBeLessThanOrEqual(rankOf(current));
+      if (rankOf(previous) === rankOf(current)) {
+        expect(previous.lastRevision).toBeGreaterThanOrEqual(current.lastRevision);
+      }
+    }
+    for (const entry of result.next) {
+      expect(entry.command === null || entry.todo === null).toBe(true);
+      expect(entry.command !== null || entry.todo !== null).toBe(true);
+      expect(entry.nextStep).not.toMatch(/rdhub (complete|cancel|delete|reopen)\b/);
+      if (entry.command !== null) {
+        expect(entry.command.startsWith('rdhub ')).toBe(true);
+        expect(entry.command).not.toMatch(/[<\[\]|]|\.\.\./);
+      }
+    }
+  });
+
+  it('Demo：Agent 提案 → 人批准 → 应用 → ship；策略再写入后同时显示 Agent 活动、ship 与 ship_stale', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '实现登录', {
+      status: 'in_progress',
+    });
+    const version = addVersionInReview(svc, 'V1');
+
+    const agent = new ProjectService(svc.state, {
+      context: {
+        ids: createSequentialIds(9000),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'agent-1', type: 'agent' },
+      },
+    });
+    agent.dispatch({
+      type: 'record_proposal',
+      proposalId: 'proposal-1',
+      planId: 'plan-1',
+      baselineRevision: agent.state.project.revision,
+      reason: '暂停事项',
+      commands: [{ type: 'change_status', nodeId: item, to: 'paused' }],
+      check: { blocking: 0, warning: 0, findings: [] },
+      diff: { added: 0, updated: 1, removed: 0 },
+    });
+
+    const human = new ProjectService(agent.state, {
+      context: {
+        ids: createSequentialIds(9500),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'human-1', type: 'user' },
+      },
+    });
+    human.dispatch({
+      type: 'resolve_proposal',
+      proposalId: 'proposal-1',
+      decision: 'approve',
+    });
+
+    const apply = new ProjectService(human.state, {
+      context: {
+        ids: createSequentialIds(9600),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'human-1', type: 'user' },
+        plan: { id: 'plan-1', reason: '暂停事项' },
+      },
+    });
+    apply.dispatch({ type: 'change_status', nodeId: item, to: 'paused' });
+    apply.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '可交付',
+    });
+    const policyEvents = apply.dispatch({
+      type: 'record_completion_policy',
+      versionId: version,
+      requirements: ['require_check'],
+      reason: '新约束',
+    });
+
+    const result = catchup(apply.state, { sinceRevision: 0 });
+    const agentCodes = result.sections.agent.entries.map((entry) => entry.code);
+    expect(agentCodes).toContain('plan_proposed');
+    expect(agentCodes).toContain('plan_approved');
+    expect(agentCodes).not.toContain('verification_recorded');
+
+    const deliveryCodes = result.sections.delivery.entries.map((entry) => entry.code);
+    expect(deliveryCodes).toContain('ship_recorded');
+    expect(deliveryCodes).toContain('ship_stale');
+    const stale = result.sections.delivery.entries.find(
+      (entry) => entry.code === 'ship_stale',
+    )!;
+    expect(stale.lastRevision).toBe(policyEvents[0]!.projectRevision);
+
+    expect(result.sections.promise.entries.map((entry) => entry.code)).toContain(
+      'completion_policy_recorded',
+    );
   });
 });

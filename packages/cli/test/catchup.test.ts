@@ -51,7 +51,7 @@ describe('catchup 参数', () => {
     expect(source).toContain('renderCatchup');
   });
 
-  it('分节显示名覆盖 work / judgment / acceptance / risk，渲染器仍按 CATCHUP_SECTIONS 通用排版', () => {
+  it('分节显示名覆盖 work / judgment / acceptance / risk / agent / delivery / promise，渲染器仍按 CATCHUP_SECTIONS 通用排版', () => {
     const source = readFileSync(
       fileURLToPath(new URL('../src/main.ts', import.meta.url)),
       'utf8',
@@ -60,8 +60,13 @@ describe('catchup 参数', () => {
     expect(source).toContain("judgment: '判断'");
     expect(source).toContain("acceptance: '验收'");
     expect(source).toContain("risk: '风险'");
+    expect(source).toContain("agent: 'Agent 活动'");
+    expect(source).toContain("delivery: '交付'");
+    expect(source).toContain("promise: '承诺'");
     expect(source).toContain('for (const section of CATCHUP_SECTIONS)');
     // 渲染器只读 entry 上已算好的字段，不重新映射 code 或 severity。
     expect(source).toContain('${entry.severity}] ${entry.code}');
+    // next 只排版核心给出的 command / todo，不在 CLI 重新推导命令。
+    expect(source).toContain('${entry.command ?? entry.todo ?? entry.nextStep}');
   });
 });

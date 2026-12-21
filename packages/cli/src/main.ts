@@ -369,8 +369,8 @@ const HELP = `研发中台 CLI（rdhub）
   handoff [--version <版本>] [--since <revision>] [--limit N] [--json]
                                        接手包：焦点 + 有效记忆 + 待判断 + 下一步 + 变更摘要（只读，每节限量）
   catchup [--since <revision>] [--version <版本>] [--limit N] [--json]
-                                       增量包 catchup/v1：窗口内的完成 / 重开 / 取消 / 进度回退与判断事实
-                                       （只读；--since 省略时从 revision 0 开始，并固定分节 work、judgment）
+                                       增量包 catchup/v1：窗口内的完成 / 重开 / 取消 / 进度回退、判断、验收、风险、
+                                       Agent 活动、交付与承诺事实（只读；--since 省略时从 revision 0 开始）
   mission <版本> [--json] [--check]     版本任务台：焦点 + 固定分节（交付/预期/目标/进度/工作/风险/下一步，只读）；
                                        --check 只列对齐发现，有 blocking 时退出码 1
   mission plan <版本> [--out <文件>] [--dry-run] [--json]
@@ -3800,6 +3800,9 @@ const CATCHUP_SECTION_LABEL: Record<CatchupSection, string> = {
   judgment: '判断',
   acceptance: '验收',
   risk: '风险',
+  agent: 'Agent 活动',
+  delivery: '交付',
+  promise: '承诺',
 };
 
 /** 增量包文本：只排版 catchup/v1，不重算 code、严重度或排序。 */
@@ -3849,7 +3852,7 @@ function renderCatchup(catchup: Catchup, sinceOmitted: boolean): string {
       lines.push(
         `  ${index + 1}. [${entry.severity}] ${entry.section}/${entry.code} · ${entry.message}`,
       );
-      lines.push(`     ${entry.nextStep}`);
+      lines.push(`     ${entry.command ?? entry.todo ?? entry.nextStep}`);
     });
   }
   return lines.join('\n');
