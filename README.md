@@ -1016,6 +1016,107 @@ record_scope_change / record_review / record_experience / record_risk_dispositio
 `converge_context`（只读）与 `propose_convergence`（只写提案，不批准、不应用）。协议口径见
 [实现决策](docs/实现决策.md) §49。
 
+### 需求源头：来源是引用账本，不是文档库
+
+来源只把需求原文与引用锚点记成一条 `source.recorded` 事件，不建实体表、不复制原文、不解析成目标或事项。
+分块规则固定为 `paragraph-2000/v1`：CRLF → LF，按空行分段累积，合并后超过 2000 字的另起一块，超长单段按
+2000 字硬切；每块带稳定引用 `source:<sourceId>:cN`（从 1 开始）。来源只读：不提供编辑、删除、附件或版本
+管理，读取端遇到未知分块规则显示 `unknown`，绝不按新规则重切旧事实。
+
+```bash
+# 0. 准备来源原文（本地文件；--from 只在本地读取，分块在命令层按同一规则计算）
+cat > prd.md <<'MD'
+登录：玩家不知道怎么开始登录。
+
+边界：本版不做第三方登录。
+MD
+
+# 1. 记录来源原文：只追加一条 source.recorded；--from 只在 CLI 本地读文件，不把文件路径上传为文本
+node packages/cli/bin/rdhub.mjs source add --from prd.md --title "登录 PRD" --reason "本轮需求来源"
+# 也可以不落文件，直接用 --text 记录：
+# node packages/cli/bin/rdhub.mjs source add --text "玩家不知道怎么开始登录" --title "登录 PRD" --json
+
+# 2. 读回来源与块引用（只读）：未知来源明确报 NODE_NOT_FOUND
+node packages/cli/bin/rdhub.mjs source
+node packages/cli/bin/rdhub.mjs source show <来源 id 或标题>
+
+# 3. 读来源上下文（只读）：来源与分块、版本承诺 / 对账子句 / 目标与事项 / 现有论证 /
+#    未答问询、稳定 facts[]、启发式提示与 source-draft/v1 合同；
+#    baseRevision 取这里的 revision，--limit 只截断各节并保留全量计数
+node packages/cli/bin/rdhub.mjs source context <版本>
+node packages/cli/bin/rdhub.mjs source context <版本> --limit 50 --json
+
+# 4. 写 source-draft/v1：operations 1–49 条，只允许 record_requirement；
+#    sourceRefs 1–5 条必须命中上面列出的来源块 ref，可选 refs 必须命中 facts[].ref；
+#    assumption 必须写 falsify；baseRevision 必须等于当前 revision
+cat > source-draft.json <<'JSON'
+{
+  "schemaVersion": "source-draft/v1",
+  "version": "<版本 id 或唯一名称>",
+  "baseRevision": 3,
+  "reason": "从来源提取问题与边界",
+  "operations": [
+    {
+      "type": "record_requirement",
+      "kind": "problem",
+      "text": "玩家不知道怎么开始登录",
+      "sourceRefs": ["source:<sourceId>:c1"]
+    },
+    {
+      "type": "record_requirement",
+      "kind": "boundary",
+      "text": "本版不做第三方登录",
+      "sourceRefs": ["source:<sourceId>:c1"]
+    }
+  ]
+}
+JSON
+
+# 5. 预演：解析草案、校验基线 / 引用并跑命令层 checkPlan / simulatePlan；不落库
+node packages/cli/bin/rdhub.mjs source propose --from source-draft.json --dry-run
+
+# 6. 成案：只写一条 record_proposal，内嵌的 record_requirement 不执行
+node packages/cli/bin/rdhub.mjs source propose --from source-draft.json
+
+# 7. 人批准并应用：应用后才追加 requirement.recorded
+node packages/cli/bin/rdhub.mjs plan approve <提案 id> --reason "同意从来源提取论证"
+node packages/cli/bin/rdhub.mjs plan apply <提案 id>
+
+# 8. 读回覆盖（只读）：按来源块列出 mapped / superseded_only / unmapped / unknown、
+#    引用论证与启发式提示；--json 输出完整 source-coverage/v1
+node packages/cli/bin/rdhub.mjs source coverage <版本>
+node packages/cli/bin/rdhub.mjs source coverage <版本> --limit 50 --json
+```
+
+`source context` 的稳定事实 `facts[].ref` 前缀为 `source:` / `clause:` / `goal:` / `item:` /
+`requirement:` / `inquiry:`，草案的 `refs` 只能引用这些 id；`sourceRefs` 只能引用
+`sources[].chunks[].ref`。`source propose` 的 `baseRevision` 过期返回 `VERSION_CONFLICT`，未知块或
+未知事实引用 `INVALID_ARGUMENT` 阻断，未知字段 / 非白名单命令 / 超限整份拒绝，任一失败都不落库。
+`source coverage` 只按当前版本的论证 `refs` 与来源块 `ref` 做**精确字符串命中**，不按文本相似度、
+标题或前缀猜测；被取代论证的引用单独计入 `superseded_only`，来源 `chunking=unknown` 记为 `unknown`
+（不重切、不按未映射处理）。
+
+边界（固定口径）：
+
+- **来源是引用账本，不是文档库**：只保存原文与块锚点，不提供编辑、删除、附件、版本管理或全文检索，
+  不解析成目标 / 事项 / 验收条件，也不调用 LLM；`source add --from` 只在本地读文件。
+- **AI 提取是材料，不是需求验证**：草案 / AI 拆解只能在白名单内写 `record_requirement`；按来源块
+  引用只说明引用了哪块文本，不证明论证正确、需求已验证或版本可以完成。
+- **覆盖是投影，不是验收**：`mapped` 只表示存在当前有效论证精确引用了该块，`superseded_only`
+  只表示被已取代论证引用，`unmapped` 表示两者都没有，`unknown` 表示来源分块规则未知。覆盖不参与
+  任何门禁、提案校验或完成策略，**不新增门禁，不改变 `ready / complete / work close / ship`**；
+  `source-coverage/v1` 的 `boundary.statement` 在每个覆盖投影里重复同一边界。
+- **草案只是提案**：`source propose` 只记录 `record_proposal`，不批准、不应用、不执行内嵌命令；
+  批准与应用仍走 `plan approve` / `plan apply`。
+
+Demo 说明：上面的 `prd.md` 若只有一段较短文本，分块结果只有 `source:<sourceId>:c1`，草案里的
+`sourceRefs` 直接引用 `c1` 即可；多块来源请先 `source show` / `source context` 查看实际块引用，
+再替换草案中的 `source:<sourceId>:c1`。MCP 对应工具为 `source_context`（只读）与 `propose_source`
+（只写提案，不批准、不应用）；Web 版本页有同源只读「需求源头」分节（消费 `source/v1` 与
+`source-coverage/v1`）。已知缺口：没有来源与目标 / 事项 / 验收条件的对齐，没有来源级问询，
+没有来源编辑 / 删除 / 附件 / 版本，也没有内置 LLM 提取或自动生成草案；协议口径见
+[实现决策](docs/实现决策.md) §65。
+
 ### 需求论证：把问题、证据、边界、备选与假设写成事实
 
 ```bash
