@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   DomainError,
   buildCase,
+  caseActionPlan,
   draftWorkVerdictPlan,
   nextCase,
   projectDecisions,
@@ -21,6 +22,7 @@ import {
 } from '@project-engine/core';
 import { PageHeader } from '../components/PageHeader';
 import { Tag } from '../components/Pills';
+import { api } from '../lib/api';
 import { formatDateTime } from '../lib/format';
 import type { PageKey } from '../pages';
 import {
@@ -43,7 +45,8 @@ import { canWrite, type PageProps } from './shared';
  *
  * 边界：
  * - 案件由 core 的 nextCase / buildCase 生成，页面不重算严重度、选项或推荐；
- * - 每个按钮只把 core 选项翻译成既有命令，再经 onRunCommands 写入；
+ * - 每个按钮只把 core 选项翻译成既有命令；apply 经 commandBatch 携带 plan 元信息，
+ *   其余经 onRunCommands 写入；
  * - 打开页面只读，不写库；失败保留当前案件并显示固定 code。
  */
 
@@ -102,9 +105,9 @@ export function caseOptionWrites(option: CaseOption): boolean {
   return option.command !== null && option.key !== 'open' && option.key !== 'hold';
 }
 
-/** 需要理由的写选项；批准是唯一理由可选的写选项。 */
+/** 需要理由的写选项；批准与应用的理由可选。 */
 export function caseOptionReasonRequired(option: CaseOption): boolean {
-  return caseOptionWrites(option) && option.key !== 'approve';
+  return caseOptionWrites(option) && option.key !== 'approve' && option.key !== 'apply';
 }
 
 /** 按钮禁用提示：缺哪些输入才能执行；齐全时为 null。 */
@@ -142,6 +145,15 @@ export function caseOptionError(
 
   if (judgement.proposal !== null && (option.key === 'approve' || option.key === 'reject')) {
     return proposalActionError(option.key, reason);
+  }
+  if (judgement.proposal !== null && option.key === 'apply') {
+    // 复用 core 的应用门禁与原因校验：错误码与 plan apply 一致。
+    try {
+      caseActionPlan(state, judgement, option.key, { reason });
+    } catch (caught) {
+      return caseErrorText(caught);
+    }
+    return null;
   }
 
   if (judgement.inquiry !== null && option.key.startsWith('answer:')) {
@@ -222,6 +234,10 @@ export function caseOptionCommand(
   const reason = input.reason.trim();
 
   if (judgement.proposal !== null) {
+    if (option.key === 'apply') {
+      // 与 plan apply 相同：提交提案自己的命令（plan 元信息见 caseApplyRequest）。
+      return caseActionPlan(state, judgement, option.key, { reason }).commands;
+    }
     if (option.key !== 'approve' && option.key !== 'reject') {
       throw new Error(`INVALID_ARGUMENT：提案案件不支持选项 ${option.key}`);
     }
@@ -327,6 +343,41 @@ export function caseOptionCommand(
   throw new Error(`INVALID_ARGUMENT：案件没有可执行的选项 ${option.key}`);
 }
 
+/**
+ * apply 选项的批量请求：与 CLI `plan apply` 同形。
+ * 命令 / planId / reason 全部来自 core 的 caseActionPlan，expectedRevision 是当前基线；
+ * 应用事实因此落回同一 planId，而不是逐条命令的无元信息写入。
+ */
+export interface CaseApplyRequest {
+  commands: Command[];
+  expectedRevision: number;
+  planId: string;
+  reason: string;
+}
+
+/**
+ * 构造 apply 请求。
+ *
+ * 合法性（已批准未应用、未重复应用）由 core 的 caseActionPlan 复用
+ * assertProposalApplicable 判断，错误码与 plan apply 一致；页面不复制规则。
+ */
+export function caseApplyRequest(
+  state: ProjectState,
+  judgement: Case,
+  input: CaseSessionInput,
+): CaseApplyRequest {
+  const plan = caseActionPlan(state, judgement, 'apply', { reason: input.reason });
+  if (plan.mode !== 'apply' || plan.planId === null || plan.reason === null) {
+    throw new Error('INVALID_ARGUMENT：apply 计划缺少 plan 元信息');
+  }
+  return {
+    commands: plan.commands,
+    expectedRevision: state.project.revision,
+    planId: plan.planId,
+    reason: plan.reason,
+  };
+}
+
 /** 不可逆操作的 dry-run 摘要；真正执行前必须先展示。 */
 export interface CaseDryRunSummary {
   commands: string[];
@@ -351,6 +402,23 @@ export function caseOptionDryRun(
                 } ${command.summary}`,
             ),
       note: `批准只记录批准，不会应用这些命令；应用仍是独立动作（rdhub plan apply ${proposal.proposalId}）。${
+        proposal.commandTruncated ? '命令摘要已截断。' : ''
+      }`,
+    };
+  }
+  if (judgement.proposal !== null && option.key === 'apply') {
+    const proposal = judgement.proposal;
+    return {
+      commands:
+        proposal.commands.length === 0
+          ? ['（提案没有命令）']
+          : proposal.commands.map(
+              (command) =>
+                `${command.index + 1}. [${command.type}]${
+                  command.irreversible ? '（不可逆）' : ''
+                } ${command.summary}`,
+            ),
+      note: `应用会执行提案 ${proposal.proposalId} 的命令并记录应用事实；失败会保留当前案件。${
         proposal.commandTruncated ? '命令摘要已截断。' : ''
       }`,
     };
@@ -398,8 +466,9 @@ function ProposalPanel({ proposal }: { proposal: CaseProposalSection }) {
       </div>
       {proposal.approvedNotApplied ? (
         <p className="notice notice-warn">
-          已批准未应用：应用是独立动作，请在变更审阅页或 CLI 执行 rdhub plan apply{' '}
-          {proposal.proposalId}。
+          已批准未应用：应用是独立动作，请选择下方「应用」或执行 rdhub case apply{' '}
+          {proposal.proposalId} --option apply（等价于 rdhub plan apply{' '}
+          {proposal.proposalId}）。
         </p>
       ) : null}
 
@@ -723,6 +792,7 @@ export function CaseSessionPage({
   onQuery,
   onNavigate,
   onRunCommands,
+  onReload,
   selectedNodeId,
 }: PageProps) {
   const state = workspace.service.state;
@@ -734,6 +804,8 @@ export function CaseSessionPage({
     option: CaseOption;
     commands: Command[];
     dryRun: CaseDryRunSummary;
+    /** apply 选项需要走带 plan 元信息的批量请求；其它选项为 null。 */
+    applyRequest: CaseApplyRequest | null;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -790,11 +862,53 @@ export function CaseSessionPage({
     })();
   };
 
+  /**
+   * apply 与 plan apply 同形：一次批量提交命令 + plan 元信息 + 当前基线。
+   * 成功后刷新工作区；失败保留当前案件并显示固定 code。
+   */
+  const runApply = (option: CaseOption, request: CaseApplyRequest) => {
+    setBusyKey(option.key);
+    setError(null);
+    void (async () => {
+      try {
+        await api.commandBatch(state.project.id, request);
+        setInput(EMPTY_CASE_SESSION_INPUT);
+        setPending(null);
+        setPinnedRef(null);
+        await onReload();
+      } catch (caught) {
+        setError(caseErrorText(caught));
+      } finally {
+        setBusyKey(null);
+      }
+    })();
+  };
+
   const request = (option: CaseOption) => {
     if (judgement === null || busyKey !== null || !writable) return;
     const invalid = caseOptionError(state, judgement, option, input);
     if (invalid !== null) {
       setError(invalid);
+      return;
+    }
+    if (option.key === 'apply') {
+      let applyRequest: CaseApplyRequest;
+      try {
+        applyRequest = caseApplyRequest(state, judgement, input);
+      } catch (caught) {
+        setError(caseErrorText(caught));
+        return;
+      }
+      if (option.irreversible) {
+        setPending({
+          option,
+          commands: applyRequest.commands,
+          dryRun: caseOptionDryRun(judgement, option, applyRequest.commands),
+          applyRequest,
+        });
+        return;
+      }
+      runApply(option, applyRequest);
       return;
     }
     let commands: Command[];
@@ -813,6 +927,7 @@ export function CaseSessionPage({
         option,
         commands,
         dryRun: caseOptionDryRun(judgement, option, commands),
+        applyRequest: null,
       });
       return;
     }
@@ -1054,7 +1169,11 @@ export function CaseSessionPage({
                       type="button"
                       className="primary"
                       disabled={busyKey !== null}
-                      onClick={() => run(pending.option, pending.commands)}
+                      onClick={() =>
+                        pending.applyRequest === null
+                          ? run(pending.option, pending.commands)
+                          : runApply(pending.option, pending.applyRequest)
+                      }
                     >
                       确认执行
                     </button>

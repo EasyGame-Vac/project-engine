@@ -10,9 +10,11 @@ import {
   CASE_NARRATIVE_SCHEMA_VERSION,
   CASE_NARRATIVE_TEXT_LIMIT,
   CASE_SCHEMA_VERSION,
+  assertCaseActionInput,
   buildCase,
   buildCaseForProposal,
   buildCaseNarrative,
+  caseActionPlan,
   caseFactIds,
   createSequentialIds,
   createSteppingClock,
@@ -361,7 +363,16 @@ describe('判断案件 case/v1', () => {
     );
     expect(result.options[0]?.consequence).toContain('已批准未应用');
     expect(result.options[0]?.consequence).toContain(`rdhub plan apply ${proposalId}`);
-    expect(result.recommendation).toMatchObject({ option: 'hold', command: null });
+    expect(result.options.map((option) => option.key)).toEqual([
+      'approve',
+      'reject',
+      'apply',
+      'hold',
+    ]);
+    expect(result.recommendation).toMatchObject({
+      option: 'apply',
+      command: `rdhub case apply ${proposalId} --option apply`,
+    });
   });
 
   it('同一 revision 输出稳定；只读：不改 state、不写事件、不增 revision', () => {
@@ -844,5 +855,158 @@ describe('案件叙事 case-narrative/v1', () => {
     });
     // 核心建议不被叙事改变。
     expect(result.recommendation!.option).toBe('hold');
+  });
+});
+
+describe('案件动作 case apply', () => {
+  /** 用 plan 元信息真正执行提案命令：应用事实由既有 plan 投影计算。 */
+  function applyProposalCommands(state: ProjectState, proposalId: string): ProjectState {
+    return execute(
+      state,
+      { type: 'set_project_direction', expectation: '方向' },
+      createSystemContext({
+        ids: createSequentialIds(),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'tester', type: 'user' },
+        plan: { id: `plan-${proposalId}`, reason: '推进事项' },
+      }),
+    ).state;
+  }
+
+  it('apply 只在已批准未应用时出现；未批准 / 已应用都没有', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc, { proposalId: 'proposal-apply' });
+
+    const proposed = caseFor(svc.state, proposalId);
+    expect(proposed.options.map((option) => option.key)).not.toContain('apply');
+
+    svc.dispatch({ type: 'resolve_proposal', proposalId, decision: 'approve' });
+    const approved = caseFor(svc.state, proposalId);
+    const apply = approved.options.find((option) => option.key === 'apply')!;
+    expect(apply).toMatchObject({
+      key: 'apply',
+      command: `rdhub case apply ${proposalId} --option apply`,
+      irreversible: false,
+      humanOnly: false,
+    });
+    expect(approved.recommendation).toMatchObject({
+      option: 'apply',
+      command: `rdhub case apply ${proposalId} --option apply`,
+    });
+
+    const appliedState = applyProposalCommands(svc.state, proposalId);
+    const applied = caseFor(appliedState, proposalId);
+    expect(applied.proposal!.status).toBe('applied');
+    expect(applied.options.map((option) => option.key)).not.toContain('apply');
+  });
+
+  it('含不可逆命令的已批准提案：apply 标记不可逆且永不推荐', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项', { status: 'in_progress' });
+    const proposalId = recordProposal(svc, {
+      proposalId: 'proposal-apply-irreversible',
+      commands: [{ type: 'complete_node', nodeId: item }],
+    });
+    svc.dispatch({ type: 'resolve_proposal', proposalId, decision: 'approve' });
+
+    const result = caseFor(svc.state, proposalId);
+    expect(result.options.find((option) => option.key === 'apply')).toMatchObject({
+      irreversible: true,
+    });
+    expect(result.recommendation).toMatchObject({ option: 'hold', command: null });
+    expect(result.recommendation!.option).not.toBe('apply');
+  });
+
+  it('approve / reject 只构造 resolve_proposal，规则来自既有裁决', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc, { proposalId: 'proposal-action' });
+    const judgement = caseFor(svc.state, proposalId);
+    const before = JSON.stringify(svc.state);
+
+    expect(caseActionPlan(svc.state, judgement, 'approve')).toEqual({
+      optionKey: 'approve',
+      mode: 'command',
+      commands: [{ type: 'resolve_proposal', proposalId, decision: 'approve' }],
+      planId: null,
+      reason: null,
+    });
+    expect(caseActionPlan(svc.state, judgement, 'reject', { reason: ' 不行 ' })).toEqual({
+      optionKey: 'reject',
+      mode: 'command',
+      commands: [
+        { type: 'resolve_proposal', proposalId, decision: 'reject', reason: '不行' },
+      ],
+      planId: null,
+      reason: null,
+    });
+    expect(catchDomainError(() => caseActionPlan(svc.state, judgement, 'reject')).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(JSON.stringify(svc.state)).toBe(before);
+  });
+
+  it('apply 返回提案命令与 plan 元信息；未批准 / 已应用保持 plan 的错误码', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc, { proposalId: 'proposal-plan' });
+    const proposedCase = caseFor(svc.state, proposalId);
+    expect(catchDomainError(() => caseActionPlan(svc.state, proposedCase, 'apply')).code).toBe(
+      'INVALID_TRANSITION',
+    );
+
+    svc.dispatch({ type: 'resolve_proposal', proposalId, decision: 'approve' });
+    const approvedCase = caseFor(svc.state, proposalId);
+    expect(caseActionPlan(svc.state, approvedCase, 'apply')).toEqual({
+      optionKey: 'apply',
+      mode: 'apply',
+      commands: [{ type: 'set_project_direction', expectation: '方向' }],
+      planId: `plan-${proposalId}`,
+      reason: '推进事项',
+    });
+
+    const appliedState = applyProposalCommands(svc.state, proposalId);
+    expect(catchDomainError(() => caseActionPlan(appliedState, approvedCase, 'apply')).code).toBe(
+      'DUPLICATE',
+    );
+  });
+
+  it('基线过期：approve 保持 plan approve 的 VERSION_CONFLICT', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc, { proposalId: 'proposal-stale-action' });
+    svc.dispatch({ type: 'set_project_direction', expectation: '新方向' });
+    const judgement = caseFor(svc.state, proposalId);
+
+    expect(judgement.proposal!.expired).toBe(true);
+    expect(catchDomainError(() => caseActionPlan(svc.state, judgement, 'approve')).code).toBe(
+      'VERSION_CONFLICT',
+    );
+  });
+
+  it('assertCaseActionInput：只接受提案的 approve / reject / apply，原因有长度上限', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc, { proposalId: 'proposal-input' });
+    const judgement = caseFor(svc.state, proposalId);
+
+    expect(assertCaseActionInput(judgement, 'approve')).toEqual({
+      optionKey: 'approve',
+      reason: null,
+    });
+    expect(assertCaseActionInput(judgement, 'apply', { reason: '  ' })).toEqual({
+      optionKey: 'apply',
+      reason: null,
+    });
+    expect(catchDomainError(() => assertCaseActionInput(judgement, 'hold')).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(
+      catchDomainError(() =>
+        assertCaseActionInput(judgement, 'approve', { reason: 'x'.repeat(501) }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+
+    const inquiryId = recordInquiry(svc);
+    const inquiryCase = anyCase(svc.state, inquiryId);
+    expect(catchDomainError(() => assertCaseActionInput(inquiryCase, 'approve')).code).toBe(
+      'INVALID_ARGUMENT',
+    );
   });
 });

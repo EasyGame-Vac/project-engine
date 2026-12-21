@@ -10,6 +10,7 @@ import {
   EMPTY_CASE_SESSION_INPUT,
   buildCaseSession,
   caseEmptyText,
+  caseApplyRequest,
   caseErrorText,
   caseOptionCommand,
   caseOptionDryRun,
@@ -245,6 +246,43 @@ describe('判断会话：命令映射', () => {
     expect(summary.commands.join('\n')).toContain('不可逆');
     expect(summary.note).toContain('不会应用');
     expect(summary.note).toContain(proposalId);
+  });
+});
+
+describe('判断会话：应用选项', () => {
+  it('已批准未应用：apply 走与 plan apply 同形的批量请求', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc);
+    svc.dispatch({ type: 'resolve_proposal', proposalId, decision: 'approve' });
+    const judgement = buildCaseSession(svc.state, proposalId);
+    const apply = judgement.options.find((option) => option.key === 'apply')!;
+
+    expect(apply).toBeDefined();
+    expect(caseOptionReasonRequired(apply)).toBe(false);
+    expect(caseOptionCommand(svc.state, judgement, apply, EMPTY_CASE_SESSION_INPUT)).toEqual([
+      { type: 'set_project_direction', expectation: '方向' },
+    ]);
+    expect(caseApplyRequest(svc.state, judgement, EMPTY_CASE_SESSION_INPUT)).toEqual({
+      commands: [{ type: 'set_project_direction', expectation: '方向' }],
+      expectedRevision: svc.state.project.revision,
+      planId: `plan-${proposalId}`,
+      reason: '推进事项',
+    });
+  });
+
+  it('未批准：没有 apply 选项；直接请求保持 plan apply 的错误码', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc);
+    const judgement = buildCaseSession(svc.state, proposalId);
+
+    expect(judgement.options.map((option) => option.key)).not.toContain('apply');
+    try {
+      caseApplyRequest(svc.state, judgement, EMPTY_CASE_SESSION_INPUT);
+      throw new Error('期望 DomainError，但没有抛');
+    } catch (error) {
+      expect(error).toBeInstanceOf(DomainError);
+      expect((error as DomainError).code).toBe('INVALID_TRANSITION');
+    }
   });
 });
 

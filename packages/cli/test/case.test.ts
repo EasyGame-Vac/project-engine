@@ -32,6 +32,31 @@ describe('case 参数', () => {
     expect(args.flags['version']).toBe(true);
   });
 
+  it('case apply：可选目标 + --option / --reason / --dry-run / --json', () => {
+    const args = parseArgv([
+      'case',
+      'apply',
+      'proposal-1',
+      '--option',
+      'approve',
+      '--reason',
+      '同意',
+      '--dry-run',
+      '--json',
+    ]);
+    expect(args.positionals).toEqual(['case', 'apply', 'proposal-1']);
+    expect(flagString(args.flags, 'option')).toBe('approve');
+    expect(flagString(args.flags, 'reason')).toBe('同意');
+    expect(flagBool(args.flags, 'dry-run')).toBe(true);
+    expect(flagBool(args.flags, 'json')).toBe(true);
+  });
+
+  it('case <目标> apply：同一组 flag，目标在 apply 之前', () => {
+    const args = parseArgv(['case', 'proposal-1', 'apply', '--option', 'apply']);
+    expect(args.positionals).toEqual(['case', 'proposal-1', 'apply']);
+    expect(flagString(args.flags, 'option')).toBe('apply');
+  });
+
   it('--narrative：可选叙事文件路径；缺值时保持 boolean 由处理器报错', () => {
     const args = parseArgv(['case', 'proposal-1', '--narrative', 'narrative.json']);
     expect(args.positionals).toEqual(['case', 'proposal-1']);

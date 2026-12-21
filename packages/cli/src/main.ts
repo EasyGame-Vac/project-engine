@@ -103,8 +103,10 @@ import {
   buildHandoff,
   buildInbox,
   buildAgenda,
+  buildCase,
   buildCaseForProposal,
   buildCaseNarrative,
+  caseActionPlan,
   nextCase,
   parseCaseNarrativeText,
   buildInquiries,
@@ -276,8 +278,10 @@ import {
   type Agenda,
   type AgendaOverflowReason,
   type Case,
+  type CaseActionPlan,
   type CaseNarrativeDraft,
   type CaseNarrativeReport,
+  type CaseOptionKey,
   type DecisionContext,
   type DecisionDraft,
   type Inbox,
@@ -539,6 +543,10 @@ const HELP = `研发中台 CLI（rdhub）
                                        提案事实、按序命令与不可逆标记、检查、diff、判断台严重度与
                                        关闭方式、选项与后果、未知项、保守建议（只读）；
                                        --narrative 附 case-narrative/v1 论证（材料，不是裁决）
+  case apply [<目标>] --option <key> [--reason <原因>] [--dry-run] [--json]
+                                       执行案件的显式选项：approve / reject 只写 plan.approved /
+                                       plan.rejected；apply 只提交已批准提案的命令与 plan 元信息
+                                       （与 plan apply 同形）；--dry-run 只做服务端预演，不落库
   intake <文本> [--version <版本>] [--json]
                                        意图上下文：命中事项/系统/版本/目标/风险与版本上下文（只读）
   ask <文本> [--version <版本>] [--json]
@@ -6831,6 +6839,106 @@ function renderOutcomeLedger(ledger: OutcomeLedger): string {
   return lines.join('\n');
 }
 
+/**
+ * `case apply`：把案件的显式选项编译成既有命令并提交。
+ *
+ * - 目标省略时用 nextCase；
+ * - 批准 / 驳回 / 应用全部经 commandBatch；
+ * - 应用请求与 plan apply 同形：提案命令 + planId + reason + expectedRevision；
+ * - --dry-run 只做服务端预演，不改 revision，失败不落库。
+ */
+async function runCaseApply(ctx: Ctx, args: ParsedArgs, target?: string): Promise<void> {
+  const usage =
+    '用法：rdhub case apply [<目标>] --option <key> [--reason <原因>] [--dry-run] [--json]';
+  const optionRaw = flagString(args.flags, 'option');
+  if (optionRaw === undefined) fail(usage);
+  if (args.flags['reason'] !== undefined && flagString(args.flags, 'reason') === undefined) {
+    fail('--reason 需要原因');
+  }
+  const reason = flagString(args.flags, 'reason')?.trim();
+  const dryRun = flagBool(args.flags, 'dry-run');
+  const { project, state } = await loadModel(ctx, args);
+
+  let judgement: Case;
+  try {
+    judgement =
+      target === undefined
+        ? nextCase(state, { generatedAt: state.project.updatedAt })
+        : buildCase(state, target, { generatedAt: state.project.updatedAt });
+  } catch (error) {
+    return failDomain(error);
+  }
+
+  let plan: CaseActionPlan;
+  try {
+    plan = caseActionPlan(state, judgement, optionRaw as CaseOptionKey, {
+      reason: reason ?? null,
+    });
+  } catch (error) {
+    return failDomain(error);
+  }
+
+  const request = {
+    commands: plan.commands,
+    expectedRevision: state.project.revision,
+    ...(dryRun ? { dryRun: true } : {}),
+    ...(plan.planId === null ? {} : { planId: plan.planId }),
+    ...(plan.reason === null ? {} : { reason: plan.reason }),
+  };
+  const result = await ctx.client.commandBatch(project.id, request);
+
+  const proposal = judgement.proposal;
+  if (flagBool(args.flags, 'json')) {
+    print({
+      ...result,
+      case: {
+        target: judgement.target,
+        option: plan.optionKey,
+        mode: plan.mode,
+        proposalId: proposal?.proposalId ?? null,
+        planId: plan.planId,
+      },
+    });
+    return;
+  }
+
+  const lines = [
+    dryRun
+      ? `预演：${result.commands.length} 条命令（未落库）`
+      : plan.mode === 'apply'
+        ? `已应用：${result.commands.length} 条命令`
+        : plan.optionKey === 'approve'
+          ? `已批准（尚未应用）：${proposal?.proposalId ?? ''}`
+          : `已驳回：${proposal?.proposalId ?? ''}`,
+    `  目标：${judgement.target?.kind ?? 'empty'}:${judgement.target?.id ?? ''}`,
+    `  选项：${plan.optionKey}（${plan.mode}）`,
+  ];
+  if (plan.planId !== null) {
+    lines.push(
+      `  变更集：${plan.planId}${plan.reason === null ? '' : `（${plan.reason}）`}`,
+    );
+  }
+  for (const step of result.commands) {
+    const events = step.events.map((event) => event.type).join('、') || '无事件';
+    lines.push(`  ${step.index + 1}. ${step.type} → revision ${step.revision}，${events}`);
+  }
+  if (result.diff) {
+    lines.push(...renderPlanDiff(result.diff, flagBool(args.flags, 'verbose')));
+  }
+  if (plan.mode === 'command' && plan.optionKey === 'approve' && proposal !== null) {
+    lines.push(`  应用：rdhub case apply ${proposal.proposalId} --option apply`);
+  }
+  if (plan.mode === 'command' && plan.optionKey === 'reject') {
+    lines.push('  驳回不等于应用；如需继续请重新提案。');
+  }
+  lines.push(
+    dryRun
+      ? `  当前 revision 保持 ${result.startRevision}（预演不改事实）`
+      : `  revision：${result.startRevision} → ${result.revision}`,
+  );
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
 const handlers: Record<string, Handler> = {
   async login(ctx, args) {
     const username = flagString(args.flags, 'username') ?? args.positionals[0];
@@ -10154,6 +10262,14 @@ const handlers: Record<string, Handler> = {
    * 只读：不写事件、不改 revision。
    */
   async case(ctx, args) {
+    // 兼容 `case <目标> apply ...`：与 `case apply [<目标>] ...` 同一处理器。
+    if (args.positionals[1] === 'apply') {
+      if (args.positionals.length > 2) {
+        fail(`多余参数：${args.positionals.slice(2).join(' ')}`);
+      }
+      await runCaseApply(ctx, args, args.positionals[0]);
+      return;
+    }
     const version = flagString(args.flags, 'version');
     if (args.flags['version'] !== undefined && version === undefined) {
       fail('--version 需要版本 id 或名称');
@@ -10210,6 +10326,17 @@ const handlers: Record<string, Handler> = {
     if (narrative !== null) {
       process.stdout.write(`${renderCaseNarrative(narrative)}\n`);
     }
+  },
+
+  /**
+   * 案件动作：批准 / 驳回 / 应用。
+   * 省略目标时取下一条案件；应用只提交提案自己的命令与 plan 元信息。
+   */
+  async 'case apply'(ctx, args) {
+    if (args.positionals.length > 1) {
+      fail(`多余参数：${args.positionals.slice(1).join(' ')}`);
+    }
+    await runCaseApply(ctx, args, args.positionals[0]);
   },
 
   /**
@@ -18007,6 +18134,8 @@ async function main(): Promise<void> {
   if (first === 'local' && second === 'docs' && ['add', 'rm', 'scan', 'import'].includes(third ?? '')) {
     key = `local docs ${third}`;
   }
+  // case 默认是单段只读案件；case apply 才是一次显式裁决。
+  if (first === 'case' && second === 'apply') key = 'case apply';
   // inception context / draft / check 是只读投影，inception propose 是组合写路径；inception 没有单段命令。
   if (first === 'inception' && second === 'context') key = 'inception context';
   if (first === 'inception' && second === 'draft') key = 'inception draft';

@@ -29,7 +29,13 @@ import {
   type InquiryEntry,
   type InquiryStatus,
 } from './inquiry.js';
-import { IRREVERSIBLE_COMMAND_TYPES, findProposal, projectProposals } from './proposal.js';
+import {
+  IRREVERSIBLE_COMMAND_TYPES,
+  assertProposalApplicable,
+  assertProposalResolution,
+  findProposal,
+  projectProposals,
+} from './proposal.js';
 import {
   projectRounds,
   roundItemIds,
@@ -90,6 +96,7 @@ export const CASE_ROUND_ENTRY_LIMIT = 10;
 export type CaseOptionKey =
   | 'approve'
   | 'reject'
+  | 'apply'
   | 'hold'
   | 'open'
   | 'answer-text'
@@ -621,7 +628,7 @@ function optionConsequences(
         ? '会被拒绝（VERSION_CONFLICT）：基线已过期，请重新提案'
         : `会记录批准；之后可用 rdhub plan apply ${proposal.proposalId} 应用命令${irreversibleText}`
       : approvedNotApplied
-        ? `不会执行：提案已批准未应用；应用请用 rdhub plan apply ${proposal.proposalId}`
+        ? `不会执行：提案已批准未应用；应用请用 rdhub case apply ${proposal.proposalId} --option apply（等价于 rdhub plan apply ${proposal.proposalId}）`
         : proposal.status === 'rejected'
           ? '不会执行：提案已驳回；请重新提案'
           : '不会执行：提案已应用';
@@ -634,7 +641,7 @@ function optionConsequences(
           ? '会被拒绝：提案已驳回'
           : '会被拒绝：提案已应用';
   const hold = approvedNotApplied
-    ? `不写入任何事件：提案保持已批准未应用，等待人执行 rdhub plan apply ${proposal.proposalId}`
+    ? `不写入任何事件：提案保持已批准未应用，等待人执行 rdhub case apply ${proposal.proposalId} --option apply（等价于 rdhub plan apply ${proposal.proposalId}）`
     : proposal.status === 'proposed'
       ? '不写入任何事件：提案保持待批并继续留在判断队列'
       : `不写入任何事件：提案保持${proposal.status === 'rejected' ? '已驳回' : '已应用'}状态`;
@@ -654,7 +661,7 @@ function optionsOf(
     approvedNotApplied,
     irreversibleTypes,
   );
-  return [
+  const options: CaseOption[] = [
     {
       key: 'approve',
       label: '批准',
@@ -672,15 +679,30 @@ function optionsOf(
       humanOnly: false,
       consequence: consequences.reject,
     },
-    {
-      key: 'hold',
-      label: '暂不处理',
-      command: null,
-      irreversible: false,
-      humanOnly: false,
-      consequence: consequences.hold,
-    },
   ];
+  // 应用是批准之后的独立动作：只在已批准未应用时给出，绝不与批准合并。
+  if (approvedNotApplied) {
+    options.push({
+      key: 'apply',
+      label: '应用',
+      command: `rdhub case apply ${proposal.proposalId} --option apply`,
+      // 含不可逆命令的应用标记为不可逆，永不推荐。
+      irreversible: hasIrreversible,
+      humanOnly: false,
+      consequence: hasIrreversible
+        ? `会执行提案命令（含不可逆：${irreversibleTypes.join(' / ')}）；执行后无法撤销，必须先看清命令`
+        : '会执行提案命令并记录应用事实；这是批准之后的独立动作，不重放批准',
+    });
+  }
+  options.push({
+    key: 'hold',
+    label: '暂不处理',
+    command: null,
+    irreversible: false,
+    humanOnly: false,
+    consequence: consequences.hold,
+  });
+  return options;
 }
 
 function unknownsOf(
@@ -734,7 +756,7 @@ function unknownsOf(
   if (approvedNotApplied) {
     unknowns.push({
       code: 'approved_not_applied',
-      message: '提案已批准但未应用：批准命令不可用，应用由人执行',
+      message: '提案已批准但未应用：批准命令不可用，应用由人显式选择 apply',
       factIds: [proposalFact],
     });
   }
@@ -777,9 +799,19 @@ function recommendationOf(
   });
 
   if (proposal.status !== 'proposed') {
+    // 已批准未应用且没有不可逆命令：可以显式应用；含不可逆命令时永不推荐。
+    if (approvedNotApplied && !hasIrreversible) {
+      return {
+        option: 'apply',
+        label: '应用',
+        command: `rdhub case apply ${proposal.proposalId} --option apply`,
+        reason: '提案已批准未应用，且没有不可逆命令：可显式应用；应用仍是独立动作',
+        factIds: [proposalFact, ...revisionFactIds],
+      };
+    }
     return hold(
       approvedNotApplied
-        ? '提案已批准未应用：案件不重放批准；应用由人执行'
+        ? '提案已批准未应用（含不可逆命令）：案件不重放批准，也永不推荐不可逆应用'
         : `提案状态为 ${proposal.status}：没有可安全执行的批准或驳回`,
       [proposalFact, ...revisionFactIds],
     );
@@ -2107,6 +2139,131 @@ export function nextCase(state: ProjectState, options: NextCaseOptions): Case {
       ? '没有待判断事实'
       : `待判断事实中没有可成案的目标：支持 ${CASE_TARGET_KINDS.join(' / ')}`,
   );
+}
+
+// ---------------------------------------------------------------------------
+// 案件动作：把一次显式裁决编译成要提交的命令
+// ---------------------------------------------------------------------------
+
+/** `case apply` 的输入：只有原因；驳回必填，其余可选。 */
+export interface CaseActionInput {
+  reason?: string | null;
+}
+
+/** 校验并归一后的输入。 */
+export interface CaseActionInputView {
+  optionKey: CaseOptionKey;
+  /** 去空白后的原因；空串归一为 null。 */
+  reason: string | null;
+}
+
+/** 一次案件动作要提交的批次与可选的 plan 元信息。 */
+export interface CaseActionPlan {
+  optionKey: CaseOptionKey;
+  /** command：提交一条裁决命令；apply：提交提案自己的命令。 */
+  mode: 'command' | 'apply';
+  /** 要提交给 commandBatch 的命令；顺序即提案记录的顺序。 */
+  commands: Command[];
+  /** apply 时随命令提交的变更集 id；command 时为 null。 */
+  planId: string | null;
+  /** apply 时随命令提交的变更集原因；command 时为 null。 */
+  reason: string | null;
+}
+
+/**
+ * 校验 `case apply` 的输入。
+ *
+ * 本轮只支持提案案件：approve / reject / apply。
+ * 这里不预判提案状态：apply 的未批准 / 已应用错误码由 assertProposalApplicable
+ * 给出，approve 的基线过期由 assertProposalResolution 给出，与 plan 命令完全一致。
+ */
+export function assertCaseActionInput(
+  judgement: Case,
+  optionKey: CaseOptionKey,
+  input: CaseActionInput = {},
+): CaseActionInputView {
+  if (judgement.status !== 'ready' || judgement.target === null) {
+    throw new DomainError('INVALID_ARGUMENT', '案件为空：没有可执行的选项', { optionKey });
+  }
+  if (judgement.proposal === null) {
+    throw new DomainError(
+      'INVALID_ARGUMENT',
+      `本轮只支持提案案件：${judgement.target.kind}`,
+      { optionKey, target: judgement.target },
+    );
+  }
+  if (optionKey !== 'approve' && optionKey !== 'reject' && optionKey !== 'apply') {
+    throw new DomainError('INVALID_ARGUMENT', `提案案件不支持选项：${optionKey}`, {
+      optionKey,
+      options: judgement.options.map((option) => option.key),
+    });
+  }
+  const raw = input.reason ?? '';
+  if (typeof raw !== 'string') {
+    throw new DomainError('INVALID_ARGUMENT', 'case apply 的 reason 必须是字符串', {
+      field: 'reason',
+    });
+  }
+  const reason = raw.trim();
+  if (reason.length > 500) {
+    throw new DomainError('INVALID_ARGUMENT', '提案 reason 不能超过 500 字', {
+      field: 'reason',
+      length: reason.length,
+    });
+  }
+  if (optionKey === 'reject' && reason.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '驳回提案必须给出原因（reason）', {
+      proposalId: judgement.proposal.proposalId,
+    });
+  }
+  return { optionKey, reason: reason.length === 0 ? null : reason };
+}
+
+/**
+ * 把一次显式选择编译成要提交的命令。
+ *
+ * - approve / reject：只构造一条 resolve_proposal，规则全部来自 assertProposalResolution；
+ * - apply：只构造提案自己的命令与 plan 元信息，门禁全部来自 assertProposalApplicable。
+ * 纯函数：不修改 state、不写事件；是否 dryRun 由调用方决定。
+ */
+export function caseActionPlan(
+  state: ProjectState,
+  judgement: Case,
+  optionKey: CaseOptionKey,
+  input: CaseActionInput = {},
+): CaseActionPlan {
+  const action = assertCaseActionInput(judgement, optionKey, input);
+  const proposal = judgement.proposal!;
+  if (action.optionKey === 'approve' || action.optionKey === 'reject') {
+    const resolution = assertProposalResolution(state, {
+      proposalId: proposal.proposalId,
+      decision: action.optionKey,
+      reason: action.reason,
+    });
+    return {
+      optionKey: action.optionKey,
+      mode: 'command',
+      commands: [
+        {
+          type: 'resolve_proposal',
+          proposalId: resolution.proposal.proposalId,
+          decision: action.optionKey,
+          ...(resolution.reason === null ? {} : { reason: resolution.reason }),
+        },
+      ],
+      planId: null,
+      reason: null,
+    };
+  }
+  const applicable = assertProposalApplicable(state, proposal.proposalId);
+  return {
+    optionKey: 'apply',
+    mode: 'apply',
+    commands: [...applicable.commands],
+    planId: applicable.planId,
+    // 显式原因覆盖提案记录的原因；缺省时与 plan apply 完全一致。
+    reason: action.reason ?? applicable.reason,
+  };
 }
 
 // ---------------------------------------------------------------------------
