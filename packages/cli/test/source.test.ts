@@ -56,14 +56,20 @@ describe('source 参数', () => {
 });
 
 describe('source CLI 接线', () => {
-  it('帮助与子命令分派注册 source / source add / source show', () => {
+  it('帮助与子命令分派注册 source / source add / source show / source context / source propose', () => {
     const source = mainSource();
-    expect(source).toContain("first === 'source' && (second === 'add' || second === 'show')");
+    expect(source).toContain(
+      "(second === 'add' || second === 'show' || second === 'context' || second === 'propose')",
+    );
     expect(source).toContain('async source(ctx, args)');
     expect(source).toContain("async 'source add'(ctx, args)");
     expect(source).toContain("async 'source show'(ctx, args)");
+    expect(source).toContain("async 'source context'(ctx, args)");
+    expect(source).toContain("async 'source propose'(ctx, args)");
     expect(source).toContain('source add --from <文件>|--text <文本> --title <标题>');
     expect(source).toContain('source show <来源> [--json]');
+    expect(source).toContain('source context <版本> [--limit N] [--json]');
+    expect(source).toContain('source propose --from <文件> [--dry-run] [--json]');
   });
 
   it('source add 只在本地读取 --from 文件，并拒绝同时给 --from 与 --text', () => {
@@ -97,5 +103,79 @@ describe('source CLI 接线', () => {
     expect(handler).toContain('sourceOf(state, ref)');
     expect(handler).toContain('failDomain(error)');
     expect(handler).toContain('renderSource(source)');
+  });
+
+  it('source context：只读调用 buildSourceContext，--limit 正整数校验，未知版本走 failDomain', () => {
+    const source = mainSource();
+    const start = source.indexOf("async 'source context'(ctx, args)");
+    const end = source.indexOf("async 'source propose'(ctx, args)", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const handler = source.slice(start, end);
+    expect(handler).toContain('buildSourceContext(state, version.id');
+    expect(handler).toContain("fail('--limit 必须是正整数')");
+    expect(handler).toContain('failDomain(error)');
+    expect(handler).toContain('renderSourceContext(context)');
+    // 只读：没有 commandBatch / sendCommand / dispatch。
+    expect(handler).not.toContain('commandBatch');
+    expect(handler).not.toContain('sendCommand');
+    expect(handler).not.toContain('dispatch');
+  });
+
+  it('source propose：本地读 --from，--dry-run 不落库，非 dry-run 只提交一条 record_proposal', () => {
+    const source = mainSource();
+    const start = source.indexOf("async 'source propose'(ctx, args)");
+    const end = source.indexOf('async learn(ctx, args)', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const handler = source.slice(start, end);
+    expect(handler).toContain('readFileSync(file');
+    expect(handler).toContain('buildSourceProposalCommand(');
+    expect(handler).toContain("flagBool(args.flags, 'dry-run')");
+    expect(handler).toContain("failDomain(error)");
+    expect(handler).toContain('commands: [built.command]');
+    expect(handler).not.toContain('resolve_proposal');
+    // --dry-run 分支必须早于 commandBatch，命中后直接 return。
+    const dryIndex = handler.indexOf('if (dryRun)');
+    const batchIndex = handler.indexOf('commandBatch');
+    expect(dryIndex).toBeGreaterThan(-1);
+    expect(batchIndex).toBeGreaterThan(dryIndex);
+    expect(handler.slice(dryIndex, batchIndex)).toContain('return;');
+    // 不批准、不应用、不执行内嵌命令。
+    expect(handler).not.toContain('applyProposal');
+    expect(handler).not.toContain("type: 'record_requirement'");
+  });
+});
+
+describe('source context / propose 参数', () => {
+  it('source context：版本保持 positional，--limit / --json 正确解析', () => {
+    const args = parseArgv(['source', 'context', 'V1.0', '--limit', '5', '--json']);
+    expect(args.positionals).toEqual(['source', 'context', 'V1.0']);
+    expect(flagString(args.flags, 'limit')).toBe('5');
+    expect(flagBool(args.flags, 'json')).toBe(true);
+    expect(flagString(args.flags, 'from')).toBeUndefined();
+  });
+
+  it('source propose：--from 支持空格与 = 形式，--dry-run / --json 是布尔', () => {
+    const spaced = parseArgv(['source', 'propose', '--from', 'draft.json', '--dry-run']);
+    expect(spaced.positionals).toEqual(['source', 'propose']);
+    expect(flagString(spaced.flags, 'from')).toBe('draft.json');
+    expect(flagBool(spaced.flags, 'dry-run')).toBe(true);
+    expect(flagBool(spaced.flags, 'json')).toBe(false);
+
+    const inline = parseArgv(['source', 'propose', '--from=draft.json', '--json']);
+    expect(inline.positionals).toEqual(['source', 'propose']);
+    expect(flagString(inline.flags, 'from')).toBe('draft.json');
+    expect(flagBool(inline.flags, 'json')).toBe(true);
+    expect(flagBool(inline.flags, 'dry-run')).toBe(false);
+  });
+
+  it('缺值 flag 保持 boolean：处理器据此显式报错而不是静默取默认值', () => {
+    const args = parseArgv(['source', 'context', 'V1.0', '--limit']);
+    expect(flagString(args.flags, 'limit')).toBeUndefined();
+    expect(args.flags['limit']).toBe(true);
+    const propose = parseArgv(['source', 'propose', '--from']);
+    expect(flagString(propose.flags, 'from')).toBeUndefined();
+    expect(propose.flags['from']).toBe(true);
   });
 });

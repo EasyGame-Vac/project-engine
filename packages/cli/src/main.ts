@@ -93,6 +93,8 @@ import {
   buildExperienceProposalCommand,
   buildRequirementContext,
   buildRequirementProposalCommand,
+  buildSourceContext,
+  buildSourceProposalCommand,
   buildHandoff,
   buildInbox,
   buildAgenda,
@@ -184,6 +186,7 @@ import {
   parseDecisionDraft,
   parsePromiseDraft,
   parseRequirementDraft,
+  parseSourceDraft,
   parseVersionDraft,
   planMetaOfEvent,
   previewDelegation,
@@ -226,6 +229,7 @@ import {
   type CoverContext,
   type RequirementContext,
   type SourceEntry,
+  type SourceContext,
   type NodeStatus,
   type PlanCheckFinding,
   type ProjectState,
@@ -673,6 +677,13 @@ const HELP = `研发中台 CLI（rdhub）
                                        记录来源原文：只追加一条 source.recorded；--from 只在本地读文件，
                                        文本不随命令上传为路径；来源只读，不提供编辑 / 删除
   source show <来源> [--json]         查看来源原文与块引用 source:<sourceId>:c1..cn；未知来源明确报错
+  source context <版本> [--limit N] [--json]
+                                        source-context/v1：来源与分块、版本承诺 / 对账子句 / 目标与事项、
+                                        现有论证、未答问询、稳定 facts[]、固定提示与 source-draft/v1 合同（只读）
+  source propose --from <文件> [--dry-run] [--json]
+                                        把 source-draft/v1 落成一条 record_proposal：只允许 record_requirement；
+                                        sourceRefs 1–5 条命中来源块、refs 命中 facts[].ref；基线过期报
+                                        VERSION_CONFLICT；--dry-run 只预演不落库；批准与应用仍由人完成
   learn [<版本>] [--to <版本>] [--limit N] [--json]
                                         交付学习上下文 learn-context/v1：来源版本摘要、目标候选、
                                         九节固定事实（delivery / debts / promise / experience / findings /
@@ -6025,6 +6036,70 @@ function renderSource(source: SourceEntry): string {
     }
   }
   lines.push('  原文：', source.text);
+  return lines.join('\n');
+}
+
+/** 来源上下文的人读输出；--json 时才输出完整协议。 */
+function renderSourceContext(context: SourceContext): string {
+  const lines: string[] = [];
+  lines.push(`来源上下文：${context.version.name}  (${context.schemaVersion})`);
+  lines.push(
+    `  revision：${context.baseRevision}  状态：${context.version.status}  承诺：${
+      context.version.promise.length > 0 ? context.version.promise : '（空）'
+    }`,
+  );
+  lines.push(`  预期：${context.version.expectation ?? '（未定义）'}`);
+  lines.push('');
+
+  const sourceTrunc = context.truncation.sources;
+  lines.push(
+    `来源：${sourceTrunc.total} 个${sourceTrunc.truncated ? `（已截断，只显示 ${sourceTrunc.kept}/${sourceTrunc.total}）` : ''}`,
+  );
+  for (const source of context.sources) {
+    lines.push(`  - ${source.sourceId} · ${source.title} · ${source.chunkCount} 块（${source.chunking}）`);
+    for (const chunk of source.chunks) {
+      lines.push(`      ${chunk.ref}  ${chunk.text}`);
+    }
+  }
+
+  const clauseTrunc = context.truncation.clauses;
+  lines.push(
+    `对账子句：${clauseTrunc.total} 条${clauseTrunc.truncated ? `（已截断，只显示 ${clauseTrunc.kept}/${clauseTrunc.total}）` : ''}`,
+  );
+  for (const clause of context.clauses) {
+    const mark =
+      clause.source === 'delivery'
+        ? 'delivery'
+        : clause.covered
+          ? 'covered'
+          : clause.explained
+            ? 'explained'
+            : 'uncovered';
+    lines.push(`  - ${clause.ref} [${mark}] ${clause.text}`);
+  }
+
+  lines.push(
+    `目标：${context.counts.goals.total} 个${context.truncation.goals.truncated ? `（只显示 ${context.goals.length}）` : ''}  事项：${context.counts.items.total} 个${context.truncation.items.truncated ? `（只显示 ${context.items.length}）` : ''}`,
+  );
+  lines.push(
+    `现有论证：${context.counts.requirements.total} 条（active ${context.counts.requirements.active} / superseded ${context.counts.requirements.superseded}）${context.truncation.requirements.truncated ? `（只显示 ${context.requirements.length}）` : ''}`,
+  );
+  for (const entry of context.requirements) {
+    lines.push(`  - ${entry.requirementId} [${entry.kind}/${entry.status}] ${entry.text}`);
+  }
+  lines.push(
+    `未答问询：${context.counts.inquiries.total} 条${context.counts.inquiries.blocking > 0 ? `（阻塞 ${context.counts.inquiries.blocking}）` : ''}`,
+  );
+  for (const inquiry of context.inquiries) {
+    lines.push(`  - ${inquiry.id} ${inquiry.question}${inquiry.blocking ? '（阻塞）' : ''}`);
+  }
+  lines.push(`事实索引：${context.facts.length} 条（草案 refs 只能引用 facts[].ref）`);
+  lines.push(`提示：${context.hints.length} 条（启发式，只是注意力不是结论）`);
+  for (const hint of context.hints) {
+    lines.push(`  - [${hint.severity}] ${hint.code}  ${hint.message}`);
+  }
+  lines.push(`草案合同：${context.draft.schemaVersion} · 命令 ${context.draft.command}`);
+  lines.push(`  ${context.draft.check}`);
   return lines.join('\n');
 }
 
@@ -13949,6 +14024,149 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 来源上下文：source-context/v1，只读投影，不写 state、不产生事件、不改 revision。
+   * 稳定 facts[] 与 source-draft/v1 合同；提示只是注意力，不是结论。
+   */
+  async 'source context'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub source context <版本> [--limit N] [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    if (state.versions[version.id] === undefined) fail(`不是版本：${ref}`);
+    let limit: number | undefined;
+    if (args.flags['limit'] !== undefined) {
+      const parsed = flagNumber(args.flags, 'limit');
+      if (parsed === undefined || !Number.isInteger(parsed) || parsed < 1) {
+        fail('--limit 必须是正整数');
+      }
+      limit = parsed;
+    }
+    let context: SourceContext;
+    try {
+      context = buildSourceContext(state, version.id, {
+        generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderSourceContext(context)}\n`);
+  },
+
+  /**
+   * 来源提案：source-draft/v1 → 一条 record_proposal（只含 record_requirement）。
+   * 先校验基线 / 引用并逐条命令预演；--dry-run 不落库；不批准、不应用、不执行内嵌命令。
+   */
+  async 'source propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub source propose --from <文件> [--dry-run] [--json]');
+    }
+    let draftValue: unknown;
+    try {
+      draftValue = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取来源草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    let built: ReturnType<typeof buildSourceProposalCommand>;
+    try {
+      built = buildSourceProposalCommand(
+        state,
+        { draft: draftValue, proposalId: `proposal:${randomUUID()}` },
+        createSystemContext({ actor: { id: 'source-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          versionId: built.versionId,
+          operationCount: built.operationCount,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where = finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 source propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      dryRun,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: built.versionId,
+      operationCount: built.operationCount,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+    };
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, revision: null });
+        return;
+      }
+      const lines = [
+        '来源草案可落成提案（未写入）：',
+        `  版本：${built.versionId}`,
+        `  提案：${built.proposalId}（变更集 ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  操作：${built.operationCount} 个  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入提案。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({ ...summary, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  版本：${built.versionId}`,
+      `  变更集：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  操作：${built.operationCount} 个  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+      `  读回：rdhub requirement ${built.versionId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
    * 交付学习上下文：只读投影，不产生事件。
    * 来源版本缺省由 core 决定；目标版本只在显式 --to 时解析，永远不猜。
    */
@@ -16608,8 +16826,13 @@ async function main(): Promise<void> {
   }
   // requirement 默认是单段只读命令（requirement <版本>）；只有 requirement propose 才是写入子命令。
   if (first === 'requirement' && second === 'propose') key = 'requirement propose';
-  // source 默认是单段只读命令（source [--json]）；add / show 才是子命令。
-  if (first === 'source' && (second === 'add' || second === 'show')) key = `source ${second}`;
+  // source 默认是单段只读命令（source [--json]）；add / show / context / propose 才是子命令。
+  if (
+    first === 'source' &&
+    (second === 'add' || second === 'show' || second === 'context' || second === 'propose')
+  ) {
+    key = `source ${second}`;
+  }
   // policy 默认是单段只读命令（policy <版本|事项>）；只有 policy record 才是写入子命令。
   if (first === 'policy' && second === 'record') key = 'policy record';
   // authority 默认是单段只读命令（authority [--json]）；record / check / preview 才是子命令。

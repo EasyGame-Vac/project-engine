@@ -1,5 +1,39 @@
+import {
+  ALIGNMENT_CLAUSE_LIMIT,
+  alignmentVersionGoals,
+  effectiveScope,
+  type AlignmentClauseView,
+} from './alignment.js';
+import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
-import type { DomainEvent, ProjectState } from './types.js';
+import { descendantItemIds, systemIdsOf } from './graph.js';
+import { buildInquiries, type InquiryEntry } from './inquiry.js';
+import { buildRecordProposalCommand } from './proposal.js';
+import {
+  REQUIREMENT_FALSIFY_MAX_LENGTH,
+  REQUIREMENT_INTENT_MAX_LENGTH,
+  REQUIREMENT_PROPOSAL_ID_LIMIT,
+  REQUIREMENT_PROPOSAL_REASON_LIMIT,
+  REQUIREMENT_REASON_MAX_LENGTH,
+  REQUIREMENT_REF_MAX_LENGTH,
+  REQUIREMENT_REFS_LIMIT,
+  REQUIREMENT_SUPERSEDES_LIMIT,
+  REQUIREMENT_TEXT_MAX_LENGTH,
+  REQUIREMENT_VERSION_REF_MAX_LENGTH,
+  isRequirementKind,
+  requirementEntriesOfVersion,
+  type RequirementEntry,
+} from './requirement.js';
+import type { CommandContext } from './runtime.js';
+import type {
+  DomainEvent,
+  GoalRecord,
+  ItemRecord,
+  ProjectState,
+  ProposalDiffSummary,
+  RequirementKind,
+  VersionRecord,
+} from './types.js';
 
 /**
  * 来源事实协议 source/v1。
@@ -236,4 +270,1273 @@ export function sourceOf(state: ProjectState, ref: string): SourceEntry {
   }
 
   throw new DomainError('NODE_NOT_FOUND', `来源不存在：${trimmed}`, { sourceId: lookup });
+}
+
+// ---------------------------------------------------------------------------
+// source-context/v1：来源原文 + 版本承诺 / 对账子句 / 目标与事项 / 论证 / 问询
+// ---------------------------------------------------------------------------
+
+/** 来源上下文的协议版本。 */
+export const SOURCE_CONTEXT_SCHEMA_VERSION = 'source-context/v1' as const;
+
+/** 草案文件的协议版本。 */
+export const SOURCE_DRAFT_SCHEMA_VERSION = 'source-draft/v1' as const;
+
+/** 单条操作最多引用几条来源块；最少 1 条。 */
+export const SOURCE_DRAFT_SOURCE_REFS_LIMIT = 5;
+
+/** 单条操作可选 refs 上限；与 record_requirement 的 refs 校验一致。 */
+export const SOURCE_DRAFT_REFS_LIMIT = REQUIREMENT_REFS_LIMIT;
+
+/** 单份草案最多多少条操作：与 record_proposal 内嵌命令上限一致（49）。 */
+export const SOURCE_DRAFT_OPERATION_LIMIT = 49;
+
+/** 草案白名单操作：只有 record_requirement。 */
+export const SOURCE_DRAFT_OPERATIONS = ['record_requirement'] as const;
+export type SourceDraftOperationType = (typeof SOURCE_DRAFT_OPERATIONS)[number];
+
+/** 来源上下文启发式提示 code；固定顺序，只是注意力不是结论。 */
+export const SOURCE_HINT_CODES = [
+  'no_source',
+  'no_requirement',
+  'stale_requirement',
+  'uncovered_clause',
+  'open_inquiry',
+] as const;
+
+export type SourceHintCode = (typeof SOURCE_HINT_CODES)[number];
+export type SourceHintSeverity = 'warning' | 'info';
+
+export const SOURCE_HINT_CLOSE_HINTS: Readonly<Record<SourceHintCode, string>> = {
+  no_source: '先用 rdhub source add --from <文件> --title <标题> 记录来源原文，再写草案引用来源块。',
+  no_requirement:
+    '先写一份 source-draft/v1：每条 record_requirement 用 sourceRefs 引用 1–5 个来源块，可选 refs 引用 facts[].ref。',
+  stale_requirement: '版本承诺或预期已变化：按当前来源重新核对现有论证，必要时用 supersedes 取代旧条目。',
+  uncovered_clause: '为未覆盖子句补目标，或记录范围决定说明它为何不在本版范围。',
+  open_inquiry: '先回答未决问题：rdhub inquiry answer <id>；新问题写进问询记录。',
+};
+
+export interface SourceHint {
+  code: SourceHintCode;
+  severity: SourceHintSeverity;
+  heuristic: true;
+  message: string;
+  closeHint: string;
+  refs: string[];
+}
+
+export type SourceContextClauseSource = 'alignment' | 'delivery';
+
+export interface SourceContextClause {
+  key: string;
+  ref: string;
+  text: string;
+  source: SourceContextClauseSource;
+  goalIds: string[];
+  covered: boolean;
+  explained: boolean;
+  decision: string | null;
+}
+
+export interface SourceContextVersion {
+  id: string;
+  name: string;
+  status: VersionRecord['status'];
+  promise: string;
+  expectation: string | null;
+}
+
+export interface SourceContextSource {
+  sourceId: string;
+  title: string;
+  uri: string | null;
+  chunking: string;
+  chunkCount: number;
+  chunks: SourceChunk[];
+}
+
+export interface SourceContextGoal {
+  id: string;
+  name: string;
+  kind: string;
+  status: string;
+}
+
+export interface SourceContextItem {
+  id: string;
+  name: string;
+  status: string;
+}
+
+export type SourceFactKind = 'source' | 'clause' | 'goal' | 'item' | 'requirement' | 'inquiry';
+
+export const SOURCE_FACT_KINDS: readonly SourceFactKind[] = [
+  'source',
+  'clause',
+  'goal',
+  'item',
+  'requirement',
+  'inquiry',
+];
+
+export interface SourceFact {
+  ref: string;
+  kind: SourceFactKind;
+  id: string;
+  label: string;
+  detail: string | null;
+  sourceRevision: number | null;
+}
+
+export interface SourceContextCounts {
+  sources: { total: number; kept: number; chunks: number };
+  clauses: { total: number; kept: number };
+  goals: { total: number; kept: number };
+  items: { total: number; kept: number };
+  requirements: {
+    total: number;
+    active: number;
+    superseded: number;
+    byKind: Record<RequirementKind, number>;
+  };
+  inquiries: { total: number; blocking: number; kept: number };
+  facts: { total: number; byKind: Record<SourceFactKind, number> };
+}
+
+export interface SourceContextTruncation {
+  total: number;
+  kept: number;
+  limit: number;
+  truncated: boolean;
+}
+
+export interface SourceContextTruncations {
+  sources: SourceContextTruncation;
+  clauses: SourceContextTruncation;
+  goals: SourceContextTruncation;
+  items: SourceContextTruncation;
+  requirements: SourceContextTruncation;
+  inquiries: SourceContextTruncation;
+}
+
+export interface SourceDraftContract {
+  schemaVersion: typeof SOURCE_DRAFT_SCHEMA_VERSION;
+  command: 'record_requirement';
+  operations: readonly string[];
+  kinds: readonly RequirementKind[];
+  limits: {
+    operations: number;
+    text: number;
+    sourceRefsMin: number;
+    sourceRefs: number;
+    refs: number;
+    falsify: number;
+    supersedes: number;
+    reason: number;
+    intent: number;
+  };
+  referenceSource: 'sources[].chunks[].ref';
+  factSource: 'facts[].ref';
+  envelope: string;
+  operation: string;
+  check: string;
+  propose: string;
+  approve: string;
+  apply: string;
+  readBack: string;
+}
+
+export interface SourceContextBoundary {
+  readOnly: true;
+  writes: readonly [];
+  clock: string;
+  facts: string;
+  hints: string;
+  draft: string;
+  apply: string;
+}
+
+export interface SourceContext {
+  schemaVersion: typeof SOURCE_CONTEXT_SCHEMA_VERSION;
+  generatedAt: string;
+  projectId: string;
+  /** 生成上下文时的项目 revision；上下文本身不推进它。 */
+  baseRevision: number;
+  version: SourceContextVersion;
+  sources: SourceContextSource[];
+  clauses: SourceContextClause[];
+  goals: SourceContextGoal[];
+  items: SourceContextItem[];
+  /** 现有论证（含 active / superseded 与 refs）。 */
+  requirements: RequirementEntry[];
+  /** 未答问询（当前版本范围内）。 */
+  inquiries: InquiryEntry[];
+  facts: SourceFact[];
+  counts: SourceContextCounts;
+  truncation: SourceContextTruncations;
+  hints: SourceHint[];
+  draft: SourceDraftContract;
+  boundary: SourceContextBoundary;
+}
+
+export interface BuildSourceContextOptions {
+  /** 必须显式注入，保证纯函数不读系统时钟、同 revision 可复现。 */
+  generatedAt: string;
+  /** 覆盖每节上限；必须是正整数。缺省用各节默认值。 */
+  limit?: number;
+}
+
+type SourceContextLimits = {
+  sources: number;
+  clauses: number;
+  goals: number;
+  items: number;
+  requirements: number;
+  inquiries: number;
+};
+
+function sourceContextDefaultLimits(): SourceContextLimits {
+  return {
+    sources: 20,
+    clauses: ALIGNMENT_CLAUSE_LIMIT,
+    goals: 50,
+    items: 100,
+    requirements: SOURCE_DRAFT_OPERATION_LIMIT,
+    inquiries: 20,
+  };
+}
+
+function sourceContextLimitsOf(limit: number | undefined): SourceContextLimits {
+  const resolved = sourceContextDefaultLimits();
+  if (limit === undefined) return resolved;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new DomainError('INVALID_ARGUMENT', `limit 必须是正整数：${String(limit)}`, { limit });
+  }
+  for (const key of Object.keys(resolved) as Array<keyof SourceContextLimits>) {
+    resolved[key] = limit;
+  }
+  return resolved;
+}
+
+function sourceContextTruncationOf(
+  total: number,
+  kept: number,
+  limit: number,
+): SourceContextTruncation {
+  return { total, kept, limit, truncated: total > kept };
+}
+
+function resolveSourceVersion(state: ProjectState, target: string): VersionRecord {
+  const ref = typeof target === 'string' ? target.trim() : '';
+  if (ref.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', '版本引用不能为空', {});
+  }
+  const byId = state.versions[ref];
+  if (byId !== undefined) {
+    if (byId.deletedAt === null) return byId;
+    throw new DomainError('NODE_NOT_FOUND', `版本已删除：${ref}`, {
+      versionId: ref,
+      deleted: true,
+    });
+  }
+  const matches = Object.values(state.versions)
+    .filter((version) => version.deletedAt === null && version.name === ref)
+    .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  if (matches.length > 1) {
+    throw new DomainError('DUPLICATE', `有 ${matches.length} 个版本叫「${ref}」，请用 id 指定`, {
+      target: ref,
+      candidates: matches.map((version) => ({ id: version.id, name: version.name })),
+    });
+  }
+  if (matches.length === 0) {
+    throw new DomainError('NODE_NOT_FOUND', `版本不存在：${ref}`, { target: ref });
+  }
+  return matches[0]!;
+}
+
+interface SourceRevisionIndex {
+  byNode: Map<string, number>;
+  byPayload: Map<string, number>;
+  bySource: Map<string, number>;
+  byVersionEvent: Map<string, number>;
+}
+
+const SOURCE_FACT_ID_KEYS: ReadonlySet<string> = new Set([
+  'goalId',
+  'goalIds',
+  'itemId',
+  'itemIds',
+  'versionId',
+  'versionIds',
+  'inquiryId',
+  'requirementId',
+  'key',
+  'sourceId',
+]);
+
+function bumpSourceRevision(map: Map<string, number>, id: string, revision: number): void {
+  if (id.length === 0) return;
+  const current = map.get(id);
+  if (current === undefined || revision > current) map.set(id, revision);
+}
+
+function collectSourceFactIds(value: unknown, key: string, apply: (id: string) => void): void {
+  if (typeof value === 'string') {
+    if (SOURCE_FACT_ID_KEYS.has(key)) apply(value.trim());
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectSourceFactIds(item, key, apply);
+    return;
+  }
+  if (value === null || typeof value !== 'object') return;
+  for (const [childKey, child] of Object.entries(value as Record<string, unknown>)) {
+    collectSourceFactIds(child, childKey, apply);
+  }
+}
+
+function buildSourceRevisionIndex(state: ProjectState): SourceRevisionIndex {
+  const index: SourceRevisionIndex = {
+    byNode: new Map(),
+    byPayload: new Map(),
+    bySource: new Map(),
+    byVersionEvent: new Map(),
+  };
+  const events = Array.isArray(state.events) ? state.events : [];
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue;
+    if (event.projectId !== state.project.id) continue;
+    const revision = event.projectRevision;
+    if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 0) continue;
+    if (typeof event.nodeId === 'string') {
+      bumpSourceRevision(index.byNode, event.nodeId, revision);
+      if (event.type === 'version.updated' || event.type === 'version.expectation_changed') {
+        bumpSourceRevision(index.byVersionEvent, event.nodeId, revision);
+      }
+    }
+    if (event.type === SOURCE_RECORDED_EVENT_TYPE) {
+      const payload = event.payload as Record<string, unknown>;
+      if (typeof payload['sourceId'] === 'string') {
+        bumpSourceRevision(index.bySource, payload['sourceId'], revision);
+      }
+    }
+    collectSourceFactIds(event.payload, '', (id) => bumpSourceRevision(index.byPayload, id, revision));
+  }
+  return index;
+}
+
+function sourceRevisionOfFact(index: SourceRevisionIndex, id: string): number | null {
+  const byNode = index.byNode.get(id);
+  const byPayload = index.byPayload.get(id);
+  if (byNode === undefined) return byPayload ?? null;
+  if (byPayload === undefined) return byNode;
+  return Math.max(byNode, byPayload);
+}
+
+function sourceFactOf(
+  kind: SourceFactKind,
+  id: string,
+  label: string,
+  detail: string | null,
+  sourceRevision: number | null,
+): SourceFact {
+  return { ref: `${kind}:${id}`, kind, id, label, detail, sourceRevision };
+}
+
+function sourceInquiryScope(
+  state: ProjectState,
+  versionId: string,
+): (entry: InquiryEntry) => boolean {
+  const itemIds = new Set(descendantItemIds(state, versionId));
+  const systemIds = new Set<string>();
+  for (const id of [versionId, ...itemIds]) {
+    for (const systemId of systemIdsOf(state, id)) systemIds.add(systemId);
+  }
+  const goalIds = new Set(alignmentVersionGoals(state, versionId).map((goal) => goal.id));
+  return (entry) =>
+    entry.scope === 'project' ||
+    (entry.scope === 'version' && entry.scopeId === versionId) ||
+    (entry.scope === 'item' && entry.scopeId !== null && itemIds.has(entry.scopeId)) ||
+    (entry.scope === 'goal' && entry.scopeId !== null && goalIds.has(entry.scopeId)) ||
+    (entry.scope === 'system' && entry.scopeId !== null && systemIds.has(entry.scopeId));
+}
+
+function sourceVersionAnchorRevision(state: ProjectState, versionId: string): number | null {
+  let anchor: number | null = null;
+  for (const event of state.events) {
+    if (event.projectId !== state.project.id || event.nodeId !== versionId) continue;
+    if (event.type !== 'version.updated' && event.type !== 'version.expectation_changed') continue;
+    if (anchor === null || event.projectRevision > anchor) anchor = event.projectRevision;
+  }
+  return anchor;
+}
+
+function sourceHintOf(
+  code: SourceHintCode,
+  severity: SourceHintSeverity,
+  message: string,
+  refs: readonly string[] = [],
+): SourceHint {
+  return {
+    code,
+    severity,
+    heuristic: true,
+    message,
+    closeHint: SOURCE_HINT_CLOSE_HINTS[code],
+    refs: [...new Set(refs)].sort().slice(0, 20),
+  };
+}
+
+function sourceDraftContractOf(): SourceDraftContract {
+  return {
+    schemaVersion: SOURCE_DRAFT_SCHEMA_VERSION,
+    command: 'record_requirement',
+    operations: [...SOURCE_DRAFT_OPERATIONS],
+    kinds: ['problem', 'evidence', 'boundary', 'alternative', 'assumption'],
+    limits: {
+      operations: SOURCE_DRAFT_OPERATION_LIMIT,
+      text: REQUIREMENT_TEXT_MAX_LENGTH,
+      sourceRefsMin: 1,
+      sourceRefs: SOURCE_DRAFT_SOURCE_REFS_LIMIT,
+      refs: SOURCE_DRAFT_REFS_LIMIT,
+      falsify: REQUIREMENT_FALSIFY_MAX_LENGTH,
+      supersedes: REQUIREMENT_SUPERSEDES_LIMIT,
+      reason: REQUIREMENT_REASON_MAX_LENGTH,
+      intent: REQUIREMENT_INTENT_MAX_LENGTH,
+    },
+    referenceSource: 'sources[].chunks[].ref',
+    factSource: 'facts[].ref',
+    envelope:
+      '信封：schemaVersion / version（或 versionId）/ baseRevision / reason / intent? / proposalId? / planId? / operations（1–49）。',
+    operation:
+      'operations[]：type 只能是 record_requirement；sourceRefs 1–5 条必须命中 source chunks[].ref；可选 refs 必须命中 facts[].ref；编译时 sourceRefs 与 refs 按顺序去重并入命令 refs；assumption 必须写 falsify；未知字段一律拒绝。',
+    check: 'rdhub source propose --from <文件> --dry-run：解析草案、校验基线 / 引用并逐条命令预演，不落库。',
+    propose: 'rdhub source propose --from <文件>：校验通过后只记录一条 record_proposal（plan.proposed）。',
+    approve: 'rdhub plan approve <提案 id>：只裁决，不执行草案命令。',
+    apply: 'rdhub plan apply <提案 id>：整批原子应用草案命令。',
+    readBack: 'rdhub requirement <版本>：应用后读回论证与来源引用。',
+  };
+}
+
+function sourceBoundaryOf(): SourceContextBoundary {
+  return {
+    readOnly: true,
+    writes: [],
+    clock: 'generatedAt 由调用方注入；不读系统时钟、不发网络请求。',
+    facts:
+      '来源 / 分块取自 source.recorded 投影；版本承诺 / 对账子句 / 目标 / 事项沿用 alignment 口径；现有论证与未答问询各自复用现有投影。',
+    hints: '启发式提示：只是注意力，不是结论；不进入门禁，也不改变任何状态。',
+    draft:
+      '草案只校验结构与引用，并只编译白名单命令 record_requirement；sourceRefs 必须命中来源块，refs 必须命中 facts[].ref。',
+    apply:
+      'source propose 只写一条 record_proposal；不批准、不应用、不执行内嵌命令；应用前不出现任何 requirement.recorded。',
+  };
+}
+
+/**
+ * 构建 source-context/v1。
+ *
+ * 纯函数、只读：同一 state / generatedAt / limit 输出完全一致。
+ * 不写 state、不产生事件、不改 revision；版本解析失败直接抛 DomainError。
+ */
+export function buildSourceContext(
+  state: ProjectState,
+  versionRef: string,
+  options: BuildSourceContextOptions,
+): SourceContext {
+  const limits = sourceContextLimitsOf(options.limit);
+  const version = resolveSourceVersion(state, versionRef);
+  const scope = effectiveScope(state, version.id, { generatedAt: options.generatedAt });
+  const revisions = buildSourceRevisionIndex(state);
+
+  const clauseEntries: SourceContextClause[] =
+    scope.latest === null
+      ? [
+          {
+            key: 'delivery',
+            ref: 'clause:delivery',
+            text: version.description,
+            source: 'delivery',
+            goalIds: [],
+            covered: false,
+            explained: false,
+            decision: null,
+          },
+        ]
+      : scope.clauses.map((clause: AlignmentClauseView) => ({
+          key: clause.key,
+          ref: `clause:${clause.key}`,
+          text: clause.text,
+          source: 'alignment' as const,
+          goalIds: [...clause.goalIds],
+          covered: clause.covered,
+          explained: clause.explained,
+          decision: clause.decision?.resolution ?? null,
+        }));
+  const clauses = clauseEntries.slice(0, limits.clauses);
+
+  const allSources = projectSources(state);
+  const sourceEntries: SourceContextSource[] = allSources.map((source) => ({
+    sourceId: source.sourceId,
+    title: source.title,
+    uri: source.uri,
+    chunking: source.chunking,
+    chunkCount: source.chunkCount,
+    chunks: source.chunks.map((chunk) => ({ ...chunk })),
+  }));
+  const sources = sourceEntries.slice(0, limits.sources);
+
+  const allGoals: GoalRecord[] = alignmentVersionGoals(state, version.id);
+  const goalsAll: SourceContextGoal[] = allGoals.map((goal) => ({
+    id: goal.id,
+    name: goal.name,
+    kind: goal.kind,
+    status: goal.status,
+  }));
+  const goals = goalsAll.slice(0, limits.goals);
+
+  const itemsAll: SourceContextItem[] = descendantItemIds(state, version.id)
+    .map((id) => state.items[id])
+    .filter(
+      (item): item is ItemRecord =>
+        item !== undefined && item.deletedAt === null && item.status !== 'cancelled',
+    )
+    .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+    .map((item) => ({ id: item.id, name: item.name, status: item.status }));
+  const items = itemsAll.slice(0, limits.items);
+
+  const requirementAll = requirementEntriesOfVersion(state, version.id);
+  const requirements = requirementAll.slice(0, limits.requirements);
+
+  const eventCount = Array.isArray(state.events) ? state.events.length : 0;
+  const inScope = sourceInquiryScope(state, version.id);
+  const inquiriesAll = buildInquiries(state, {
+    generatedAt: options.generatedAt,
+    status: 'open',
+    limit: Math.max(1, eventCount + 1),
+  }).entries.filter(inScope);
+  const inquiries = inquiriesAll.slice(0, limits.inquiries);
+
+  const facts: SourceFact[] = [
+    ...sources.map((source) =>
+      sourceFactOf(
+        'source',
+        source.sourceId,
+        source.title,
+        `${source.chunkCount} 块`,
+        revisions.bySource.get(source.sourceId) ?? null,
+      ),
+    ),
+    ...clauses.map((clause) =>
+      sourceFactOf(
+        'clause',
+        clause.key,
+        clause.text.length === 0 ? '（交付为空）' : clause.text,
+        clause.source === 'delivery'
+          ? 'delivery'
+          : clause.covered
+            ? 'covered'
+            : clause.explained
+              ? 'explained'
+              : 'uncovered',
+        clause.source === 'delivery'
+          ? (revisions.byVersionEvent.get(version.id) ?? null)
+          : (revisions.byPayload.get(clause.key) ?? null),
+      ),
+    ),
+    ...goals.map((goal) =>
+      sourceFactOf(
+        'goal',
+        goal.id,
+        goal.name,
+        `${goal.kind} · ${goal.status}`,
+        sourceRevisionOfFact(revisions, goal.id),
+      ),
+    ),
+    ...items.map((item) =>
+      sourceFactOf(
+        'item',
+        item.id,
+        item.name,
+        item.status,
+        sourceRevisionOfFact(revisions, item.id),
+      ),
+    ),
+    ...requirements.map((entry) =>
+      sourceFactOf(
+        'requirement',
+        entry.requirementId,
+        entry.text,
+        `${entry.kind} · ${entry.status}`,
+        entry.projectRevision,
+      ),
+    ),
+    ...inquiries.map((entry) =>
+      sourceFactOf(
+        'inquiry',
+        entry.id,
+        entry.question,
+        entry.blocking ? 'blocking' : null,
+        entry.askedRevision,
+      ),
+    ),
+  ];
+
+  const factsByKind: Record<SourceFactKind, number> = {
+    source: 0,
+    clause: 0,
+    goal: 0,
+    item: 0,
+    requirement: 0,
+    inquiry: 0,
+  };
+  for (const fact of facts) factsByKind[fact.kind] += 1;
+
+  const requirementByKind: Record<RequirementKind, number> = {
+    problem: 0,
+    evidence: 0,
+    boundary: 0,
+    alternative: 0,
+    assumption: 0,
+  };
+  let activeRequirements = 0;
+  for (const entry of requirementAll) {
+    if (entry.status === 'active') {
+      activeRequirements += 1;
+      requirementByKind[entry.kind] = (requirementByKind[entry.kind] ?? 0) + 1;
+    }
+  }
+  const supersededRequirements = requirementAll.length - activeRequirements;
+
+  const hintsMap = new Map<SourceHintCode, SourceHint>();
+  const pushHint = (hint: SourceHint): void => {
+    hintsMap.set(hint.code, hint);
+  };
+  if (allSources.length === 0) {
+    pushHint(sourceHintOf('no_source', 'warning', '还没有记录任何来源原文。', [`version:${version.id}`]));
+  }
+  if (requirementAll.length === 0) {
+    pushHint(sourceHintOf('no_requirement', 'info', '版本还没有任何需求论证。', [`version:${version.id}`]));
+  }
+  const anchor = sourceVersionAnchorRevision(state, version.id);
+  if (anchor !== null) {
+    const stale = requirementAll.filter(
+      (entry) => entry.status === 'active' && entry.projectRevision < anchor,
+    );
+    if (stale.length > 0) {
+      pushHint(
+        sourceHintOf(
+          'stale_requirement',
+          'warning',
+          `${stale.length} 条活动论证早于版本最近一次承诺 / 预期变更（r${anchor}），可能已过期。`,
+          stale.map((entry) => entry.requirementId),
+        ),
+      );
+    }
+  }
+  const uncovered = clauseEntries.filter(
+    (clause) => clause.source === 'alignment' && !clause.covered && !clause.explained,
+  );
+  if (uncovered.length > 0) {
+    pushHint(
+      sourceHintOf(
+        'uncovered_clause',
+        'warning',
+        `${uncovered.length} 条对账子句没有覆盖目标，也没有范围决定解释。`,
+        uncovered.map((clause) => clause.ref),
+      ),
+    );
+  }
+  if (inquiries.length > 0) {
+    const blocking = inquiries.some((entry) => entry.blocking);
+    pushHint(
+      sourceHintOf(
+        'open_inquiry',
+        blocking ? 'warning' : 'info',
+        `还有 ${inquiries.length} 条未回答问询${blocking ? '（含阻塞问询）' : ''}。`,
+        inquiries.map((entry) => entry.id),
+      ),
+    );
+  }
+  const hints = SOURCE_HINT_CODES.flatMap((code) => {
+    const hint = hintsMap.get(code);
+    return hint === undefined ? [] : [hint];
+  });
+
+  const keptChunks = sources.reduce((sum, source) => sum + source.chunks.length, 0);
+
+  return {
+    schemaVersion: SOURCE_CONTEXT_SCHEMA_VERSION,
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    baseRevision: state.project.revision,
+    version: {
+      id: version.id,
+      name: version.name,
+      status: version.status,
+      promise: scope.version.delivery,
+      expectation: scope.version.expectation,
+    },
+    sources,
+    clauses,
+    goals,
+    items,
+    requirements,
+    inquiries,
+    facts,
+    counts: {
+      sources: { total: sourceEntries.length, kept: sources.length, chunks: keptChunks },
+      clauses: { total: clauseEntries.length, kept: clauses.length },
+      goals: { total: goalsAll.length, kept: goals.length },
+      items: { total: itemsAll.length, kept: items.length },
+      requirements: {
+        total: requirementAll.length,
+        active: activeRequirements,
+        superseded: supersededRequirements,
+        byKind: requirementByKind,
+      },
+      inquiries: {
+        total: inquiriesAll.length,
+        blocking: inquiriesAll.filter((entry) => entry.blocking).length,
+        kept: inquiries.length,
+      },
+      facts: { total: facts.length, byKind: factsByKind },
+    },
+    truncation: {
+      sources: sourceContextTruncationOf(sourceEntries.length, sources.length, limits.sources),
+      clauses: sourceContextTruncationOf(clauseEntries.length, clauses.length, limits.clauses),
+      goals: sourceContextTruncationOf(goalsAll.length, goals.length, limits.goals),
+      items: sourceContextTruncationOf(itemsAll.length, items.length, limits.items),
+      requirements: sourceContextTruncationOf(
+        requirementAll.length,
+        requirements.length,
+        limits.requirements,
+      ),
+      inquiries: sourceContextTruncationOf(
+        inquiriesAll.length,
+        inquiries.length,
+        limits.inquiries,
+      ),
+    },
+    hints,
+    draft: sourceDraftContractOf(),
+    boundary: sourceBoundaryOf(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// source-draft/v1：结构校验 + 引用校验 + 命令编译
+// ---------------------------------------------------------------------------
+
+/** 草案里的一条操作：只允许 record_requirement，字段与命令同名同义。 */
+export interface SourceDraftOperation {
+  type: SourceDraftOperationType;
+  kind: RequirementKind;
+  text: string;
+  sourceRefs: string[];
+  refs?: string[];
+  falsify?: string;
+  supersedes?: string[];
+  reason?: string;
+}
+
+/** 草案信封 + 操作列表；只描述要提交什么，不描述领域规则。 */
+export interface SourceDraft {
+  schemaVersion: typeof SOURCE_DRAFT_SCHEMA_VERSION;
+  version: string;
+  baseRevision: number;
+  reason: string;
+  intent?: string;
+  proposalId?: string;
+  planId?: string;
+  operations: SourceDraftOperation[];
+}
+
+const SOURCE_DRAFT_FIELDS = [
+  'schemaVersion',
+  'version',
+  'versionId',
+  'baseRevision',
+  'reason',
+  'intent',
+  'proposalId',
+  'planId',
+  'operations',
+] as const;
+
+const SOURCE_OPERATION_FIELDS = [
+  'type',
+  'kind',
+  'text',
+  'sourceRefs',
+  'refs',
+  'falsify',
+  'supersedes',
+  'reason',
+] as const;
+
+function sourceInvalid(message: string, details: Record<string, unknown> = {}): DomainError {
+  return new DomainError('INVALID_ARGUMENT', message, details);
+}
+
+function sourceDraftRecord(value: unknown, field: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw sourceInvalid(`${field} 必须是对象`, { field });
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertSourceDraftFields(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  field: string,
+): void {
+  const known = new Set(allowed);
+  for (const key of Object.keys(record)) {
+    if (!known.has(key)) {
+      throw sourceInvalid(`${field} 含未知字段：${key}（可用：${allowed.join(' / ')}）`, {
+        field,
+        key,
+      });
+    }
+  }
+}
+
+function requiredSourceText(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  limit: number,
+): string {
+  const value = record[key];
+  if (typeof value !== 'string') {
+    throw sourceInvalid(`${field} 必须是字符串`, { field });
+  }
+  const text = value.trim();
+  if (text.length === 0) {
+    throw sourceInvalid(`${field} 不能为空`, { field });
+  }
+  if (text.length > limit) {
+    throw sourceInvalid(`${field} 不能超过 ${limit} 字：${text.length}`, {
+      field,
+      length: text.length,
+      limit,
+    });
+  }
+  return text;
+}
+
+function optionalSourceText(
+  record: Record<string, unknown>,
+  key: string,
+  field: string,
+  limit: number,
+): string | undefined {
+  if (record[key] === undefined) return undefined;
+  return requiredSourceText(record, key, field, limit);
+}
+
+function sourceTextArray(
+  value: unknown,
+  field: string,
+  min: number,
+  limit: number,
+): string[] {
+  if (!Array.isArray(value)) {
+    throw sourceInvalid(`${field} 必须是数组`, { field });
+  }
+  if (value.length < min) {
+    throw sourceInvalid(`${field} 至少需要 ${min} 条：${value.length}`, {
+      field,
+      count: value.length,
+      min,
+    });
+  }
+  if (value.length > limit) {
+    throw sourceInvalid(`${field} 不能超过 ${limit} 条：${value.length}`, {
+      field,
+      count: value.length,
+      limit,
+    });
+  }
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const [index, entry] of value.entries()) {
+    const text = typeof entry === 'string' ? entry.trim() : '';
+    if (text.length === 0 || text.length > REQUIREMENT_REF_MAX_LENGTH) {
+      throw sourceInvalid(
+        `${field}[${index}] 去空白后必须是 1–${REQUIREMENT_REF_MAX_LENGTH} 字：${text.length}`,
+        { field, index, length: text.length, limit: REQUIREMENT_REF_MAX_LENGTH },
+      );
+    }
+    if (seen.has(text)) {
+      throw new DomainError('DUPLICATE', `${field} 在草案内重复：${text}`, {
+        field,
+        index,
+        value: text,
+      });
+    }
+    seen.add(text);
+    result.push(text);
+  }
+  return result;
+}
+
+function parseSourceOperation(value: unknown, index: number): SourceDraftOperation {
+  const field = `operations[${index}]`;
+  const record = sourceDraftRecord(value, field);
+  const type = record['type'];
+  if (typeof type !== 'string' || !(SOURCE_DRAFT_OPERATIONS as readonly string[]).includes(type)) {
+    throw sourceInvalid(
+      `${field}.type 非法：${String(type)}（只允许 ${SOURCE_DRAFT_OPERATIONS.join(' / ')}）`,
+      { field: `${field}.type`, type },
+    );
+  }
+  assertSourceDraftFields(record, SOURCE_OPERATION_FIELDS, field);
+  const kind = record['kind'];
+  if (!isRequirementKind(kind)) {
+    throw sourceInvalid(
+      `${field}.kind 非法：${String(kind)}（可选 problem / evidence / boundary / alternative / assumption）`,
+      { field: `${field}.kind`, kind },
+    );
+  }
+  const text = requiredSourceText(record, 'text', `${field}.text`, REQUIREMENT_TEXT_MAX_LENGTH);
+  const sourceRefs = sourceTextArray(
+    record['sourceRefs'],
+    `${field}.sourceRefs`,
+    1,
+    SOURCE_DRAFT_SOURCE_REFS_LIMIT,
+  );
+  const refs =
+    record['refs'] === undefined
+      ? undefined
+      : sourceTextArray(record['refs'], `${field}.refs`, 0, SOURCE_DRAFT_REFS_LIMIT);
+  const mergedRefs = [...new Set([...sourceRefs, ...(refs ?? [])])];
+  if (mergedRefs.length > REQUIREMENT_REFS_LIMIT) {
+    throw sourceInvalid(
+      `${field}.refs 与 sourceRefs 合并去重后不能超过 ${REQUIREMENT_REFS_LIMIT} 条：${mergedRefs.length}`,
+      { field: `${field}.refs`, count: mergedRefs.length, limit: REQUIREMENT_REFS_LIMIT },
+    );
+  }
+  const falsify = optionalSourceText(
+    record,
+    'falsify',
+    `${field}.falsify`,
+    REQUIREMENT_FALSIFY_MAX_LENGTH,
+  );
+  if (kind === 'assumption' && falsify === undefined) {
+    throw sourceInvalid(`${field}.falsify：assumption 必须给出可证伪条件`, {
+      field: `${field}.falsify`,
+      kind,
+    });
+  }
+  const supersedes =
+    record['supersedes'] === undefined
+      ? undefined
+      : sourceTextArray(
+          record['supersedes'],
+          `${field}.supersedes`,
+          0,
+          REQUIREMENT_SUPERSEDES_LIMIT,
+        );
+  const reason = optionalSourceText(
+    record,
+    'reason',
+    `${field}.reason`,
+    REQUIREMENT_REASON_MAX_LENGTH,
+  );
+  return {
+    type: 'record_requirement',
+    kind,
+    text,
+    sourceRefs,
+    ...(refs === undefined ? {} : { refs }),
+    ...(falsify === undefined ? {} : { falsify }),
+    ...(supersedes === undefined ? {} : { supersedes }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+/**
+ * 解析 source-draft/v1 的结构。
+ *
+ * 只做形状 / 类型 / 长度 / 数组上限 / 草案内唯一性校验；
+ * baseRevision 与 sourceRefs / refs 命中由 buildSourceProposalCommand 对照当前上下文校验。
+ */
+export function parseSourceDraft(value: unknown): SourceDraft {
+  const record = sourceDraftRecord(value, '草案');
+  assertSourceDraftFields(record, SOURCE_DRAFT_FIELDS, '草案');
+  const schemaVersion = record['schemaVersion'];
+  if (schemaVersion !== SOURCE_DRAFT_SCHEMA_VERSION) {
+    throw sourceInvalid(
+      `schemaVersion 必须是 ${SOURCE_DRAFT_SCHEMA_VERSION}：${String(schemaVersion)}`,
+      { field: 'schemaVersion' },
+    );
+  }
+  if (record['version'] !== undefined && record['versionId'] !== undefined) {
+    throw sourceInvalid('version 与 versionId 只能提供一个', { field: 'version' });
+  }
+  const versionKey = record['version'] !== undefined ? 'version' : 'versionId';
+  const version = requiredSourceText(
+    record,
+    versionKey,
+    'version',
+    REQUIREMENT_VERSION_REF_MAX_LENGTH,
+  );
+  const rawBaseRevision = record['baseRevision'];
+  if (
+    typeof rawBaseRevision !== 'number' ||
+    !Number.isInteger(rawBaseRevision) ||
+    rawBaseRevision < 0
+  ) {
+    throw sourceInvalid('baseRevision 必须是非负整数', {
+      field: 'baseRevision',
+      value: rawBaseRevision,
+    });
+  }
+  const reason = requiredSourceText(record, 'reason', 'reason', REQUIREMENT_PROPOSAL_REASON_LIMIT);
+  const intent = optionalSourceText(record, 'intent', 'intent', REQUIREMENT_INTENT_MAX_LENGTH);
+  const proposalId = optionalSourceText(
+    record,
+    'proposalId',
+    'proposalId',
+    REQUIREMENT_PROPOSAL_ID_LIMIT,
+  );
+  const planId = optionalSourceText(record, 'planId', 'planId', REQUIREMENT_PROPOSAL_ID_LIMIT);
+
+  const rawOperations = record['operations'];
+  if (!Array.isArray(rawOperations)) {
+    throw sourceInvalid('operations 必须是数组', { field: 'operations' });
+  }
+  if (rawOperations.length === 0) {
+    throw sourceInvalid('operations 不能为空：至少 1 个操作', { field: 'operations' });
+  }
+  if (rawOperations.length > SOURCE_DRAFT_OPERATION_LIMIT) {
+    throw sourceInvalid(
+      `operations 不能超过 ${SOURCE_DRAFT_OPERATION_LIMIT} 个：${rawOperations.length}`,
+      { field: 'operations', count: rawOperations.length, limit: SOURCE_DRAFT_OPERATION_LIMIT },
+    );
+  }
+  const operations = rawOperations.map(parseSourceOperation);
+
+  const seenOperations = new Map<string, number>();
+  operations.forEach((operation, index) => {
+    const key = `${operation.kind}\u0000${operation.text}`;
+    const first = seenOperations.get(key);
+    if (first !== undefined) {
+      throw new DomainError(
+        'DUPLICATE',
+        `operations[${index}] 与 operations[${first}] 重复：${operation.kind} + 相同文本`,
+        { kind: operation.kind, text: operation.text, index, firstIndex: first },
+      );
+    }
+    seenOperations.set(key, index);
+  });
+
+  return {
+    schemaVersion: SOURCE_DRAFT_SCHEMA_VERSION,
+    version,
+    baseRevision: rawBaseRevision,
+    reason,
+    ...(intent === undefined ? {} : { intent }),
+    ...(proposalId === undefined ? {} : { proposalId }),
+    ...(planId === undefined ? {} : { planId }),
+    operations,
+  };
+}
+
+/**
+ * 对照当前 source-context/v1 校验草案引用：
+ * - sourceRefs 必须命中 sources[].chunks[].ref；
+ * - refs 必须命中 facts[].ref；
+ * 任何未命中都 fail fast，不返回半成品。
+ */
+export function assertSourceDraftRefs(draft: SourceDraft, context: SourceContext): void {
+  const chunkRefs = new Set<string>();
+  for (const source of context.sources) {
+    for (const chunk of source.chunks) chunkRefs.add(chunk.ref);
+  }
+  const factRefs = new Set(context.facts.map((fact) => fact.ref));
+  draft.operations.forEach((operation, operationIndex) => {
+    for (const ref of operation.sourceRefs) {
+      if (chunkRefs.has(ref)) continue;
+      throw sourceInvalid(
+        `operations[${operationIndex}].sourceRefs 未命中来源块：${ref}（可能是上下文截断；提高 --limit 后重试）`,
+        { field: `operations[${operationIndex}].sourceRefs`, operationIndex, ref },
+      );
+    }
+    for (const ref of operation.refs ?? []) {
+      if (factRefs.has(ref)) continue;
+      throw sourceInvalid(
+        `operations[${operationIndex}].refs 未命中上下文 facts[].ref：${ref}（可能是上下文截断；提高 --limit 后重试）`,
+        { field: `operations[${operationIndex}].refs`, operationIndex, ref },
+      );
+    }
+  });
+}
+
+/**
+ * 草案 → 命令。
+ *
+ * 只编译白名单命令 record_requirement；sourceRefs 与 refs 按顺序去重并入命令 refs。
+ * 不执行命令，也不检查版本或实体是否存在。
+ */
+export function sourceDraftCommands(versionId: string, draft: SourceDraft): Command[] {
+  return draft.operations.map((operation) => ({
+    type: 'record_requirement',
+    versionId,
+    kind: operation.kind,
+    text: operation.text,
+    refs: [...new Set([...operation.sourceRefs, ...(operation.refs ?? [])])],
+    ...(operation.falsify === undefined ? {} : { falsify: operation.falsify }),
+    ...(operation.supersedes === undefined ? {} : { supersedes: operation.supersedes }),
+    ...(operation.reason === undefined ? {} : { reason: operation.reason }),
+  }));
+}
+
+export interface SourceProposalFinding {
+  code: string;
+  severity: 'blocking' | 'warning';
+  message: string;
+  operationIndex: number | null;
+  ref: string | null;
+  commandIndex: number | null;
+  entityId: string | null;
+}
+
+function sourcePlanFinding(finding: {
+  code: string;
+  severity: 'blocking' | 'warning';
+  message: string;
+  commandIndex: number | null;
+  entityId: string | null;
+}): SourceProposalFinding {
+  return {
+    code: finding.code,
+    severity: finding.severity,
+    message: finding.message,
+    operationIndex: null,
+    ref: null,
+    commandIndex: finding.commandIndex,
+    entityId: finding.entityId,
+  };
+}
+
+export interface BuildSourceProposalInput {
+  /** 草案 JSON；结构见 SourceDraft。 */
+  draft: unknown;
+  /** 草案没有 proposalId 时使用；两者都没有则拒绝。 */
+  proposalId?: string;
+}
+
+export interface SourceProposalSummary {
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  /** 草案解析出的目标版本。 */
+  versionId: string;
+  /** 内嵌的 record_requirement 条数。 */
+  operationCount: number;
+  blocking: number;
+  warning: number;
+  findings: SourceProposalFinding[];
+}
+
+export type BuildSourceProposalResult =
+  | (SourceProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      /** command 内嵌的草案命令，顺序与 operations 一致。 */
+      commands: Command[];
+      diff: ProposalDiffSummary;
+    })
+  | (SourceProposalSummary & { ok: false });
+
+/**
+ * 把 source-draft/v1 落成一条 record_proposal。
+ *
+ * 分工：
+ * - 结构 / 长度 / 白名单由 parseSourceDraft 校验；
+ * - baseRevision 必须等于当前 revision，否则抛 VERSION_CONFLICT；
+ * - sourceRefs 必须命中来源块、refs 必须命中 facts[].ref，否则抛 INVALID_ARGUMENT；
+ * - 版本存在性 / 状态 / supersedes 等领域语义由命令层 checkPlan / simulatePlan 预演校验；
+ * - 只记录提案，不批准、不执行内嵌命令。
+ *
+ * 纯函数：不修改 state、不写事件；最终落库仍由 record_proposal 命令层把关。
+ */
+export function buildSourceProposalCommand(
+  state: ProjectState,
+  input: BuildSourceProposalInput,
+  context: CommandContext,
+): BuildSourceProposalResult {
+  const draft = parseSourceDraft(input.draft);
+  const version = resolveSourceVersion(state, draft.version);
+  const sourceContext = buildSourceContext(state, version.id, {
+    generatedAt: state.project.updatedAt,
+  });
+  if (draft.baseRevision !== sourceContext.baseRevision) {
+    throw new DomainError(
+      'VERSION_CONFLICT',
+      `草案基线 revision ${draft.baseRevision} 已过期：当前 revision ${sourceContext.baseRevision}，请重新读取 source context`,
+      {
+        baseRevision: draft.baseRevision,
+        currentRevision: sourceContext.baseRevision,
+        versionId: version.id,
+      },
+    );
+  }
+  assertSourceDraftRefs(draft, sourceContext);
+
+  const proposalId = (draft.proposalId ?? input.proposalId ?? '').trim();
+  if (proposalId.length === 0) {
+    throw sourceInvalid('缺少提案 id：草案 proposalId 或调用方生成的 proposalId');
+  }
+  const planId = draft.planId ?? proposalId;
+  const commands = sourceDraftCommands(version.id, draft);
+
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason: draft.reason,
+      ...(draft.intent === undefined ? {} : { intent: draft.intent }),
+      commands,
+      expectedRevision: draft.baseRevision,
+    },
+    context,
+  );
+  const findings = built.findings.map(sourcePlanFinding);
+  const blocking = findings.filter((finding) => finding.severity === 'blocking').length;
+  const warning = findings.length - blocking;
+
+  if (!built.ok) {
+    return {
+      ok: false,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: version.id,
+      operationCount: commands.length,
+      blocking,
+      warning,
+      findings,
+    };
+  }
+
+  return {
+    ok: true,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    versionId: version.id,
+    operationCount: commands.length,
+    blocking,
+    warning,
+    findings,
+    command: built.command,
+    commands,
+    diff: built.diff,
+  };
 }
