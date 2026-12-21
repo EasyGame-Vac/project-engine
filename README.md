@@ -109,6 +109,7 @@ node packages/cli/bin/rdhub.mjs round finish <事项> --from result.json --summa
 node packages/cli/bin/rdhub.mjs round close <事项> --summary "登录已修复" --reason "已验证"
 node packages/cli/bin/rdhub.mjs case
 node packages/cli/bin/rdhub.mjs case <提案> --narrative narrative.json
+node packages/cli/bin/rdhub.mjs case apply [<目标>] --option <key> [--reason <原因>] [--yes] [--dry-run]
 node packages/cli/bin/rdhub.mjs policy <版本>
 node packages/cli/bin/rdhub.mjs policy record <版本> --require require_check --reason "本版本完成标准"
 node packages/cli/bin/rdhub.mjs show <节点>
@@ -1840,24 +1841,64 @@ node packages/cli/bin/rdhub.mjs shift report <版本> --wave 1 --id <班次 id> 
 
 协议口径见 [实现决策](docs/实现决策.md) §64。
 
-### 判断会话：案件是材料，不是裁决
+### 判断正门：一个案件完成一次裁决
 
 ```bash
-# 1. 下一条待判断案件（只读）：跨版本按议程取第一条可成案事实
+# 1. 读下一条案件（只读）：目标、按序命令、检查、diff、判断台、选项与后果、未知项、保守建议
 node packages/cli/bin/rdhub.mjs case
 node packages/cli/bin/rdhub.mjs case --version <版本> --json
 
-# 2. 指定提案（id 或 planId）：只读
-node packages/cli/bin/rdhub.mjs case <提案>
+# 2. 指定目标（提案 / 问询 / 发现 / 决定 / 回合 / 风险 / 交付）：
+#    帮助里仍以 [<提案>] 简写；解析与 case apply 同口径
+node packages/cli/bin/rdhub.mjs case <目标>
 
-# 3. 附外部论证 case-narrative/v1（材料，不是裁决）：
+# 3. 附外部论证 case-narrative/v1（材料，不是裁决；只在本次输出渲染，不落库）：
 #    每条论证必须引用本案已有事实 id；坏叙事整份拒绝，不半信半疑地渲染
-node packages/cli/bin/rdhub.mjs case <提案> --narrative narrative.json
+node packages/cli/bin/rdhub.mjs case <目标> --narrative narrative.json
+
+# 4. 执行案件里的一个显式选项（语法与 rdhub --help 一致）：
+node packages/cli/bin/rdhub.mjs case apply [<目标>] --option <key> [--reason <原因>] \
+  [--answer-text <回答>] [--review-at <YYYY-MM-DD>] [--round-summary <摘要>] \
+  [--work-goal <目标>] [--yes] [--dry-run] [--json]
+
+# Demo：提案 → 批准 → 预演应用 → 应用 → 下一条
+node packages/cli/bin/rdhub.mjs case <提案>
+node packages/cli/bin/rdhub.mjs case apply <提案> --option approve --reason "同意"
+node packages/cli/bin/rdhub.mjs case apply <提案> --option apply --dry-run
+node packages/cli/bin/rdhub.mjs case apply <提案> --option apply
+node packages/cli/bin/rdhub.mjs case
+
+# 其它目标走同一条路径（问询选项下标 0 基）：
+node packages/cli/bin/rdhub.mjs case apply <问询> --option answer:0 --reason "先做"
+node packages/cli/bin/rdhub.mjs case apply <发现> --option resolve:fixed --reason "已修复"
+node packages/cli/bin/rdhub.mjs case apply <回合事项> --option round-close \
+  --round-summary "本轮完成" --reason "收口"
+node packages/cli/bin/rdhub.mjs case apply risk:<风险> --option dispose:mitigate \
+  --reason "加监控" --review-at 2026-12-31
+
+# 人专属选项（决定裁决、最终受理、交付裁决）必须 --yes 显式确认：
+node packages/cli/bin/rdhub.mjs case apply <决定> --option decide:<选项> --reason "采用" --yes
+node packages/cli/bin/rdhub.mjs case apply delivery:<版本> --option delivery:hold \
+  --reason "暂缓交付" --yes
+
+# 兼容写法：目标写在 apply 之前
+node packages/cli/bin/rdhub.mjs case <提案> apply --option apply
 ```
 
-`case/v1` 是单目标的最小充分案件：目标是提案 / 问询 / 发现 / 决定 / 回合之一，分节原样来自
-判断台、提案、问询、发现、决定与回合投影，并给出按序命令与不可逆标记、检查、diff、选项与后果、
-未知项与唯一保守建议。没有待判断事实时显式 `status=empty`，不伪造案件。
+`case/v1` 是单目标的最小充分案件：目标是提案 / 问询 / 发现 / 决定 / 回合 / 风险 / 交付之一，
+分节原样来自判断台与各既有投影，并给出按序命令与不可逆标记、检查、diff、选项与后果、未知项与
+唯一保守建议。没有待判断事实时显式 `status=empty`，不伪造案件。`case` 只读；`case apply` 是同一
+目标上的显式动作：省略目标时两者都取下一条，指定目标时都走同一个案件入口；它把选中的选项编译
+成既有命令批次，带当前 revision 的乐观锁提交，`--dry-run` 只做服务端预演、不落库。
+
+选项按目标固定：提案 `approve / reject / apply`（只读 `hold`），问询
+`answer:<n> / answer-text`（只读 `open / hold`），发现
+`resolve:<fixed|accepted|deferred|invalid>`（只读 `open / hold`），决定 `decide:<选项>`
+（只读 `open`），回合 `round-close / work:<accept|rework|redirect>`（只读 `open`），风险
+`dispose:<accept|mitigate|watch>`（只读 `open`），交付 `delivery:<ship|hold>`（只读 `open`）。
+`open` / `hold` 不写命令，`case apply` 不接受它们。**批准只写 `plan.approved`，驳回只写
+`plan.rejected`，应用才提交已批准提案的命令与 `planId` 元信息**；风险处置可带复核点，发现只有
+`deferred` 接受复核点，交付裁决不接受 `--review-at`。
 
 `case-narrative/v1` 只是附加材料：`claims[]` 每条都必须逐句引用本案已有的事实 id，
 `recommendedOptionKey` 必须是本案已有选项；引用不存在时整份拒绝。叙事推荐不可逆选项时不采纳，
@@ -1865,18 +1906,43 @@ node packages/cli/bin/rdhub.mjs case <提案> --narrative narrative.json
 
 **边界**：
 
-- **案件是材料不是裁决；建议不是授权；叙事不是事实。** 案件不写事件、不改 revision，不改变事项
-  状态、验收条件、证据或进度，不替代验收门禁、独立审查或交付裁决；保守建议永远只有一条，
-  且**永不推荐不可逆选项**。
-- **会话不批准、不应用、不执行内嵌命令。** 读取案件不产生任何写入；Web「判断会话」一次只处理
-  一个案件，按钮是人的显式操作，只把 core 选项翻译成既有命令并走同一命令层：批准不等于应用，
-  不可逆选项先展示 dry-run 摘要并要求确认，成功后自动取下一条，失败保留当前案件。
-- 叙事引用只证明事实 id 出现在本案，不证明论证为真；叙事不改变案件的事实、选项、命令、未知项
-  或建议，也不进入项目状态。
-- MCP 只有只读 `next_case`（下一条与 CLI 同源），没有批准 / 驳回 / 应用案件或写叙事的工具，
-  也不接受叙事注入。
+- **案件是材料不是裁决。** 即使案件可执行，裁决也来自人选中的那条既有命令，不来自案件本身；
+  案件不写事件、不改 revision，不改变事项状态、验收条件、证据或进度，保守建议永远只有一条。
+- **建议不是授权。** `recommendation` 只是保守提示，不是批准、不是授权、不是执行；命令字符串
+  带 `<原因>` 等占位符，不能当作已批准的指令，**永不推荐不可逆选项**。
+- **叙事不是事实。** 叙事引用只证明事实 id 出现在本案，不证明论证为真；叙事不改变案件的事实、
+  选项、命令、未知项或建议，也不进入项目状态。
+- **CLI / Web 的 apply 是人的显式操作。** 写操作来自人选择的选项；CLI 对人专属选项要求
+  `--yes`，Web 对应用、不可逆与人专属选项先展示后果摘要并要求确认。批准不等于应用。
+- **AI 不能批准、驳回或应用。** Agent 面只能读案件、提交叙事文本做校验；MCP 没有批准 / 驳回 /
+  应用案件的工具，案件也不替 Agent 裁决。
+- **不新增门禁，不替代验收、审查或交付裁决。** `case apply` 只编译既有命令，命令层门禁不变；
+  风险处置不等于关闭，交付裁决不等于完成版本。
 
-协议口径见 [实现决策](docs/实现决策.md) §61。
+**Web / MCP 入口**：
+
+- Web「判断会话」一次只处理一个案件，按钮只把 core 选项翻译成既有命令并走同一命令层；成功后
+  自动取下一条，失败保留当前案件。论证面板只在浏览器里校验与展示，不发送、不写库；风险处置与
+  交付裁决同样可执行。
+- MCP 只有只读 `next_case` 与 `case_narrative`：后者校验 Agent 写出的叙事并返回报告（含被拒绝
+  的引用），不保存、不写库、不裁决。
+
+**已知缺口**：
+
+- 选项的 `command` 是带占位符的提示，不能原样执行；真正的命令由 `caseActionPlan` 构造。
+- 案件只覆盖提案 / 问询 / 发现 / 决定 / 回合 / 风险 / 交付；事项 / 版本 / 目标 / 系统 / Q&A 不成案，
+  议程里没有可成案目标的 bundle 会被跳过，只能得到显式 empty。
+- 固定上限与显式截断（命令 49、检查明细 10、判断台条目 5、单段文本 500 等）；diff 只有计数，
+  没有实体级 diff。
+- 建议是保守启发式，不评估证据真实性、命令语义或执行后果，不是正确性证明。
+- 叙事只做结构与引用校验：引用存在不等于论证相关、充分或诚实；CLI / Web / MCP 都不保存叙事，
+  也不调用模型。
+- `generatedAt` 取项目更新时间而不是墙钟，输出没有独立的新鲜度标记。
+- 回合分节是事项级快照，不按某个回合窗口过滤；已确认偏差仍列在分节里。
+- Web 的确认只是页面级 dry-run 摘要，不是服务端两阶段保护；没有预演令牌或撤销机制。
+- 人专属靠入口约定与 `--yes`，不是服务端身份证明；持有 CLI / token 的自动化仍能执行同一命令。
+
+协议口径见 [实现决策](docs/实现决策.md) §61、§68。
 
 ### MCP：Agent 工具入口（`agent-tools/v1`）
 
@@ -1950,6 +2016,7 @@ node packages/cli/bin/rdhub.mjs mcp --project <项目 id 或名称>
 | 只读 | `decision_context` | `target?`、`version?`、`limit?` | 决定简报 `decision-context/v1`：目标 / 事实（稳定引用）/ 可逆与不可逆选项 / 推荐 / 既有决定 / 开放问询与提案 / 草案合同 / 截断；不写库 |
 | 提案 | `propose_decision` | `draft`、`dryRun?` | 把 `decision-draft/v1` 转成一条 `record_proposal`（内嵌 `record_decision`）；只成案，不批准、不应用、不裁决 |
 | 只读 | `next_case` | `target?`、`version?` | 下一条待判断案件 `case/v1`：不带 target 时按议程取第一个可成案目标，带 target 时读取指定案件目标；只给材料 / 选项 / 保守建议，不批准、不驳回、不应用、不裁决；不接受叙事注入 |
+| 只读 | `case_narrative` | `target?`、`version?`、`narrative` | 校验 Agent 写出的 `case-narrative/v1`：每条论证逐句引用本案事实 id；返回报告与被拒绝引用，不保存、不写库、不裁决 |
 
 - **边界**：MCP 只是传输与工具发现，不新增门禁；Agent 仍受现有提案门禁与验收门禁约束。
   工具清单不包含 `complete_node` / `cancel_node` / `delete_node` / 批准或应用提案等不可逆入口；
