@@ -2,6 +2,8 @@ import { ProjectCalculator, type DerivedOptions } from './derived.js';
 import { DomainError } from './errors.js';
 import { childItemIds, versionItemIds } from './graph.js';
 import type {
+  ActorType,
+  DomainEvent,
   ItemRecord,
   LifecycleStatus,
   ProjectState,
@@ -17,6 +19,15 @@ import { RISK_ITEM_TYPE } from './types.js';
  * 只有破坏性变更才升级版本号。周期边界统一使用 revision，不使用日期，避免把汇报做成排期。
  */
 export const REPORT_SCHEMA_VERSION = 'report/v1' as const;
+
+/** report.recorded 事件类型；与 DomainEventType 保持一致。 */
+export const REPORT_RECORDED_EVENT_TYPE = 'report.recorded' as const;
+
+/** 汇报标签上限：去空白后 1–80 字。 */
+export const REPORT_LABEL_MAX_LENGTH = 80;
+
+/** 汇报原因上限：与其它 reason 同口径，去空白后 1–2000 字。 */
+export const REPORT_REASON_MAX_LENGTH = 2000;
 
 /** 严重缺陷的既有约定：缺陷事项 metadata.severity === '严重'。 */
 export const SEVERE_DEFECT_ITEM_TYPE = 'defect';
@@ -353,6 +364,230 @@ export function diffReportSnapshots(
       hasChanges(openRisks) ||
       hasChanges(severeDefects),
   };
+}
+
+/**
+ * 一条已留档的汇报：report.recorded 事件里的快照原文 + 事件元信息。
+ *
+ * snapshot 在记录时冻结；读回只返回历史，不按当前项目重算。
+ */
+export interface ReportCheckpoint {
+  reportId: string;
+  label: string;
+  /** null 表示项目级快照。 */
+  versionId: string | null;
+  snapshot: ReportSnapshot;
+  projectId: string;
+  eventId: string;
+  /** 记录该快照的事件 revision（快照自身的 revision 是记录前的项目 revision）。 */
+  projectRevision: number;
+  recordedAt: string;
+  actorId: string;
+  actorType: ActorType;
+  reason: string | null;
+}
+
+const REPORT_COUNT_KEYS: readonly ReportCountKey[] = [
+  'completed',
+  'inProgress',
+  'blocked',
+  'unknown',
+  'openRisks',
+  'severeDefects',
+];
+
+const REPORT_LIST_KEYS = [
+  'completed',
+  'inProgress',
+  'blocked',
+  'unknown',
+  'openRisks',
+  'severeDefects',
+] as const;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function checkpointInvalid(event: DomainEvent, message: string): DomainError {
+  return new DomainError(
+    'INVARIANT_VIOLATION',
+    `${REPORT_RECORDED_EVENT_TYPE} 事件 ${event.eventId} 的 ${message}`,
+    { eventId: event.eventId, projectRevision: event.projectRevision },
+  );
+}
+
+/**
+ * 校验 report.recorded 里的 snapshot 仍是 report/v1 的完整形状。
+ *
+ * 快照是历史事实：字段缺失或协议未知时 fail fast，不按当前项目补算，
+ * 也不静默截断。只校验协议字段，不重新计算任何值。
+ */
+function assertSnapshotOfEvent(event: DomainEvent, value: unknown): ReportSnapshot {
+  if (!isPlainRecord(value)) throw checkpointInvalid(event, 'snapshot 必须是对象');
+  if (value['schemaVersion'] !== REPORT_SCHEMA_VERSION) {
+    throw checkpointInvalid(
+      event,
+      `snapshot.schemaVersion 不受支持：${String(value['schemaVersion'])}`,
+    );
+  }
+  const projectId = value['projectId'];
+  if (typeof projectId !== 'string' || projectId.length === 0) {
+    throw checkpointInvalid(event, 'snapshot.projectId 缺失或为空');
+  }
+  if (typeof value['projectName'] !== 'string') {
+    throw checkpointInvalid(event, 'snapshot.projectName 必须是字符串');
+  }
+  const generatedAt = value['generatedAt'];
+  if (typeof generatedAt !== 'string' || generatedAt.trim().length === 0) {
+    throw checkpointInvalid(event, 'snapshot.generatedAt 缺失或为空');
+  }
+  const revision = value['revision'];
+  if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 0) {
+    throw checkpointInvalid(event, `snapshot.revision 必须是非负整数：${String(revision)}`);
+  }
+  const period = value['period'];
+  if (
+    !isPlainRecord(period) ||
+    typeof period['fromRevision'] !== 'number' ||
+    !Number.isInteger(period['fromRevision']) ||
+    period['fromRevision'] < 0 ||
+    period['fromRevision'] > revision ||
+    period['toRevision'] !== revision
+  ) {
+    throw checkpointInvalid(event, 'snapshot.period 必须是 (fromRevision, revision] 的 revision 区间');
+  }
+  const scope = value['scope'];
+  if (
+    !isPlainRecord(scope) ||
+    (scope['versionId'] !== null &&
+      (typeof scope['versionId'] !== 'string' || scope['versionId'].length === 0))
+  ) {
+    throw checkpointInvalid(event, 'snapshot.scope.versionId 必须是 null 或非空字符串');
+  }
+  const progress = value['progress'];
+  if (
+    !isPlainRecord(progress) ||
+    (progress['value'] !== null && typeof progress['value'] !== 'number') ||
+    typeof progress['strategyVersion'] !== 'string'
+  ) {
+    throw checkpointInvalid(event, 'snapshot.progress 必须是 { value: number|null, strategyVersion: string }');
+  }
+  const counts = value['counts'];
+  if (!isPlainRecord(counts)) throw checkpointInvalid(event, 'snapshot.counts 必须是对象');
+  for (const key of REPORT_COUNT_KEYS) {
+    const count = counts[key];
+    if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) {
+      throw checkpointInvalid(event, `snapshot.counts.${key} 必须是非负整数：${String(count)}`);
+    }
+  }
+  for (const key of REPORT_LIST_KEYS) {
+    if (!Array.isArray(value[key])) {
+      throw checkpointInvalid(event, `snapshot.${key} 必须是数组`);
+    }
+  }
+  const qualityGate = value['qualityGate'];
+  if (
+    !isPlainRecord(qualityGate) ||
+    typeof qualityGate['passed'] !== 'boolean' ||
+    typeof qualityGate['openSevereDefectCount'] !== 'number'
+  ) {
+    throw checkpointInvalid(event, 'snapshot.qualityGate 必须是 { passed: boolean, openSevereDefectCount: number }');
+  }
+  return value as unknown as ReportSnapshot;
+}
+
+/**
+ * 解析单条 report.recorded。
+ *
+ * payload 固定为 { reportId, label, versionId, snapshot }，不接受客户端提交快照；
+ * 关键字段损坏时 fail fast（INVARIANT_VIOLATION），避免坏历史被当成锚点。
+ */
+export function reportCheckpointOfEvent(event: DomainEvent): ReportCheckpoint | null {
+  if (event === null || typeof event !== 'object') return null;
+  if (event.type !== REPORT_RECORDED_EVENT_TYPE) return null;
+  const payload = event.payload;
+  if (!isPlainRecord(payload)) throw checkpointInvalid(event, 'payload 必须是对象');
+  const reportId = typeof payload['reportId'] === 'string' ? payload['reportId'].trim() : '';
+  if (reportId.length === 0) throw checkpointInvalid(event, 'reportId 缺失或为空');
+  const label = typeof payload['label'] === 'string' ? payload['label'].trim() : '';
+  if (label.length === 0 || label.length > REPORT_LABEL_MAX_LENGTH) {
+    throw checkpointInvalid(
+      event,
+      `label 去空白后必须是 1–${REPORT_LABEL_MAX_LENGTH} 字：${label.length}`,
+    );
+  }
+  const rawVersionId = payload['versionId'];
+  let versionId: string | null;
+  if (rawVersionId === null || rawVersionId === undefined) {
+    versionId = null;
+  } else if (typeof rawVersionId === 'string' && rawVersionId.trim().length > 0) {
+    versionId = rawVersionId.trim();
+  } else {
+    throw checkpointInvalid(event, 'versionId 必须是 null 或非空字符串');
+  }
+  const snapshot = assertSnapshotOfEvent(event, payload['snapshot']);
+  if (snapshot.projectId !== event.projectId) {
+    throw checkpointInvalid(
+      event,
+      `snapshot.projectId 与事件项目不一致：${snapshot.projectId} != ${event.projectId}`,
+    );
+  }
+  if (snapshot.scope.versionId !== versionId) {
+    throw checkpointInvalid(
+      event,
+      `versionId 与 snapshot.scope.versionId 不一致：${String(versionId)} != ${String(snapshot.scope.versionId)}`,
+    );
+  }
+  return {
+    reportId,
+    label,
+    versionId,
+    snapshot,
+    projectId: event.projectId,
+    eventId: event.eventId,
+    projectRevision: event.projectRevision,
+    recordedAt: event.occurredAt,
+    actorId: event.actorId,
+    actorType: event.actorType,
+    reason: event.reason,
+  };
+}
+
+/** 全部汇报快照，按 revision（再按 eventId）升序；读回历史，不重算。 */
+export function projectReportCheckpoints(state: ProjectState): ReportCheckpoint[] {
+  const checkpoints: ReportCheckpoint[] = [];
+  for (const event of state.events) {
+    if (event === null || typeof event !== 'object') continue;
+    if (event.projectId !== state.project.id) continue;
+    const checkpoint = reportCheckpointOfEvent(event);
+    if (checkpoint !== null) checkpoints.push(checkpoint);
+  }
+  return checkpoints.sort(
+    (a, b) =>
+      a.projectRevision - b.projectRevision ||
+      (a.eventId < b.eventId ? -1 : a.eventId > b.eventId ? 1 : 0),
+  );
+}
+
+/**
+ * 同范围最近一次汇报快照：versionId 给出时只取该版本，否则只取项目级。
+ * 不同范围绝不混用；没有时返回 null。
+ */
+export function latestReportCheckpoint(
+  state: ProjectState,
+  versionId?: string | null,
+): ReportCheckpoint | null {
+  const scope = versionId === undefined || versionId === null ? null : versionId.trim();
+  if (scope !== null && scope.length === 0) {
+    throw new DomainError('INVALID_ARGUMENT', 'versionId 不能为空字符串', { versionId });
+  }
+  let latest: ReportCheckpoint | null = null;
+  for (const checkpoint of projectReportCheckpoints(state)) {
+    if (checkpoint.versionId !== scope) continue;
+    latest = checkpoint;
+  }
+  return latest;
 }
 
 function collectScopedItems(state: ProjectState, versionId: string | null): ItemRecord[] {

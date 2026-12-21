@@ -13,6 +13,8 @@ import {
   DELEGATION_MAX_APPROVALS_LIMIT,
   DELEGATION_MAX_COMMANDS_LIMIT,
   DELEGATION_POLICY_REASON_MAX_LENGTH,
+  REPORT_LABEL_MAX_LENGTH,
+  REPORT_REASON_MAX_LENGTH,
   ROUND_INTENT_MAX_LENGTH,
   ROUND_REASON_MAX_LENGTH,
   ROUND_SUMMARY_MAX_LENGTH,
@@ -690,6 +692,18 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     // 与 core 同口径：去空白后 1–2000 字。
     reason: z.string().trim().min(1).max(DELEGATION_POLICY_REASON_MAX_LENGTH),
   }),
+  z
+    .object({
+      type: z.literal('record_report'),
+      // 与 core 同口径：去空白后 1–80 字。
+      label: z.string().trim().min(1).max(REPORT_LABEL_MAX_LENGTH),
+      // 可选版本范围；省略表示项目级。
+      versionId: z.string().min(1).optional(),
+      // 与 core 同口径：去空白后 1–2000 字。
+      reason: z.string().trim().min(1).max(REPORT_REASON_MAX_LENGTH),
+    })
+    // 快照只能由命令层生成：客户端提交 snapshot / generatedAt 等字段直接拒绝。
+    .strict(),
 ]);
 
 const proposalCheckFindingSchema = z.object({

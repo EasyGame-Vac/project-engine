@@ -93,6 +93,12 @@ import {
   evaluateCompletionPolicy,
   normalizeCompletionRequirements,
 } from './completion-policy.js';
+import {
+  REPORT_LABEL_MAX_LENGTH,
+  REPORT_REASON_MAX_LENGTH,
+  buildReportSnapshot,
+  latestReportCheckpoint,
+} from './report.js';
 import { delegatedApprovalFor, normalizeDelegationPolicyInput } from './delegation.js';
 import {
   assertDeliveryShipCurrent,
@@ -245,6 +251,7 @@ import type {
   ProposalResolutionDecision,
   RequirementKind,
   RequirementRecordedPayload,
+  ReportRecordedPayload,
   SourceRecordedPayload,
   RiskDispositionDecision,
   RoundClosedPayload,
@@ -719,6 +726,15 @@ export type Command =
       /** 要求码：固定集合，1–8 条，必须合法且不重复；保存时按固定顺序。 */
       requirements: CompletionRequirementCode[];
       /** 去空白后 1–2000 字；人声明这条策略的原因。 */
+      reason: string;
+    }
+  | {
+      type: 'record_report';
+      /** 去空白后 1–80 字。 */
+      label: string;
+      /** 可选版本范围；必须存在、未删除，省略表示项目级。 */
+      versionId?: string;
+      /** 去空白后 1–2000 字；人记录这次汇报的原因。 */
       reason: string;
     }
   | {
@@ -4791,6 +4807,57 @@ export function execute(
             normalized.reason,
           ),
         ],
+        ctx,
+      );
+    }
+
+    case 'record_report': {
+      // 汇报快照是人的留档：Agent 一律拒绝，与 record_completion_policy 同口径。
+      if (ctx.actor.type === 'agent') {
+        throw new DomainError(
+          'APPROVAL_REQUIRED',
+          'Agent 不能记录汇报快照：record_report 只能由人执行',
+          { actorType: ctx.actor.type, hint: '请由人记录；Agent 可以继续工作，由人在阶段边界留档' },
+        );
+      }
+      const label = command.label.trim();
+      if (label.length === 0 || label.length > REPORT_LABEL_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `汇报标签去空白后必须是 1–${REPORT_LABEL_MAX_LENGTH} 字：${label.length}`,
+          { length: label.length, limit: REPORT_LABEL_MAX_LENGTH },
+        );
+      }
+      const reason = command.reason.trim();
+      if (reason.length === 0 || reason.length > REPORT_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `汇报原因去空白后必须是 1–${REPORT_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { length: reason.length, limit: REPORT_REASON_MAX_LENGTH },
+        );
+      }
+      const versionId = command.versionId ?? null;
+      if (versionId !== null) {
+        const version = state.versions[versionId];
+        if (version === undefined || version.deletedAt !== null) {
+          throw new DomainError('NODE_NOT_FOUND', `版本不存在或已删除：${versionId}`, {
+            versionId,
+          });
+        }
+      }
+      // 快照完全由命令层生成：周期起点接同范围上一份快照，生成时间取注入时钟。
+      const fromRevision =
+        latestReportCheckpoint(state, versionId)?.snapshot.revision ?? 0;
+      const snapshot = buildReportSnapshot(state, {
+        ...(versionId === null ? {} : { versionId }),
+        fromRevision,
+        generatedAt: now,
+      });
+      const reportId = ctx.ids.next('report');
+      const payload: ReportRecordedPayload = { reportId, label, versionId, snapshot };
+      return commit(
+        state,
+        [draftEvent('report.recorded', versionId, { ...payload }, reason)],
         ctx,
       );
     }

@@ -10,6 +10,7 @@
 import type { Command } from './commands.js';
 import type { ChallengeMethod, ChallengeOutcome } from './challenge.js';
 import type { WorkReconcileCode } from './contract.js';
+import type { ReportSnapshot } from './report.js';
 import type {
   ReviewCriterionSnapshot,
   ReviewFinding,
@@ -321,7 +322,8 @@ export type DomainEventType =
   | 'challenge.recorded'
   | 'verification.recorded'
   | 'completion.policy_recorded'
-  | 'delegation.policy_recorded';
+  | 'delegation.policy_recorded'
+  | 'report.recorded';
 
 /** 只追加的领域事件。审计记录，不承担完整事件溯源职责。 */
 export interface DomainEvent {
@@ -823,6 +825,25 @@ export interface DelegationPolicyRecordedPayload {
   maxCommands: number;
   maxApprovals: number;
   reason: string;
+}
+
+// ---------------------------------------------------------------------------
+// 汇报快照：report.recorded 事件的 payload
+// ---------------------------------------------------------------------------
+
+/**
+ * report.recorded 事件 payload。
+ *
+ * 快照字段完全沿用 report/v1，由命令层在记录时生成并冻结；
+ * 客户端只能提交 label / versionId / reason，不能提交 snapshot。
+ */
+export interface ReportRecordedPayload {
+  reportId: string;
+  /** 去空白后 1–80 字。 */
+  label: string;
+  /** null 表示项目级快照。 */
+  versionId: string | null;
+  snapshot: ReportSnapshot;
 }
 
 // ---------------------------------------------------------------------------

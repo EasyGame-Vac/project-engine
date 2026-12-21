@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  REPORT_RECORDED_EVENT_TYPE,
   REPORT_SCHEMA_VERSION,
   buildReportSnapshot,
   diffReportSnapshots,
+  latestReportCheckpoint,
+  projectReportCheckpoints,
   type ReportSnapshot,
 } from '../src/index.js';
 import {
@@ -181,5 +184,116 @@ describe('汇报快照 report/v1', () => {
         buildReportSnapshot(svc.state, { fromRevision: svc.revision + 1 }),
       ).code,
     ).toBe('INVALID_ARGUMENT');
+  });
+});
+
+describe('汇报快照成为项目事实 report.recorded', () => {
+  it('record_report 走命令层：只追加 report.recorded，payload 形状固定，revision +1', () => {
+    const svc = makeService();
+    addNode(svc, svc.rootId, '待汇报事项', { status: 'in_progress' });
+    const before = svc.revision;
+    const events = svc.dispatch({ type: 'record_report', label: '  周一  ', reason: ' 周会 ' });
+
+    expect(events).toHaveLength(1);
+    const event = events[0]!;
+    expect(event.type).toBe(REPORT_RECORDED_EVENT_TYPE);
+    expect(event.projectRevision).toBe(before + 1);
+    expect(event.reason).toBe('周会');
+    expect(event.payload['reportId']).toMatch(/^report-/);
+    expect(event.payload['label']).toBe('周一');
+    expect(event.payload['versionId']).toBeNull();
+    // 快照字段只能由命令层生成：payload 恰好是这四个键。
+    expect(Object.keys(event.payload).sort()).toEqual([
+      'label',
+      'reportId',
+      'snapshot',
+      'versionId',
+    ]);
+    const snapshot = event.payload['snapshot'] as ReportSnapshot;
+    expect(snapshot.schemaVersion).toBe(REPORT_SCHEMA_VERSION);
+    expect(snapshot.revision).toBe(before);
+    expect(snapshot.period).toEqual({ fromRevision: 0, toRevision: before });
+    expect(snapshot.generatedAt.length).toBeGreaterThan(0);
+    expect(svc.revision).toBe(before + 1);
+
+    const checkpoints = projectReportCheckpoints(svc.state);
+    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints[0]!.reportId).toBe(event.payload['reportId']);
+    expect(latestReportCheckpoint(svc.state)).toEqual(checkpoints[0]);
+  });
+
+  it('快照记录时冻结：项目推进不改变旧快照，下一份快照从上一份 revision 起算', () => {
+    const svc = makeService();
+    svc.dispatch({ type: 'record_report', label: '周一', reason: '开始' });
+    const first = latestReportCheckpoint(svc.state)!;
+    const frozen = JSON.parse(JSON.stringify(first.snapshot)) as ReportSnapshot;
+
+    const task = addNode(svc, svc.rootId, '推进一项', { status: 'in_progress' });
+    completeLeaf(svc, task);
+
+    // 读回的是历史原文：不按当前项目重算。
+    expect(latestReportCheckpoint(svc.state)).toEqual(first);
+    expect(latestReportCheckpoint(svc.state)!.snapshot).toEqual(frozen);
+
+    svc.dispatch({ type: 'record_report', label: '周二', reason: '继续' });
+    const second = latestReportCheckpoint(svc.state)!;
+    expect(second.reportId).not.toBe(first.reportId);
+    expect(second.snapshot.period.fromRevision).toBe(frozen.revision);
+    expect(second.snapshot.period.toRevision).toBe(second.snapshot.revision);
+    expect(second.snapshot.counts.completed).toBeGreaterThan(frozen.counts.completed);
+  });
+
+  it('Agent 一律 APPROVAL_REQUIRED，且 revision 与事件流不变', () => {
+    const svc = makeService();
+    svc.withActor({ id: 'agent-1', type: 'agent' });
+    const before = svc.revision;
+    const error = catchDomainError(() =>
+      svc.dispatch({ type: 'record_report', label: '周报', reason: '自动记录' }),
+    );
+    expect(error.code).toBe('APPROVAL_REQUIRED');
+    expect(svc.revision).toBe(before);
+    expect(projectReportCheckpoints(svc.state)).toHaveLength(0);
+  });
+
+  it('范围隔离：同版本 / 项目级各自取最新，不混用；空项目进度显式 null', () => {
+    const svc = makeService();
+    const v1 = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+    const v2 = addNode(svc, svc.rootId, 'V2', { type: 'version' });
+
+    svc.dispatch({ type: 'record_report', label: '项目', reason: '项目级' });
+    const projectCheckpoint = latestReportCheckpoint(svc.state)!;
+    expect(projectCheckpoint.versionId).toBeNull();
+    expect(projectCheckpoint.snapshot.progress.value).toBeNull();
+
+    svc.dispatch({ type: 'record_report', label: 'V1', versionId: v1, reason: '版本' });
+    expect(latestReportCheckpoint(svc.state, v1)!.label).toBe('V1');
+    expect(latestReportCheckpoint(svc.state, v1)!.snapshot.scope).toEqual({ versionId: v1 });
+    // 没有 V2 快照：不回退到项目级或 V1。
+    expect(latestReportCheckpoint(svc.state, v2)).toBeNull();
+    // 项目级仍是最初那份。
+    expect(latestReportCheckpoint(svc.state)!.reportId).toBe(projectCheckpoint.reportId);
+  });
+
+  it('record_report 参数与范围校验 Fail Fast', () => {
+    const svc = makeService();
+    expect(
+      catchDomainError(() => svc.dispatch({ type: 'record_report', label: '   ', reason: 'x' }))
+        .code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() => svc.dispatch({ type: 'record_report', label: 'x', reason: '   ' }))
+        .code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() =>
+        svc.dispatch({ type: 'record_report', label: 'x'.repeat(81), reason: 'x' }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() =>
+        svc.dispatch({ type: 'record_report', label: 'x', versionId: 'missing', reason: 'x' }),
+      ).code,
+    ).toBe('NODE_NOT_FOUND');
+    expect(projectReportCheckpoints(svc.state)).toHaveLength(0);
   });
 });

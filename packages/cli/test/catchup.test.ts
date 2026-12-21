@@ -140,3 +140,52 @@ describe('catchup 参数', () => {
     expect(narrativeBlock).toContain('process.exitCode = 1');
   });
 });
+
+describe('report 参数与接线', () => {
+  it('report record / list / show 参数解析', () => {
+    const record = parseArgv([
+      'report',
+      'record',
+      'V1.0',
+      '--label',
+      '周一',
+      '--reason',
+      '周会',
+    ]);
+    expect(record.positionals).toEqual(['report', 'record', 'V1.0']);
+    expect(flagString(record.flags, 'label')).toBe('周一');
+    expect(flagString(record.flags, 'reason')).toBe('周会');
+
+    const list = parseArgv(['report', 'list', '--json']);
+    expect(list.positionals).toEqual(['report', 'list']);
+    expect(flagBool(list.flags, 'json')).toBe(true);
+
+    const show = parseArgv(['report', 'show', 'report-1', '--compare', 'report-2']);
+    expect(show.positionals).toEqual(['report', 'show', 'report-1']);
+    expect(flagString(show.flags, 'compare')).toBe('report-2');
+  });
+
+  it('接线：report 子命令、命令层写入与 catchup 默认锚点都已注册', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/main.ts', import.meta.url)),
+      'utf8',
+    );
+    // 帮助与处理器。
+    expect(source).toContain('report record [<版本>] --label <标签> --reason <原因>');
+    expect(source).toContain('report list [--json]');
+    expect(source).toContain('report show <id> [--compare <id>] [--json]');
+    expect(source).toContain("async 'report record'(");
+    expect(source).toContain("async 'report list'(");
+    expect(source).toContain("async 'report show'(");
+    // 写入仍走命令层；快照只读回，不在 CLI 重算。
+    expect(source).toContain("type: 'record_report'");
+    expect(source).toContain('projectReportCheckpoints');
+    expect(source).toContain('latestReportCheckpoint');
+    expect(source).toContain('diffReportSnapshots');
+    // catchup 缺省锚点：--since 显式优先，否则同范围最近快照，最后才是 0。
+    expect(source).toContain('resolveCatchupAnchor');
+    expect(source).toContain('if (explicit !== undefined)');
+    expect(source).toContain('latestReportCheckpoint(state, catchupVersionId(state, version))');
+    expect(source).toContain('没有同范围汇报快照，从 revision 0 开始');
+  });
+});

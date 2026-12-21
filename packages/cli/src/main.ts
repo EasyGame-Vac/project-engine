@@ -32,6 +32,8 @@ import {
   PROPOSAL_COMMAND_LIMIT,
   PROMISE_PROOF_LIMIT_MAX,
   REALITY_REASON_MAX_LENGTH,
+  REPORT_LABEL_MAX_LENGTH,
+  REPORT_REASON_MAX_LENGTH,
   REVIEW_FINDING_KINDS,
   REVIEW_FINDING_STATUSES,
   SCOPE_CHANGE_SCHEMA_VERSION,
@@ -168,6 +170,7 @@ import {
   compileVersionDraftWiring,
   containingVersionId,
   createSystemContext,
+  diffReportSnapshots,
   diffVersionDraft,
   draftAlignmentRepair,
   draftMissionHandoff,
@@ -192,6 +195,7 @@ import {
   hasVersionDraftEntities,
   isItemActive,
   isRiskReviewDate,
+  latestReportCheckpoint,
   nextAdvances,
   normalizeChangeCommit,
   normalizeCompletionRequirements,
@@ -210,6 +214,7 @@ import {
   projectChanges,
   projectFindings,
   projectProposals,
+  projectReportCheckpoints,
   projectRiskDispositions,
   projectSources,
   projectWitnesses,
@@ -307,6 +312,8 @@ import {
   type PromiseReview,
   type RealityProjection,
   type RealityContext,
+  type ReportCheckpoint,
+  type ReportDiff,
   type ParallelContext,
   type ChangeAttributionProjection,
   type MissionBoard,
@@ -372,13 +379,18 @@ const HELP = `研发中台 CLI（rdhub）
                                        接手包：焦点 + 有效记忆 + 待判断 + 下一步 + 变更摘要（只读，每节限量）
   catchup [--since <revision>] [--version <版本>] [--limit N] [--json]
                                        增量包 catchup/v1：窗口内的完成 / 重开 / 取消 / 进度回退、判断、验收、风险、
-                                       Agent 活动、交付与承诺事实（只读；--since 省略时从 revision 0 开始）
+                                       Agent 活动、交付与承诺事实（只读；--since 省略时取同范围最近汇报快照的 revision，没有则 0）
   catchup brief [--since <revision>] [--version <版本>] [--limit N] [--out <文件>]
                                        人读简报（Markdown）：窗口、各分节（空节写「无」）、下一步、未知与截断说明、
                                        可引用事实 id；默认 stdout，--out 只写本地文件
   catchup narrative check --from <文件> [--since <revision>] [--json]
                                        校验叙事合同 catchup-narrative/v1：claim 只能引用包内 event:<id> / entry:<id>；
                                        不保存、不写库、不改 revision；坏引用整份拒绝并逐条列出（拒绝时退出码 1）
+  report record [<版本>] --label <标签> --reason <原因> [--json]
+                                       记录汇报快照 report/v1：命令层生成并冻结快照，只追加 report.recorded（人执行）
+  report list [--json]                 列出汇报快照（只读，最新在前）
+  report show <id> [--compare <id>] [--json]
+                                       查看汇报快照；--compare 与另一份快照对比计数与集合差异（只读）
   mission <版本> [--json] [--check]     版本任务台：焦点 + 固定分节（交付/预期/目标/进度/工作/风险/下一步，只读）；
                                        --check 只列对齐发现，有 blocking 时退出码 1
   mission plan <版本> [--out <文件>] [--dry-run] [--json]
@@ -988,6 +1000,60 @@ function parseSinceRevision(state: ProjectState, args: ParsedArgs): number | und
     );
   }
   return sinceRevision;
+}
+
+/** catchup 窗口锚点来源：显式 --since / 汇报快照 / 无快照的 revision 0。 */
+type CatchupAnchorSource = 'explicit' | 'report' | 'zero';
+
+interface CatchupAnchor {
+  sinceRevision: number;
+  source: CatchupAnchorSource;
+  checkpoint: ReportCheckpoint | null;
+}
+
+/** --version 可能是 id 或唯一名称；无法确定时返回 undefined，交给 buildCatchup 报同样的错。 */
+function catchupVersionId(state: ProjectState, version: string | undefined): string | undefined {
+  if (version === undefined) return undefined;
+  if (state.versions[version] !== undefined) return version;
+  const matches = Object.values(state.versions).filter(
+    (entry) => entry.deletedAt === null && entry.name === version,
+  );
+  return matches.length === 1 ? matches[0]!.id : undefined;
+}
+
+/**
+ * catchup 的默认锚点：--since 显式给出时优先；否则取同范围最近一次汇报快照的
+ * revision（version 给定时只看该版本，否则只看项目级）；没有快照时为 0。
+ * 不同范围不混用锚点。
+ */
+function resolveCatchupAnchor(
+  state: ProjectState,
+  args: ParsedArgs,
+  version?: string,
+): CatchupAnchor {
+  const explicit = parseSinceRevision(state, args);
+  if (explicit !== undefined) {
+    return { sinceRevision: explicit, source: 'explicit', checkpoint: null };
+  }
+  const checkpoint = latestReportCheckpoint(state, catchupVersionId(state, version));
+  if (checkpoint !== null) {
+    return { sinceRevision: checkpoint.snapshot.revision, source: 'report', checkpoint };
+  }
+  return { sinceRevision: 0, source: 'zero', checkpoint: null };
+}
+
+/** 锚点来源的人读说明；显式 --since 不需要额外解释。 */
+function catchupAnchorNote(anchor: CatchupAnchor): string {
+  if (anchor.source === 'report') {
+    return (
+      `--since 省略，锚点来自汇报快照 ${anchor.checkpoint!.reportId}` +
+      `「${anchor.checkpoint!.label}」（revision ${anchor.sinceRevision}）`
+    );
+  }
+  if (anchor.source === 'zero') {
+    return '--since 省略，没有同范围汇报快照，从 revision 0 开始';
+  }
+  return '--since 显式指定';
 }
 
 function print(value: unknown): void {
@@ -3814,14 +3880,14 @@ const CATCHUP_SECTION_LABEL: Record<CatchupSection, string> = {
 };
 
 /** 增量包文本：只排版 catchup/v1，不重算 code、严重度或排序。 */
-function renderCatchup(catchup: Catchup, sinceOmitted: boolean): string {
+function renderCatchup(catchup: Catchup, anchor: CatchupAnchor): string {
   const lines: string[] = [];
   lines.push(
     `增量包：${catchup.schemaVersion} · revision ${catchup.revision} · 生成于 ${catchup.generatedAt}`,
   );
   lines.push(
     `窗口：(${catchup.window.sinceRevision}, ${catchup.window.currentRevision}] · 事件 ${catchup.window.eventCount} 条` +
-      (sinceOmitted ? ' · --since 省略，从 revision 0 开始' : ''),
+      (anchor.source === 'explicit' ? '' : ` · ${catchupAnchorNote(anchor)}`),
   );
   lines.push(`版本：${catchup.versionId ?? '全部'}`);
   lines.push(
@@ -3864,6 +3930,113 @@ function renderCatchup(catchup: Catchup, sinceOmitted: boolean): string {
     });
   }
   return lines.join('\n');
+}
+
+function reportScopeLabel(checkpoint: ReportCheckpoint): string {
+  return checkpoint.versionId === null ? '项目级' : `版本 ${checkpoint.versionId}`;
+}
+
+function formatSigned(value: number): string {
+  return value > 0 ? `+${value}` : `${value}`;
+}
+
+/** 汇报列表：只读历史快照，最新在前；不重算任何计数。 */
+function renderReportList(checkpoints: readonly ReportCheckpoint[]): string {
+  const lines: string[] = [`汇报快照：${checkpoints.length} 条（最新在前）`];
+  if (checkpoints.length === 0) {
+    lines.push('  （无）先记录：rdhub report record --label <标签> --reason <原因>');
+    return lines.join('\n');
+  }
+  for (const checkpoint of [...checkpoints].reverse()) {
+    const counts = checkpoint.snapshot.counts;
+    lines.push(
+      `  - ${checkpoint.reportId}  r${checkpoint.snapshot.revision}  ${checkpoint.label}  [${reportScopeLabel(checkpoint)}]`,
+    );
+    lines.push(
+      `      完成 ${counts.completed} · 进行中 ${counts.inProgress} · 阻塞 ${counts.blocked} · 未知 ${counts.unknown} · 开放风险 ${counts.openRisks} · 严重缺陷 ${counts.severeDefects}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** 单份汇报：快照原文 + 记录元信息；不按当前项目重算。 */
+function renderReportSnapshot(checkpoint: ReportCheckpoint): string {
+  const snapshot = checkpoint.snapshot;
+  const counts = snapshot.counts;
+  return [
+    `汇报快照：${checkpoint.label}（${checkpoint.reportId}）`,
+    `  范围：${reportScopeLabel(checkpoint)} · 协议 ${snapshot.schemaVersion}`,
+    `  revision：${snapshot.revision} · 周期 (${snapshot.period.fromRevision}, ${snapshot.period.toRevision}] · 生成于 ${snapshot.generatedAt}`,
+    `  记录：r${checkpoint.projectRevision} · ${checkpoint.actorId}（${checkpoint.actorType}）· ${checkpoint.recordedAt}`,
+    `  原因：${checkpoint.reason ?? '（无）'}`,
+    `  进度：${formatPercent(snapshot.progress.value)} · 策略 ${snapshot.progress.strategyVersion}`,
+    `  计数：完成 ${counts.completed} · 进行中 ${counts.inProgress} · 阻塞 ${counts.blocked} · 未知 ${counts.unknown} · 开放风险 ${counts.openRisks} · 严重缺陷 ${counts.severeDefects}`,
+    `  质量门：${
+      snapshot.qualityGate.passed
+        ? '通过'
+        : `未通过（严重缺陷 ${snapshot.qualityGate.openSevereDefectCount}）`
+    }`,
+  ].join('\n');
+}
+
+const REPORT_COUNT_LABELS: ReadonlyArray<[keyof ReportDiff['counts']['delta'], string]> = [
+  ['completed', '完成'],
+  ['inProgress', '进行中'],
+  ['blocked', '阻塞'],
+  ['unknown', '未知'],
+  ['openRisks', '开放风险'],
+  ['severeDefects', '严重缺陷'],
+];
+
+/** 两份汇报的差异：直接排版 diffReportSnapshots，不在 CLI 重算。 */
+function renderReportDiff(diff: ReportDiff): string {
+  const lines: string[] = [
+    `汇报对比：r${diff.period.fromRevision} → r${diff.period.toRevision} · 范围 ${
+      diff.scope.versionId ?? '项目级'
+    } · ${diff.changed ? '有变化' : '无变化'}`,
+  ];
+  lines.push(
+    `  进度：${formatPercent(diff.progress.before)} → ${formatPercent(diff.progress.after)}（${
+      diff.progress.delta === null
+        ? '未知'
+        : `${formatSigned(Math.round(diff.progress.delta * 10000) / 100)}%`
+    }）`,
+  );
+  for (const [key, label] of REPORT_COUNT_LABELS) {
+    lines.push(
+      `  ${label}：${diff.counts.before[key]} → ${diff.counts.after[key]}（${formatSigned(
+        diff.counts.delta[key],
+      )}）`,
+    );
+  }
+  lines.push(
+    `  集合差异：完成 +${diff.completed.added.length}/-${diff.completed.removed.length}` +
+      ` · 进行中 +${diff.inProgress.added.length}/-${diff.inProgress.removed.length}` +
+      ` · 阻塞 +${diff.blocked.added.length}/-${diff.blocked.removed.length}` +
+      ` · 未知 +${diff.unknown.added.length}/-${diff.unknown.removed.length}`,
+  );
+  lines.push(
+    `  风险 +${diff.openRisks.added.length}/-${diff.openRisks.removed.length}` +
+      ` · 严重缺陷 +${diff.severeDefects.added.length}/-${diff.severeDefects.removed.length}`,
+  );
+  lines.push(
+    `  质量门：${diff.qualityGate.before ? '通过' : '未通过'} → ${
+      diff.qualityGate.after ? '通过' : '未通过'
+    }${diff.qualityGate.changed ? '（变化）' : ''}`,
+  );
+  return lines.join('\n');
+}
+
+/** 从命令返回的事件里取 reportId；旧服务端不返回 payload 时显式为 null。 */
+function reportIdOfCommandEvents(events: readonly unknown[]): string | null {
+  for (const event of events) {
+    if (event === null || typeof event !== 'object') continue;
+    const payload = (event as { payload?: unknown }).payload;
+    if (payload === null || typeof payload !== 'object') continue;
+    const reportId = (payload as { reportId?: unknown }).reportId;
+    if (typeof reportId === 'string' && reportId.length > 0) return reportId;
+  }
+  return null;
 }
 
 const AGENDA_OVERFLOW_LABEL: Record<AgendaOverflowReason, string> = {
@@ -7244,11 +7417,16 @@ const handlers: Record<string, Handler> = {
       }
 
       const { state } = await loadModel(ctx, args);
-      const sinceRevision = parseSinceRevision(state, args) ?? 0;
+      let anchor: CatchupAnchor;
+      try {
+        anchor = resolveCatchupAnchor(state, args, version);
+      } catch (error) {
+        return failDomain(error);
+      }
       let packet: Catchup;
       try {
         packet = buildCatchup(state, {
-          sinceRevision,
+          sinceRevision: anchor.sinceRevision,
           generatedAt: state.project.updatedAt,
           ...(version === undefined ? {} : { versionId: version }),
           ...(limit === undefined ? {} : { limit }),
@@ -7256,11 +7434,15 @@ const handlers: Record<string, Handler> = {
       } catch (error) {
         return failDomain(error);
       }
-      const markdown = renderCatchupMarkdown(packet);
+      const anchorNote =
+        anchor.source === 'explicit' ? '' : `> 锚点：${catchupAnchorNote(anchor)}\n\n`;
+      const markdown = `${anchorNote}${renderCatchupMarkdown(packet)}`;
       if (out !== undefined) {
         writeFileSync(out, `${markdown}\n`, 'utf8');
         process.stdout.write(
-          `已写入人读简报：${out}\nrevision：${packet.revision} · 窗口 (${packet.window.sinceRevision}, ${packet.window.currentRevision}]\n`,
+          `已写入人读简报：${out}\nrevision：${packet.revision} · 窗口 (${packet.window.sinceRevision}, ${packet.window.currentRevision}]${
+            anchor.source === 'explicit' ? '' : ` · ${catchupAnchorNote(anchor)}`
+          }\n`,
         );
         return;
       }
@@ -7281,11 +7463,16 @@ const handlers: Record<string, Handler> = {
       }
 
       const { state } = await loadModel(ctx, args);
-      const sinceRevision = parseSinceRevision(state, args) ?? 0;
+      let anchor: CatchupAnchor;
+      try {
+        anchor = resolveCatchupAnchor(state, args);
+      } catch (error) {
+        return failDomain(error);
+      }
       let packet: Catchup;
       try {
         packet = buildCatchup(state, {
-          sinceRevision,
+          sinceRevision: anchor.sinceRevision,
           generatedAt: state.project.updatedAt,
         });
       } catch (error) {
@@ -7320,6 +7507,7 @@ const handlers: Record<string, Handler> = {
           lines.push(`原因（${result.warnings.length} 条）：`);
           for (const warning of result.warnings) lines.push(`  - ${warning}`);
         }
+        lines.push(`锚点：${catchupAnchorNote(anchor)}`);
         lines.push('叙事不是简报内容：校验不写库、不改 revision、不并入包。');
         process.stdout.write(`${lines.join('\n')}\n`);
       }
@@ -7348,12 +7536,16 @@ const handlers: Record<string, Handler> = {
     }
 
     const { state } = await loadModel(ctx, args);
-    const sinceOmitted = args.flags['since'] === undefined;
-    const sinceRevision = parseSinceRevision(state, args) ?? 0;
+    let anchor: CatchupAnchor;
+    try {
+      anchor = resolveCatchupAnchor(state, args, version);
+    } catch (error) {
+      return failDomain(error);
+    }
     let catchup: Catchup;
     try {
       catchup = buildCatchup(state, {
-        sinceRevision,
+        sinceRevision: anchor.sinceRevision,
         generatedAt: state.project.updatedAt,
         ...(version === undefined ? {} : { versionId: version }),
         ...(limit === undefined ? {} : { limit }),
@@ -7365,7 +7557,121 @@ const handlers: Record<string, Handler> = {
       print(catchup);
       return;
     }
-    process.stdout.write(`${renderCatchup(catchup, sinceOmitted)}\n`);
+    process.stdout.write(`${renderCatchup(catchup, anchor)}\n`);
+  },
+
+  /**
+   * 记录汇报快照：只追加 report.recorded（人执行）。
+   * 快照由命令层按 report/v1 生成并冻结，CLI 只提交 label / versionId / reason。
+   */
+  async 'report record'(ctx, args) {
+    const ref = args.positionals[0];
+    const label = flagString(args.flags, 'label')?.trim();
+    if (!label) {
+      fail('用法：rdhub report record [<版本>] --label <标签> --reason <原因> [--json]');
+    }
+    if (label.length > REPORT_LABEL_MAX_LENGTH) {
+      fail(
+        `--label 去空白后必须是 1–${REPORT_LABEL_MAX_LENGTH} 字：${label.length}`,
+      );
+    }
+    const reason = flagString(args.flags, 'reason')?.trim();
+    if (!reason) {
+      fail('用法：rdhub report record [<版本>] --label <标签> --reason <原因> [--json]');
+    }
+    if (reason.length > REPORT_REASON_MAX_LENGTH) {
+      fail(`--reason 去空白后必须是 1–${REPORT_REASON_MAX_LENGTH} 字：${reason.length}`);
+    }
+    const { project, state, model } = await loadModel(ctx, args);
+    let versionId: string | undefined;
+    if (ref !== undefined) {
+      const version = resolveNode(model, ref);
+      if (state.versions[version.id] === undefined) fail(`不是版本：${ref}`);
+      versionId = version.id;
+    }
+    const command: Command = {
+      type: 'record_report',
+      label,
+      reason,
+      ...(versionId === undefined ? {} : { versionId }),
+    };
+    const result = await sendCommand(ctx, project.id, command);
+    const reportId = reportIdOfCommandEvents(result.events);
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        reportId,
+        versionId: versionId ?? null,
+        label,
+        reason,
+        revision: result.revision,
+      });
+      return;
+    }
+    process.stdout.write(
+      `已记录汇报快照${reportId === null ? '' : `：${reportId}`}` +
+        `${versionId === undefined ? '（项目级）' : `（版本 ${versionId}）`}\n` +
+        `  标签：${label}\n` +
+        `  原因：${reason}\n` +
+        `  读回：rdhub report list / rdhub report show <id>\n` +
+        `  revision：${result.revision}\n`,
+    );
+  },
+
+  /** 汇报列表：只读 report.recorded 历史，最新在前。 */
+  async 'report list'(ctx, args) {
+    const { state } = await loadModel(ctx, args);
+    let checkpoints: ReportCheckpoint[];
+    try {
+      checkpoints = projectReportCheckpoints(state);
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(checkpoints);
+      return;
+    }
+    process.stdout.write(`${renderReportList(checkpoints)}\n`);
+  },
+
+  /** 单份汇报：默认显示冻结快照；--compare 与另一份快照对比（复用 report/v1 差异）。 */
+  async 'report show'(ctx, args) {
+    const reportId = args.positionals[0];
+    if (!reportId) fail('用法：rdhub report show <id> [--compare <id>] [--json]');
+    const compareId = flagString(args.flags, 'compare');
+    if (args.flags['compare'] !== undefined && compareId === undefined) {
+      fail('--compare 需要汇报 id');
+    }
+    const { state } = await loadModel(ctx, args);
+    let checkpoints: ReportCheckpoint[];
+    try {
+      checkpoints = projectReportCheckpoints(state);
+    } catch (error) {
+      return failDomain(error);
+    }
+    const target = checkpoints.find((checkpoint) => checkpoint.reportId === reportId);
+    if (target === undefined) fail(`找不到汇报快照：${reportId}`);
+    if (compareId === undefined) {
+      if (flagBool(args.flags, 'json')) {
+        print(target);
+        return;
+      }
+      process.stdout.write(`${renderReportSnapshot(target)}\n`);
+      return;
+    }
+    const baseline = checkpoints.find((checkpoint) => checkpoint.reportId === compareId);
+    if (baseline === undefined) fail(`找不到汇报快照：${compareId}`);
+    let diff: ReportDiff;
+    try {
+      diff = diffReportSnapshots(baseline.snapshot, target.snapshot);
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(diff);
+      return;
+    }
+    process.stdout.write(`${renderReportDiff(diff)}\n`);
   },
 
   /**
@@ -18371,6 +18677,10 @@ async function main(): Promise<void> {
   }
   // policy 默认是单段只读命令（policy <版本|事项>）；只有 policy record 才是写入子命令。
   if (first === 'policy' && second === 'record') key = 'policy record';
+  // report 没有单段命令：record 写入，list / show 只读历史。
+  if (first === 'report' && (second === 'record' || second === 'list' || second === 'show')) {
+    key = `report ${second}`;
+  }
   // authority 默认是单段只读命令（authority [--json]）；record / check / preview 才是子命令。
   if (
     first === 'authority' &&
