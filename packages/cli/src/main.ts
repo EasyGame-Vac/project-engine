@@ -151,6 +151,7 @@ import {
   compileConvergeDraft,
   compileWorkSubmission,
   compileVersionDraftIncremental,
+  compileVersionDraftProposal,
   compileVersionDraftStructure,
   compileVersionDraftWiring,
   containingVersionId,
@@ -718,6 +719,11 @@ const HELP = `研发中台 CLI（rdhub）
   draft apply <文件> [--dry-run] [--json]
                                        首次两阶段落地：结构 draft:<id>:structure → 接线 draft:<id>:wiring；
                                        已有 draftKey 时走增量 draft:<id>:update:<revision>，只补差异
+  draft propose <文件> [--phase structure|wiring] [--id <提案>] [--reason <原因>] [--intent <文本>] [--dry-run] [--json]
+                                       把版本草案按阶段落成一条可审查提案（只成案，不批准、不应用）：
+                                       新草案默认只允许 --phase structure；结构未应用时拒绝 --phase wiring；
+                                       已有 draftKey 时走增量一条提案；提案 planId 与落地 planId 分离；
+                                       命令不超过提案上限 49 条；--dry-run 只预演不落库
   plan init <节点|版本> [--out <文件>] [--dry-run]
                                         从当前状态生成可预演的变更集骨架（默认 stdout）
   plan check <文件> [--target <节点>] [--intent <文本>] [--json] [--id <id>] [--reason <原因>]
@@ -14413,6 +14419,173 @@ const handlers: Record<string, Handler> = {
       `  应用：rdhub plan apply ${built.proposalId}`,
       `  读回：rdhub learn ${built.fromVersionId} --to ${built.toVersionId}`,
     ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 版本草案成案：按阶段编译命令并落成一条 record_proposal。
+   * 只成案，不批准、不应用；非 dry-run 只提交这一条提案命令。
+   */
+  async 'draft propose'(ctx, args) {
+    const file = args.positionals[0];
+    if (!file) {
+      fail(
+        '用法：rdhub draft propose <文件> [--phase structure|wiring] [--id <提案>] [--reason <原因>] [--intent <文本>] [--dry-run] [--json]',
+      );
+    }
+    const phaseFlag = flagString(args.flags, 'phase');
+    if (args.flags['phase'] !== undefined && phaseFlag === undefined) {
+      fail('--phase 只能是 structure 或 wiring');
+    }
+    const phase = phaseFlag ?? 'structure';
+    if (phase !== 'structure' && phase !== 'wiring') {
+      fail('--phase 只能是 structure 或 wiring');
+    }
+    const idFlag = flagString(args.flags, 'id');
+    if (args.flags['id'] !== undefined && idFlag === undefined) {
+      fail('--id 需要提案 id');
+    }
+    const proposalId = idFlag?.trim() || `proposal:${randomUUID()}`;
+    const reasonFlag = flagString(args.flags, 'reason');
+    if (args.flags['reason'] !== undefined && reasonFlag === undefined) {
+      fail('--reason 需要原因文本');
+    }
+    const reason = reasonFlag?.trim();
+    if (args.flags['reason'] !== undefined && !reason) {
+      fail('--reason 需要非空原因');
+    }
+    const intentFlag = flagString(args.flags, 'intent');
+    if (args.flags['intent'] !== undefined && intentFlag === undefined) {
+      fail('--intent 需要文本');
+    }
+    const intent = intentFlag?.trim();
+    if (args.flags['intent'] !== undefined && !intent) {
+      fail('--intent 需要非空文本');
+    }
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const json = flagBool(args.flags, 'json');
+
+    const draft = readVersionDraft(file);
+    const { project, state } = await loadModel(ctx, args);
+    let built: ReturnType<typeof compileVersionDraftProposal>;
+    try {
+      built = compileVersionDraftProposal(state, draft, {
+        phase,
+        proposalId,
+        ...(reason === undefined ? {} : { reason }),
+        ...(intent === undefined ? {} : { intent }),
+        context: createSystemContext({
+          actor: { id: 'draft-propose', type: 'agent' },
+        }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (json) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          draftId: built.draftId,
+          versionId: built.versionId,
+          phase: built.phase,
+          mode: built.mode,
+          landingPlanId: built.landingPlanId,
+          commandCount: built.commandCount,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning` +
+            `（草案 ${built.draftId} · 阶段 ${built.phase} · 模式 ${built.mode}）`,
+        ];
+        for (const finding of built.findings) {
+          const where =
+            finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(
+            `  [${finding.severity}] ${finding.code}${where}  ${finding.message}`,
+          );
+        }
+        lines.push(
+          '修正后重新运行 rdhub draft propose；不会记录半成品提案。',
+        );
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      draftId: built.draftId,
+      versionId: built.versionId,
+      phase: built.phase,
+      mode: built.mode,
+      landingPlanId: built.landingPlanId,
+      commandCount: built.commandCount,
+      commands: built.commandCount,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+      findings: built.findings,
+    };
+
+    if (dryRun) {
+      if (json) {
+        print({ ...summary, dryRun: true, revision: null });
+        return;
+      }
+      const lines = [
+        '版本草案提案预演（未写入）：',
+        `  草案：${built.draftId} · 阶段：${built.phase} · 模式：${built.mode}`,
+        `  提案：${built.proposalId}（提案 planId ${built.planId}）`,
+        `  落地 planId：${built.landingPlanId ?? '（无）'}`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${built.commandCount} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入这一条提案（不批准、不应用）。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    if (built.command.type !== 'record_proposal') {
+      fail('内部错误：草案提案只允许写一条 record_proposal');
+    }
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (json) {
+      print({ ...summary, dryRun: false, startRevision: result.startRevision, revision: result.revision });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  草案：${built.draftId} · 阶段：${built.phase} · 模式：${built.mode}`,
+      `  提案 planId：${built.planId}`,
+      `  落地 planId：${built.landingPlanId ?? '（无）'}（与提案 planId 分离）`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${built.commandCount} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      '  只成案：未批准、未应用；应用前事项 / 验收条件 / 进度 / 版本字段不变。',
+      `  查看：rdhub plan proposals`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+    ];
+    if (built.mode === 'structure') {
+      lines.push(
+        `  下一阶段（结构应用后）：rdhub draft propose ${file} --phase wiring`,
+      );
+    }
     process.stdout.write(`${lines.join('\n')}\n`);
   },
 

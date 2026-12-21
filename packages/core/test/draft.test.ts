@@ -5,6 +5,7 @@ import {
   buildDraftContext,
   checkVersionDraft,
   compileVersionDraftIncremental,
+  compileVersionDraftProposal,
   compileVersionDraftStructure,
   compileVersionDraftWiring,
   createSequentialIds,
@@ -12,9 +13,12 @@ import {
   createSystemContext,
   diffVersionDraft,
   exportVersionDraft,
+  hasVersionDraftEntities,
   isBlockingDraftGap,
   itemParentId,
   parseVersionDraft,
+  planMetaOfEvent,
+  projectProposals,
   simulatePlan,
   systemIdsOf,
   versionDraftPlanId,
@@ -877,5 +881,382 @@ describe('版本草案差异与增量', () => {
     expect(state).toEqual(snapshot);
     expect(state.project.revision).toBe(revision);
     expect(state.events).toHaveLength(events);
+  });
+});
+
+
+/** 走完提案：记录 → 批准（不应用）→ 应用；返回新 state 并校验不回写旧 state。 */
+function landProposal(
+  state: ReturnType<typeof makeService>['state'],
+  built: ReturnType<typeof compileVersionDraftProposal>,
+  start = 50_000,
+) {
+  expect(built.ok).toBe(true);
+  if (!built.ok) throw new Error('期望提案可成案');
+  const record = simulatePlan(
+    state,
+    [built.command],
+    createSystemContext({
+      ids: createSequentialIds(start),
+      clock: createSteppingClock(FIXED_START),
+      actor: { id: 'tester', type: 'user' },
+    }),
+  );
+  expect(record.ok, JSON.stringify(record.failure)).toBe(true);
+  const proposed = projectProposals(record.state).find(
+    (entry) => entry.proposalId === built.proposalId,
+  )!;
+  expect(proposed.status).toBe('proposed');
+
+  const approve = simulatePlan(
+    record.state,
+    [
+      {
+        type: 'resolve_proposal',
+        proposalId: built.proposalId,
+        decision: 'approve',
+        reason: '同意落地',
+      },
+    ],
+    createSystemContext({
+      ids: createSequentialIds(start + 1000),
+      clock: createSteppingClock(FIXED_START),
+      actor: { id: 'tester', type: 'user' },
+    }),
+  );
+  expect(approve.ok, JSON.stringify(approve.failure)).toBe(true);
+  const approved = projectProposals(approve.state).find(
+    (entry) => entry.proposalId === built.proposalId,
+  )!;
+  expect(approved.status).toBe('approved');
+  expect(approved.appliedRevision).toBeNull();
+
+  const applied = simulatePlan(
+    approve.state,
+    approved.commands,
+    createSystemContext({
+      ids: createSequentialIds(start + 2000),
+      clock: createSteppingClock(FIXED_START),
+      actor: { id: 'applier', type: 'user' },
+      plan: { id: approved.planId, reason: approved.reason },
+    }),
+  );
+  expect(applied.ok, JSON.stringify(applied.failure)).toBe(true);
+  const done = projectProposals(applied.state).find(
+    (entry) => entry.proposalId === built.proposalId,
+  )!;
+  expect(done.status).toBe('applied');
+  return applied.state;
+}
+
+describe('版本草案成案 draft propose', () => {
+  it('默认只成案结构阶段：一条 record_proposal，提案 planId 与落地 planId 分离，不改 state', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+    const before = JSON.stringify(svc.state);
+    const built = compileVersionDraftProposal(svc.state, draft, {
+      proposalId: 'proposal:pay-structure',
+      reason: '先成案结构阶段',
+    });
+
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.phase).toBe('structure');
+    expect(built.mode).toBe('structure');
+    expect(built.command.type).toBe('record_proposal');
+    expect(built.command.proposalId).toBe('proposal:pay-structure');
+    expect(built.planId).not.toBe(versionDraftPlanId(draft, 'structure'));
+    expect(built.planId).not.toBe(versionDraftPlanId(draft, 'wiring'));
+    expect(built.landingPlanId).toBe(versionDraftPlanId(draft, 'structure'));
+    expect(built.command.commands).toEqual(
+      compileVersionDraftStructure(svc.state, draft),
+    );
+    expect(built.command.commands.length).toBe(built.commandCount);
+    expect(JSON.stringify(svc.state)).toBe(before);
+  });
+
+  it('结构未应用时 --phase wiring 明确拒绝并给出下一步，不生成半份提案', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+    const built = compileVersionDraftProposal(svc.state, draft, {
+      phase: 'wiring',
+      proposalId: 'proposal:pay-wiring-too-early',
+    });
+
+    expect(built.ok).toBe(false);
+    expect('command' in built).toBe(false);
+    expect(built.blocking).toBeGreaterThan(0);
+    const phaseFinding = built.findings.find((entry) => entry.code === 'phase_not_applied');
+    expect(phaseFinding).toMatchObject({
+      code: 'phase_not_applied',
+      severity: 'blocking',
+      source: 'phase',
+    });
+    expect(phaseFinding?.message).toContain('--phase structure');
+    expect(phaseFinding?.message).toContain('draft propose');
+    expect(svc.state.events).toEqual(makeService().state.events);
+  });
+
+  it('待批 / 已批准的结构提案不等于结构已应用：提案 planId 不会触发落地阶段', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+    const structureBuilt = compileVersionDraftProposal(svc.state, draft, {
+      proposalId: 'proposal:pay-structure',
+    });
+    expect(structureBuilt.ok).toBe(true);
+    if (!structureBuilt.ok) return;
+
+    // 模拟最坏路径：记录提案时也带上了提案自己的 planId。
+    const recorded = simulatePlan(
+      svc.state,
+      [structureBuilt.command],
+      createSystemContext({
+        ids: createSequentialIds(30_000),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'tester', type: 'user' },
+        plan: { id: structureBuilt.planId, reason: '成案' },
+      }),
+    );
+    expect(recorded.ok, JSON.stringify(recorded.failure)).toBe(true);
+    expect(
+      recorded.state.events.some(
+        (event) => planMetaOfEvent(event)?.id === structureBuilt.planId,
+      ),
+    ).toBe(true);
+    expect(
+      recorded.state.events.some(
+        (event) => planMetaOfEvent(event)?.id === versionDraftPlanId(draft, 'structure'),
+      ),
+    ).toBe(false);
+
+    const wiring = compileVersionDraftProposal(recorded.state, draft, {
+      phase: 'wiring',
+      proposalId: 'proposal:pay-wiring',
+    });
+    expect(wiring.ok).toBe(false);
+    expect(wiring.findings.some((entry) => entry.code === 'phase_not_applied')).toBe(true);
+  });
+
+  it('提案不自动批准 / 应用：批准前事项 / 条件 / 进度 / 版本字段不变', () => {
+    const svc = makeService();
+    const draft = parseVersionDraft({
+      ...sampleDraft(svc.rootId),
+      delivery: '可以完成支付',
+      expectation: '支付链路稳定',
+    });
+    const versionBefore = svc.state.versions[svc.rootId]!;
+    const built = compileVersionDraftProposal(svc.state, draft, {
+      proposalId: 'proposal:pay-structure',
+    });
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+
+    const events = svc.dispatch(built.command);
+    expect(events.map((event) => event.type)).toEqual(['plan.proposed']);
+    expect(svc.state.items).toEqual({});
+    expect(svc.state.goals).toEqual({});
+    expect(svc.state.versions[svc.rootId]).toEqual(versionBefore);
+
+    svc.dispatch({
+      type: 'resolve_proposal',
+      proposalId: built.proposalId,
+      decision: 'approve',
+      reason: '同意结构阶段',
+    });
+    const proposal = projectProposals(svc.state).find(
+      (entry) => entry.proposalId === built.proposalId,
+    )!;
+    expect(proposal.status).toBe('approved');
+    expect(proposal.appliedRevision).toBeNull();
+    expect(svc.state.items).toEqual({});
+    expect(svc.state.goals).toEqual({});
+    expect(svc.state.versions[svc.rootId]).toEqual(versionBefore);
+  });
+
+  it('结构应用后接线可成案：已有 draftKey 时走增量一条提案，应用后目标挂上事项', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+    const structureBuilt = compileVersionDraftProposal(svc.state, draft, {
+      proposalId: 'proposal:pay-structure',
+    });
+    expect(structureBuilt.ok).toBe(true);
+    if (!structureBuilt.ok) return;
+    const structureState = landProposal(svc.state, structureBuilt);
+    expect(Object.keys(structureState.items).length).toBeGreaterThan(0);
+
+    const wiringBuilt = compileVersionDraftProposal(structureState, draft, {
+      phase: 'wiring',
+      proposalId: 'proposal:pay-wiring',
+    });
+    expect(wiringBuilt.ok).toBe(true);
+    if (!wiringBuilt.ok) return;
+    expect(wiringBuilt.phase).toBe('wiring');
+    expect(wiringBuilt.mode).toBe('incremental');
+    expect(wiringBuilt.command.type).toBe('record_proposal');
+    expect(wiringBuilt.command.commands).toEqual(
+      compileVersionDraftIncremental(structureState, draft),
+    );
+    expect(wiringBuilt.planId).not.toBe(
+      versionDraftUpdatePlanId(draft, structureState.project.revision),
+    );
+    expect(wiringBuilt.planId).not.toBe(versionDraftPlanId(draft, 'wiring'));
+
+    const wiringState = landProposal(structureState, wiringBuilt, 70_000);
+    const item = (name: string) =>
+      Object.values(wiringState.items).find((entry) => entry.name === name)!;
+    const apiCharge = item('支付接口');
+    const apiRoot = item('支付根事项');
+    const checkout = Object.values(wiringState.goals).find(
+      (goal) => goal.name === '结算目标',
+    )!;
+    expect(itemParentId(wiringState, apiCharge.id)).toBe(apiRoot.id);
+    expect(systemIdsOf(wiringState, apiCharge.id)).toEqual([
+      Object.values(wiringState.systems).find((entry) => entry.name === '支付服务')!.id,
+    ]);
+    expect(checkout.itemIds).toContain(apiCharge.id);
+    expect(wiringState.dependencies).toContainEqual({
+      prerequisiteId: item('支付页面').id,
+      dependentId: apiCharge.id,
+    });
+  });
+
+  it('已有 draftKey 时结构阶段再次成案也走增量：一条提案包含全部差异命令', () => {
+    const svc = makeService();
+    const draft = sampleDraft(svc.rootId);
+    const structureBuilt = compileVersionDraftProposal(svc.state, draft, {
+      proposalId: 'proposal:pay-structure',
+    });
+    expect(structureBuilt.ok).toBe(true);
+    if (!structureBuilt.ok) return;
+    const structureState = landProposal(svc.state, structureBuilt);
+
+    const changed = parseVersionDraft({
+      ...draft,
+      items: draft.items.map((item) =>
+        item.key === 'api-charge' ? { ...item, name: '支付接口（改）' } : item,
+      ),
+    });
+    const incrementalBuilt = compileVersionDraftProposal(structureState, changed, {
+      proposalId: 'proposal:pay-update',
+    });
+    expect(incrementalBuilt.ok).toBe(true);
+    if (!incrementalBuilt.ok) return;
+    expect(incrementalBuilt.mode).toBe('incremental');
+    expect(incrementalBuilt.command.commands).toEqual(
+      compileVersionDraftIncremental(structureState, changed),
+    );
+    expect(incrementalBuilt.command.commands.length).toBeGreaterThan(1);
+    expect(incrementalBuilt.command.commands).toContainEqual(
+      expect.objectContaining({ type: 'update_node' }),
+    );
+  });
+
+  it('无 draftKey 但结构已应用（仅目标）时，接线阶段走 compileVersionDraftWiring', () => {
+    const svc = makeService();
+    const existingItemId = addNode(svc, svc.rootId, '已有事项');
+    const draft = parseVersionDraft({
+      draftId: 'goal-only',
+      version: svc.rootId,
+      goals: [
+        {
+          key: 'g',
+          name: '已有目标',
+          content: '把已有事项挂上目标',
+          items: [existingItemId],
+        },
+      ],
+    });
+    const early = compileVersionDraftProposal(svc.state, draft, {
+      phase: 'wiring',
+      proposalId: 'proposal:goal-only-wiring-early',
+    });
+    expect(early.ok).toBe(false);
+    expect(early.findings.some((entry) => entry.code === 'phase_not_applied')).toBe(true);
+
+    const structureBuilt = compileVersionDraftProposal(svc.state, draft, {
+      proposalId: 'proposal:goal-only-structure',
+    });
+    expect(structureBuilt.ok).toBe(true);
+    if (!structureBuilt.ok) return;
+    const structureState = landProposal(svc.state, structureBuilt, 90_000);
+    expect(hasVersionDraftEntities(structureState, draft.draftId)).toBe(false);
+
+    const wiringBuilt = compileVersionDraftProposal(structureState, draft, {
+      phase: 'wiring',
+      proposalId: 'proposal:goal-only-wiring',
+    });
+    expect(wiringBuilt.ok).toBe(true);
+    if (!wiringBuilt.ok) return;
+    expect(wiringBuilt.mode).toBe('wiring');
+    expect(wiringBuilt.command.commands).toEqual(
+      compileVersionDraftWiring(structureState, draft),
+    );
+  });
+
+  it('有 blocking 缺口时返回 findings，不构造提案、不写库', () => {
+    const svc = makeService();
+    const draft = parseVersionDraft({
+      draftId: 'blocked-cycle',
+      version: svc.rootId,
+      goals: [{ key: 'g', name: '目标', content: '内容', items: ['a', 'b'] }],
+      items: [
+        { key: 'a', name: '事项 A', parent: 'b', criteria: ['可用'] },
+        { key: 'b', name: '事项 B', parent: 'a', criteria: ['可用'] },
+      ],
+    });
+    const before = JSON.stringify(svc.state);
+    const built = compileVersionDraftProposal(svc.state, draft, {
+      proposalId: 'proposal:blocked',
+    });
+
+    expect(built.ok).toBe(false);
+    expect('command' in built).toBe(false);
+    expect(built.commandCount).toBe(0);
+    const blockingFinding = built.findings.find(
+      (entry) => entry.code === 'parent_cycle',
+    );
+    expect(blockingFinding).toMatchObject({
+      code: 'parent_cycle',
+      severity: 'blocking',
+      source: 'draft',
+    });
+    expect(built.blocking).toBeGreaterThan(0);
+    expect(JSON.stringify(svc.state)).toBe(before);
+  });
+
+  it('命令超过提案上限 49 条时拒绝，并提示按阶段或拆草案', () => {
+    const svc = makeService();
+    const goals = Array.from({ length: PLAN_COMMAND_LIMIT + 1 }, () => null).map(
+      (_, index) => ({
+        key: `g-${index}`,
+        name: `目标 ${index}`,
+        content: `内容 ${index}`,
+        items: ['a'],
+      }),
+    );
+    const draft = parseVersionDraft({
+      draftId: 'too-many',
+      version: svc.rootId,
+      goals,
+      items: [{ key: 'a', name: '唯一事项', system: 's', criteria: ['可用'] }],
+      systems: [{ key: 's', name: '唯一系统' }],
+    });
+    // 50 个目标 + 系统 + 事项 => 结构阶段超过 49 条。
+    const built = compileVersionDraftProposal(svc.state, draft, {
+      proposalId: 'proposal:too-many',
+    });
+    expect(built.ok).toBe(false);
+    expect('command' in built).toBe(false);
+    const limitFinding = built.findings.find(
+      (entry) => entry.code === 'too_many_structure_commands',
+    );
+    expect(limitFinding).toMatchObject({
+      code: 'too_many_structure_commands',
+      severity: 'blocking',
+      source: 'limit',
+    });
+    expect(limitFinding?.message).toContain('49');
+    expect(limitFinding?.message).toContain('拆分草案');
+    expect(limitFinding?.message).toContain('按阶段');
   });
 });

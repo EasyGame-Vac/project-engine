@@ -29,6 +29,13 @@ export * from './report.js';
 export * from './service.js';
 export * from './plan.js';
 export * from './draft.js';
+export {
+  compileVersionDraftProposal,
+  type CompileVersionDraftProposalOptions,
+  type CompileVersionDraftProposalResult,
+  type VersionDraftProposalFinding,
+  type VersionDraftProposalResult,
+} from './draft.js';
 export * from './draft-context.js';
 export * from './experience.js';
 export * from './experience-cover.js';

@@ -7,12 +7,15 @@ import type { Command } from './commands.js';
 import { DomainError } from './errors.js';
 import { findExpectation } from './evolution.js';
 import { descendantItemIds, itemParentId, systemIdsOf } from './graph.js';
-import { PLAN_COMMAND_LIMIT, planMetaOfEvent } from './plan.js';
+import { PLAN_COMMAND_LIMIT, planMetaOfEvent, type PlanCheckFinding } from './plan.js';
+import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand } from './proposal.js';
+import { createSystemContext, type CommandContext } from './runtime.js';
 import type {
   GoalKind,
   GoalRecord,
   ItemRecord,
   ProjectState,
+  ProposalDiffSummary,
   SystemRecord,
   VersionRecord,
 } from './types.js';
@@ -1760,4 +1763,383 @@ export function checkVersionDraft(
 /** 类型守卫：缺口是否是 blocking。 */
 export function isBlockingDraftGap(entry: VersionDraftGap): boolean {
   return entry.severity === 'blocking';
+}
+
+// ---------------------------------------------------------------------------
+// 版本草案 → 一条提案：按阶段只成案，不批准、不应用
+// ---------------------------------------------------------------------------
+
+export type VersionDraftProposalMode = VersionDraftPhase | 'incremental';
+
+export type VersionDraftProposalFindingSource = 'phase' | 'draft' | 'limit' | 'plan';
+
+/** 提案编译的 findings：统一 code / severity / message，附带来源与定位。 */
+export interface VersionDraftProposalFinding {
+  code: string;
+  severity: 'blocking' | 'warning';
+  message: string;
+  source: VersionDraftProposalFindingSource;
+  entityKey: string | null;
+  commandIndex: number | null;
+  entityId: string | null;
+}
+
+export interface CompileVersionDraftProposalOptions {
+  /** 阶段；默认 structure。新草案只允许 structure，wiring 要求结构阶段已应用。 */
+  phase?: VersionDraftPhase;
+  /** 提案 id；缺省由草案与阶段派生。 */
+  proposalId?: string;
+  /** 提案 planId；缺省派生自 proposalId，且始终与落地 planId 分离。 */
+  planId?: string;
+  /** 提案原因；缺省使用「草案 <draftId> <phase> 提案」。 */
+  reason?: string;
+  intent?: string;
+  /** 预演上下文；缺省使用核心默认 agent 上下文。 */
+  context?: CommandContext;
+  /** 提案基线 revision；缺省为当前项目 revision。 */
+  expectedRevision?: number;
+}
+
+export interface VersionDraftProposalSummary {
+  proposalId: string;
+  /** 提案自身的 planId，和落地 planId（draft:<draftId>:<phase> / update:<rev>）分离。 */
+  planId: string;
+  baselineRevision: number;
+  draftId: string;
+  versionId: string | null;
+  phase: VersionDraftPhase;
+  mode: VersionDraftProposalMode;
+  /** 该阶段落地时使用的 planId；仅用于区分展示，不写入提案。 */
+  landingPlanId: string | null;
+  commandCount: number;
+  commands: Command[];
+  blocking: number;
+  warning: number;
+  findings: VersionDraftProposalFinding[];
+}
+
+export type CompileVersionDraftProposalResult =
+  | (VersionDraftProposalSummary & {
+      ok: true;
+      /** 唯一要落库的命令：record_proposal。 */
+      command: Extract<Command, { type: 'record_proposal' }>;
+      diff: ProposalDiffSummary;
+    })
+  | (VersionDraftProposalSummary & { ok: false });
+
+/** 结果类型别名，便于调用方按领域名引用。 */
+export type VersionDraftProposalResult = CompileVersionDraftProposalResult;
+
+function proposalFinding(
+  code: string,
+  severity: 'blocking' | 'warning',
+  message: string,
+  source: VersionDraftProposalFindingSource,
+  fields: Partial<
+    Pick<VersionDraftProposalFinding, 'entityKey' | 'commandIndex' | 'entityId'>
+  > = {},
+): VersionDraftProposalFinding {
+  return {
+    code,
+    severity,
+    message,
+    source,
+    entityKey: fields.entityKey ?? null,
+    commandIndex: fields.commandIndex ?? null,
+    entityId: fields.entityId ?? null,
+  };
+}
+
+function gapToProposalFinding(entry: VersionDraftGap): VersionDraftProposalFinding {
+  return proposalFinding(entry.code, entry.severity, entry.message, 'draft', {
+    entityKey: entry.entityKey,
+  });
+}
+
+function planFindingToProposalFinding(
+  entry: PlanCheckFinding,
+): VersionDraftProposalFinding {
+  return proposalFinding(entry.code, entry.severity, entry.message, 'plan', {
+    commandIndex: entry.commandIndex,
+    entityId: entry.entityId,
+  });
+}
+
+/** 固定排序：blocking 在前；同严重度保留来源顺序，不依赖 locale。 */
+function sortProposalFindings(
+  findings: readonly VersionDraftProposalFinding[],
+): VersionDraftProposalFinding[] {
+  return findings
+    .map((entry, index) => ({ entry, index }))
+    .sort((left, right) => {
+      const severity =
+        (left.entry.severity === 'blocking' ? 0 : 1) -
+        (right.entry.severity === 'blocking' ? 0 : 1);
+      return severity || left.index - right.index;
+    })
+    .map(({ entry }) => entry);
+}
+
+function countBlocking(findings: readonly VersionDraftProposalFinding[]): {
+  blocking: number;
+  warning: number;
+} {
+  const blocking = findings.filter((entry) => entry.severity === 'blocking').length;
+  return { blocking, warning: findings.length - blocking };
+}
+
+function defaultProposalPlanId(proposalId: string): string {
+  // 提案 id 以 proposal: 开头时可直接复用；否则加前缀，避免撞上 draft:<id>:<phase> 落地 planId。
+  return proposalId.startsWith('proposal:') ? proposalId : `proposal:${proposalId}`;
+}
+
+/**
+ * 把版本草案按阶段编译成一条提案（record_proposal），只成案，不批准、不应用。
+ *
+ * 分工：
+ * - 缺口校验复用 checkVersionDraft；有 blocking 时只返回 findings，不构造提案；
+ * - 新草案默认只允许 structure；wiring 要求结构阶段已应用；
+ * - 已有 draftKey（或结构阶段已应用）时改走 compileVersionDraftIncremental，
+ *   一条提案只补差异；
+ * - 命令检查与预演复用 buildRecordProposalCommand（不复制 checkPlan / simulatePlan 规则）；
+ * - 提案 planId 与落地 planId 分离，待批提案不会被误判成已应用阶段。
+ *
+ * 纯函数：不修改 state、不写事件；最终落库仍由命令层的 record_proposal 把关。
+ */
+export function compileVersionDraftProposal(
+  state: ProjectState,
+  draft: VersionDraft,
+  options: CompileVersionDraftProposalOptions = {},
+): CompileVersionDraftProposalResult {
+  const phase = options.phase ?? 'structure';
+  if (phase !== 'structure' && phase !== 'wiring') {
+    throw invalid(`草案提案阶段只能是 structure 或 wiring：${String(phase)}`, {
+      field: 'phase',
+      value: phase,
+    });
+  }
+
+  const proposalId =
+    options.proposalId === undefined
+      ? `proposal:draft:${draft.draftId}:${phase}`
+      : options.proposalId.trim();
+  if (proposalId.length === 0) {
+    throw invalid('缺少提案 id：options.proposalId 不能为空', { field: 'proposalId' });
+  }
+
+  const rawPlanId = options.planId === undefined ? undefined : options.planId.trim();
+  if (options.planId !== undefined && (rawPlanId ?? '').length === 0) {
+    throw invalid('提案 planId 不能为空', { field: 'planId' });
+  }
+  const planId = rawPlanId ?? defaultProposalPlanId(proposalId);
+
+  const baselineRevision = options.expectedRevision ?? state.project.revision;
+  let versionId: string | null = null;
+  try {
+    versionId = requireVersion(state, draft.version).id;
+  } catch (error) {
+    if (!(error instanceof DomainError)) throw error;
+  }
+
+  const structurePlanId = versionDraftPlanId(draft, 'structure');
+  const hasDraftKey = hasVersionDraftEntities(state, draft.draftId);
+  let structureApplied = phaseApplied(state, structurePlanId) || hasDraftKey;
+  if (!structureApplied && versionId !== null) {
+    try {
+      structureApplied = compileVersionDraftStructure(state, draft).length === 0;
+    } catch (error) {
+      if (!(error instanceof DomainError)) throw error;
+    }
+  }
+
+  const mode: VersionDraftProposalMode =
+    hasDraftKey || (phase === 'structure' && structureApplied)
+      ? 'incremental'
+      : phase;
+
+  const landingPlanId =
+    mode === 'structure'
+      ? structurePlanId
+      : mode === 'wiring'
+        ? versionDraftPlanId(draft, 'wiring')
+        : versionDraftUpdatePlanId(draft, state.project.revision);
+
+  if (
+    planId === structurePlanId ||
+    planId === versionDraftPlanId(draft, 'wiring') ||
+    planId === versionDraftUpdatePlanId(draft, state.project.revision)
+  ) {
+    throw invalid(`提案 planId 必须与落地 planId 分离：${planId}`, {
+      field: 'planId',
+      planId,
+      landingPlanId,
+    });
+  }
+
+  // 命令上限按当前实际编译阶段判断；checkVersionDraft 的两阶段上限只用于 draft check。
+  const draftGaps = checkVersionDraft(state, draft).filter(
+    (entry) =>
+      entry.code !== 'too_many_structure_commands' &&
+      entry.code !== 'too_many_wiring_commands',
+  );
+  const findingsBeforeCompile: VersionDraftProposalFinding[] = draftGaps.map(
+    gapToProposalFinding,
+  );
+
+  if (phase === 'wiring' && !structureApplied) {
+    findingsBeforeCompile.unshift(
+      proposalFinding(
+        'phase_not_applied',
+        'blocking',
+        '结构阶段尚未应用：不能先成案接线阶段（--phase wiring）。' +
+          `下一步：先运行 rdhub draft propose <文件> --phase structure，` +
+          `再 rdhub plan approve <提案> 与 rdhub plan apply <提案>，之后才能 --phase wiring；本次不生成提案。`,
+        'phase',
+      ),
+    );
+  }
+
+  const initialFindings = sortProposalFindings(findingsBeforeCompile);
+  const initialCounts = countBlocking(initialFindings);
+  const baseSummary = (): VersionDraftProposalSummary => ({
+    proposalId,
+    planId,
+    baselineRevision,
+    draftId: draft.draftId,
+    versionId,
+    phase,
+    mode,
+    landingPlanId,
+    commandCount: 0,
+    commands: [],
+    blocking: initialCounts.blocking,
+    warning: initialCounts.warning,
+    findings: initialFindings,
+  });
+
+  if (initialCounts.blocking > 0) {
+    return { ok: false, ...baseSummary() };
+  }
+
+  let commands: Command[];
+  try {
+    if (mode === 'structure') {
+      commands = compileVersionDraftStructure(state, draft);
+    } else if (mode === 'wiring') {
+      commands = compileVersionDraftWiring(state, draft);
+    } else {
+      commands = compileVersionDraftIncremental(state, draft);
+    }
+  } catch (error) {
+    if (!(error instanceof DomainError)) throw error;
+    const failure = proposalFinding(error.code, 'blocking', error.message, 'draft');
+    const findings = sortProposalFindings([...initialFindings, failure]);
+    const counts = countBlocking(findings);
+    return {
+      ok: false,
+      ...baseSummary(),
+      blocking: counts.blocking,
+      warning: counts.warning,
+      findings,
+    };
+  }
+
+  const commandFindings: VersionDraftProposalFinding[] = [];
+  if (commands.length === 0) {
+    commandFindings.push(
+      proposalFinding(
+        'empty_plan',
+        'blocking',
+        `当前阶段（${mode}）没有可成案的命令：草案与现状已一致，未生成提案`,
+        'limit',
+      ),
+    );
+  } else if (commands.length > PROPOSAL_COMMAND_LIMIT) {
+    const code =
+      mode === 'structure'
+        ? 'too_many_structure_commands'
+        : phase === 'wiring'
+          ? 'too_many_wiring_commands'
+          : 'too_many_commands';
+    const label =
+      mode === 'structure'
+        ? '结构阶段'
+        : mode === 'wiring'
+          ? '接线阶段'
+          : phase === 'wiring'
+            ? '接线阶段（增量）'
+            : '增量';
+    commandFindings.push(
+      proposalFinding(
+        code,
+        'blocking',
+        `${label} ${commands.length} 条命令，超过提案上限 ${PROPOSAL_COMMAND_LIMIT} 条：` +
+          '请按阶段（structure / wiring）分别提议，或拆分草案后再试；本次不生成提案',
+        'limit',
+      ),
+    );
+  }
+
+  if (commandFindings.length > 0) {
+    const findings = sortProposalFindings([...initialFindings, ...commandFindings]);
+    const counts = countBlocking(findings);
+    return {
+      ok: false,
+      ...baseSummary(),
+      commandCount: commands.length,
+      commands,
+      blocking: counts.blocking,
+      warning: counts.warning,
+      findings,
+    };
+  }
+
+  const reason =
+    options.reason === undefined
+      ? `草案 ${draft.draftId} ${phase} 提案`
+      : options.reason.trim();
+  const context =
+    options.context ??
+    createSystemContext({ actor: { id: 'draft-propose', type: 'agent' } });
+  const built = buildRecordProposalCommand(
+    state,
+    {
+      proposalId,
+      planId,
+      reason,
+      ...(options.intent === undefined ? {} : { intent: options.intent }),
+      commands,
+      expectedRevision: baselineRevision,
+    },
+    context,
+  );
+
+  const planFindings = built.findings.map(planFindingToProposalFinding);
+  const findings = sortProposalFindings([...initialFindings, ...planFindings]);
+  const counts = countBlocking(findings);
+  const summary: VersionDraftProposalSummary = {
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    draftId: draft.draftId,
+    versionId,
+    phase,
+    mode,
+    landingPlanId,
+    commandCount: commands.length,
+    commands,
+    blocking: counts.blocking,
+    warning: counts.warning,
+    findings,
+  };
+
+  if (!built.ok) {
+    return { ok: false, ...summary };
+  }
+  return {
+    ok: true,
+    ...summary,
+    command: built.command,
+    diff: built.diff,
+  };
 }
