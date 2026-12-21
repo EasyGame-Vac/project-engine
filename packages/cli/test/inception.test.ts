@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { flagBool, flagString, parseArgv } from '../src/args.js';
+import { flagBool, flagNumber, flagString, parseArgv } from '../src/args.js';
 
 function mainSource(): string {
   return readFileSync(fileURLToPath(new URL('../src/main.ts', import.meta.url)), 'utf8');
@@ -90,5 +90,55 @@ describe('inception CLI 接线', () => {
     expect(dryIndex).toBeGreaterThan(-1);
     expect(batchIndex).toBeGreaterThan(dryIndex);
     expect(handler.slice(dryIndex, batchIndex)).toContain('return;');
+  });
+});
+
+describe('inception context CLI 接线', () => {
+  it('inception context：--source / --limit / --json / --out 正确解析', () => {
+    const args = parseArgv([
+      'inception',
+      'context',
+      'V1.0',
+      '--source',
+      'source-1',
+      '--limit',
+      '5',
+      '--out',
+      'inception-context.json',
+      '--json',
+    ]);
+    expect(args.positionals).toEqual(['inception', 'context', 'V1.0']);
+    expect(flagString(args.flags, 'source')).toBe('source-1');
+    expect(flagNumber(args.flags, 'limit')).toBe(5);
+    expect(flagString(args.flags, 'out')).toBe('inception-context.json');
+    expect(flagBool(args.flags, 'json')).toBe(true);
+  });
+
+  it('帮助与子命令分派注册 inception context', () => {
+    const source = mainSource();
+    expect(source).toContain("first === 'inception' && second === 'context'");
+    expect(source).toContain("async 'inception context'(ctx, args)");
+    expect(source).toContain('inception context <版本>');
+    expect(source).toContain('--source <来源>');
+  });
+
+  it('inception context：只读投影，支持 --source / --limit / --json / --out，不写命令', () => {
+    const source = mainSource();
+    const start = source.indexOf("async 'inception context'(ctx, args)");
+    const end = source.indexOf('* 起始提案：inception-draft/v1', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const handler = source.slice(start, end);
+
+    expect(handler).toContain('buildInceptionContext(');
+    expect(handler).toContain("flagString(args.flags, 'source')");
+    expect(handler).toContain("flagNumber(args.flags, 'limit')");
+    expect(handler).toContain("flagString(args.flags, 'out')");
+    expect(handler).toContain('writeFileSync');
+    expect(handler).toContain('failDomain(error)');
+    // 只读：不派发命令、不落提案。
+    expect(handler).not.toContain('dispatch(');
+    expect(handler).not.toContain('commandBatch');
+    expect(handler).not.toContain('record_proposal');
   });
 });

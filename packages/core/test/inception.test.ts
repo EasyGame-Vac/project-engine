@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DRAFT_CONTEXT_RULES,
+  INCEPTION_CONTEXT_SCHEMA_VERSION,
   INCEPTION_DRAFT_SCHEMA_VERSION,
   ProjectService,
+  buildInceptionContext,
   buildInquiries,
+  buildSourceContext,
   compileInceptionProposal,
   createSequentialIds,
   createSteppingClock,
@@ -474,5 +478,174 @@ describe('起始提案 compileInceptionProposal', () => {
       ),
     );
     expect(mismatchDelivery.code).toBe('INVALID_ARGUMENT');
+  });
+});
+
+describe('起始上下文 buildInceptionContext', () => {
+  function setup(): { svc: Service; version: string } {
+    const svc = makeService('起始上下文项目');
+    const version = addVersion(svc, 'V1.0', '用户可以登录');
+    addSource(svc, '登录 PRD', '第一段登录需求\n\n第二段错误提示');
+    addSource(svc, '支付 PRD', '支付需求');
+    return { svc, version };
+  }
+
+  it('只读：revision 与实体不变，同一 revision 输出稳定，generatedAt 由调用方注入', () => {
+    const { svc, version } = setup();
+    const before = entitySnapshot(svc.state);
+    const revision = svc.state.project.revision;
+    const generatedAt = '2026-11-24T09:00:00.000Z';
+
+    const first = buildInceptionContext(svc.state, version, { generatedAt });
+    const second = buildInceptionContext(svc.state, version, { generatedAt });
+
+    expect(first).toEqual(second);
+    expect(first.schemaVersion).toBe(INCEPTION_CONTEXT_SCHEMA_VERSION);
+    expect(first.generatedAt).toBe(generatedAt);
+    expect(first.baseRevision).toBe(revision);
+    expect(svc.state.project.revision).toBe(revision);
+    expect(entitySnapshot(svc.state)).toBe(before);
+    expect(first.boundary.readOnly).toBe(true);
+    expect(first.boundary.writes).toEqual([]);
+    expect(first.boundary.generator).toBe(false);
+    expect(first.boundary.llm).toBe(false);
+    expect(first.boundary.statement).toContain('上下文是输入，不是生成器');
+    expect(first.boundary.statement).toContain('不自动生成草案');
+    expect(first.boundary.statement).toContain('不调用 LLM');
+  });
+
+  it('逐字段嵌入 source-context/v1：字段口径一致，不重算来源 / 承诺 / 树规则', () => {
+    const { svc, version } = setup();
+    const generatedAt = '2026-11-24T09:00:00.000Z';
+    const embedded = buildSourceContext(svc.state, version, { generatedAt });
+    const context = buildInceptionContext(svc.state, version, { generatedAt });
+
+    expect(context.sourceContextSchemaVersion).toBe(embedded.schemaVersion);
+    expect(context.projectId).toBe(embedded.projectId);
+    expect(context.baseRevision).toBe(embedded.baseRevision);
+    expect(context.version).toEqual(embedded.version);
+    expect(context.sources).toEqual(embedded.sources);
+    expect(context.clauses).toEqual(embedded.clauses);
+    expect(context.goals).toEqual(embedded.goals);
+    expect(context.items).toEqual(embedded.items);
+    expect(context.requirements).toEqual(embedded.requirements);
+    expect(context.inquiries).toEqual(embedded.inquiries);
+    expect(context.facts).toEqual(embedded.facts);
+    expect(context.counts).toEqual(embedded.counts);
+    expect(context.truncation).toEqual(embedded.truncation);
+    expect(context.hints).toEqual(embedded.hints);
+
+    // 规则复用 draft-context 的同一份约定，并补充来源 / 承诺规则。
+    expect(context.rules.slice(0, DRAFT_CONTEXT_RULES.length)).toEqual([
+      ...DRAFT_CONTEXT_RULES,
+    ]);
+    expect(context.rules.length).toBeGreaterThan(DRAFT_CONTEXT_RULES.length);
+  });
+
+  it('每节显式截断：limit 收紧时计数仍按全量', () => {
+    const svc = makeService('截断项目');
+    const version = addVersion(svc, 'V1.0');
+    for (let index = 0; index < 3; index += 1) {
+      addSource(svc, `来源 ${index}`, `内容 ${index}`);
+    }
+
+    const full = buildInceptionContext(svc.state, version, { generatedAt: FIXED_START });
+    const limited = buildInceptionContext(svc.state, version, {
+      generatedAt: FIXED_START,
+      limit: 2,
+    });
+
+    expect(full.truncation.sources.total).toBe(3);
+    expect(limited.sources).toHaveLength(2);
+    expect(limited.truncation.sources).toEqual({
+      total: 3,
+      kept: 2,
+      limit: 2,
+      truncated: true,
+    });
+    // 计数按全量，不按截断后的列表。
+    expect(limited.counts.sources.total).toBe(3);
+  });
+
+  it('--source 只收紧来源与来源 fact，未知来源报错而不静默当空', () => {
+    const { svc, version } = setup();
+    const first = projectSources(svc.state)[0]!;
+    const filtered = buildInceptionContext(svc.state, version, {
+      generatedAt: FIXED_START,
+      source: first.sourceId,
+    });
+
+    expect(filtered.sources.map((entry) => entry.sourceId)).toEqual([first.sourceId]);
+    expect(
+      filtered.facts.filter((fact) => fact.kind === 'source').map((fact) => fact.id),
+    ).toEqual([first.sourceId]);
+    // 其余事实与上游全量口径一致。
+    expect(filtered.facts.filter((fact) => fact.kind !== 'source')).toEqual(
+      buildSourceContext(svc.state, version, { generatedAt: FIXED_START }).facts.filter(
+        (fact) => fact.kind !== 'source',
+      ),
+    );
+    expect(filtered.truncation.sources.total).toBe(2);
+
+    const unknown = catchDomainError(() =>
+      buildInceptionContext(svc.state, version, {
+        generatedAt: FIXED_START,
+        source: '不存在的来源',
+      }),
+    );
+    expect(unknown.code).toBe('NODE_NOT_FOUND');
+    expect(unknown.message).toContain('不存在的来源');
+  });
+
+  it('未知版本 / 非法 generatedAt 直接报错', () => {
+    const { svc, version } = setup();
+    expect(
+      catchDomainError(() =>
+        buildInceptionContext(svc.state, '不存在的版本', { generatedAt: FIXED_START }),
+      ).code,
+    ).toBe('NODE_NOT_FOUND');
+    expect(
+      catchDomainError(() => buildInceptionContext(svc.state, version, { generatedAt: ' ' }))
+        .code,
+    ).toBe('INVALID_ARGUMENT');
+  });
+
+  it('skeleton 能通过结构解析；空内容或引用未填时由编译明确拒绝', () => {
+    const { svc, version } = setup();
+    const contextView = buildInceptionContext(svc.state, version, {
+      generatedAt: FIXED_START,
+    });
+    const parsed = parseInceptionDraft(contextView.skeleton);
+
+    expect(parsed.schemaVersion).toBe(INCEPTION_DRAFT_SCHEMA_VERSION);
+    expect(parsed.version).toBe(version);
+    expect(parsed.baseRevision).toBe(svc.state.project.revision);
+    expect(parsed.requirements).toEqual([]);
+    expect(parsed.inquiries).toEqual([]);
+
+    const empty = compileInceptionProposal(svc.state, contextView.skeleton, {
+      proposalId: 'proposal:inception-skeleton',
+      context: context(),
+    });
+    expect(empty.ok).toBe(false);
+    expect(empty.findings.some((entry) => entry.code === 'empty_plan')).toBe(true);
+    expect(empty.findings.find((entry) => entry.code === 'empty_plan')!.message).toContain(
+      '没有可成案的命令',
+    );
+
+    const missingRef = catchDomainError(() =>
+      compileInceptionProposal(
+        svc.state,
+        {
+          ...contextView.skeleton,
+          requirements: [
+            { kind: 'problem', text: '来源还没填', sourceRefs: ['source:missing:c1'] },
+          ],
+        },
+        { proposalId: 'proposal:inception-missing-ref', context: context() },
+      ),
+    );
+    expect(missingRef.code).toBe('INVALID_ARGUMENT');
+    expect(missingRef.message).toContain('source:missing:c1');
   });
 });

@@ -108,6 +108,7 @@ import {
   nextCase,
   parseCaseNarrativeText,
   buildInquiries,
+  buildInceptionContext,
   buildIntakeContext,
   buildJudgment,
   buildLearnContext,
@@ -282,6 +283,7 @@ import {
   type InquiryBoard,
   type InquiryScope,
   type InquiryStatusFilter,
+  type InceptionContext,
   type IntakeContext,
   type IntakeEntityKind,
   type IntentRoute,
@@ -732,6 +734,9 @@ const HELP = `研发中台 CLI（rdhub）
                                        新草案默认只允许 --phase structure；结构未应用时拒绝 --phase wiring；
                                        已有 draftKey 时走增量一条提案；提案 planId 与落地 planId 分离；
                                        命令不超过提案上限 49 条；--dry-run 只预演不落库
+  inception context <版本> [--source <来源>] [--limit N] [--json] [--out <文件>]
+                                        inception-context/v1：来源与分块、承诺子句、目标与事项、现有论证、
+                                        未答问询、facts、显式截断 + 规则 / 空骨架 / 草案合同（只读，不生成草案）
   inception propose --from <文件> [--id <提案>] [--reason <原因>] [--intent <文本>] [--expected-revision <n>] [--dry-run] [--json]
                                        把 inception-draft/v1 合成一条提案：固定顺序编译版本交付 / 预期 /
                                        论证 / 问询 / 内嵌版本草案的结构阶段；sourceRefs 命中来源块、
@@ -2964,6 +2969,35 @@ function renderDraftContext(context: DraftContext): string {
   lines.push(
     `  输出合同：${context.outputContract.schemaVersion} · 顺序 ${context.outputContract.order.join(' → ')}`,
   );
+  return lines.join('\n');
+}
+
+/** 起始上下文的人读摘要；--json 时才输出完整协议。 */
+function renderInceptionContext(context: InceptionContext): string {
+  const lines: string[] = [
+    `起始上下文：${context.version.name}（${context.version.id}）· ${context.schemaVersion} · revision ${context.baseRevision}`,
+    `  承诺：${context.version.promise.length > 0 ? context.version.promise : '（空）'}`,
+    `  预期：${context.version.expectation ?? '（未定义）'}`,
+    `  来源：${context.truncation.sources.total} 个（保留 ${context.sources.length}，块 ${context.counts.sources.chunks}）`,
+    `  承诺子句：${context.truncation.clauses.total} 条（保留 ${context.clauses.length}）`,
+    `  目标 / 事项：${context.truncation.goals.total} / ${context.truncation.items.total}`,
+    `  现有论证：${context.counts.requirements.total} 条（active ${context.counts.requirements.active}，保留 ${context.requirements.length}）`,
+    `  未答问询：${context.counts.inquiries.total} 条（阻塞 ${context.counts.inquiries.blocking}）`,
+    `  facts：${context.counts.facts.total} 条 · 提示：${context.hints.length} 条`,
+  ];
+  const truncated = Object.entries(context.truncation)
+    .filter(([, entry]) => entry.truncated)
+    .map(([name, entry]) => `${name} ${entry.kept}/${entry.total}`);
+  lines.push(`  截断：${truncated.length === 0 ? '（无）' : truncated.join('、')}`);
+  lines.push(
+    `  骨架：${context.skeleton.schemaVersion} · version=${context.skeleton.version} · baseRevision=${context.skeleton.baseRevision}（requirements / inquiries 为空数组）`,
+  );
+  lines.push('  规则：');
+  for (const rule of context.rules) lines.push(`    - ${rule}`);
+  lines.push(
+    `  草案合同：${context.draftContract.schemaVersion} · 命令 ${context.draftContract.commands.join(' / ')}`,
+  );
+  lines.push(`  边界：${context.boundary.statement}`);
   return lines.join('\n');
 }
 
@@ -15095,6 +15129,70 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 起始上下文：inception-context/v1，只读投影，不写 state、不产生事件、不改 revision。
+   * 来源 / 承诺子句 / 目标与事项 / 论证 / 问询 / facts / 截断直接嵌入 source-context/v1；
+   * --source 只收紧来源，--limit 沿用上游每节上限。
+   */
+  async 'inception context'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) {
+      fail(
+        '用法：rdhub inception context <版本> [--source <来源>] [--limit N] [--json] [--out <文件>]',
+      );
+    }
+    const { state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    if (state.versions[version.id] === undefined) fail(`不是版本：${ref}`);
+    let limit: number | undefined;
+    if (args.flags['limit'] !== undefined) {
+      const parsed = flagNumber(args.flags, 'limit');
+      if (parsed === undefined || !Number.isInteger(parsed) || parsed < 1) {
+        fail('--limit 必须是正整数');
+      }
+      limit = parsed;
+    }
+    const source = flagString(args.flags, 'source');
+    if (args.flags['source'] !== undefined && source === undefined) {
+      fail('--source 需要来源 id / source:<id> / 唯一标题');
+    }
+    const out = flagString(args.flags, 'out');
+    if (args.flags['out'] !== undefined && out === undefined) {
+      fail('--out 需要文件路径');
+    }
+    let context: InceptionContext;
+    try {
+      context = buildInceptionContext(state, version.id, {
+        generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
+        ...(source === undefined ? {} : { source }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (out !== undefined) {
+      writeFileSync(out, `${JSON.stringify(context, null, 2)}\n`, 'utf8');
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: true,
+          out,
+          schemaVersion: context.schemaVersion,
+          baseRevision: context.baseRevision,
+        });
+      } else {
+        process.stdout.write(
+          `起始上下文已写入：${out}（版本 ${context.version.name}，revision ${context.baseRevision}）\n`,
+        );
+      }
+      return;
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderInceptionContext(context)}\n`);
+  },
+
+  /**
    * 起始提案：inception-draft/v1 → 一条 record_proposal。
    * 固定顺序编译版本交付 / 预期 / 论证 / 问询 / 内嵌 draft 结构阶段；
    * --dry-run 走同一 checkPlan / simulatePlan 预演，不落库；不批准、不应用、不执行内嵌命令。
@@ -17773,7 +17871,8 @@ async function main(): Promise<void> {
   if (first === 'local' && second === 'docs' && ['add', 'rm', 'scan', 'import'].includes(third ?? '')) {
     key = `local docs ${third}`;
   }
-  // inception propose 是组合写路径；inception 没有单段命令，未知子命令仍走未知命令。
+  // inception context 是只读投影，inception propose 是组合写路径；inception 没有单段命令。
+  if (first === 'inception' && second === 'context') key = 'inception context';
   if (first === 'inception' && second === 'propose') key = 'inception propose';
   const handler = handlers[key];
   if (!handler || !key) fail(`未知命令：${argv.join(' ')}\n${HELP}`);

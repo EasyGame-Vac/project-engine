@@ -21,6 +21,7 @@ import {
   type VersionDraft,
   type VersionDraftGap,
 } from './draft.js';
+import { DRAFT_CONTEXT_RULES } from './draft-context.js';
 import { DomainError } from './errors.js';
 import { findExpectation } from './evolution.js';
 import {
@@ -43,7 +44,12 @@ import {
   isRequirementKind,
 } from './requirement.js';
 import { createSystemContext, type CommandContext } from './runtime.js';
-import { buildSourceContext } from './source.js';
+import {
+  SOURCE_CONTEXT_SCHEMA_VERSION,
+  buildSourceContext,
+  sourceOf,
+  type SourceContext,
+} from './source.js';
 import type {
   InquiryOptionInput,
   InquiryScope,
@@ -948,5 +954,296 @@ export function compileInceptionProposal(
     ...summary,
     command: built.command,
     diff: built.diff,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// inception-context/v1：写草案前的同一份只读输入
+// ---------------------------------------------------------------------------
+
+/** 起始上下文的协议版本；字段一旦发布就向后兼容，只能新增。 */
+export const INCEPTION_CONTEXT_SCHEMA_VERSION = 'inception-context/v1' as const;
+
+/**
+ * 在 draft-context 规则之外补充的来源 / 承诺规则。
+ * 只描述输入怎么读，不新增领域规则，也不替代 compileInceptionProposal 的校验。
+ */
+export const INCEPTION_CONTEXT_SOURCE_RULES: readonly string[] = [
+  '论证先引用来源：sourceRefs 只能命中 sources[].chunks[].ref；refs 只能命中 facts[].ref；未知引用直接拒绝，不猜。',
+  '版本承诺与预期以 clauses[] / version 为准：不要凭记忆改写；确需调整时在草案 delivery / expectation 明确写出并说明原因。',
+  '未答问询先回答或写进草案 inquiries；未决问题不能当成已定事实。',
+  '截断是显式的：truncation 里 truncated=true 的节只看到 total 的一部分；先提高 --limit 再下结论。',
+  '从 skeleton 开始：只填这一版真实的内容；空内容或未填引用会在 inception propose 时被拒绝并说明缺什么。',
+];
+
+/** 起始上下文规则：复用 draft-context 的同一份约定，再补来源与承诺规则。 */
+export const INCEPTION_CONTEXT_RULES: readonly string[] = [
+  ...DRAFT_CONTEXT_RULES,
+  ...INCEPTION_CONTEXT_SOURCE_RULES,
+];
+
+/** 起始草案最终可能编译出的命令类型白名单；不新增命令。 */
+export const INCEPTION_DRAFT_COMMANDS = [
+  'update_node',
+  'set_version_expectation',
+  'record_requirement',
+  'record_inquiry',
+  'create_goal',
+  'create_node',
+] as const;
+
+export type InceptionDraftCommandType = (typeof INCEPTION_DRAFT_COMMANDS)[number];
+
+/** 起始草案合同：字段上限 / 命令白名单 / 固定顺序 / 边界。 */
+export interface InceptionDraftContract {
+  schemaVersion: typeof INCEPTION_DRAFT_SCHEMA_VERSION;
+  /** 嵌入字段遵循的上下文协议；不复制它的实现。 */
+  embeddedSourceContext: typeof SOURCE_CONTEXT_SCHEMA_VERSION;
+  commands: readonly InceptionDraftCommandType[];
+  /** 固定编译顺序；同一草案内不重排。 */
+  order: readonly string[];
+  limits: {
+    version: number;
+    reason: number;
+    intent: number;
+    delivery: number;
+    expectation: number;
+    entries: number;
+    commands: number;
+    requirementText: number;
+    requirementSourceRefs: number;
+    requirementRefs: number;
+    requirementFalsify: number;
+    requirementSupersedes: number;
+    requirementReason: number;
+    inquiryQuestion: number;
+    inquiryOptions: number;
+    inquiryOptionLabel: number;
+    inquiryOptionTradeoff: number;
+  };
+  referenceSource: 'sources[].chunks[].ref';
+  factSource: 'facts[].ref';
+  envelope: string;
+  requirement: string;
+  inquiry: string;
+  structure: string;
+  check: string;
+  propose: string;
+  approve: string;
+  apply: string;
+  readBack: string;
+}
+
+/** 固定边界声明：上下文只是输入，不是生成器。 */
+export const INCEPTION_CONTEXT_BOUNDARY_STATEMENT =
+  '上下文是输入，不是生成器：只读投影 source-context/v1，给出规则、骨架与草案合同；不自动生成草案，也不调用 LLM。' as const;
+
+export interface InceptionContextBoundary {
+  readOnly: true;
+  writes: readonly [];
+  statement: typeof INCEPTION_CONTEXT_BOUNDARY_STATEMENT;
+  generator: false;
+  llm: false;
+  clock: string;
+  source: string;
+  draft: string;
+  apply: string;
+}
+
+/**
+ * inception-context/v1 固定输出。
+ *
+ * 来源 / 分块 / 承诺子句 / 目标与事项 / 现有论证 / 未答问询 / facts / 计数 /
+ * 截断 / 提示逐字段嵌入 source-context/v1，本协议不重算这些规则。
+ */
+export interface InceptionContext {
+  schemaVersion: typeof INCEPTION_CONTEXT_SCHEMA_VERSION;
+  generatedAt: string;
+  projectId: string;
+  /** 生成上下文时的项目 revision；上下文本身不推进它。 */
+  baseRevision: number;
+  /** 嵌入字段的协议版本；以下字段与该版本的 buildSourceContext 输出同口径。 */
+  sourceContextSchemaVersion: typeof SOURCE_CONTEXT_SCHEMA_VERSION;
+  version: SourceContext['version'];
+  sources: SourceContext['sources'];
+  clauses: SourceContext['clauses'];
+  goals: SourceContext['goals'];
+  items: SourceContext['items'];
+  requirements: SourceContext['requirements'];
+  inquiries: SourceContext['inquiries'];
+  facts: SourceContext['facts'];
+  counts: SourceContext['counts'];
+  truncation: SourceContext['truncation'];
+  hints: SourceContext['hints'];
+  rules: readonly string[];
+  /** 合法空 inception-draft/v1：信封 + 空数组，供 Agent 直接填写。 */
+  skeleton: InceptionDraft;
+  draftContract: InceptionDraftContract;
+  boundary: InceptionContextBoundary;
+}
+
+export interface BuildInceptionContextOptions {
+  /** 必须显式注入，保证纯函数不读系统时钟、同 revision 可复现。 */
+  generatedAt: string;
+  /** 沿用 source-context 的每节上限；必须是正整数。 */
+  limit?: number;
+  /** 只保留这一条来源及其 source fact；未知 / 重名来源直接报错。 */
+  source?: string;
+}
+
+const INCEPTION_SKELETON_REASON = '（待填写）这一版要定义什么、为什么现在定义';
+
+function inceptionSkeletonOf(versionId: string, baseRevision: number): InceptionDraft {
+  return {
+    schemaVersion: INCEPTION_DRAFT_SCHEMA_VERSION,
+    version: versionId,
+    baseRevision,
+    reason: INCEPTION_SKELETON_REASON,
+    requirements: [],
+    inquiries: [],
+  };
+}
+
+function inceptionContextSourcesOf(
+  state: ProjectState,
+  context: SourceContext,
+  sourceRef: string | undefined,
+): { sources: SourceContext['sources']; facts: SourceContext['facts'] } {
+  if (sourceRef === undefined) {
+    return { sources: context.sources, facts: context.facts };
+  }
+  if (sourceRef.trim().length === 0) {
+    throw invalid('source 不能为空：来源 id / source:<id> / 唯一标题', { field: 'source' });
+  }
+  const focus = sourceOf(state, sourceRef);
+  const sources = context.sources.filter((entry) => entry.sourceId === focus.sourceId);
+  if (sources.length === 0) {
+    throw invalid(
+      `来源不在上下文上限内：${focus.sourceId}（提高 --limit 后重试，不静默当空）`,
+      {
+        field: 'source',
+        sourceId: focus.sourceId,
+        limit: context.truncation.sources.limit,
+      },
+    );
+  }
+  return {
+    sources,
+    // 只收紧来源与来源 fact；其余事实（子句 / 目标 / 事项 / 论证 / 问询）原样保留。
+    facts: context.facts.filter(
+      (fact) => fact.kind !== 'source' || fact.id === focus.sourceId,
+    ),
+  };
+}
+
+function inceptionDraftContractOf(): InceptionDraftContract {
+  return {
+    schemaVersion: INCEPTION_DRAFT_SCHEMA_VERSION,
+    embeddedSourceContext: SOURCE_CONTEXT_SCHEMA_VERSION,
+    commands: [...INCEPTION_DRAFT_COMMANDS],
+    order: [
+      'delivery: update_node',
+      'expectation: set_version_expectation',
+      'requirements: record_requirement[]',
+      'inquiries: record_inquiry[]',
+      'structure: create_goal[] → create_node[]',
+    ],
+    limits: {
+      version: VERSION_REF_MAX_LENGTH,
+      reason: REASON_LIMIT,
+      intent: INTENT_LIMIT,
+      delivery: CONTENT_LIMIT,
+      expectation: CONTENT_LIMIT,
+      entries: INCEPTION_ENTRY_LIMIT,
+      commands: PROPOSAL_COMMAND_LIMIT,
+      requirementText: REQUIREMENT_TEXT_MAX_LENGTH,
+      requirementSourceRefs: INCEPTION_SOURCE_REFS_LIMIT,
+      requirementRefs: REQUIREMENT_REFS_LIMIT,
+      requirementFalsify: REQUIREMENT_FALSIFY_MAX_LENGTH,
+      requirementSupersedes: REQUIREMENT_SUPERSEDES_LIMIT,
+      requirementReason: REQUIREMENT_REASON_MAX_LENGTH,
+      inquiryQuestion: INQUIRY_QUESTION_MAX_LENGTH,
+      inquiryOptions: INQUIRY_OPTION_LIMIT,
+      inquiryOptionLabel: INQUIRY_OPTION_LABEL_MAX_LENGTH,
+      inquiryOptionTradeoff: INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
+    },
+    referenceSource: 'sources[].chunks[].ref',
+    factSource: 'facts[].ref',
+    envelope:
+      '信封：schemaVersion / version / baseRevision / reason / intent? / delivery? / expectation? / requirements[] / inquiries[] / draft?；未知字段直接拒绝。',
+    requirement:
+      'requirements[]：kind / text / sourceRefs[] / refs? / falsify? / supersedes? / reason?；sourceRefs 命中来源块，refs 命中 facts[].ref；assumption 必须写 falsify。',
+    inquiry:
+      'inquiries[]：scope? / scopeId? / question / options[1–N] / recommendationIndex? / blocking?；project 范围不接受 scopeId。',
+    structure:
+      'draft 是 version-draft/v1：复用 parseVersionDraft / checkVersionDraft；这里只编译结构阶段，接线内容留给后续阶段。',
+    check:
+      'rdhub inception propose --from <文件> --dry-run：解析、校验基线 / 引用并逐条命令预演，不落库。',
+    propose:
+      'rdhub inception propose --from <文件>：校验通过后只记录一条 record_proposal（plan.proposed），不批准、不应用。',
+    approve: 'rdhub plan approve <提案 id>：只裁决，不执行草案命令。',
+    apply: 'rdhub plan apply <提案 id>：整批原子应用草案编译出的既有命令。',
+    readBack: 'rdhub inception context <版本>：应用后重新读取上下文，确认缺口是否消失。',
+  };
+}
+
+function inceptionBoundaryOf(): InceptionContextBoundary {
+  return {
+    readOnly: true,
+    writes: [],
+    statement: INCEPTION_CONTEXT_BOUNDARY_STATEMENT,
+    generator: false,
+    llm: false,
+    clock: 'generatedAt 由调用方注入；不读系统时钟、不发网络请求。',
+    source:
+      '来源 / 分块 / 承诺子句 / 目标与事项 / 现有论证 / 未答问询 / facts / 计数 / 截断逐字段嵌入 source-context/v1；不在这里重算筛选、承诺或树规则。',
+    draft:
+      'rules / skeleton / draftContract 只是写草案的输入：skeleton 是合法空信封；内容仍由 Agent 填写，并经 inception propose 校验。',
+    apply:
+      '不写 state、不产生事件、不改 revision；不批准、不应用、不执行任何命令，也不生成草案内容。',
+  };
+}
+
+/**
+ * 构建 inception-context/v1：AI 写开题草案前看到的同一份输入。
+ *
+ * 纯函数、只读：同一 state / versionRef / generatedAt / limit / source 输出完全一致。
+ * 来源、承诺子句、目标与事项、论证、问询、facts 与截断直接嵌入
+ * source-context/v1，不重算；未知版本 / 未知来源直接抛 DomainError。
+ */
+export function buildInceptionContext(
+  state: ProjectState,
+  versionRef: string,
+  options: BuildInceptionContextOptions,
+): InceptionContext {
+  if (typeof options.generatedAt !== 'string' || options.generatedAt.trim().length === 0) {
+    throw invalid('generatedAt 必须由调用方注入', { field: 'generatedAt' });
+  }
+  const embedded = buildSourceContext(state, versionRef, {
+    generatedAt: options.generatedAt,
+    ...(options.limit === undefined ? {} : { limit: options.limit }),
+  });
+  const { sources, facts } = inceptionContextSourcesOf(state, embedded, options.source);
+  return {
+    schemaVersion: INCEPTION_CONTEXT_SCHEMA_VERSION,
+    generatedAt: embedded.generatedAt,
+    projectId: embedded.projectId,
+    baseRevision: embedded.baseRevision,
+    sourceContextSchemaVersion: embedded.schemaVersion,
+    version: embedded.version,
+    sources,
+    clauses: embedded.clauses,
+    goals: embedded.goals,
+    items: embedded.items,
+    requirements: embedded.requirements,
+    inquiries: embedded.inquiries,
+    facts,
+    counts: embedded.counts,
+    truncation: embedded.truncation,
+    hints: embedded.hints,
+    rules: [...INCEPTION_CONTEXT_RULES],
+    skeleton: inceptionSkeletonOf(embedded.version.id, embedded.baseRevision),
+    draftContract: inceptionDraftContractOf(),
+    boundary: inceptionBoundaryOf(),
   };
 }
