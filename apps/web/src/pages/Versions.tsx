@@ -85,6 +85,12 @@ import {
   type SourceProjectionView,
 } from './source';
 import {
+  INCEPTION_READ_ONLY_NOTE,
+  inceptionErrorText,
+  inceptionView,
+  readInceptionContext,
+} from './inception';
+import {
   EMPTY_REALITY_DECLARATION_FORM,
   REALITY_HEURISTIC_LABEL,
   REALITY_HEURISTIC_TEXT,
@@ -218,7 +224,7 @@ import {
   requirementTruncationLines,
 } from './requirement';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'source' | 'reality' | 'parallel' | 'shift' | 'completion' | 'plan-review' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'source' | 'inception' | 'reality' | 'parallel' | 'shift' | 'completion' | 'plan-review' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -1060,6 +1066,25 @@ export function VersionsPage({
   const sourceEmpty = sourceView === null ? null : sourceEmptyText(sourceView.coverage);
   const sourceUnmappedEmpty =
     sourceView === null ? null : unmappedChunkEmptyText(sourceView.coverage);
+
+  // 开题只读分节：同一投影 = inception-context/v1；不重排、不重算截断或提示。
+  const inceptionState = useMemo((): {
+    view: ReturnType<typeof inceptionView> | null;
+    error: string | null;
+  } => {
+    if (!selected || tab !== 'inception') return { view: null, error: null };
+    try {
+      return {
+        view: inceptionView(
+          readInceptionContext(state, selected.id, { generatedAt: state.project.updatedAt }),
+        ),
+        error: null,
+      };
+    } catch (caught) {
+      return { view: null, error: inceptionErrorText(caught) };
+    }
+  }, [tab, state, selected?.id]);
+  const inception = inceptionState.view;
 
   // 工程现实与 CLI 同源：只读 core 的 reality/v1，按版本子树对账路径声明与既有事实。
   // 页面只分组展示，所有提示都是启发式的，不进入门禁；只在当前页签构建。
@@ -1920,6 +1945,7 @@ export function VersionsPage({
       tab === 'converge' ||
       tab === 'requirement' ||
       tab === 'source' ||
+      tab === 'inception' ||
       tab === 'reality' ||
       tab === 'parallel' ||
       tab === 'shift' ||
@@ -1950,6 +1976,7 @@ export function VersionsPage({
           tab !== 'converge' &&
           tab !== 'requirement' &&
           tab !== 'source' &&
+          tab !== 'inception' &&
           tab !== 'reality' &&
           tab !== 'parallel' &&
           tab !== 'shift' &&
@@ -2090,6 +2117,12 @@ export function VersionsPage({
                 需求源头{' '}
                 <span className={`tab-count${(sourceView?.coverage.counts.unmapped ?? 0) > 0 ? ' is-warn' : ''}`}>
                   {sourceView ? sourceView.coverage.counts.sources : '—'}
+                </span>
+              </button>
+              <button type="button" className={tab === 'inception' ? 'tab active' : 'tab'} onClick={() => setTab('inception')}>
+                开题{' '}
+                <span className={`tab-count${(inception?.hints.length ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {inception ? inception.hints.length : '—'}
                 </span>
               </button>
               <button type="button" className={tab === 'reality' ? 'tab active' : 'tab'} onClick={() => setTab('reality')}>
@@ -5220,6 +5253,218 @@ export function VersionsPage({
                       </div>
                       <p className="muted small">{SOURCE_DRAFT_COMMAND_NOTE}</p>
                     </div>
+                  </>
+                )}
+              </section>
+            ) : null}
+
+            {tab === 'inception' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>开题</h2>
+                    <p className="muted small">
+                      只读消费 core 的 inception-context/v1：来源块与覆盖、现有论证、待答问询、规则与截断
+                      来自同一投影；页面只展示，不重排、不重算截断或提示，也不发写请求。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {inception
+                        ? `${inception.schemaVersion} · revision ${inception.baseRevision}`
+                        : '—'}
+                    </span>
+                    <Tag tone="neutral">只读</Tag>
+                  </div>
+                </div>
+
+                {inceptionState.error !== null ? (
+                  <div className="notice notice-warn">
+                    <b>无法构建开题上下文</b>
+                    <p>{inceptionState.error}</p>
+                  </div>
+                ) : inception === null ? (
+                  <p className="muted small">还没有选中版本。</p>
+                ) : (
+                  <>
+                    <div className="version-accept-list">
+                      <div>
+                        <span>版本</span>
+                        <b>{inception.versionName}</b>
+                      </div>
+                      <div>
+                        <span>交付承诺</span>
+                        <b>{inception.promiseText}</b>
+                      </div>
+                      <div>
+                        <span>版本预期</span>
+                        <b>{inception.expectationText}</b>
+                      </div>
+                    </div>
+                    {inception.countLines.map((line) => (
+                      <p key={line} className="muted small">{line}</p>
+                    ))}
+                    <p className="muted small">{INCEPTION_READ_ONLY_NOTE}</p>
+
+                    {inception.truncationLines.length === 0 ? null : (
+                      <div className="notice notice-warn">
+                        <b>上下文已截断（显式）</b>
+                        {inception.truncationLines.map((line) => (
+                          <p key={line} className="muted small">{line}</p>
+                        ))}
+                      </div>
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      来源块与覆盖（{inception.sources.length}）
+                    </h3>
+                    {inception.sourceEmptyText !== null ? (
+                      <p className="muted small">{inception.sourceEmptyText}</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {inception.sources.map((source) => (
+                          <li key={source.sourceId}>
+                            <div className="finding-head">
+                              <code>{source.sourceId}</code>
+                              <b>{source.title}</b>
+                              <span className="muted small">{source.chunkingText}</span>
+                              <span className="muted small">{source.chunkCount} 块</span>
+                              {source.uri === null ? null : (
+                                <span className="muted small">{source.uri}</span>
+                              )}
+                            </div>
+                            <p className="muted small">块引用：{source.chunkRefsText}</p>
+                            {source.chunkMismatchText === null ? null : (
+                              <p className="muted small is-warn-text">{source.chunkMismatchText}</p>
+                            )}
+                            {source.chunks.map((chunk) => (
+                              <details key={chunk.ref}>
+                                <summary>
+                                  {chunk.ref}（第 {chunk.index} 块）
+                                </summary>
+                                <pre>{chunk.text}</pre>
+                              </details>
+                            ))}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      现有论证（{inception.requirements.length}）
+                    </h3>
+                    {inception.requirementEmptyText !== null ? (
+                      <p className="muted small">{inception.requirementEmptyText}</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {inception.requirements.map((view) => (
+                          <li key={view.entry.requirementId}>
+                            <div className="finding-head">
+                              <Tag tone={view.entry.status === 'active' ? 'ok' : 'neutral'}>
+                                {view.statusLabel}
+                              </Tag>
+                              <b>{view.kindLabel}</b>
+                              <code>{view.entry.requirementId}</code>
+                            </div>
+                            <p>{view.entry.text}</p>
+                            <p className="muted small">引用：{view.refsText}</p>
+                            {view.falsifyText === null ? null : (
+                              <p className="muted small">{view.falsifyText}</p>
+                            )}
+                            {view.supersedesText === null ? null : (
+                              <p className="muted small">{view.supersedesText}</p>
+                            )}
+                            {view.supersededByText === null ? null : (
+                              <p className="muted small">{view.supersededByText}</p>
+                            )}
+                            {view.reasonText === null ? null : (
+                              <p className="muted small">{view.reasonText}</p>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      待答问询（{inception.inquiries.length}）
+                    </h3>
+                    {inception.inquiryEmptyText !== null ? (
+                      <p className="muted small">{inception.inquiryEmptyText}</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {inception.inquiries.map((view) => (
+                          <li key={view.entry.id}>
+                            <div className="finding-head">
+                              <Tag tone={view.entry.blocking ? 'warn' : 'neutral'}>
+                                {view.blockingText}
+                              </Tag>
+                              <b>{view.entry.question}</b>
+                              <code>{view.entry.id}</code>
+                            </div>
+                            <p className="muted small">
+                              {view.scopeText} · {view.ageText}
+                            </p>
+                            <p className="muted small">选项：{view.optionsText}</p>
+                            {view.recommendationText === null ? null : (
+                              <p className="muted small">{view.recommendationText}</p>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">提示（启发式）</h3>
+                    {inception.hintEmptyText !== null ? (
+                      <p className="muted small">{inception.hintEmptyText}</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {inception.hints.map((view) => (
+                          <li key={view.hint.code}>
+                            <div className="finding-head">
+                              <Tag tone={view.hint.severity === 'warning' ? 'warn' : 'neutral'}>
+                                {view.severityLabel}
+                              </Tag>
+                              <b>{view.label}</b>
+                              <code>{view.hint.code}</code>
+                            </div>
+                            <p>{view.hint.message}</p>
+                            <p className="muted small">{view.hint.closeHint}</p>
+                            <p className="muted small">引用：{view.refsText}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">规则与截断</h3>
+                    <ul className="mission-list">
+                      {inception.rules.map((rule) => (
+                        <li key={rule}>{rule}</li>
+                      ))}
+                    </ul>
+                    <ul className="mission-list">
+                      {inception.truncations.map((view) => (
+                        <li key={view.key}>
+                          <span className={view.truncated ? 'is-warn-text' : 'muted small'}>
+                            {view.text}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+
+                    <h3 className="scenario-section-title">
+                      下一步命令（复制到终端；页面不执行）
+                    </h3>
+                    {inception.commands.map((hint) => (
+                      <div className="version-accept-gaps" key={hint.key}>
+                        <code>{hint.command}</code>
+                        <div className="row-actions">
+                          <button type="button" onClick={() => copyText(hint.command)}>
+                            复制命令
+                          </button>
+                        </div>
+                        <p className="muted small">{hint.note}</p>
+                      </div>
+                    ))}
                   </>
                 )}
               </section>
