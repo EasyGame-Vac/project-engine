@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   AGENT_TOOL_SCHEMA_VERSION,
   HANDOFF_SCHEMA_VERSION,
+  INCEPTION_CONTEXT_SCHEMA_VERSION,
+  INCEPTION_DRAFT_SCHEMA_VERSION,
   MEMORY_DRAFT_SCHEMA_VERSION,
   PLAN_REVIEW_SCHEMA_VERSION,
   PROPOSAL_COMMAND_LIMIT,
@@ -10,6 +12,7 @@ import {
   SOURCE_DRAFT_SCHEMA_VERSION,
   DomainError,
   ProjectService,
+  buildInceptionContext,
   buildMemoryReview,
   buildPlanReview,
   buildSourceContext,
@@ -26,10 +29,12 @@ import {
   type CheckPlanOutput,
   type Command,
   type DeclareContractOutput,
+  type InceptionContext,
   type ItemBriefOutput,
   type MemoryReview,
   type NextWorkOutput,
   type PlanReview,
+  type ProposeInceptionOutput,
   type ProposeMemoryOutput,
   type ProposePlanOutput,
   type ProposeReplanOutput,
@@ -132,6 +137,8 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       'propose_source',
       'plan_review',
       'propose_replan',
+      'inception_context',
+      'propose_inception',
     ]);
     const names = new Set(first.map((tool) => tool.name));
     for (const forbidden of [
@@ -237,6 +244,23 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     expect(proposeReplan.inputSchema['required']).toEqual(['draft']);
     expect(
       Object.keys(proposeReplan.inputSchema['properties'] as Record<string, unknown>),
+    ).toEqual(['draft', 'dryRun']);
+    const inceptionContext = first.find((tool) => tool.name === 'inception_context')!;
+    expect(inceptionContext.description).toContain('只读');
+    expect(inceptionContext.description).toContain('不写库');
+    expect(inceptionContext.description).toContain('buildInceptionContext');
+    expect(inceptionContext.inputSchema['required']).toEqual(['version']);
+    expect(
+      Object.keys(inceptionContext.inputSchema['properties'] as Record<string, unknown>),
+    ).toEqual(['version', 'source', 'limit']);
+    const proposeInception = first.find((tool) => tool.name === 'propose_inception')!;
+    expect(proposeInception.description).toContain('只成案');
+    expect(proposeInception.description).toContain('不批准');
+    expect(proposeInception.description).toContain('不应用');
+    expect(proposeInception.description).toContain('record_proposal');
+    expect(proposeInception.inputSchema['required']).toEqual(['draft']);
+    expect(
+      Object.keys(proposeInception.inputSchema['properties'] as Record<string, unknown>),
     ).toEqual(['draft', 'dryRun']);
   });
 
@@ -1999,6 +2023,285 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     expect(dispatch).not.toHaveBeenCalled();
     expect(svc.revision).toBe(revision);
     expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  describe('起始工具', () => {
+    function recordSource(svc: ProjectService, title: string) {
+      return svc.dispatch({
+        type: 'record_source',
+        title,
+        text: [
+          `第一段：${'甲'.repeat(1200)}`,
+          `第二段：${'乙'.repeat(1200)}`,
+          `第三段：${'丙'.repeat(1200)}`,
+        ].join('\n\n'),
+      });
+    }
+
+    it('inception_context 与 buildInceptionContext 同源：只读，source / limit 同口径，错误码同源', async () => {
+      const svc = makeService('起始上下文');
+      const version = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+      recordSource(svc, '登录 PRD');
+      recordSource(svc, '支付 PRD');
+      const { backend, dispatch } = memoryBackend(svc);
+      const revision = svc.revision;
+      const eventCount = svc.state.events.length;
+
+      const expected = JSON.parse(
+        JSON.stringify(
+          buildInceptionContext(svc.state, version, {
+            generatedAt: svc.state.project.updatedAt,
+          }),
+        ),
+      ) as Record<string, unknown>;
+
+      const output = (await callAgentTool(backend, 'inception_context', {
+        version,
+      })) as InceptionContext;
+      expect(JSON.parse(JSON.stringify(output))).toEqual(expected);
+      expect(output.schemaVersion).toBe(INCEPTION_CONTEXT_SCHEMA_VERSION);
+      expect(output.baseRevision).toBe(revision);
+      expect(output.sources).toHaveLength(2);
+      expect(output.skeleton.schemaVersion).toBe(INCEPTION_DRAFT_SCHEMA_VERSION);
+      expect(output.skeleton.version).toBe(version);
+      expect(output.skeleton.baseRevision).toBe(revision);
+
+      const limited = (await callAgentTool(backend, 'inception_context', {
+        version,
+        limit: 1,
+      })) as InceptionContext;
+      expect(limited.sources).toHaveLength(1);
+      expect(limited.counts.sources).toMatchObject({ total: 2, kept: 1 });
+      expect(limited.truncation.sources).toMatchObject({
+        total: 2,
+        kept: 1,
+        limit: 1,
+        truncated: true,
+      });
+      expect(limited.draftContract).toEqual(output.draftContract);
+
+      const firstSource = limited.sources[0]!;
+      const filtered = (await callAgentTool(backend, 'inception_context', {
+        version,
+        source: firstSource.sourceId,
+      })) as InceptionContext;
+      expect(filtered.sources.map((entry) => entry.sourceId)).toEqual([firstSource.sourceId]);
+
+      const missing = await catchDomainError(() =>
+        callAgentTool(backend, 'inception_context', { version: '不存在' }),
+      );
+      expect(missing.code).toBe('NODE_NOT_FOUND');
+      const unknownSource = await catchDomainError(() =>
+        callAgentTool(backend, 'inception_context', { version, source: '不存在的来源' }),
+      );
+      expect(unknownSource.code).toBe('NODE_NOT_FOUND');
+      const badLimit = await catchDomainError(() =>
+        callAgentTool(backend, 'inception_context', { version, limit: 0 }),
+      );
+      expect(badLimit.code).toBe('INVALID_ARGUMENT');
+      const extra = await catchDomainError(() =>
+        callAgentTool(backend, 'inception_context', { version, approve: true }),
+      );
+      expect(extra.code).toBe('INVALID_ARGUMENT');
+
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(svc.revision).toBe(revision);
+      expect(svc.state.events).toHaveLength(eventCount);
+    });
+
+    it('Demo：inception_context → propose_inception 只落一条待批提案，plan 侧可见且未应用', async () => {
+      const svc = makeService('起始提案 Demo');
+      const version = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+      const events = recordSource(svc, '登录 PRD');
+      const sourceId = String(
+        events.find((event) => event.type === 'source.recorded')!.payload['sourceId'],
+      );
+      const chunkRef = `source:${sourceId}:c1`;
+      const { backend, dispatch } = memoryBackend(svc);
+      const revision = svc.revision;
+      const eventCount = svc.state.events.length;
+
+      const context = (await callAgentTool(backend, 'inception_context', {
+        version,
+      })) as InceptionContext;
+      const draft = {
+        ...context.skeleton,
+        reason: '从来源定义这一版',
+        delivery: '用户可以登录',
+        requirements: [
+          { kind: 'problem', text: '登录失败没有提示', sourceRefs: [chunkRef] },
+        ],
+      };
+
+      const dry = (await callAgentTool(backend, 'propose_inception', {
+        draft,
+        dryRun: true,
+      })) as ProposeInceptionOutput;
+      expect(dry).toMatchObject({
+        proposalOnly: true,
+        dryRun: true,
+        baselineRevision: revision,
+        versionId: version,
+        commandCount: 2,
+        blocking: 0,
+        warning: 0,
+        revision: null,
+        eventIds: [],
+      });
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(projectProposals(svc.state)).toEqual([]);
+
+      const written = (await callAgentTool(backend, 'propose_inception', {
+        draft,
+      })) as ProposeInceptionOutput;
+      expect(written).toMatchObject({
+        proposalOnly: true,
+        dryRun: false,
+        baselineRevision: revision,
+        versionId: version,
+        commandCount: 2,
+        blocking: 0,
+        warning: 0,
+        revision: revision + 1,
+      });
+      expect(written.eventIds).toHaveLength(1);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      const [command, expectedRevision] = dispatch.mock.calls[0]!;
+      expect(expectedRevision).toBe(revision);
+      expect(command.type).toBe('record_proposal');
+      if (command.type !== 'record_proposal') throw new Error('期望 record_proposal');
+      expect(command.commands.map((entry) => entry.type)).toEqual([
+        'update_node',
+        'record_requirement',
+      ]);
+
+      expect(svc.state.events).toHaveLength(eventCount + 1);
+      expect(svc.state.events.at(-1)!.type).toBe('plan.proposed');
+      expect(svc.state.events.some((event) => event.type === 'requirement.recorded')).toBe(false);
+      expect(svc.state.events.some((event) => event.type === 'plan.approved')).toBe(false);
+      expect(projectProposals(svc.state)).toMatchObject([
+        { proposalId: written.proposalId, planId: written.planId, status: 'proposed' },
+      ]);
+    });
+
+    it('propose_inception：基线过期 / 未知引用 / 未知参数 / blocking 都 fail fast 且不 dispatch', async () => {
+      const svc = makeService('起始提案校验');
+      const version = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+      const events = recordSource(svc, '登录 PRD');
+      const sourceId = String(
+        events.find((event) => event.type === 'source.recorded')!.payload['sourceId'],
+      );
+      const chunkRef = `source:${sourceId}:c1`;
+      const { backend, dispatch } = memoryBackend(svc);
+      const revision = svc.revision;
+      const baseDraft = (overrides: Record<string, unknown> = {}) => ({
+        schemaVersion: INCEPTION_DRAFT_SCHEMA_VERSION,
+        version,
+        baseRevision: revision,
+        reason: '校验起始草案',
+        requirements: [{ kind: 'problem', text: '问题', sourceRefs: [chunkRef] }],
+        inquiries: [],
+        ...overrides,
+      });
+
+      const stale = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_inception', {
+          draft: baseDraft({ baseRevision: revision - 1 }),
+        }),
+      );
+      expect(stale.code).toBe('VERSION_CONFLICT');
+      expect(stale.details).toMatchObject({
+        baseRevision: revision - 1,
+        currentRevision: revision,
+      });
+
+      const unknownVersion = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_inception', {
+          draft: baseDraft({ version: '不存在' }),
+        }),
+      );
+      expect(unknownVersion.code).toBe('NODE_NOT_FOUND');
+
+      const unknownChunk = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_inception', {
+          draft: baseDraft({
+            requirements: [
+              { kind: 'problem', text: '未知来源', sourceRefs: ['source:missing:c1'] },
+            ],
+          }),
+        }),
+      );
+      expect(unknownChunk.code).toBe('INVALID_ARGUMENT');
+
+      const unknownFact = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_inception', {
+          draft: baseDraft({
+            requirements: [{ kind: 'evidence', text: '未知事实', refs: ['goal:missing'] }],
+          }),
+        }),
+      );
+      expect(unknownFact.code).toBe('INVALID_ARGUMENT');
+
+      const unknownField = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_inception', { draft: baseDraft({ extra: true }) }),
+      );
+      expect(unknownField.code).toBe('INVALID_ARGUMENT');
+
+      const empty = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_inception', {
+          draft: baseDraft({ requirements: [] }),
+        }),
+      );
+      expect(empty.code).toBe('PLAN_CHECK_BLOCKED');
+      expect(
+        (empty.details['findings'] as Array<{ code: string }>).map((finding) => finding.code),
+      ).toContain('empty_plan');
+
+      const blocked = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_inception', {
+          draft: baseDraft({
+            requirements: [
+              {
+                kind: 'problem',
+                text: '替代不存在的论证',
+                supersedes: ['requirement:missing'],
+              },
+            ],
+          }),
+        }),
+      );
+      expect(blocked.code).toBe('PLAN_CHECK_BLOCKED');
+      expect(blocked.details).toMatchObject({
+        versionId: version,
+        blocking: expect.any(Number),
+      });
+      expect(
+        (blocked.details['findings'] as Array<{ code: string }>).map((finding) => finding.code),
+      ).toContain('simulation_failed');
+
+      const missingDraft = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_inception', {}),
+      );
+      expect(missingDraft.code).toBe('INVALID_ARGUMENT');
+      const badDryRun = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_inception', {
+          draft: baseDraft(),
+          dryRun: 'yes',
+        }),
+      );
+      expect(badDryRun.code).toBe('INVALID_ARGUMENT');
+      const extraArg = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_inception', {
+          draft: baseDraft(),
+          apply: true,
+        }),
+      );
+      expect(extraArg.code).toBe('INVALID_ARGUMENT');
+
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(svc.revision).toBe(revision);
+      expect(projectProposals(svc.state)).toEqual([]);
+    });
   });
 
   describe('计划体检 / 修订工具', () => {

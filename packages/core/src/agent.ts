@@ -55,6 +55,12 @@ import { childItemIds, descendantItemIds, itemParentId } from './graph.js';
 import { buildHandoff, defaultFocusVersionId, type Handoff } from './handoff.js';
 import { buildIntakeContext } from './intake.js';
 import {
+  buildInceptionContext,
+  compileInceptionProposal,
+  type InceptionContext,
+  type InceptionProposalFinding,
+} from './inception.js';
+import {
   INQUIRY_OPTION_LABEL_MAX_LENGTH,
   INQUIRY_OPTION_LIMIT,
   INQUIRY_OPTION_TRADEOFF_MAX_LENGTH,
@@ -373,6 +379,26 @@ export interface ProposeReplanOutput {
   eventIds: string[];
 }
 
+/** 起始提案输出：只搬运 compileInceptionProposal 的摘要；不暴露批准 / 应用字段。 */
+export interface ProposeInceptionOutput {
+  /** 恒为 true：本工具只成案，不执行内嵌命令，也不批准 / 应用。 */
+  proposalOnly: true;
+  dryRun: boolean;
+  revision: number | null;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  versionId: string;
+  commandCount: number;
+  blocking: number;
+  warning: number;
+  findings: InceptionProposalFinding[];
+  wiringDeferred: boolean;
+  nextSteps: string[];
+  diff: ProposalDiffSummary;
+  eventIds: string[];
+}
+
 /** 最近一次代批的摘要：只搬运 delegation/v1 台账字段。 */
 export interface DelegationContextApproval {
   proposalId: string;
@@ -489,6 +515,8 @@ const SOURCE_CONTEXT_NAME = 'source_context';
 const PROPOSE_SOURCE_NAME = 'propose_source';
 const PLAN_REVIEW_NAME = 'plan_review';
 const PROPOSE_REPLAN_NAME = 'propose_replan';
+const INCEPTION_CONTEXT_NAME = 'inception_context';
+const PROPOSE_INCEPTION_NAME = 'propose_inception';
 
 const NEXT_WORK_DEFAULT_LIMIT = 10;
 const NEXT_WORK_MAX_LIMIT = 50;
@@ -1259,6 +1287,54 @@ export function listAgentTools(): AgentToolDefinition[] {
           draft: {
             type: 'object',
             description: `修订草案对象（${REPLAN_DRAFT_SCHEMA_VERSION}：{ schemaVersion?, baseRevision, reason, intent?, addresses, draft }；draft 是 version-draft/v1）。`,
+          },
+          dryRun: {
+            type: 'boolean',
+            description: '为 true 时只校验并返回摘要，不写入提案。',
+          },
+        },
+        required: ['draft'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: INCEPTION_CONTEXT_NAME,
+      description:
+        '读取起始上下文 inception-context/v1：版本、来源原文与分块引用、承诺子句、目标与事项、现有论证、未答问询、facts、计数与截断、固定规则、合法空草案骨架与 inception-draft/v1 合同。只读；与 CLI `rdhub inception context` 同源，只调用 buildInceptionContext。不写库、不产生事件、不改 revision；不批准、不应用，也不提供完成 / 取消 / 删除 / 改状态入口。source 只收紧来源与来源 fact；limit 沿用 source-context/v1 的每节上限并显式标注截断。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          version: {
+            type: 'string',
+            minLength: 1,
+            description: '版本 id 或唯一名称。',
+          },
+          source: {
+            type: 'string',
+            minLength: 1,
+            description: '可选：来源 id / source:<id> / 唯一标题；只收紧来源与来源 fact。',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            description: '每节条数上限（正整数）；省略时使用 source-context/v1 默认值。',
+          },
+        },
+        required: ['version'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: PROPOSE_INCEPTION_NAME,
+      description:
+        '把 inception-draft/v1 落成提案：信封 / 引用 / 内嵌版本草案由 core 的 compileInceptionProposal 校验，基线、版本归属与命令缺口全部复用命令层 checkPlan / simulatePlan，只构造一条 record_proposal（内嵌固定顺序的版本交付 / 预期 / 论证 / 问询 / 结构阶段命令）并交给命令层写入。只成案：不执行内嵌命令，不批准、不应用，也不提供完成 / 取消 / 删除 / 改状态入口；批准与应用仍由人完成。dryRun 时只校验并返回摘要，不写入。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          draft: {
+            type: 'object',
+            description:
+              '起始草案对象（inception-draft/v1：{ schemaVersion, version, baseRevision, reason, intent?, delivery?, expectation?, requirements[], inquiries[], draft? }）。',
           },
           dryRun: {
             type: 'boolean',
@@ -3346,6 +3422,119 @@ async function proposeReplan(
 }
 
 /**
+ * 起始上下文：只读复用 inception-context/v1，不写库、不产生事件。
+ *
+ * 与 CLI `inception context` 同一 core 函数与同一时间注入（project.updatedAt），
+ * 参数、截断与错误码不另起一套；不提供批准 / 应用 / 完成 / 取消 / 删除入口。
+ */
+async function inceptionContext(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<InceptionContext> {
+  const tool = INCEPTION_CONTEXT_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['version', 'source', 'limit'], tool);
+
+  const version = requireNonEmptyString(args['version'], 'version', tool);
+  const source =
+    args['source'] === undefined
+      ? undefined
+      : requireNonEmptyString(args['source'], 'source', tool);
+  const limit = optionalPositiveInteger(args['limit'], 'limit', tool);
+
+  const state = await backend.getState();
+  return buildInceptionContext(state, version, {
+    generatedAt: state.project.updatedAt,
+    ...(source === undefined ? {} : { source }),
+    ...(limit === undefined ? {} : { limit }),
+  });
+}
+
+/**
+ * 起始提案：复用 inception-draft/v1 的解析 / 引用校验与命令层预演，
+ * 只构造并（可选）写入一条 record_proposal；不批准、不应用、不执行内嵌命令。
+ */
+async function proposeInception(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeInceptionOutput> {
+  const tool = PROPOSE_INCEPTION_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['draft', 'dryRun'], tool);
+  if (args['draft'] === undefined) {
+    throw new DomainError('INVALID_ARGUMENT', 'draft 必填', { tool, field: 'draft' });
+  }
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', {
+      tool,
+      field: 'dryRun',
+    });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const context = agentSystemContext(backend);
+  const built = compileInceptionProposal(state, args['draft'], {
+    proposalId: context.ids.next('proposal'),
+    context,
+  });
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        versionId: built.versionId,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+        wiringDeferred: built.wiringDeferred,
+        nextSteps: built.nextSteps,
+      },
+    );
+  }
+  if (built.command.type !== 'record_proposal') {
+    throw new DomainError(
+      'INVARIANT_VIOLATION',
+      `起始提案只允许写一条 record_proposal：${built.command.type}`,
+      { tool, type: built.command.type },
+    );
+  }
+
+  const summary = {
+    proposalOnly: true as const,
+    dryRun,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    versionId: built.versionId,
+    commandCount: built.commandCount,
+    blocking: built.blocking,
+    warning: built.warning,
+    findings: built.findings,
+    wiringDeferred: built.wiringDeferred,
+    nextSteps: built.nextSteps,
+    diff: built.diff,
+  };
+  if (dryRun) {
+    return { ...summary, revision: null, eventIds: [] };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ...summary,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
+/**
  * 调用 Agent 工具：领域拒绝以 DomainError 抛出，由协议层转成工具错误内容。
  */
 export async function callAgentTool(
@@ -3408,6 +3597,10 @@ export async function callAgentTool(
       return planReviewTool(backend, input);
     case PROPOSE_REPLAN_NAME:
       return proposeReplan(backend, input);
+    case INCEPTION_CONTEXT_NAME:
+      return inceptionContext(backend, input);
+    case PROPOSE_INCEPTION_NAME:
+      return proposeInception(backend, input);
     default:
       throw new DomainError('INVALID_ARGUMENT', `未知工具：${name}`, { tool: name });
   }

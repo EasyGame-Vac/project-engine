@@ -19,6 +19,8 @@ import {
   DELEGATION_GRANT_CODES,
   DomainError,
   EXPERIENCE_DRAFT_SCHEMA_VERSION,
+  INCEPTION_CONTEXT_SCHEMA_VERSION,
+  INCEPTION_DRAFT_SCHEMA_VERSION,
   MEMORY_DRAFT_SCHEMA_VERSION,
   PARALLEL_DRAFT_SCHEMA_VERSION,
   PLAN_REVIEW_SCHEMA_VERSION,
@@ -45,6 +47,7 @@ import {
   buildDeliveryJudgment,
   buildDecisionContext,
   buildExperienceContext,
+  buildInceptionContext,
   buildJudgment,
   buildMemoryReview,
   buildParallelContext,
@@ -380,7 +383,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定六十个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定六十二个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -419,6 +422,8 @@ describe('MCP stdio 协议帧', () => {
       'propose_source',
       'plan_review',
       'propose_replan',
+      'inception_context',
+      'propose_inception',
       'get_scope_context',
       'record_scope_decision',
       'review_draft',
@@ -673,6 +678,25 @@ describe('MCP stdio 协议帧', () => {
     expect(
       tools.map((tool) => String(tool['name'])).filter((name) => name.includes('source')),
     ).toEqual(['source_context', 'propose_source']);
+    const inceptionContext = tools.find((tool) => tool['name'] === 'inception_context')!;
+    expect(inceptionContext['description']).toContain('只读');
+    expect(inceptionContext['description']).toContain('不写库');
+    expect(inceptionContext['description']).toContain('buildInceptionContext');
+    expect(
+      Object.keys((inceptionContext['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['version', 'source', 'limit']);
+    const proposeInception = tools.find((tool) => tool['name'] === 'propose_inception')!;
+    expect(proposeInception['description']).toContain('record_proposal');
+    expect(proposeInception['description']).toContain('只成案');
+    expect(proposeInception['description']).toContain('不批准');
+    expect(proposeInception['description']).toContain('不应用');
+    expect(
+      Object.keys((proposeInception['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['draft', 'dryRun']);
+    // 只注册读 / 提案入口：没有批准、应用、完成 / 取消 / 删除 / 改状态入口。
+    expect(
+      tools.map((tool) => String(tool['name'])).filter((name) => name.includes('inception')),
+    ).toEqual(['inception_context', 'propose_inception']);
   });
 
   it('judge_item 与 core buildJudgment 同源：非 review 明确 null，review 给出请求且只读', async () => {
@@ -7153,6 +7177,313 @@ describe('MCP 计划体检 / 修订工具', () => {
         id,
         method: 'tools/call',
         params: { name: 'propose_replan', arguments: args },
+      });
+      expect(response).toMatchObject({
+        id,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+});
+
+describe('MCP 起始工具', () => {
+  function recordSource(svc: ProjectService, title: string) {
+    return svc.dispatch({
+      type: 'record_source',
+      title,
+      text: [
+        `第一段：${'甲'.repeat(1200)}`,
+        `第二段：${'乙'.repeat(1200)}`,
+        `第三段：${'丙'.repeat(1200)}`,
+      ].join('\n\n'),
+    });
+  }
+
+  it('inception_context 与 buildInceptionContext 同源：只读，source / limit 同口径，错误码同源', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const versionId = svc.rootId;
+    recordSource(svc, '登录 PRD');
+    recordSource(svc, '支付 PRD');
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildInceptionContext(svc.state, versionId, {
+          generatedAt: svc.state.project.updatedAt,
+        }),
+      ),
+    ) as Record<string, unknown>;
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'inception_context', { version: versionId }, 1),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toEqual(expected);
+    expect(payload.parsed['schemaVersion']).toBe(INCEPTION_CONTEXT_SCHEMA_VERSION);
+    expect(payload.parsed['baseRevision']).toBe(revision);
+    expect(payload.parsed['sources']).toHaveLength(2);
+    expect((payload.parsed['skeleton'] as { schemaVersion: string }).schemaVersion).toBe(
+      INCEPTION_DRAFT_SCHEMA_VERSION,
+    );
+
+    const limited = toolPayload(
+      await callToolFrame(session, 'inception_context', { version: versionId, limit: 1 }, 2),
+    );
+    expect(limited.isError).toBe(false);
+    expect(limited.parsed['sources']).toHaveLength(1);
+    expect(limited.parsed['counts']).toMatchObject({ sources: { total: 2, kept: 1 } });
+    expect(limited.parsed['truncation']).toMatchObject({
+      sources: { total: 2, kept: 1, limit: 1, truncated: true },
+    });
+    expect(limited.parsed['draftContract']).toEqual(payload.parsed['draftContract']);
+
+    const firstSource = (limited.parsed['sources'] as Array<{ sourceId: string }>)[0]!;
+    const filtered = toolPayload(
+      await callToolFrame(
+        session,
+        'inception_context',
+        { version: versionId, source: firstSource.sourceId },
+        3,
+      ),
+    );
+    expect(filtered.isError).toBe(false);
+    expect(
+      (filtered.parsed['sources'] as Array<{ sourceId: string }>).map((entry) => entry.sourceId),
+    ).toEqual([firstSource.sourceId]);
+
+    for (const [id, args] of [
+      [4, {}],
+      [5, { version: versionId, limit: 0 }],
+      [6, { version: versionId, approve: true }],
+    ] as const) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'inception_context', arguments: args },
+      });
+      expect(response).toMatchObject({
+        id,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+
+    for (const [id, args, code] of [
+      [7, { version: '不存在' }, 'NODE_NOT_FOUND'],
+      [8, { version: versionId, source: '不存在的来源' }, 'NODE_NOT_FOUND'],
+    ] as const) {
+      const failed = toolPayload(await callToolFrame(session, 'inception_context', args, id));
+      expect(failed.isError).toBe(true);
+      expect(failed.parsed['code']).toBe(code);
+      expect(typeof failed.parsed['message']).toBe('string');
+      expect(typeof failed.parsed['details']).toBe('object');
+    }
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('Demo：MCP inception_context → propose_inception 只落一条待批提案，plan 侧可见且未应用', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const versionId = svc.rootId;
+    const events = recordSource(svc, '登录 PRD');
+    const sourceId = String(
+      events.find((event) => event.type === 'source.recorded')!.payload['sourceId'],
+    );
+    const chunkRef = `source:${sourceId}:c1`;
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const context = toolPayload(
+      await callToolFrame(session, 'inception_context', { version: versionId }, 1),
+    );
+    expect(context.isError).toBe(false);
+    const skeleton = context.parsed['skeleton'] as Record<string, unknown>;
+    expect(skeleton['version']).toBe(versionId);
+    expect(skeleton['baseRevision']).toBe(revision);
+    const draft = {
+      ...skeleton,
+      reason: '从来源定义这一版',
+      delivery: '用户可以登录',
+      requirements: [
+        { kind: 'problem', text: '登录失败没有提示', sourceRefs: [chunkRef] },
+      ],
+    };
+
+    const dry = toolPayload(
+      await callToolFrame(session, 'propose_inception', { draft, dryRun: true }, 2),
+    );
+    expect(dry.isError).toBe(false);
+    expect(dry.parsed).toMatchObject({
+      proposalOnly: true,
+      dryRun: true,
+      baselineRevision: revision,
+      versionId,
+      commandCount: 2,
+      blocking: 0,
+      warning: 0,
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const written = toolPayload(
+      await callToolFrame(session, 'propose_inception', { draft }, 3),
+    );
+    expect(written.isError).toBe(false);
+    expect(written.parsed).toMatchObject({
+      proposalOnly: true,
+      dryRun: false,
+      baselineRevision: revision,
+      versionId,
+      commandCount: 2,
+      blocking: 0,
+      warning: 0,
+      revision: revision + 1,
+    });
+    expect(written.parsed['eventIds']).toHaveLength(1);
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.map((command) => command.type)).toEqual([
+      'update_node',
+      'record_requirement',
+    ]);
+    expect(dispatch.mock.calls[0]![1]).toBe(revision);
+
+    // 只成案：内嵌命令未执行，只追加 plan.proposed；plan 侧可见待批提案。
+    expect(svc.revision).toBe(revision + 1);
+    expect(svc.state.events.length).toBe(eventCount + 1);
+    expect(svc.state.events.at(-1)!.type).toBe('plan.proposed');
+    expect(svc.state.events.filter((event) => event.type === 'requirement.recorded')).toHaveLength(
+      0,
+    );
+    expect(svc.state.events.filter((event) => event.type === 'plan.approved')).toHaveLength(0);
+    expect(projectProposals(svc.state)).toMatchObject([
+      {
+        proposalId: written.parsed['proposalId'],
+        planId: written.parsed['planId'],
+        status: 'proposed',
+      },
+    ]);
+  });
+
+  it('propose_inception：基线过期 / 未知引用 / blocking 返回 code+message+details，且不写库', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const versionId = svc.rootId;
+    const events = recordSource(svc, '登录 PRD');
+    const sourceId = String(
+      events.find((event) => event.type === 'source.recorded')!.payload['sourceId'],
+    );
+    const chunkRef = `source:${sourceId}:c1`;
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const baseDraft = (overrides: Record<string, unknown> = {}) => ({
+      schemaVersion: INCEPTION_DRAFT_SCHEMA_VERSION,
+      version: versionId,
+      baseRevision: revision,
+      reason: '校验起始草案',
+      requirements: [{ kind: 'problem', text: '问题', sourceRefs: [chunkRef] }],
+      inquiries: [],
+      ...overrides,
+    });
+
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['stale', baseDraft({ baseRevision: revision - 1 }), 'VERSION_CONFLICT'],
+      ['unknown-version', baseDraft({ version: '不存在' }), 'NODE_NOT_FOUND'],
+      [
+        'unknown-chunk',
+        baseDraft({
+          requirements: [
+            { kind: 'problem', text: '未知来源', sourceRefs: ['source:missing:c1'] },
+          ],
+        }),
+        'INVALID_ARGUMENT',
+      ],
+      [
+        'unknown-fact',
+        baseDraft({
+          requirements: [{ kind: 'evidence', text: '未知事实', refs: ['goal:missing'] }],
+        }),
+        'INVALID_ARGUMENT',
+      ],
+      ['unknown-field', baseDraft({ extra: true }), 'INVALID_ARGUMENT'],
+      ['empty', baseDraft({ requirements: [] }), 'PLAN_CHECK_BLOCKED'],
+      [
+        'blocking',
+        baseDraft({
+          requirements: [
+            {
+              kind: 'problem',
+              text: '替代不存在的论证',
+              supersedes: ['requirement:missing'],
+            },
+          ],
+        }),
+        'PLAN_CHECK_BLOCKED',
+      ],
+    ];
+    for (const [index, [label, draft, code]] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'propose_inception', { draft }, 10 + index),
+      );
+      expect(payload.isError, label).toBe(true);
+      expect(payload.parsed['code'], label).toBe(code);
+      expect(typeof payload.parsed['message'], label).toBe('string');
+      expect(typeof payload.parsed['details'], label).toBe('object');
+    }
+
+    const empty = toolPayload(
+      await callToolFrame(session, 'propose_inception', { draft: baseDraft({ requirements: [] }) }, 20),
+    );
+    expect(
+      (empty.parsed['details'] as { findings: Array<{ code: string }> }).findings.map(
+        (finding) => finding.code,
+      ),
+    ).toContain('empty_plan');
+    const blocked = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_inception',
+        {
+          draft: baseDraft({
+            requirements: [
+              {
+                kind: 'problem',
+                text: '替代不存在的论证',
+                supersedes: ['requirement:missing'],
+              },
+            ],
+          }),
+        },
+        21,
+      ),
+    );
+    expect(
+      (blocked.parsed['details'] as { findings: Array<{ code: string }> }).findings.map(
+        (finding) => finding.code,
+      ),
+    ).toContain('simulation_failed');
+
+    for (const [id, args] of [
+      [31, {}],
+      [32, { draft: baseDraft(), dryRun: 'yes' }],
+      [33, { draft: baseDraft(), apply: true }],
+    ] as const) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'propose_inception', arguments: args },
       });
       expect(response).toMatchObject({
         id,
