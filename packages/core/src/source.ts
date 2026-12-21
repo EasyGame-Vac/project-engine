@@ -1025,6 +1025,548 @@ export function buildSourceContext(
 }
 
 // ---------------------------------------------------------------------------
+// source-coverage/v1：按来源块看哪些块还没有有效论证引用
+// ---------------------------------------------------------------------------
+
+/** 来源覆盖的协议版本；字段一旦发布就向后兼容，只能新增。 */
+export const SOURCE_COVERAGE_SCHEMA_VERSION = 'source-coverage/v1' as const;
+
+/** 块覆盖状态；顺序即固定展示顺序。 */
+export const SOURCE_COVERAGE_STATUSES = [
+  'mapped',
+  'superseded_only',
+  'unmapped',
+  'unknown',
+] as const;
+
+export type SourceCoverageStatus = (typeof SOURCE_COVERAGE_STATUSES)[number];
+
+/** 每节默认条目上限；--limit 可覆盖。 */
+export const SOURCE_COVERAGE_SOURCE_LIMIT = 100;
+export const SOURCE_COVERAGE_CHUNK_LIMIT = 100;
+
+/** 单块最多列出多少条引用它的论证 id；计数始终按全量。 */
+export const SOURCE_COVERAGE_REQUIREMENT_ID_LIMIT = 20;
+
+/** 提示里最多列出多少个 ref；计数始终按全量。 */
+export const SOURCE_COVERAGE_HINT_REF_LIMIT = 20;
+
+/**
+ * 固定边界声明：覆盖只是引用覆盖投影，不是验证、完成或门禁。
+ */
+export const SOURCE_COVERAGE_BOUNDARY_STATEMENT =
+  '来源覆盖只是引用覆盖投影：mapped 只表示存在有效论证精确引用了该块，不证明论证正确、需求已验证或版本可以完成；覆盖不进入任何门禁，不改变 ready / complete / work close / ship。' as const;
+
+/** 来源覆盖启发式提示 code；固定顺序，只是注意力不是结论。 */
+export const SOURCE_COVERAGE_HINT_CODES = [
+  'no_source',
+  'no_requirement',
+  'superseded_only_chunk',
+  'unmapped_chunk',
+  'unknown_chunking',
+] as const;
+
+export type SourceCoverageHintCode = (typeof SOURCE_COVERAGE_HINT_CODES)[number];
+
+/** 每个提示 code 的下一步建议；只是启发式建议，不自动执行。 */
+export const SOURCE_COVERAGE_HINT_CLOSE_HINTS: Readonly<Record<SourceCoverageHintCode, string>> = {
+  no_source:
+    '先用 rdhub source add --from <文件> --title <标题> 记录来源原文，再写草案引用来源块。',
+  no_requirement:
+    '先写一份 source-draft/v1 并用 rdhub source propose --from <文件> 落成提案：record_requirement 的 sourceRefs 引用来源块。',
+  superseded_only_chunk:
+    '这些块只有已被取代的旧论证引用：按当前来源写一份 source-draft/v1，用 rdhub source propose --from <文件> 以有效论证引用它们，必要时 supersedes 旧论证。',
+  unmapped_chunk:
+    '下一步：写一份 source-draft/v1 的 record_requirement 并用 sourceRefs 引用未映射块，再运行 rdhub source propose --from <文件>（结构见 rdhub source context <版本>）。',
+  unknown_chunking:
+    '这些来源的 chunking 未知：不按新规则重切原文；如需覆盖，用当前规则重新记录来源原文。',
+};
+
+export interface SourceCoverageHint {
+  code: SourceCoverageHintCode;
+  severity: SourceHintSeverity;
+  heuristic: true;
+  message: string;
+  closeHint: string;
+  refs: string[];
+  refsTotal: number;
+  refsTruncated: boolean;
+}
+
+/** 一节显式截断：total 是完整数量，kept 是实际输出数量。 */
+export interface SourceCoverageSection {
+  section: 'sources' | 'chunks';
+  total: number;
+  kept: number;
+  limit: number;
+  truncated: boolean;
+}
+
+export interface SourceCoverageTruncation {
+  truncated: boolean;
+  sources: SourceCoverageSection;
+  chunks: SourceCoverageSection;
+  /** 固定顺序：sources / chunks。 */
+  sections: SourceCoverageSection[];
+}
+
+/** 一块（或一条未知 chunking 的来源）的覆盖明细。 */
+export interface SourceCoverageChunk {
+  sourceId: string;
+  sourceTitle: string;
+  chunking: string;
+  /** 真实块 ref；chunking 未知时为 null（不伪造 ref）。 */
+  ref: string | null;
+  /** 1 基块序号；chunking 未知时为 null。 */
+  index: number | null;
+  status: SourceCoverageStatus;
+  activeRequirementIds: string[];
+  supersededRequirementIds: string[];
+  activeCount: number;
+  supersededCount: number;
+  truncation: {
+    active: { total: number; kept: number; limit: number; truncated: boolean };
+    superseded: { total: number; kept: number; limit: number; truncated: boolean };
+  };
+}
+
+/** 单个来源的覆盖摘要；状态按「unknown 优先，再 mapped > superseded_only > unmapped」聚合。 */
+export interface SourceCoverageSource {
+  sourceId: string;
+  title: string;
+  chunking: string;
+  chunkCount: number;
+  status: SourceCoverageStatus;
+  counts: {
+    chunks: number;
+    mapped: number;
+    supersededOnly: number;
+    unmapped: number;
+    unknown: number;
+    byStatus: Record<SourceCoverageStatus, number>;
+  };
+}
+
+export interface SourceCoverageCounts {
+  sources: number;
+  /** 覆盖条目数：真实来源块 + 未知 chunking 的占位条目。 */
+  chunks: number;
+  mapped: number;
+  supersededOnly: number;
+  superseded_only: number;
+  unmapped: number;
+  unknown: number;
+  requirements: {
+    total: number;
+    active: number;
+    superseded: number;
+  };
+  byStatus: Record<SourceCoverageStatus, number>;
+}
+
+export interface SourceCoverageBoundary {
+  readOnly: true;
+  writes: readonly [];
+  statement: typeof SOURCE_COVERAGE_BOUNDARY_STATEMENT;
+  clock: string;
+  facts: string;
+  status: string;
+  hints: string;
+  gate: string;
+  truncation: string;
+}
+
+/** source-coverage/v1 固定输出。 */
+export interface SourceCoverage {
+  schemaVersion: typeof SOURCE_COVERAGE_SCHEMA_VERSION;
+  generatedAt: string;
+  projectId: string;
+  /** 生成覆盖时的项目 revision；覆盖本身不推进它。 */
+  baseRevision: number;
+  version: {
+    id: string;
+    name: string;
+    status: VersionRecord['status'];
+  };
+  /** 来源摘要；最多 limits.sources 条。 */
+  sources: SourceCoverageSource[];
+  /** 按来源 / 块顺序的覆盖明细；最多 limits.chunks 条。 */
+  chunks: SourceCoverageChunk[];
+  counts: SourceCoverageCounts;
+  truncation: SourceCoverageTruncation;
+  hints: SourceCoverageHint[];
+  boundary: SourceCoverageBoundary;
+}
+
+export interface BuildSourceCoverageOptions {
+  /** 必须显式注入，保证纯函数不读系统时钟、同 revision 可复现。 */
+  generatedAt: string;
+  /** 覆盖每节上限；必须是正整数。缺省用各节默认值。 */
+  limit?: number;
+}
+
+interface SourceCoverageLimits {
+  sources: number;
+  chunks: number;
+}
+
+function sourceCoverageLimitsOf(limit: number | undefined): SourceCoverageLimits {
+  const resolved: SourceCoverageLimits = {
+    sources: SOURCE_COVERAGE_SOURCE_LIMIT,
+    chunks: SOURCE_COVERAGE_CHUNK_LIMIT,
+  };
+  if (limit === undefined) return resolved;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new DomainError('INVALID_ARGUMENT', `limit 必须是正整数：${String(limit)}`, { limit });
+  }
+  resolved.sources = limit;
+  resolved.chunks = limit;
+  return resolved;
+}
+
+function sourceCoverageSectionOf(
+  section: SourceCoverageSection['section'],
+  total: number,
+  kept: number,
+  limit: number,
+): SourceCoverageSection {
+  return { section, total, kept, limit, truncated: total > kept };
+}
+
+function sourceCoverageIdListOf(ids: readonly string[]): {
+  ids: string[];
+  total: number;
+  kept: number;
+  limit: number;
+  truncated: boolean;
+} {
+  const total = ids.length;
+  const keptIds = ids.slice(0, SOURCE_COVERAGE_REQUIREMENT_ID_LIMIT);
+  return {
+    ids: keptIds,
+    total,
+    kept: keptIds.length,
+    limit: SOURCE_COVERAGE_REQUIREMENT_ID_LIMIT,
+    truncated: total > keptIds.length,
+  };
+}
+
+function sourceCoverageHintOf(
+  code: SourceCoverageHintCode,
+  severity: SourceHintSeverity,
+  message: string,
+  refs: readonly string[] = [],
+): SourceCoverageHint {
+  const unique = [...new Set(refs)].sort();
+  const kept = unique.slice(0, SOURCE_COVERAGE_HINT_REF_LIMIT);
+  return {
+    code,
+    severity,
+    heuristic: true,
+    message,
+    closeHint: SOURCE_COVERAGE_HINT_CLOSE_HINTS[code],
+    refs: kept,
+    refsTotal: unique.length,
+    refsTruncated: unique.length > kept.length,
+  };
+}
+
+function sourceCoverageBoundaryOf(): SourceCoverageBoundary {
+  return {
+    readOnly: true,
+    writes: [],
+    statement: SOURCE_COVERAGE_BOUNDARY_STATEMENT,
+    clock: 'generatedAt 由调用方注入；不读系统时钟、不发网络请求。',
+    facts:
+      '来源与来源块取自 source.recorded 投影；论证 status 与取代关系沿用 requirement/v1 的同一投影。',
+    status:
+      '块状态只由有效 / 被取代论证 refs 对该块 ref 的精确字符串命中决定；不按文本相似度、标题或前缀猜测。未知 chunking 给 unknown，不按 unmapped 处理。',
+    hints: '提示 code 固定顺序，全部 heuristic: true 且带 closeHint，只是注意力不是结论。',
+    gate: '覆盖不进入任何门禁、提案校验或完成策略；ready / complete / work close / ship 都不受覆盖影响。',
+    truncation: '计数按完整数据统计；分节截断与逐块论证 id 列表截断均显式保留 total / kept / truncated。',
+  };
+}
+
+/**
+ * 构建 source-coverage/v1。
+ *
+ * 纯函数、只读：不写 state、不产生事件、不改 revision；同一 state / generatedAt / limit 输出一致。
+ * 按来源块给出 mapped | superseded_only | unmapped | unknown：
+ * - 有效论证 refs 精确命中块 ref → mapped；
+ * - 仅被已取代论证 refs 精确命中 → superseded_only；
+ * - 两者都没有 → unmapped；
+ * - 来源 chunking 未知 → unknown（不重切原文，也不按 unmapped 处理）。
+ * 覆盖只是注意力投影，不是验证结论，不进入任何门禁。
+ */
+export function buildSourceCoverage(
+  state: ProjectState,
+  versionRef: string,
+  options: BuildSourceCoverageOptions,
+): SourceCoverage {
+  const limits = sourceCoverageLimitsOf(options.limit);
+  const version = resolveSourceVersion(state, versionRef);
+  const allSources = projectSources(state);
+  const allRequirements = requirementEntriesOfVersion(state, version.id);
+
+  const activeByRef = new Map<string, string[]>();
+  const supersededByRef = new Map<string, string[]>();
+  const knownChunkRefs = new Set<string>();
+  for (const source of allSources) {
+    if (source.chunking === 'unknown') continue;
+    for (const chunk of source.chunks) knownChunkRefs.add(chunk.ref);
+  }
+  for (const entry of allRequirements) {
+    const target = entry.status === 'active' ? activeByRef : supersededByRef;
+    for (const ref of entry.refs) {
+      if (!knownChunkRefs.has(ref)) continue;
+      const ids = target.get(ref) ?? [];
+      if (!ids.includes(entry.requirementId)) ids.push(entry.requirementId);
+      target.set(ref, ids);
+    }
+  }
+
+  const allChunks: SourceCoverageChunk[] = [];
+  const allSourceSummaries: SourceCoverageSource[] = [];
+  for (const source of allSources) {
+    const sourceEntries: SourceCoverageChunk[] = [];
+    if (source.chunking === 'unknown') {
+      const placeholder: SourceCoverageChunk = {
+        sourceId: source.sourceId,
+        sourceTitle: source.title,
+        chunking: source.chunking,
+        ref: null,
+        index: null,
+        status: 'unknown',
+        activeRequirementIds: [],
+        supersededRequirementIds: [],
+        activeCount: 0,
+        supersededCount: 0,
+        truncation: {
+          active: { total: 0, kept: 0, limit: SOURCE_COVERAGE_REQUIREMENT_ID_LIMIT, truncated: false },
+          superseded: {
+            total: 0,
+            kept: 0,
+            limit: SOURCE_COVERAGE_REQUIREMENT_ID_LIMIT,
+            truncated: false,
+          },
+        },
+      };
+      sourceEntries.push(placeholder);
+    } else {
+      for (const chunk of source.chunks) {
+        const activeIds = activeByRef.get(chunk.ref) ?? [];
+        const supersededIds = supersededByRef.get(chunk.ref) ?? [];
+        const status: SourceCoverageStatus =
+          activeIds.length > 0
+            ? 'mapped'
+            : supersededIds.length > 0
+              ? 'superseded_only'
+              : 'unmapped';
+        const activeList = sourceCoverageIdListOf(activeIds);
+        const supersededList = sourceCoverageIdListOf(supersededIds);
+        sourceEntries.push({
+          sourceId: source.sourceId,
+          sourceTitle: source.title,
+          chunking: source.chunking,
+          ref: chunk.ref,
+          index: chunk.index,
+          status,
+          activeRequirementIds: activeList.ids,
+          supersededRequirementIds: supersededList.ids,
+          activeCount: activeList.total,
+          supersededCount: supersededList.total,
+          truncation: {
+            active: {
+              total: activeList.total,
+              kept: activeList.kept,
+              limit: activeList.limit,
+              truncated: activeList.truncated,
+            },
+            superseded: {
+              total: supersededList.total,
+              kept: supersededList.kept,
+              limit: supersededList.limit,
+              truncated: supersededList.truncated,
+            },
+          },
+        });
+      }
+    }
+
+    const byStatus: Record<SourceCoverageStatus, number> = {
+      mapped: 0,
+      superseded_only: 0,
+      unmapped: 0,
+      unknown: 0,
+    };
+    for (const entry of sourceEntries) byStatus[entry.status] += 1;
+    const summaryStatus: SourceCoverageStatus =
+      source.chunking === 'unknown'
+        ? 'unknown'
+        : byStatus.mapped > 0
+          ? 'mapped'
+          : byStatus.superseded_only > 0
+            ? 'superseded_only'
+            : byStatus.unmapped > 0
+              ? 'unmapped'
+              : 'unknown';
+    allSourceSummaries.push({
+      sourceId: source.sourceId,
+      title: source.title,
+      chunking: source.chunking,
+      chunkCount: source.chunkCount,
+      status: summaryStatus,
+      counts: {
+        chunks: sourceEntries.length,
+        mapped: byStatus.mapped,
+        supersededOnly: byStatus.superseded_only,
+        unmapped: byStatus.unmapped,
+        unknown: byStatus.unknown,
+        byStatus,
+      },
+    });
+    allChunks.push(...sourceEntries);
+  }
+
+  const byStatus: Record<SourceCoverageStatus, number> = {
+    mapped: 0,
+    superseded_only: 0,
+    unmapped: 0,
+    unknown: 0,
+  };
+  for (const entry of allChunks) byStatus[entry.status] += 1;
+
+  const activeRequirements = allRequirements.filter((entry) => entry.status === 'active');
+  const supersededRequirements = allRequirements.filter((entry) => entry.status !== 'active');
+
+  const sourcesKept = allSourceSummaries.slice(0, limits.sources);
+  const chunksKept = allChunks.slice(0, limits.chunks);
+  const sourcesSection = sourceCoverageSectionOf(
+    'sources',
+    allSourceSummaries.length,
+    sourcesKept.length,
+    limits.sources,
+  );
+  const chunksSection = sourceCoverageSectionOf(
+    'chunks',
+    allChunks.length,
+    chunksKept.length,
+    limits.chunks,
+  );
+  const truncation: SourceCoverageTruncation = {
+    truncated: sourcesSection.truncated || chunksSection.truncated,
+    sources: sourcesSection,
+    chunks: chunksSection,
+    sections: [sourcesSection, chunksSection],
+  };
+
+  const hintMap = new Map<SourceCoverageHintCode, SourceCoverageHint>();
+  const unknownSources = allSources.filter((source) => source.chunking === 'unknown');
+  const supersededOnlyRefs = allChunks
+    .filter((entry) => entry.status === 'superseded_only' && entry.ref !== null)
+    .map((entry) => entry.ref!);
+  const unmappedRefs = allChunks
+    .filter((entry) => entry.status === 'unmapped' && entry.ref !== null)
+    .map((entry) => entry.ref!);
+
+  if (allSources.length === 0) {
+    hintMap.set(
+      'no_source',
+      sourceCoverageHintOf('no_source', 'warning', '还没有记录任何来源原文。', [
+        `version:${version.id}`,
+      ]),
+    );
+  }
+  if (allRequirements.length === 0) {
+    hintMap.set(
+      'no_requirement',
+      sourceCoverageHintOf('no_requirement', 'info', '版本还没有任何论证。', [
+        `version:${version.id}`,
+      ]),
+    );
+  }
+  if (supersededOnlyRefs.length > 0) {
+    const listed = supersededOnlyRefs.slice(0, SOURCE_COVERAGE_HINT_REF_LIMIT);
+    hintMap.set(
+      'superseded_only_chunk',
+      sourceCoverageHintOf(
+        'superseded_only_chunk',
+        'warning',
+        `${supersededOnlyRefs.length} 个来源块只被已取代论证引用：${listed.join('、')}${
+          supersededOnlyRefs.length > listed.length
+            ? ` 等（共 ${supersededOnlyRefs.length} 块）`
+            : ''
+        }。`,
+        supersededOnlyRefs,
+      ),
+    );
+  }
+  if (unmappedRefs.length > 0) {
+    const listed = unmappedRefs.slice(0, SOURCE_COVERAGE_HINT_REF_LIMIT);
+    hintMap.set(
+      'unmapped_chunk',
+      sourceCoverageHintOf(
+        'unmapped_chunk',
+        'warning',
+        `${unmappedRefs.length} 个来源块没有任何有效或被取代论证引用：${listed.join('、')}${
+          unmappedRefs.length > listed.length ? ` 等（共 ${unmappedRefs.length} 块）` : ''
+        }。`,
+        unmappedRefs,
+      ),
+    );
+  }
+  if (unknownSources.length > 0) {
+    hintMap.set(
+      'unknown_chunking',
+      sourceCoverageHintOf(
+        'unknown_chunking',
+        'warning',
+        `${unknownSources.length} 个来源的分块规则未知（chunking=unknown）：不重切原文，也不按未映射处理。`,
+        unknownSources.map((source) => `source:${source.sourceId}`),
+      ),
+    );
+  }
+  const hints = SOURCE_COVERAGE_HINT_CODES.flatMap((code) => {
+    const hint = hintMap.get(code);
+    return hint === undefined ? [] : [hint];
+  });
+
+  const counts: SourceCoverageCounts = {
+    sources: allSources.length,
+    chunks: allChunks.length,
+    mapped: byStatus.mapped,
+    supersededOnly: byStatus.superseded_only,
+    superseded_only: byStatus.superseded_only,
+    unmapped: byStatus.unmapped,
+    unknown: byStatus.unknown,
+    requirements: {
+      total: allRequirements.length,
+      active: activeRequirements.length,
+      superseded: supersededRequirements.length,
+    },
+    byStatus,
+  };
+
+  return {
+    schemaVersion: SOURCE_COVERAGE_SCHEMA_VERSION,
+    generatedAt: options.generatedAt,
+    projectId: state.project.id,
+    baseRevision: state.project.revision,
+    version: {
+      id: version.id,
+      name: version.name,
+      status: version.status,
+    },
+    sources: sourcesKept,
+    chunks: chunksKept,
+    counts,
+    truncation,
+    hints,
+    boundary: sourceCoverageBoundaryOf(),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // source-draft/v1：结构校验 + 引用校验 + 命令编译
 // ---------------------------------------------------------------------------
 

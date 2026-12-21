@@ -4,6 +4,9 @@ import {
   SOURCE_CHUNK_MAX_LENGTH,
   SOURCE_CHUNKING_VERSION,
   SOURCE_CONTEXT_SCHEMA_VERSION,
+  SOURCE_COVERAGE_SCHEMA_VERSION,
+  SOURCE_COVERAGE_BOUNDARY_STATEMENT,
+  SOURCE_COVERAGE_HINT_CODES,
   SOURCE_DRAFT_OPERATION_LIMIT,
   SOURCE_DRAFT_SCHEMA_VERSION,
   SOURCE_DRAFT_SOURCE_REFS_LIMIT,
@@ -14,6 +17,7 @@ import {
   buildRequirement,
   buildRequirementContext,
   buildSourceContext,
+  buildSourceCoverage,
   buildSourceProposalCommand,
   chunkSourceText,
   createSequentialIds,
@@ -817,5 +821,388 @@ describe('来源提案 source propose', () => {
     expect(readBack.requirements[0]!.refs).toContain(refs[0]!);
     expect(readBack.requirements[1]!.refs).toContain(refs[2]!);
     expect(readBack.schemaVersion).toBe(REQUIREMENT_CONTEXT_SCHEMA_VERSION);
+  });
+});
+
+describe('来源覆盖 source-coverage/v1', () => {
+  /** 5 段 PRD，每段 >1000 字，分块结果固定为 c1..c5。 */
+  function recordFiveChunkPrd(svc: ProjectService): { sourceId: string; refs: string[] } {
+    const text = ['一', '二', '三', '四', '五']
+      .map((label, index) => `第${label}段：${String(index + 1).repeat(1200)}`)
+      .join('\n\n');
+    const events = svc.dispatch({ type: 'record_source', title: '登录 PRD', text });
+    const payload = events.find((event) => event.type === 'source.recorded')!.payload;
+    const sourceId = String(payload['sourceId']);
+    return {
+      sourceId,
+      refs: Array.from({ length: 5 }, (_, index) => `source:${sourceId}:c${index + 1}`),
+    };
+  }
+
+  function requirementIdOf(events: DomainEvent[]): string {
+    return String(
+      events.find((event) => event.type === 'requirement.recorded')!.payload['requirementId'],
+    );
+  }
+
+  it('Demo：5 块来源中 2 mapped / 1 superseded_only / 2 unmapped，提示列出未映射块并给下一条草案命令', () => {
+    const svc = makeService('来源覆盖 Demo');
+    const version = addVersion(svc);
+    const { sourceId, refs } = recordFiveChunkPrd(svc);
+
+    const oldEvents = svc.dispatch({
+      type: 'record_requirement',
+      versionId: version,
+      kind: 'evidence',
+      text: '旧论证只引用第三块',
+      refs: [refs[2]!],
+    });
+    const oldId = requirementIdOf(oldEvents);
+    const activeEvents = svc.dispatch({
+      type: 'record_requirement',
+      versionId: version,
+      kind: 'problem',
+      text: '问题引用第一块',
+      refs: [refs[0]!],
+      supersedes: [oldId],
+    });
+    const activeA = requirementIdOf(activeEvents);
+    const activeB = requirementIdOf(
+      svc.dispatch({
+        type: 'record_requirement',
+        versionId: version,
+        kind: 'boundary',
+        text: '边界引用第二块',
+        refs: [refs[1]!],
+      }),
+    );
+
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const before = JSON.stringify(svc.state);
+
+    const first = buildSourceCoverage(svc.state, version, { generatedAt: GENERATED_AT });
+    const second = buildSourceCoverage(svc.state, 'V1.0', { generatedAt: GENERATED_AT });
+    expect(second).toEqual(first);
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+
+    expect(first.schemaVersion).toBe(SOURCE_COVERAGE_SCHEMA_VERSION);
+    expect(first.schemaVersion).toBe('source-coverage/v1');
+    expect(first.baseRevision).toBe(revision);
+    expect(first.version).toMatchObject({ id: version, name: 'V1.0' });
+    expect(first.sources).toHaveLength(1);
+    expect(first.sources[0]).toMatchObject({
+      sourceId,
+      chunking: SOURCE_CHUNKING_VERSION,
+      chunkCount: 5,
+      status: 'mapped',
+    });
+
+    expect(first.chunks.map((chunk) => chunk.ref)).toEqual(refs);
+    expect(first.chunks.map((chunk) => chunk.status)).toEqual([
+      'mapped',
+      'mapped',
+      'superseded_only',
+      'unmapped',
+      'unmapped',
+    ]);
+    expect(first.chunks[0]).toMatchObject({
+      activeRequirementIds: [activeA],
+      supersededRequirementIds: [],
+      activeCount: 1,
+      supersededCount: 0,
+    });
+    expect(first.chunks[1]).toMatchObject({
+      activeRequirementIds: [activeB],
+      supersededRequirementIds: [],
+      activeCount: 1,
+      supersededCount: 0,
+    });
+    expect(first.chunks[2]).toMatchObject({
+      activeRequirementIds: [],
+      supersededRequirementIds: [oldId],
+      activeCount: 0,
+      supersededCount: 1,
+    });
+    expect(first.chunks[3]).toMatchObject({
+      activeRequirementIds: [],
+      supersededRequirementIds: [],
+      status: 'unmapped',
+    });
+    expect(first.chunks[4]).toMatchObject({
+      activeRequirementIds: [],
+      supersededRequirementIds: [],
+      status: 'unmapped',
+    });
+
+    expect(first.counts).toMatchObject({
+      sources: 1,
+      chunks: 5,
+      mapped: 2,
+      supersededOnly: 1,
+      superseded_only: 1,
+      unmapped: 2,
+      unknown: 0,
+      byStatus: { mapped: 2, superseded_only: 1, unmapped: 2, unknown: 0 },
+      requirements: { total: 3, active: 2, superseded: 1 },
+    });
+    expect(first.truncation.truncated).toBe(false);
+    expect(first.truncation.sections.map((section) => section.section)).toEqual([
+      'sources',
+      'chunks',
+    ]);
+    expect(first.truncation.chunks).toMatchObject({
+      section: 'chunks',
+      total: 5,
+      kept: 5,
+      truncated: false,
+    });
+
+    expect(first.hints.map((hint) => hint.code)).toEqual([
+      'superseded_only_chunk',
+      'unmapped_chunk',
+    ]);
+    for (const hint of first.hints) expect(hint.heuristic).toBe(true);
+    const unmappedHint = first.hints.find((hint) => hint.code === 'unmapped_chunk')!;
+    expect(unmappedHint).toMatchObject({
+      severity: 'warning',
+      heuristic: true,
+      refs: [refs[3]!, refs[4]!],
+      refsTotal: 2,
+      refsTruncated: false,
+    });
+    expect(unmappedHint.message).toContain(refs[3]!);
+    expect(unmappedHint.message).toContain(refs[4]!);
+    expect(unmappedHint.closeHint).toContain('rdhub source propose --from');
+    const supersededHint = first.hints.find((hint) => hint.code === 'superseded_only_chunk')!;
+    expect(supersededHint.refs).toEqual([refs[2]!]);
+
+    expect(SOURCE_COVERAGE_HINT_CODES).toEqual([
+      'no_source',
+      'no_requirement',
+      'superseded_only_chunk',
+      'unmapped_chunk',
+      'unknown_chunking',
+    ]);
+    expect(first.boundary).toMatchObject({
+      readOnly: true,
+      writes: [],
+      statement: SOURCE_COVERAGE_BOUNDARY_STATEMENT,
+    });
+    expect(first.boundary.statement).toContain('不进入任何门禁');
+    expect(first.boundary.statement).toContain('ready / complete / work close / ship');
+  });
+
+  it('状态只由 refs 精确命中决定：文本相似 / 前缀 / 后代 ref 都不算；有效+被取代同时命中仍为 mapped', () => {
+    const svc = makeService('来源覆盖精确命中');
+    const version = addVersion(svc);
+    const { sourceId, refs } = recordFiveChunkPrd(svc);
+    const chunk2Text = projectSources(svc.state)[0]!.chunks[1]!.text;
+
+    // 文本与第二块完全相同，但只引用第一块：第二块不能按文本相似度算命中。
+    svc.dispatch({
+      type: 'record_requirement',
+      versionId: version,
+      kind: 'problem',
+      text: chunk2Text,
+      refs: [refs[0]!],
+    });
+    // 前缀与后代 ref 都不等于块 ref 本身。
+    svc.dispatch({
+      type: 'record_requirement',
+      versionId: version,
+      kind: 'evidence',
+      text: '前缀引用不算命中',
+      refs: [`source:${sourceId}:c`, `${refs[3]!}:extra`],
+    });
+    // 第一块同时被有效与已取代论证引用：状态仍是 mapped。
+    const oldId = requirementIdOf(
+      svc.dispatch({
+        type: 'record_requirement',
+        versionId: version,
+        kind: 'evidence',
+        text: '旧论证也引用第一块',
+        refs: [refs[0]!],
+      }),
+    );
+    const activeId = requirementIdOf(
+      svc.dispatch({
+        type: 'record_requirement',
+        versionId: version,
+        kind: 'boundary',
+        text: '新论证取代旧论证并引用第一块',
+        refs: [refs[0]!],
+        supersedes: [oldId],
+      }),
+    );
+
+    const coverage = buildSourceCoverage(svc.state, version, { generatedAt: GENERATED_AT });
+    expect(coverage.chunks.map((chunk) => chunk.status)).toEqual([
+      'mapped',
+      'unmapped',
+      'unmapped',
+      'unmapped',
+      'unmapped',
+    ]);
+    expect(coverage.chunks[0]).toMatchObject({
+      status: 'mapped',
+      activeRequirementIds: [expect.any(String), activeId],
+      supersededRequirementIds: [oldId],
+      activeCount: 2,
+      supersededCount: 1,
+    });
+    expect(coverage.chunks[1]!.status).toBe('unmapped');
+    expect(coverage.chunks[3]!.status).toBe('unmapped');
+    expect(coverage.counts).toMatchObject({ mapped: 1, supersededOnly: 0, unmapped: 4 });
+  });
+
+  it('--limit 按节截断并保留全量计数；逐块论证 id 列表超限显式截断', () => {
+    const svc = makeService('来源覆盖截断');
+    const version = addVersion(svc);
+    const { refs } = recordFiveChunkPrd(svc);
+    for (let index = 0; index < 21; index += 1) {
+      svc.dispatch({
+        type: 'record_requirement',
+        versionId: version,
+        kind: 'evidence',
+        text: `论证 ${index + 1}`,
+        refs: [refs[0]!],
+      });
+    }
+
+    const coverage = buildSourceCoverage(svc.state, version, {
+      generatedAt: GENERATED_AT,
+      limit: 1,
+    });
+    expect(coverage.sources).toHaveLength(1);
+    expect(coverage.chunks).toHaveLength(1);
+    expect(coverage.counts).toMatchObject({
+      chunks: 5,
+      mapped: 1,
+      unmapped: 4,
+      requirements: { total: 21, active: 21, superseded: 0 },
+    });
+    expect(coverage.truncation).toMatchObject({
+      truncated: true,
+      sources: { total: 1, kept: 1, limit: 1, truncated: false },
+      chunks: { total: 5, kept: 1, limit: 1, truncated: true },
+    });
+    expect(coverage.chunks[0]).toMatchObject({
+      ref: refs[0]!,
+      status: 'mapped',
+      activeCount: 21,
+      supersededCount: 0,
+    });
+    expect(coverage.chunks[0]!.activeRequirementIds).toHaveLength(20);
+    expect(coverage.chunks[0]!.truncation.active).toEqual({
+      total: 21,
+      kept: 20,
+      limit: 20,
+      truncated: true,
+    });
+    expect(coverage.chunks[0]!.truncation.superseded).toEqual({
+      total: 0,
+      kept: 0,
+      limit: 20,
+      truncated: false,
+    });
+
+    const badLimit = catchDomainError(() =>
+      buildSourceCoverage(svc.state, version, { generatedAt: GENERATED_AT, limit: 0 }),
+    );
+    expect(badLimit.code).toBe('INVALID_ARGUMENT');
+    const badLimitFraction = catchDomainError(() =>
+      buildSourceCoverage(svc.state, version, { generatedAt: GENERATED_AT, limit: 1.5 }),
+    );
+    expect(badLimitFraction.code).toBe('INVALID_ARGUMENT');
+  });
+
+  it('空来源与空版本是固定空态；未知 chunking 给 unknown 不按 unmapped 处理；未知版本报 NODE_NOT_FOUND', () => {
+    const svc = makeService('来源覆盖空态');
+    const version = addVersion(svc);
+    const empty = buildSourceCoverage(svc.state, version, { generatedAt: GENERATED_AT });
+    expect(empty.sources).toEqual([]);
+    expect(empty.chunks).toEqual([]);
+    expect(empty.counts).toMatchObject({
+      sources: 0,
+      chunks: 0,
+      mapped: 0,
+      supersededOnly: 0,
+      unmapped: 0,
+      unknown: 0,
+      requirements: { total: 0, active: 0, superseded: 0 },
+    });
+    expect(empty.truncation).toMatchObject({
+      truncated: false,
+      sources: { total: 0, kept: 0, truncated: false },
+      chunks: { total: 0, kept: 0, truncated: false },
+    });
+    expect(empty.hints.map((hint) => hint.code)).toEqual(['no_source', 'no_requirement']);
+    for (const hint of empty.hints) expect(hint.heuristic).toBe(true);
+    expect(buildSourceCoverage(svc.state, version, { generatedAt: GENERATED_AT })).toEqual(empty);
+
+    const missing = catchDomainError(() =>
+      buildSourceCoverage(svc.state, 'version-missing', { generatedAt: GENERATED_AT }),
+    );
+    expect(missing.code).toBe('NODE_NOT_FOUND');
+
+    // 未知 chunking 的来源不重切原文；即使论证 refs 写了看似块引用，也保持 unknown。
+    svc.dispatch({
+      type: 'record_requirement',
+      versionId: version,
+      kind: 'problem',
+      text: '引用旧来源理论块',
+      refs: ['source:source-legacy:c1'],
+    });
+    const stateWithUnknown: ProjectState = {
+      ...svc.state,
+      events: [
+        ...svc.state.events,
+        legacySourceEvent(svc, {
+          sourceId: 'source-legacy',
+          title: '旧来源',
+          text: '甲'.repeat(4500),
+          uri: null,
+          chunking: 'future/v9',
+          reason: null,
+        }),
+      ],
+    };
+    const unknown = buildSourceCoverage(stateWithUnknown, version, {
+      generatedAt: GENERATED_AT,
+    });
+    expect(unknown.sources).toHaveLength(1);
+    expect(unknown.sources[0]).toMatchObject({
+      sourceId: 'source-legacy',
+      chunking: 'unknown',
+      chunkCount: 0,
+      status: 'unknown',
+    });
+    expect(unknown.chunks).toHaveLength(1);
+    expect(unknown.chunks[0]).toMatchObject({
+      sourceId: 'source-legacy',
+      chunking: 'unknown',
+      ref: null,
+      index: null,
+      status: 'unknown',
+      activeRequirementIds: [],
+      supersededRequirementIds: [],
+    });
+    expect(unknown.counts).toMatchObject({
+      sources: 1,
+      chunks: 1,
+      mapped: 0,
+      supersededOnly: 0,
+      unmapped: 0,
+      unknown: 1,
+      byStatus: { mapped: 0, superseded_only: 0, unmapped: 0, unknown: 1 },
+    });
+    expect(unknown.hints.map((hint) => hint.code)).toEqual(['unknown_chunking']);
+    expect(unknown.hints[0]).toMatchObject({
+      refs: ['source:source-legacy'],
+      heuristic: true,
+    });
   });
 });

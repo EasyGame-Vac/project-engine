@@ -56,19 +56,21 @@ describe('source 参数', () => {
 });
 
 describe('source CLI 接线', () => {
-  it('帮助与子命令分派注册 source / source add / source show / source context / source propose', () => {
+  it('帮助与子命令分派注册 source / source add / source show / source context / source coverage / source propose', () => {
     const source = mainSource();
     expect(source).toContain(
-      "(second === 'add' || second === 'show' || second === 'context' || second === 'propose')",
+      "(second === 'add' ||\n      second === 'show' ||\n      second === 'context' ||\n      second === 'coverage' ||\n      second === 'propose')",
     );
     expect(source).toContain('async source(ctx, args)');
     expect(source).toContain("async 'source add'(ctx, args)");
     expect(source).toContain("async 'source show'(ctx, args)");
     expect(source).toContain("async 'source context'(ctx, args)");
+    expect(source).toContain("async 'source coverage'(ctx, args)");
     expect(source).toContain("async 'source propose'(ctx, args)");
     expect(source).toContain('source add --from <文件>|--text <文本> --title <标题>');
     expect(source).toContain('source show <来源> [--json]');
     expect(source).toContain('source context <版本> [--limit N] [--json]');
+    expect(source).toContain('source coverage <版本> [--limit N] [--json]');
     expect(source).toContain('source propose --from <文件> [--dry-run] [--json]');
   });
 
@@ -122,6 +124,30 @@ describe('source CLI 接线', () => {
     expect(handler).not.toContain('dispatch');
   });
 
+  it('source coverage：只读调用 buildSourceCoverage，--limit 正整数校验，未知版本走 failDomain', () => {
+    const source = mainSource();
+    const start = source.indexOf("async 'source coverage'(ctx, args)");
+    const end = source.indexOf("async 'source propose'(ctx, args)", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const handler = source.slice(start, end);
+    expect(handler).toContain('buildSourceCoverage(state, version.id');
+    expect(handler).toContain("fail('--limit 必须是正整数')");
+    expect(handler).toContain('failDomain(error)');
+    expect(handler).toContain('renderSourceCoverage(coverage)');
+    expect(handler).not.toContain('commandBatch');
+    expect(handler).not.toContain('sendCommand');
+    expect(handler).not.toContain('dispatch');
+    const renderStart = source.indexOf('function renderSourceCoverage(');
+    const renderEnd = source.indexOf('function renderRequirementContext(', renderStart);
+    expect(renderStart).toBeGreaterThan(-1);
+    expect(renderEnd).toBeGreaterThan(renderStart);
+    const render = source.slice(renderStart, renderEnd);
+    expect(render).toContain('coverage.boundary.statement');
+    expect(render).toContain('superseded_only');
+    expect(render).toContain('hint.closeHint');
+  });
+
   it('source propose：本地读 --from，--dry-run 不落库，非 dry-run 只提交一条 record_proposal', () => {
     const source = mainSource();
     const start = source.indexOf("async 'source propose'(ctx, args)");
@@ -147,10 +173,18 @@ describe('source CLI 接线', () => {
   });
 });
 
-describe('source context / propose 参数', () => {
+describe('source context / coverage / propose 参数', () => {
   it('source context：版本保持 positional，--limit / --json 正确解析', () => {
     const args = parseArgv(['source', 'context', 'V1.0', '--limit', '5', '--json']);
     expect(args.positionals).toEqual(['source', 'context', 'V1.0']);
+    expect(flagString(args.flags, 'limit')).toBe('5');
+    expect(flagBool(args.flags, 'json')).toBe(true);
+    expect(flagString(args.flags, 'from')).toBeUndefined();
+  });
+
+  it('source coverage：版本保持 positional，--limit / --json 正确解析', () => {
+    const args = parseArgv(['source', 'coverage', 'V1.0', '--limit', '5', '--json']);
+    expect(args.positionals).toEqual(['source', 'coverage', 'V1.0']);
     expect(flagString(args.flags, 'limit')).toBe('5');
     expect(flagBool(args.flags, 'json')).toBe(true);
     expect(flagString(args.flags, 'from')).toBeUndefined();
@@ -171,9 +205,12 @@ describe('source context / propose 参数', () => {
   });
 
   it('缺值 flag 保持 boolean：处理器据此显式报错而不是静默取默认值', () => {
-    const args = parseArgv(['source', 'context', 'V1.0', '--limit']);
-    expect(flagString(args.flags, 'limit')).toBeUndefined();
-    expect(args.flags['limit']).toBe(true);
+    const executed = parseArgv(['source', 'context', 'V1.0', '--limit']);
+    expect(flagString(executed.flags, 'limit')).toBeUndefined();
+    expect(executed.flags['limit']).toBe(true);
+    const coverage = parseArgv(['source', 'coverage', 'V1.0', '--limit']);
+    expect(flagString(coverage.flags, 'limit')).toBeUndefined();
+    expect(coverage.flags['limit']).toBe(true);
     const propose = parseArgv(['source', 'propose', '--from']);
     expect(flagString(propose.flags, 'from')).toBeUndefined();
     expect(propose.flags['from']).toBe(true);

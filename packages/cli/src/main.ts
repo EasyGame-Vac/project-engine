@@ -94,6 +94,7 @@ import {
   buildRequirementContext,
   buildRequirementProposalCommand,
   buildSourceContext,
+  buildSourceCoverage,
   buildSourceProposalCommand,
   buildHandoff,
   buildInbox,
@@ -230,6 +231,7 @@ import {
   type RequirementContext,
   type SourceEntry,
   type SourceContext,
+  type SourceCoverage,
   type NodeStatus,
   type PlanCheckFinding,
   type ProjectState,
@@ -680,6 +682,9 @@ const HELP = `研发中台 CLI（rdhub）
   source context <版本> [--limit N] [--json]
                                         source-context/v1：来源与分块、版本承诺 / 对账子句 / 目标与事项、
                                         现有论证、未答问询、稳定 facts[]、固定提示与 source-draft/v1 合同（只读）
+  source coverage <版本> [--limit N] [--json]
+                                        source-coverage/v1：按来源块列出 mapped / superseded_only /
+                                        unmapped / unknown 覆盖状态、引用论证与提示（只读，不是门禁）
   source propose --from <文件> [--dry-run] [--json]
                                         把 source-draft/v1 落成一条 record_proposal：只允许 record_requirement；
                                         sourceRefs 1–5 条命中来源块、refs 命中 facts[].ref；基线过期报
@@ -6100,6 +6105,69 @@ function renderSourceContext(context: SourceContext): string {
   }
   lines.push(`草案合同：${context.draft.schemaVersion} · 命令 ${context.draft.command}`);
   lines.push(`  ${context.draft.check}`);
+  return lines.join('\n');
+}
+
+/** 来源覆盖的人读输出；--json 时才输出完整协议。 */
+function renderSourceCoverage(coverage: SourceCoverage): string {
+  const lines: string[] = [];
+  lines.push(`来源覆盖：${coverage.version.name}  (${coverage.schemaVersion})`);
+  lines.push(
+    `  revision：${coverage.baseRevision}  状态：${coverage.version.status}  版本：${coverage.version.id}`,
+  );
+  lines.push(`  边界：${coverage.boundary.statement}`);
+  const counts = coverage.counts;
+  lines.push(
+    `  计数：来源 ${counts.sources} 个 · 块 ${counts.chunks} 块 · mapped ${counts.mapped} / superseded_only ${counts.supersededOnly} / unmapped ${counts.unmapped} / unknown ${counts.unknown}`,
+  );
+  lines.push(
+    `  论证：${counts.requirements.total} 条（active ${counts.requirements.active} / superseded ${counts.requirements.superseded}）`,
+  );
+
+  const sourceTrunc = coverage.truncation.sources;
+  lines.push(
+    `来源（${coverage.sources.length}/${sourceTrunc.total}${sourceTrunc.truncated ? '，已截断' : ''}）：`,
+  );
+  if (coverage.sources.length === 0) lines.push('  （无来源）');
+  for (const source of coverage.sources) {
+    lines.push(
+      `  - ${source.sourceId} · ${source.title} · ${source.chunking} · ${source.chunkCount} 块 [${source.status}]`,
+    );
+  }
+
+  const chunkTrunc = coverage.truncation.chunks;
+  lines.push(
+    `块覆盖（${coverage.chunks.length}/${chunkTrunc.total}${chunkTrunc.truncated ? '，已截断' : ''}）：`,
+  );
+  if (coverage.chunks.length === 0) lines.push('  （无来源块）');
+  for (const chunk of coverage.chunks) {
+    const label = chunk.ref === null ? `source:${chunk.sourceId}（unknown chunking）` : chunk.ref;
+    lines.push(`  - ${label} [${chunk.status}]`);
+    if (chunk.activeRequirementIds.length > 0) {
+      lines.push(
+        `      有效论证（${chunk.activeCount}）：${chunk.activeRequirementIds.join('、')}${
+          chunk.truncation.active.truncated
+            ? ` 等（已列 ${chunk.truncation.active.kept}/${chunk.truncation.active.total}）`
+            : ''
+        }`,
+      );
+    }
+    if (chunk.supersededRequirementIds.length > 0) {
+      lines.push(
+        `      被取代论证（${chunk.supersededCount}）：${chunk.supersededRequirementIds.join('、')}${
+          chunk.truncation.superseded.truncated
+            ? ` 等（已列 ${chunk.truncation.superseded.kept}/${chunk.truncation.superseded.total}）`
+            : ''
+        }`,
+      );
+    }
+  }
+
+  lines.push(`提示：${coverage.hints.length} 条（启发式，只是注意力不是结论）`);
+  for (const hint of coverage.hints) {
+    lines.push(`  - [${hint.severity}] ${hint.code}  ${hint.message}`);
+    lines.push(`      ${hint.closeHint}`);
+  }
   return lines.join('\n');
 }
 
@@ -14058,6 +14126,40 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 来源覆盖：source-coverage/v1，只读投影，不写 state、不产生事件、不改 revision。
+   * 状态只由论证 refs 精确命中来源块决定；覆盖不是验证结论，不进入任何门禁。
+   */
+  async 'source coverage'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub source coverage <版本> [--limit N] [--json]');
+    const { state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    if (state.versions[version.id] === undefined) fail(`不是版本：${ref}`);
+    let limit: number | undefined;
+    if (args.flags['limit'] !== undefined) {
+      const parsed = flagNumber(args.flags, 'limit');
+      if (parsed === undefined || !Number.isInteger(parsed) || parsed < 1) {
+        fail('--limit 必须是正整数');
+      }
+      limit = parsed;
+    }
+    let coverage: SourceCoverage;
+    try {
+      coverage = buildSourceCoverage(state, version.id, {
+        generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(coverage);
+      return;
+    }
+    process.stdout.write(`${renderSourceCoverage(coverage)}\n`);
+  },
+
+  /**
    * 来源提案：source-draft/v1 → 一条 record_proposal（只含 record_requirement）。
    * 先校验基线 / 引用并逐条命令预演；--dry-run 不落库；不批准、不应用、不执行内嵌命令。
    */
@@ -16826,10 +16928,14 @@ async function main(): Promise<void> {
   }
   // requirement 默认是单段只读命令（requirement <版本>）；只有 requirement propose 才是写入子命令。
   if (first === 'requirement' && second === 'propose') key = 'requirement propose';
-  // source 默认是单段只读命令（source [--json]）；add / show / context / propose 才是子命令。
+  // source 默认是单段只读命令（source [--json]）；add / show / context / coverage / propose 才是子命令。
   if (
     first === 'source' &&
-    (second === 'add' || second === 'show' || second === 'context' || second === 'propose')
+    (second === 'add' ||
+      second === 'show' ||
+      second === 'context' ||
+      second === 'coverage' ||
+      second === 'propose')
   ) {
     key = `source ${second}`;
   }
