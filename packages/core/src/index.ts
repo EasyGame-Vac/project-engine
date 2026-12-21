@@ -43,6 +43,7 @@ export * from './capture.js';
 export * from './proposal.js';
 export * from './outcome.js';
 export * from './brief.js';
+export * from './catchup.js';
 export * from './work.js';
 export * from './assignment.js';
 export * from './thread.js';

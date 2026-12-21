@@ -107,6 +107,8 @@ import {
   buildCaseNarrative,
   caseActionPlan,
   nextCase,
+  buildCatchup,
+  CATCHUP_SECTIONS,
   parseCaseNarrativeText,
   buildInquiries,
   buildInceptionContext,
@@ -281,6 +283,8 @@ import {
   type CaseNarrativeDraft,
   type CaseNarrativeReport,
   type CaseOptionKey,
+  type Catchup,
+  type CatchupSection,
   type DecisionContext,
   type DecisionDraft,
   type Inbox,
@@ -364,6 +368,9 @@ const HELP = `研发中台 CLI（rdhub）
                                        --since 按变更集对照该 revision 以来的相关事件
   handoff [--version <版本>] [--since <revision>] [--limit N] [--json]
                                        接手包：焦点 + 有效记忆 + 待判断 + 下一步 + 变更摘要（只读，每节限量）
+  catchup [--since <revision>] [--version <版本>] [--limit N] [--json]
+                                       增量包 catchup/v1：窗口内的完成 / 重开 / 取消 / 进度回退与判断事实
+                                       （只读；--since 省略时从 revision 0 开始，并固定分节 work、judgment）
   mission <版本> [--json] [--check]     版本任务台：焦点 + 固定分节（交付/预期/目标/进度/工作/风险/下一步，只读）；
                                        --check 只列对齐发现，有 blocking 时退出码 1
   mission plan <版本> [--out <文件>] [--dry-run] [--json]
@@ -3788,6 +3795,64 @@ function renderInbox(inbox: Inbox): string {
   return lines.join('\n');
 }
 
+const CATCHUP_SECTION_LABEL: Record<CatchupSection, string> = {
+  work: '工作',
+  judgment: '判断',
+};
+
+/** 增量包文本：只排版 catchup/v1，不重算 code、严重度或排序。 */
+function renderCatchup(catchup: Catchup, sinceOmitted: boolean): string {
+  const lines: string[] = [];
+  lines.push(
+    `增量包：${catchup.schemaVersion} · revision ${catchup.revision} · 生成于 ${catchup.generatedAt}`,
+  );
+  lines.push(
+    `窗口：(${catchup.window.sinceRevision}, ${catchup.window.currentRevision}] · 事件 ${catchup.window.eventCount} 条` +
+      (sinceOmitted ? ' · --since 省略，从 revision 0 开始' : ''),
+  );
+  lines.push(`版本：${catchup.versionId ?? '全部'}`);
+  lines.push(
+    `未归类：${catchup.unknown.unclassifiedEvents} 条` +
+      (catchup.unknown.unclassifiedTypes.length === 0
+        ? ''
+        : `（${catchup.unknown.unclassifiedTypes.join('、')}）`),
+  );
+  for (const section of CATCHUP_SECTIONS) {
+    const result = catchup.sections[section];
+    lines.push('');
+    lines.push(
+      `【${CATCHUP_SECTION_LABEL[section]}】${result.entries.length}/${result.total} 条` +
+        (result.truncated ? '（已截断，--limit 调整）' : ''),
+    );
+    if (result.entries.length === 0) {
+      lines.push('  （无）');
+      continue;
+    }
+    for (const entry of result.entries) {
+      lines.push(`  - [${entry.severity}] ${entry.code} · ${entry.message}`);
+      lines.push(
+        `      entity=${entry.entityId}` +
+          (entry.entityName === null ? '' : `（${entry.entityName}）`) +
+          `  revision ${entry.firstRevision}..${entry.lastRevision}  事件 ${entry.eventIds.length}`,
+      );
+      lines.push(`      下一步：${entry.nextStep}`);
+    }
+  }
+  lines.push('');
+  lines.push(`下一步（前 ${catchup.next.length} 条）：`);
+  if (catchup.next.length === 0) {
+    lines.push('  （无）');
+  } else {
+    catchup.next.forEach((entry, index) => {
+      lines.push(
+        `  ${index + 1}. [${entry.severity}] ${entry.section}/${entry.code} · ${entry.message}`,
+      );
+      lines.push(`     ${entry.nextStep}`);
+    });
+  }
+  return lines.join('\n');
+}
+
 const AGENDA_OVERFLOW_LABEL: Record<AgendaOverflowReason, string> = {
   bundle_limit: 'bundle 上限',
   entry_limit: '每 bundle 条目上限',
@@ -7137,6 +7202,45 @@ const handlers: Record<string, Handler> = {
     process.stdout.write(
       `${'targetKind' in brief ? renderVersionBrief(brief) : renderWorkBrief(brief)}\n`,
     );
+  },
+
+  /**
+   * 增量包：自 --since（省略为 0）以来的工作与判断事实。
+   * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
+   */
+  async catchup(ctx, args) {
+    const limitRaw = flagString(args.flags, 'limit');
+    if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+      fail('--limit 需要正整数');
+    }
+    const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+      fail(`--limit 必须是正整数：${limitRaw}`);
+    }
+    const version = flagString(args.flags, 'version');
+    if (args.flags['version'] !== undefined && version === undefined) {
+      fail('--version 需要版本 id 或名称');
+    }
+
+    const { state } = await loadModel(ctx, args);
+    const sinceOmitted = args.flags['since'] === undefined;
+    const sinceRevision = parseSinceRevision(state, args) ?? 0;
+    let catchup: Catchup;
+    try {
+      catchup = buildCatchup(state, {
+        sinceRevision,
+        generatedAt: state.project.updatedAt,
+        ...(version === undefined ? {} : { versionId: version }),
+        ...(limit === undefined ? {} : { limit }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(catchup);
+      return;
+    }
+    process.stdout.write(`${renderCatchup(catchup, sinceOmitted)}\n`);
   },
 
   /**
