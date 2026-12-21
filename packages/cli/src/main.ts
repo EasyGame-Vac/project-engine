@@ -76,6 +76,7 @@ import {
   verificationDraftCommands,
   buildConverge,
   buildConvergeDraft,
+  buildPlanReview,
   buildDecisions,
   buildDelegationLedger,
   buildDelegationPolicy,
@@ -260,6 +261,7 @@ import {
   type VerificationDraft,
   type VerificationProjection,
   type ConvergePlan,
+  type PlanReview,
   type DeliveryReview,
   type Handoff,
   type Agenda,
@@ -738,6 +740,9 @@ const HELP = `研发中台 CLI（rdhub）
                                        应用已批准且未应用的提案（整批原子；--dry-run 只预演）
   plan proposals [--json]               列出提案状态（只读投影，最新在前）
   plan log [--limit N]                  按变更集 id 聚合事件流（只读审计，不支持回滚）
+  plan review <版本> [--limit N] [--json]
+                                       计划体检 plan-review/v1：把来源覆盖、承诺证明、推进回执、
+                                       体验覆盖与交付审查合成固定阶段信号（只读；注意力不是门禁）
   outcome <提案> [--json]              提案回执 plan-outcome/v1：已应用提案写下的引用现状
                                         （closed / open / unknown、closedBy、依据 revision）与
                                         不可复核命令计数（只读，不写库）
@@ -6009,6 +6014,56 @@ function renderConverge(plan: ConvergePlan): string {
     }
   }
   lines.push(`revision：${plan.revision}（生成于 ${plan.generatedAt}）`);
+  return lines.join('\n');
+}
+
+/** 计划体检的人读输出；不在这里重算规则，全部字段来自 plan-review/v1。 */
+function renderPlanReview(review: PlanReview): string {
+  const lines: string[] = [];
+  lines.push(`计划体检：${review.version.name}  (${review.schemaVersion})`);
+  lines.push(`  revision：${review.revision}  状态：${review.version.status}`);
+  lines.push(
+    `  信号：${review.counts.total} 条（blocking ${review.counts.blocking} / warning ${
+      review.counts.warning
+    } / info ${review.counts.info}）${review.truncated ? '  （存在截断）' : ''}`,
+  );
+  if (review.empty) lines.push('  （空态：没有会导致计划修订的信号）');
+
+  for (const stage of review.stages) {
+    lines.push('');
+    lines.push(
+      `[${stage.stage}] ${stage.kept}/${stage.total} 条 · ${stage.projection}${
+        stage.sourceTruncated ? '（来源已截断）' : ''
+      }`,
+    );
+    if (stage.total === 0) {
+      lines.push('  （无）');
+      continue;
+    }
+    if (stage.truncated) {
+      lines.push(`  已截断：只显示前 ${stage.limit} 条，完整 ${stage.total} 条`);
+    }
+    for (const action of stage.actions) {
+      lines.push(`  [${action.severity}] ${action.code}  ref=${action.refId}`);
+      lines.push(`      为什么：${action.why}`);
+      if (action.command !== null) lines.push(`      命令：${action.command}`);
+      else lines.push(`      TODO：${action.todo ?? '来源没有给出关闭方式'}`);
+      if (action.refs.length > 0) lines.push(`      引用：${action.refs.join('、')}`);
+    }
+  }
+
+  lines.push('');
+  if (review.unknowns.length === 0) {
+    lines.push('未知：（无）');
+  } else {
+    lines.push(`未知：${review.unknowns.length} 类`);
+    for (const unknown of review.unknowns) {
+      lines.push(`  - [${unknown.stage}] ${unknown.code} ×${unknown.count}：${unknown.message}`);
+      if (unknown.refs.length > 0) lines.push(`      refs：${unknown.refs.join('、')}`);
+    }
+  }
+  lines.push(`边界：${review.boundary}`);
+  lines.push(`revision：${review.revision}（生成于 ${review.generatedAt}）`);
   return lines.join('\n');
 }
 
@@ -15471,6 +15526,47 @@ const handlers: Record<string, Handler> = {
       .map(({ types, ...group }) => ({ ...group, types: [...types].sort() }))
       .sort((a, b) => b.endRevision - a.endRevision);
     print(output);
+  },
+
+  /**
+   * 计划体检：plan-review/v1，只读投影。
+   *
+   * 每阶段只消费一个既有投影；不写 state、不产生事件、不改 revision，
+   * 也不改变 ready / complete / work close / ship。
+   */
+  async 'plan review'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub plan review <版本> [--limit N] [--json]');
+    const { project, state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    if (state.versions[version.id] === undefined) fail(`不是版本：${ref}`);
+    let limit: number | undefined;
+    if (args.flags['limit'] !== undefined) {
+      const parsed = flagNumber(args.flags, 'limit');
+      if (parsed === undefined || !Number.isInteger(parsed) || parsed < 1) {
+        fail('--limit 必须是正整数');
+      }
+      limit = parsed;
+    }
+    const scenarios = await ctx.client.listExperienceScenarios(project.id);
+    if (!Array.isArray(scenarios)) fail('体验场景响应不是数组：拒绝当作空场景');
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    let review: PlanReview;
+    try {
+      review = buildPlanReview(state, version.id, {
+        generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
+        scenarios,
+        ...(versionQa.length === 0 ? {} : { versionQa }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(review);
+      return;
+    }
+    process.stdout.write(`${renderPlanReview(review)}\n`);
   },
 
   /**
