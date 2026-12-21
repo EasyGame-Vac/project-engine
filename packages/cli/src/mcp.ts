@@ -1240,11 +1240,12 @@ const ROUND_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
 ];
 
 const NEXT_CASE_NAME = 'next_case';
+const CASE_NARRATIVE_NAME = 'case_narrative';
 
 /**
  * 判断案件工具：只读。不带 target 时与 CLI `rdhub case` 共用 core 的 nextCase；
  * 带 target 时走 core 的通用案件入口 buildCase（提案目标与 CLI 同口径）。
- * 只返回材料与选项，不提供批准、驳回、应用或叙事写入口。
+ * case_narrative 只校验 Agent 写的叙事，不保存、不裁决。
  */
 const CASE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
   {
@@ -1266,6 +1267,34 @@ const CASE_TOOL_DEFINITIONS: readonly AgentToolDefinition[] = [
           description: '可选版本 id 或唯一名称；只在没有 target 时参与下一条选择。',
         },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: CASE_NARRATIVE_NAME,
+    description:
+      '校验 Agent 写出的案件叙事 case-narrative/v1（只读）：target / version 与 next_case 同口径定位案件，narrative 对象逐句引用本案事实 id。合法时返回报告（claims 带命中引用、warning、unknowns）与 rejectedCites=[]；坏叙事整份拒绝，错误 details.rejected 逐条列出不存在的事实引用（details.reason=unknown_cite、details.path 指向首个位置）。不保存叙事、不写库、不产生事件、不改 revision；不批准、不驳回、不应用、不裁决。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          minLength: 1,
+          description:
+            '可选案件目标：提案 id / planId、问询 id、发现 id、决定 id 或回合目标；与 next_case 同口径。',
+        },
+        version: {
+          type: 'string',
+          minLength: 1,
+          description: '可选版本 id 或唯一名称；只在没有 target 时参与下一条选择。',
+        },
+        narrative: {
+          type: 'object',
+          description:
+            'case-narrative/v1 对象：{ schemaVersion, claims: [{ text, cites }], recommendedOptionKey?, unknowns? }；每条 cite 必须命中同一案件的事实 id。',
+        },
+      },
+      required: ['narrative'],
       additionalProperties: false,
     },
   },

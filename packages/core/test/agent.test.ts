@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   AGENT_TOOL_SCHEMA_VERSION,
+  CASE_NARRATIVE_SCHEMA_VERSION,
   HANDOFF_SCHEMA_VERSION,
   INCEPTION_CONTEXT_SCHEMA_VERSION,
   INCEPTION_DRAFT_SCHEMA_VERSION,
@@ -19,13 +20,16 @@ import {
   buildWorkBrief,
   buildWorkContract,
   callAgentTool,
+  caseFactIds,
   listAgentTools,
+  nextCase,
   projectChanges,
   projectProposals,
   replanSignalRef,
   type AgentToolBackend,
   type AgentToolDispatchResult,
   type AskInquiryOutput,
+  type CaseNarrativeOutput,
   type CheckPlanOutput,
   type Command,
   type DeclareContractOutput,
@@ -2643,5 +2647,98 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     // 项目状态未被应用：事项名称保持原值。
     expect(svc.state.items[item]?.name).toBe('实现登录');
     expect(projectChanges(svc.state)).toHaveLength(1);
+  });
+});
+
+describe('case_narrative 工具', () => {
+  /** 记录一条待答问询；返回问询 id。 */
+  function recordInquiry(svc: ReturnType<typeof makeService>): string {
+    const event = svc.dispatch({
+      type: 'record_inquiry',
+      scope: 'project',
+      question: '叙事校验用哪个方案？',
+      options: [{ label: '方案 A' }, { label: '方案 B' }],
+      blocking: false,
+    })[0]!;
+    return String(event.payload['inquiryId']);
+  }
+
+  it('合法叙事：返回 case-narrative/v1 报告与命中引用，只读不 dispatch', async () => {
+    const svc = makeService();
+    recordInquiry(svc);
+    const { backend, dispatch } = memoryBackend(svc);
+    const generatedAt = svc.state.project.updatedAt;
+    const judgment = nextCase(svc.state, { generatedAt });
+    const factIds = caseFactIds(judgment);
+    expect(factIds.length).toBeGreaterThan(0);
+    const revision = svc.revision;
+    const before = JSON.stringify(svc.state);
+
+    const output = (await callAgentTool(backend, 'case_narrative', {
+      target: judgment.target!.id,
+      narrative: {
+        schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+        claims: [{ text: '引用本案事实', cites: [factIds[0]!] }],
+      },
+    })) as CaseNarrativeOutput;
+
+    expect(output.schemaVersion).toBe(CASE_NARRATIVE_SCHEMA_VERSION);
+    expect(output.revision).toBe(revision);
+    expect(output.case.target).toEqual(judgment.target);
+    expect(output.claims).toEqual([
+      { index: 0, text: '引用本案事实', cites: [factIds[0]!] },
+    ]);
+    expect(output.warning).toBeNull();
+    expect(output.rejectedCites).toEqual([]);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(JSON.stringify(svc.state)).toBe(before);
+  });
+
+  it('坏叙事整份拒绝：details.rejected 逐条列出未知引用，不写库', async () => {
+    const svc = makeService();
+    recordInquiry(svc);
+    const { backend, dispatch } = memoryBackend(svc);
+    const revision = svc.revision;
+
+    const error = await catchDomainError(() =>
+      callAgentTool(backend, 'case_narrative', {
+        narrative: {
+          schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+          claims: [
+            { text: '第一条', cites: ['command:9:missing'] },
+            { text: '第二条', cites: ['agenda:nope'] },
+          ],
+        },
+      }),
+    );
+
+    expect(error.code).toBe('INVALID_ARGUMENT');
+    expect(error.details['reason']).toBe('unknown_cite');
+    expect(error.details['path']).toBe('$.claims[0].cites[0]');
+    expect(error.details['rejected']).toEqual([
+      { path: '$.claims[0].cites[0]', cite: 'command:9:missing' },
+      { path: '$.claims[1].cites[0]', cite: 'agenda:nope' },
+    ]);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+  });
+
+  it('未知 target 保持 NODE_NOT_FOUND，不伪造案件', async () => {
+    const svc = makeService();
+    const { backend, dispatch } = memoryBackend(svc);
+
+    const error = await catchDomainError(() =>
+      callAgentTool(backend, 'case_narrative', {
+        target: '不存在',
+        narrative: {
+          schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+          claims: [{ text: '引用', cites: ['proposal:missing'] }],
+        },
+      }),
+    );
+
+    expect(error.code).toBe('NODE_NOT_FOUND');
+    expect(dispatch).not.toHaveBeenCalled();
   });
 });

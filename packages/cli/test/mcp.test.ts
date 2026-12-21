@@ -4,6 +4,7 @@ import {
   ANSWER_DRAFT_SCHEMA_VERSION,
   ASK_FACT_SECTION_IDS,
   CAPTURE_DRAFT_SCHEMA_VERSION,
+  CASE_NARRATIVE_SCHEMA_VERSION,
   CHALLENGE_CONTEXT_SCHEMA_VERSION,
   CHALLENGE_DRAFT_OPERATION_LIMIT,
   CHALLENGE_DRAFT_SCHEMA_VERSION,
@@ -61,6 +62,7 @@ import {
   buildSourceContext,
   buildVerificationContext,
   buildWorkAssignment,
+  caseFactIds,
   createSequentialIds,
   createSteppingClock,
   findProposal,
@@ -73,6 +75,7 @@ import {
   roundStart,
   type AgentToolBackend,
   type AgentToolDispatchResult,
+  type Case,
   type Command,
   type ExperienceScenarioInput,
   type PlanReviewAction,
@@ -383,7 +386,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定六十二个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定六十三个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -457,6 +460,7 @@ describe('MCP stdio 协议帧', () => {
       'propose_round_close',
       'propose_round_finish',
       'next_case',
+      'case_narrative',
     ]);
     // 只有读取 / 提案入口：不暴露完成、批准、应用、裁决或删除工具。
     expect(
@@ -588,11 +592,21 @@ describe('MCP stdio 协议帧', () => {
     expect(
       Object.keys((nextCaseTool['inputSchema'] as { properties: object }).properties),
     ).toEqual(['target', 'version']);
-    // 只注册读入口：没有批准 / 驳回 / 应用案件或写叙事的工具。
+    const caseNarrativeTool = tools.find((tool) => tool['name'] === 'case_narrative')!;
+    expect(caseNarrativeTool['description']).toContain('只读');
+    expect(caseNarrativeTool['description']).toContain('不保存叙事');
+    expect(caseNarrativeTool['description']).toContain('不批准');
+    expect(caseNarrativeTool['description']).toContain('不驳回');
+    expect(caseNarrativeTool['description']).toContain('不应用');
+    expect(caseNarrativeTool['description']).toContain('不裁决');
+    expect(
+      Object.keys((caseNarrativeTool['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['target', 'version', 'narrative']);
+    // 只注册读 / 校验入口：没有批准 / 驳回 / 应用案件的工具。
     expect(
       tools
         .map((tool) => String(tool['name']))
-        .filter((name) => /^(approve|reject|apply)_case$|case_narrative/.test(name)),
+        .filter((name) => /^(approve|reject|apply)_case$/.test(name)),
     ).toEqual([]);
     const challengeContext = tools.find((tool) => tool['name'] === 'challenge_context')!;
     expect(challengeContext['description']).toContain('只读');
@@ -6598,6 +6612,125 @@ describe('next_case（只读判断案件）', () => {
       id: 1,
       error: { code: JSON_RPC_ERROR_CODES.invalidParams },
     });
+  });
+});
+
+describe('case_narrative（只读叙事校验）', () => {
+  /** 记录一条待答问询；返回问询 id。 */
+  function recordInquiry(svc: ReturnType<typeof makeProject>['svc']): string {
+    const event = svc.dispatch({
+      type: 'record_inquiry',
+      scope: 'project',
+      question: '叙事校验用哪个方案？',
+      options: [{ label: '方案 A' }, { label: '方案 B' }],
+      blocking: false,
+    })[0]!;
+    return String(event.payload['inquiryId']);
+  }
+
+  it('Demo：next_case → 坏引用整份拒绝 → 修正后通过；案件侧 revision 不变', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const inquiryId = recordInquiry(svc);
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const casePayload = toolPayload(
+      await callToolFrame(session, 'next_case', { target: inquiryId }, 1),
+    );
+    expect(casePayload.isError).toBe(false);
+    const factIds = caseFactIds(casePayload.parsed as unknown as Case);
+    expect(factIds.length).toBeGreaterThan(0);
+
+    const rejected = toolPayload(
+      await callToolFrame(
+        session,
+        'case_narrative',
+        {
+          target: inquiryId,
+          narrative: {
+            schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+            claims: [{ text: '引用不存在', cites: ['command:9:missing', 'agenda:nope'] }],
+          },
+        },
+        2,
+      ),
+    );
+    expect(rejected.isError).toBe(true);
+    expect(rejected.parsed['code']).toBe('INVALID_ARGUMENT');
+    const details = rejected.parsed['details'] as Record<string, unknown>;
+    expect(details['reason']).toBe('unknown_cite');
+    expect(details['path']).toBe('$.claims[0].cites[0]');
+    expect(details['rejected']).toEqual([
+      { path: '$.claims[0].cites[0]', cite: 'command:9:missing' },
+      { path: '$.claims[0].cites[1]', cite: 'agenda:nope' },
+    ]);
+
+    const passed = toolPayload(
+      await callToolFrame(
+        session,
+        'case_narrative',
+        {
+          target: inquiryId,
+          narrative: {
+            schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+            claims: [{ text: '引用本案事实', cites: [factIds[0]!] }],
+          },
+        },
+        3,
+      ),
+    );
+    expect(passed.isError).toBe(false);
+    expect(passed.parsed['schemaVersion']).toBe(CASE_NARRATIVE_SCHEMA_VERSION);
+    expect(passed.parsed['notice']).toBe('论证是材料，不是裁决');
+    expect(passed.parsed['claims']).toEqual([
+      { index: 0, text: '引用本案事实', cites: [factIds[0]!] },
+    ]);
+    expect(passed.parsed['warning']).toBeNull();
+    expect(passed.parsed['rejectedCites']).toEqual([]);
+    expect(passed.parsed['revision']).toBe(revision);
+    expect(passed.parsed['case']).toMatchObject({
+      target: { kind: 'inquiry', id: inquiryId },
+      status: 'ready',
+    });
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('未知 target 返回 NODE_NOT_FOUND；缺少 narrative 是协议错误', async () => {
+    const { backend, dispatch } = makeProject();
+    const session = createMcpSession(backend);
+
+    const unknownTarget = toolPayload(
+      await callToolFrame(
+        session,
+        'case_narrative',
+        {
+          target: '不存在',
+          narrative: {
+            schemaVersion: CASE_NARRATIVE_SCHEMA_VERSION,
+            claims: [{ text: '引用', cites: ['proposal:missing'] }],
+          },
+        },
+        1,
+      ),
+    );
+    expect(unknownTarget.isError).toBe(true);
+    expect(unknownTarget.parsed['code']).toBe('NODE_NOT_FOUND');
+
+    const missingNarrative = await session.handleMessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'case_narrative', arguments: {} },
+    });
+    expect(missingNarrative).toMatchObject({
+      id: 2,
+      error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+    });
+    expect(dispatch).not.toHaveBeenCalled();
   });
 });
 

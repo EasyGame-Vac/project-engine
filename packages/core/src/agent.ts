@@ -1,5 +1,13 @@
 import { buildWorkBrief, containingVersionId, type WorkBrief } from './brief.js';
 import {
+  buildCase,
+  buildCaseNarrative,
+  nextCase,
+  type Case,
+  type CaseNarrativeRejectedCite,
+  type CaseNarrativeReport,
+} from './case.js';
+import {
   CHALLENGE_DRAFT_OPERATION_LIMIT,
   CHALLENGE_DRAFT_SCHEMA_VERSION,
   assertChallengeDraftReferences,
@@ -517,6 +525,7 @@ const PLAN_REVIEW_NAME = 'plan_review';
 const PROPOSE_REPLAN_NAME = 'propose_replan';
 const INCEPTION_CONTEXT_NAME = 'inception_context';
 const PROPOSE_INCEPTION_NAME = 'propose_inception';
+const CASE_NARRATIVE_NAME = 'case_narrative';
 
 const NEXT_WORK_DEFAULT_LIMIT = 10;
 const NEXT_WORK_MAX_LIMIT = 50;
@@ -3535,6 +3544,72 @@ async function proposeInception(
 }
 
 /**
+ * case_narrative 的只读输出：顶层就是 case-narrative/v1 报告字段，
+ * 另加案件定位与 revision；不包含任何裁决字段。
+ */
+export interface CaseNarrativeOutput extends CaseNarrativeReport {
+  /** 校验时的项目 revision；只读，不随叙事改变。 */
+  revision: number;
+  /** 被校验案件的定位信息。 */
+  case: {
+    schemaVersion: Case['schemaVersion'];
+    target: Case['target'];
+    status: Case['status'];
+  };
+  /** 校验通过时恒为空；坏叙事的逐条拒绝在 DomainError.details.rejected。 */
+  rejectedCites: CaseNarrativeRejectedCite[];
+}
+
+/**
+ * 校验 Agent 写出的 case-narrative/v1：只读 getState，定位案件后交给
+ * buildCaseNarrative。
+ *
+ * 与 next_case 同口径：target 优先（buildCase），否则 nextCase（version 可选）。
+ * 纯投影：不 dispatch、不写事件、不改 revision，也不保存叙事；坏叙事整份拒绝。
+ */
+export async function caseNarrativeTool(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<CaseNarrativeOutput> {
+  const tool = CASE_NARRATIVE_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['target', 'version', 'narrative'], tool);
+
+  const target =
+    args['target'] === undefined
+      ? undefined
+      : requireNonEmptyString(args['target'], 'target', tool);
+  const version =
+    args['version'] === undefined
+      ? undefined
+      : requireNonEmptyString(args['version'], 'version', tool);
+  if (args['narrative'] === undefined) {
+    throw new DomainError('INVALID_ARGUMENT', 'narrative 必填', { tool, field: 'narrative' });
+  }
+
+  const state = await backend.getState();
+  const judgment =
+    target !== undefined
+      ? buildCase(state, target, { generatedAt: state.project.updatedAt })
+      : nextCase(state, {
+          generatedAt: state.project.updatedAt,
+          ...(version === undefined ? {} : { version }),
+        });
+
+  const report = buildCaseNarrative(judgment, args['narrative']);
+  return {
+    ...report,
+    revision: state.project.revision,
+    case: {
+      schemaVersion: judgment.schemaVersion,
+      target: judgment.target,
+      status: judgment.status,
+    },
+    rejectedCites: [],
+  };
+}
+
+/**
  * 调用 Agent 工具：领域拒绝以 DomainError 抛出，由协议层转成工具错误内容。
  */
 export async function callAgentTool(
@@ -3601,6 +3676,8 @@ export async function callAgentTool(
       return inceptionContext(backend, input);
     case PROPOSE_INCEPTION_NAME:
       return proposeInception(backend, input);
+    case CASE_NARRATIVE_NAME:
+      return caseNarrativeTool(backend, input);
     default:
       throw new DomainError('INVALID_ARGUMENT', `未知工具：${name}`, { tool: name });
   }
