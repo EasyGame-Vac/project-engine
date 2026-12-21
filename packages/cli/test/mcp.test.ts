@@ -29,6 +29,8 @@ import {
   REALITY_DRAFT_SCHEMA_VERSION,
   ProjectService,
   REQUIREMENT_DRAFT_SCHEMA_VERSION,
+  SOURCE_CONTEXT_SCHEMA_VERSION,
+  SOURCE_DRAFT_SCHEMA_VERSION,
   SUBMISSION_SCHEMA_VERSION,
   VERIFICATION_DRAFT_SCHEMA_VERSION,
   askFactIds,
@@ -50,6 +52,7 @@ import {
   buildRequirementContext,
   buildRound,
   buildScope,
+  buildSourceContext,
   buildVerificationContext,
   buildWorkAssignment,
   createSequentialIds,
@@ -407,6 +410,8 @@ describe('MCP stdio 协议帧', () => {
       'shift_context',
       'propose_shift',
       'shift_report',
+      'source_context',
+      'propose_source',
       'get_scope_context',
       'record_scope_decision',
       'review_draft',
@@ -642,6 +647,25 @@ describe('MCP stdio 协议帧', () => {
     expect(
       tools.map((tool) => String(tool['name'])).filter((name) => name.includes('parallel')),
     ).toEqual(['parallel_context', 'propose_parallel']);
+    const sourceContext = tools.find((tool) => tool['name'] === 'source_context')!;
+    expect(sourceContext['description']).toContain('只读');
+    expect(sourceContext['description']).toContain('不写库');
+    expect(sourceContext['description']).toContain('buildSourceContext');
+    expect(
+      Object.keys((sourceContext['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['version', 'limit']);
+    const proposeSource = tools.find((tool) => tool['name'] === 'propose_source')!;
+    expect(proposeSource['description']).toContain('record_proposal');
+    expect(proposeSource['description']).toContain('只成案');
+    expect(proposeSource['description']).toContain('不批准');
+    expect(proposeSource['description']).toContain('不应用');
+    expect(
+      Object.keys((proposeSource['inputSchema'] as { properties: object }).properties),
+    ).toEqual(['draft', 'dryRun']);
+    // 只注册读 / 提案入口：没有批准、应用、完成 / 取消 / 删除入口。
+    expect(
+      tools.map((tool) => String(tool['name'])).filter((name) => name.includes('source')),
+    ).toEqual(['source_context', 'propose_source']);
   });
 
   it('judge_item 与 core buildJudgment 同源：非 review 明确 null，review 给出请求且只读', async () => {
@@ -6543,5 +6567,287 @@ describe('next_case（只读判断案件）', () => {
       id: 1,
       error: { code: JSON_RPC_ERROR_CODES.invalidParams },
     });
+  });
+});
+
+describe('MCP 来源工具', () => {
+  function recordSource(svc: ProjectService, title: string) {
+    const events = svc.dispatch({
+      type: 'record_source',
+      title,
+      text: [
+        `第一段：${'甲'.repeat(1200)}`,
+        `第二段：${'乙'.repeat(1200)}`,
+        `第三段：${'丙'.repeat(1200)}`,
+      ].join('\n\n'),
+    });
+    const sourceId = String(
+      events.find((event) => event.type === 'source.recorded')!.payload['sourceId'],
+    );
+    return {
+      sourceId,
+      refs: [1, 2, 3].map((index) => `source:${sourceId}:c${index}`),
+    };
+  }
+
+  it('source_context 与 buildSourceContext 同源：只读，limit 截断保留全量计数，错误码同源', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const versionId = svc.rootId;
+    recordSource(svc, '登录 PRD');
+    recordSource(svc, '登录 PRD 2');
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildSourceContext(svc.state, versionId, {
+          generatedAt: svc.state.project.updatedAt,
+        }),
+      ),
+    ) as Record<string, unknown>;
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'source_context', { version: versionId }, 1),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toEqual(expected);
+    expect(payload.parsed['schemaVersion']).toBe(SOURCE_CONTEXT_SCHEMA_VERSION);
+    expect(payload.parsed['baseRevision']).toBe(revision);
+    expect(payload.parsed['sources']).toHaveLength(2);
+    expect(payload.parsed['facts']).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: 'source' }),
+        expect.objectContaining({ kind: 'clause' }),
+      ]),
+    );
+    expect((payload.parsed['draft'] as { schemaVersion: string }).schemaVersion).toBe(
+      SOURCE_DRAFT_SCHEMA_VERSION,
+    );
+
+    const limited = toolPayload(
+      await callToolFrame(session, 'source_context', { version: versionId, limit: 1 }, 2),
+    );
+    expect(limited.isError).toBe(false);
+    expect(limited.parsed['sources']).toHaveLength(1);
+    expect(limited.parsed['counts']).toMatchObject({ sources: { total: 2, kept: 1 } });
+    expect(limited.parsed['truncation']).toMatchObject({
+      sources: { total: 2, kept: 1, limit: 1, truncated: true },
+    });
+    expect(limited.parsed['draft']).toEqual(payload.parsed['draft']);
+
+    for (const [id, args] of [
+      [3, {}],
+      [4, { version: versionId, limit: 0 }],
+      [5, { version: versionId, approve: true }],
+    ] as const) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'source_context', arguments: args },
+      });
+      expect(response).toMatchObject({
+        id,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+
+    const missing = toolPayload(
+      await callToolFrame(session, 'source_context', { version: '不存在' }, 6),
+    );
+    expect(missing.isError).toBe(true);
+    expect(missing.parsed['code']).toBe('NODE_NOT_FOUND');
+    expect(typeof missing.parsed['message']).toBe('string');
+    expect(typeof missing.parsed['details']).toBe('object');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('Demo：MCP source_context → propose_source 只落一条待批提案，plan 侧可见且未应用', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const versionId = svc.rootId;
+    const { sourceId, refs } = recordSource(svc, '登录 PRD');
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const context = toolPayload(
+      await callToolFrame(session, 'source_context', { version: versionId }, 1),
+    );
+    expect(context.isError).toBe(false);
+    expect(
+      (context.parsed['sources'] as Array<{ chunks: Array<{ ref: string }> }>)[0]!.chunks.map(
+        (chunk) => chunk.ref,
+      ),
+    ).toEqual(refs);
+    expect((context.parsed['facts'] as Array<{ ref: string }>).map((fact) => fact.ref)).toEqual(
+      expect.arrayContaining([`source:${sourceId}`, 'clause:delivery']),
+    );
+
+    const draft = {
+      schemaVersion: SOURCE_DRAFT_SCHEMA_VERSION,
+      version: versionId,
+      baseRevision: context.parsed['baseRevision'],
+      reason: '从来源提取问题与边界',
+      operations: [
+        {
+          type: 'record_requirement',
+          kind: 'problem',
+          text: '玩家不知道怎么开始登录',
+          sourceRefs: [refs[0]!],
+        },
+        {
+          type: 'record_requirement',
+          kind: 'boundary',
+          text: '本版不做第三方登录',
+          sourceRefs: [refs[2]!],
+          refs: ['clause:delivery'],
+        },
+      ],
+    };
+
+    const dry = toolPayload(
+      await callToolFrame(session, 'propose_source', { draft, dryRun: true }, 2),
+    );
+    expect(dry.isError).toBe(false);
+    expect(dry.parsed).toMatchObject({
+      proposalOnly: true,
+      dryRun: true,
+      baselineRevision: revision,
+      versionId,
+      operations: 2,
+      blocking: 0,
+      warning: 0,
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const written = toolPayload(
+      await callToolFrame(session, 'propose_source', { draft }, 3),
+    );
+    expect(written.isError).toBe(false);
+    expect(written.parsed).toMatchObject({
+      proposalOnly: true,
+      dryRun: false,
+      baselineRevision: revision,
+      versionId,
+      operations: 2,
+      blocking: 0,
+      warning: 0,
+      revision: revision + 1,
+    });
+    expect(written.parsed['eventIds']).toHaveLength(1);
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.map((command) => command.type)).toEqual([
+      'record_requirement',
+      'record_requirement',
+    ]);
+    expect(dispatch.mock.calls[0]![1]).toBe(revision);
+
+    // 只成案：内嵌命令未执行，只追加 plan.proposed；plan 侧可见待批提案。
+    expect(svc.revision).toBe(revision + 1);
+    expect(svc.state.events.length).toBe(eventCount + 1);
+    expect(svc.state.events.at(-1)!.type).toBe('plan.proposed');
+    expect(svc.state.events.filter((event) => event.type === 'requirement.recorded')).toHaveLength(
+      0,
+    );
+    expect(svc.state.events.filter((event) => event.type === 'plan.approved')).toHaveLength(0);
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: written.parsed['proposalId'], planId: written.parsed['planId'], status: 'proposed' },
+    ]);
+  });
+
+  it('propose_source：基线过期 / 未知引用 / 非白名单 / blocking 返回 code+message+details，且不写库', async () => {
+    const { svc, backend, dispatch } = makeProject();
+    const versionId = svc.rootId;
+    const { refs } = recordSource(svc, '登录 PRD');
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const baseDraft = (operations: unknown[], overrides: Record<string, unknown> = {}) => ({
+      schemaVersion: SOURCE_DRAFT_SCHEMA_VERSION,
+      version: versionId,
+      baseRevision: revision,
+      reason: '校验来源草案',
+      operations,
+      ...overrides,
+    });
+    const problemOp = (overrides: Record<string, unknown> = {}) => ({
+      type: 'record_requirement',
+      kind: 'problem',
+      text: '问题',
+      sourceRefs: [refs[0]!],
+      ...overrides,
+    });
+
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['stale', baseDraft([problemOp()], { baseRevision: revision - 1 }), 'VERSION_CONFLICT'],
+      [
+        'unknown-chunk',
+        baseDraft([problemOp({ sourceRefs: ['source:missing:c1'] })]),
+        'INVALID_ARGUMENT',
+      ],
+      ['unknown-fact', baseDraft([problemOp({ refs: ['goal:missing'] })]), 'INVALID_ARGUMENT'],
+      [
+        'non-whitelist',
+        baseDraft([{ type: 'record_goal', kind: 'problem', text: '非白名单', sourceRefs: [refs[0]!] }]),
+        'INVALID_ARGUMENT',
+      ],
+      ['unknown-field', baseDraft([problemOp({ extra: true })]), 'INVALID_ARGUMENT'],
+      [
+        'blocking',
+        baseDraft([problemOp({ supersedes: ['requirement:missing'] })]),
+        'PLAN_CHECK_BLOCKED',
+      ],
+    ];
+    for (const [index, [label, draft, code]] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'propose_source', { draft }, 10 + index),
+      );
+      expect(payload.isError, label).toBe(true);
+      expect(payload.parsed['code'], label).toBe(code);
+      expect(typeof payload.parsed['message'], label).toBe('string');
+      expect(typeof payload.parsed['details'], label).toBe('object');
+    }
+    const blocked = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_source',
+        { draft: baseDraft([problemOp({ supersedes: ['requirement:missing'] })]) },
+        30,
+      ),
+    );
+    expect(
+      (blocked.parsed['details'] as { findings: Array<{ code: string }> }).findings.map(
+        (finding) => finding.code,
+      ),
+    ).toContain('simulation_failed');
+
+    for (const [id, args] of [
+      [31, {}],
+      [32, { draft: baseDraft([problemOp()]), dryRun: 'yes' }],
+      [33, { draft: baseDraft([problemOp()]), apply: true }],
+    ] as const) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'propose_source', arguments: args },
+      });
+      expect(response).toMatchObject({
+        id,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
   });
 });

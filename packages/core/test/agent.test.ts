@@ -4,9 +4,12 @@ import {
   HANDOFF_SCHEMA_VERSION,
   MEMORY_DRAFT_SCHEMA_VERSION,
   PROPOSAL_COMMAND_LIMIT,
+  SOURCE_CONTEXT_SCHEMA_VERSION,
+  SOURCE_DRAFT_SCHEMA_VERSION,
   DomainError,
   ProjectService,
   buildMemoryReview,
+  buildSourceContext,
   buildWorkBrief,
   buildWorkContract,
   callAgentTool,
@@ -24,11 +27,13 @@ import {
   type NextWorkOutput,
   type ProposeMemoryOutput,
   type ProposePlanOutput,
+  type ProposeSourceOutput,
   type ProjectContextOutput,
   type ProjectState,
   type RecordChangeOutput,
   type RecordEvidenceOutput,
   type RecordProgressOutput,
+  type SourceContext,
 } from '../src/index.js';
 import { addNode, completeLeaf, makeService } from './helpers.js';
 
@@ -117,6 +122,8 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       'shift_context',
       'propose_shift',
       'shift_report',
+      'source_context',
+      'propose_source',
     ]);
     const names = new Set(first.map((tool) => tool.name));
     for (const forbidden of [
@@ -191,6 +198,22 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     expect(proposeParallel.description).toContain('不批准');
     expect(proposeParallel.description).toContain('不应用');
     expect(proposeParallel.inputSchema['required']).toEqual(['draft']);
+    const sourceContext = first.find((tool) => tool.name === 'source_context')!;
+    expect(sourceContext.description).toContain('只读');
+    expect(sourceContext.description).toContain('不写库');
+    expect(sourceContext.inputSchema['required']).toEqual(['version']);
+    expect(
+      Object.keys(sourceContext.inputSchema['properties'] as Record<string, unknown>),
+    ).toEqual(['version', 'limit']);
+    const proposeSource = first.find((tool) => tool.name === 'propose_source')!;
+    expect(proposeSource.description).toContain('只成案');
+    expect(proposeSource.description).toContain('不批准');
+    expect(proposeSource.description).toContain('不应用');
+    expect(proposeSource.description).toContain('record_requirement');
+    expect(proposeSource.inputSchema['required']).toEqual(['draft']);
+    expect(
+      Object.keys(proposeSource.inputSchema['properties'] as Record<string, unknown>),
+    ).toEqual(['draft', 'dryRun']);
   });
 
   it('get_project_context 输出项目名、revision 与既有 handoff/v1 投影，同输入稳定', async () => {
@@ -1671,6 +1694,286 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
 
     expect(dispatch).not.toHaveBeenCalled();
     expect(svc.revision).toBe(before);
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  it('source_context 与 buildSourceContext 同源：只读，limit 截断保留全量计数，错误码同源', async () => {
+    const svc = makeService('来源上下文');
+    const version = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+    const recordSource = (title: string) =>
+      svc.dispatch({
+        type: 'record_source',
+        title,
+        text: [
+          `第一段：${'甲'.repeat(1200)}`,
+          `第二段：${'乙'.repeat(1200)}`,
+          `第三段：${'丙'.repeat(1200)}`,
+        ].join('\n\n'),
+      });
+    recordSource('登录 PRD');
+    recordSource('登录 PRD 2');
+    const { backend, dispatch } = memoryBackend(svc);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildSourceContext(svc.state, version, {
+          generatedAt: svc.state.project.updatedAt,
+        }),
+      ),
+    ) as Record<string, unknown>;
+
+    const output = (await callAgentTool(backend, 'source_context', {
+      version,
+    })) as SourceContext;
+    expect(JSON.parse(JSON.stringify(output))).toEqual(expected);
+    expect(output.schemaVersion).toBe(SOURCE_CONTEXT_SCHEMA_VERSION);
+    expect(output.baseRevision).toBe(revision);
+    expect(output.sources).toHaveLength(2);
+    expect(output.sources[0]!.chunks).toHaveLength(3);
+    expect(output.sources[0]!.chunks.map((chunk) => chunk.ref)).toEqual([
+      `source:${output.sources[0]!.sourceId}:c1`,
+      `source:${output.sources[0]!.sourceId}:c2`,
+      `source:${output.sources[0]!.sourceId}:c3`,
+    ]);
+    expect(output.facts.some((fact) => fact.kind === 'source')).toBe(true);
+    expect(output.facts.some((fact) => fact.kind === 'clause')).toBe(true);
+    expect(output.draft.schemaVersion).toBe(SOURCE_DRAFT_SCHEMA_VERSION);
+
+    const limited = (await callAgentTool(backend, 'source_context', {
+      version,
+      limit: 1,
+    })) as SourceContext;
+    expect(limited.sources).toHaveLength(1);
+    expect(limited.counts.sources).toMatchObject({ total: 2, kept: 1 });
+    expect(limited.truncation.sources).toMatchObject({
+      total: 2,
+      kept: 1,
+      limit: 1,
+      truncated: true,
+    });
+    expect(limited.draft).toEqual(output.draft);
+
+    const missing = await catchDomainError(() =>
+      callAgentTool(backend, 'source_context', { version: '不存在' }),
+    );
+    expect(missing.code).toBe('NODE_NOT_FOUND');
+    const badLimit = await catchDomainError(() =>
+      callAgentTool(backend, 'source_context', { version, limit: 0 }),
+    );
+    expect(badLimit.code).toBe('INVALID_ARGUMENT');
+    const extra = await catchDomainError(() =>
+      callAgentTool(backend, 'source_context', { version, approve: true }),
+    );
+    expect(extra.code).toBe('INVALID_ARGUMENT');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+  });
+
+  it('Demo：source_context → propose_source 只落一条待批提案，plan 侧可见且未应用', async () => {
+    const svc = makeService('来源提案 Demo');
+    const version = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+    const events = svc.dispatch({
+      type: 'record_source',
+      title: '登录 PRD',
+      text: [
+        `第一段：${'甲'.repeat(1200)}`,
+        `第二段：${'乙'.repeat(1200)}`,
+        `第三段：${'丙'.repeat(1200)}`,
+      ].join('\n\n'),
+    });
+    const sourceId = String(
+      events.find((event) => event.type === 'source.recorded')!.payload['sourceId'],
+    );
+    const refs = [1, 2, 3].map((index) => `source:${sourceId}:c${index}`);
+    const { backend, dispatch } = memoryBackend(svc);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const context = (await callAgentTool(backend, 'source_context', {
+      version,
+    })) as SourceContext;
+    expect(context.sources[0]!.chunks.map((chunk) => chunk.ref)).toEqual(refs);
+    expect(context.facts.map((fact) => fact.ref)).toContain('clause:delivery');
+    expect(context.facts.map((fact) => fact.ref)).toContain(`source:${sourceId}`);
+
+    const draft = {
+      schemaVersion: SOURCE_DRAFT_SCHEMA_VERSION,
+      version,
+      baseRevision: context.baseRevision,
+      reason: '从来源提取问题与边界',
+      operations: [
+        {
+          type: 'record_requirement',
+          kind: 'problem',
+          text: '玩家不知道怎么开始登录',
+          sourceRefs: [refs[0]!],
+        },
+        {
+          type: 'record_requirement',
+          kind: 'boundary',
+          text: '本版不做第三方登录',
+          sourceRefs: [refs[2]!],
+          refs: ['clause:delivery'],
+        },
+      ],
+    };
+
+    const dry = (await callAgentTool(backend, 'propose_source', {
+      draft,
+      dryRun: true,
+    })) as ProposeSourceOutput;
+    expect(dry).toMatchObject({
+      proposalOnly: true,
+      dryRun: true,
+      baselineRevision: revision,
+      versionId: version,
+      operations: 2,
+      blocking: 0,
+      warning: 0,
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const written = (await callAgentTool(backend, 'propose_source', {
+      draft,
+    })) as ProposeSourceOutput;
+    expect(written).toMatchObject({
+      proposalOnly: true,
+      dryRun: false,
+      baselineRevision: revision,
+      versionId: version,
+      operations: 2,
+      blocking: 0,
+      warning: 0,
+      revision: revision + 1,
+    });
+    expect(written.eventIds).toHaveLength(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const [command, expectedRevision] = dispatch.mock.calls[0]!;
+    expect(expectedRevision).toBe(revision);
+    expect(command.type).toBe('record_proposal');
+    if (command.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(command.commands.map((entry) => entry.type)).toEqual([
+      'record_requirement',
+      'record_requirement',
+    ]);
+    expect(command.commands[0]).toMatchObject({ refs: [refs[0]!] });
+    expect(command.commands[1]).toMatchObject({ refs: [refs[2]!, 'clause:delivery'] });
+
+    expect(svc.state.events).toHaveLength(eventCount + 1);
+    expect(svc.state.events.at(-1)!.type).toBe('plan.proposed');
+    expect(svc.state.events.some((event) => event.type === 'requirement.recorded')).toBe(false);
+    expect(svc.state.events.some((event) => event.type === 'plan.approved')).toBe(false);
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: written.proposalId, planId: written.planId, status: 'proposed' },
+    ]);
+  });
+
+  it('propose_source：基线过期 / 未知引用 / 非白名单 / 未知参数 / blocking 都 fail fast 且不 dispatch', async () => {
+    const svc = makeService('来源提案校验');
+    const version = addNode(svc, svc.rootId, 'V1', { type: 'version' });
+    const events = svc.dispatch({
+      type: 'record_source',
+      title: '登录 PRD',
+      text: `第一段：${'甲'.repeat(1200)}`,
+    });
+    const sourceId = String(
+      events.find((event) => event.type === 'source.recorded')!.payload['sourceId'],
+    );
+    const chunkRef = `source:${sourceId}:c1`;
+    const { backend, dispatch } = memoryBackend(svc);
+    const revision = svc.revision;
+    const baseDraft = (operations: unknown[], overrides: Record<string, unknown> = {}) => ({
+      schemaVersion: SOURCE_DRAFT_SCHEMA_VERSION,
+      version,
+      baseRevision: revision,
+      reason: '校验来源草案',
+      operations,
+      ...overrides,
+    });
+    const problemOp = (overrides: Record<string, unknown> = {}) => ({
+      type: 'record_requirement',
+      kind: 'problem',
+      text: '问题',
+      sourceRefs: [chunkRef],
+      ...overrides,
+    });
+
+    const stale = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_source', {
+        draft: baseDraft([problemOp()], { baseRevision: revision - 1 }),
+      }),
+    );
+    expect(stale.code).toBe('VERSION_CONFLICT');
+    expect(stale.details).toMatchObject({
+      baseRevision: revision - 1,
+      currentRevision: revision,
+    });
+
+    const unknownChunk = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_source', {
+        draft: baseDraft([problemOp({ sourceRefs: ['source:missing:c1'] })]),
+      }),
+    );
+    expect(unknownChunk.code).toBe('INVALID_ARGUMENT');
+
+    const unknownFact = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_source', {
+        draft: baseDraft([problemOp({ refs: ['goal:missing'] })]),
+      }),
+    );
+    expect(unknownFact.code).toBe('INVALID_ARGUMENT');
+
+    for (const draft of [
+      baseDraft([{ type: 'record_goal', kind: 'problem', text: '非白名单', sourceRefs: [chunkRef] }]),
+      baseDraft([problemOp({ extra: true })]),
+    ]) {
+      const error = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_source', { draft }),
+      );
+      expect(error.code).toBe('INVALID_ARGUMENT');
+    }
+
+    const missingDraft = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_source', {}),
+    );
+    expect(missingDraft.code).toBe('INVALID_ARGUMENT');
+    const badDryRun = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_source', {
+        draft: baseDraft([problemOp()]),
+        dryRun: 'yes',
+      }),
+    );
+    expect(badDryRun.code).toBe('INVALID_ARGUMENT');
+    const extraArg = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_source', {
+        draft: baseDraft([problemOp()]),
+        apply: true,
+      }),
+    );
+    expect(extraArg.code).toBe('INVALID_ARGUMENT');
+
+    const blocked = await catchDomainError(() =>
+      callAgentTool(backend, 'propose_source', {
+        draft: baseDraft([problemOp({ supersedes: ['requirement:missing'] })]),
+      }),
+    );
+    expect(blocked.code).toBe('PLAN_CHECK_BLOCKED');
+    expect(blocked.details).toMatchObject({
+      versionId: version,
+      blocking: expect.any(Number),
+    });
+    expect(
+      (blocked.details['findings'] as Array<{ code: string }>).map((finding) => finding.code),
+    ).toContain('simulation_failed');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
     expect(projectProposals(svc.state)).toEqual([]);
   });
 
