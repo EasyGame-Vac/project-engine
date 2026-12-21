@@ -1,12 +1,19 @@
 import {
   agendaBundleId,
   buildAgenda,
+  isIrreversibleAgendaCommand,
   type Agenda,
   type AgendaBundle,
   type AgendaRecommendation,
 } from './agenda.js';
 import type { Command } from './commands.js';
 import type { WorkReconcileDeviation } from './contract.js';
+import {
+  DELIVERY_REASON_MAX_LENGTH,
+  deliveryShipStatus,
+  type DeliveryPolicyStatus,
+  type DeliveryShipState,
+} from './delivery.js';
 import {
   DECISION_IRREVERSIBLE_COMMANDS,
   DECISION_REASON_MAX_LENGTH,
@@ -16,6 +23,7 @@ import {
   type DecisionRecord,
   type DecisionResolution,
 } from './decision.js';
+import { ProjectCalculator } from './derived.js';
 import { DomainError } from './errors.js';
 import {
   FINDING_REASON_MAX_LENGTH,
@@ -51,8 +59,27 @@ import {
   type RoundRecord,
   type RoundSection,
 } from './round.js';
+import {
+  RISK_DISPOSITION_DECISIONS,
+  RISK_DISPOSITION_LABELS,
+  RISK_REASON_MAX_LENGTH,
+  currentRiskDisposition,
+  isRiskReviewDate,
+  projectRiskDispositions,
+  riskToday,
+  type RiskDispositionStatus,
+} from './risk.js';
 import { parseWorkPlanId } from './thread.js';
-import type { FindingResolution, ProjectState, ProposalRecord, ProposalStatus } from './types.js';
+import type {
+  DeliveryDecision,
+  FindingResolution,
+  LifecycleStatus,
+  ProjectState,
+  ProposalRecord,
+  ProposalStatus,
+  RiskDispositionDecision,
+  RiskSeverity,
+} from './types.js';
 import {
   buildWorkEpisode,
   draftWorkVerdictPlan,
@@ -116,13 +143,22 @@ export type CaseOptionKey =
   | 'round-close'
   | 'work:accept'
   | 'work:rework'
-  | 'work:redirect';
+  | 'work:redirect'
+  | `dispose:${RiskDispositionDecision}`
+  | `delivery:${DeliveryDecision}`;
 
 /** 案件状态：空队列时显式 empty，不伪造案件。 */
 export type CaseStatus = 'ready' | 'empty';
 
 /** 可成案的目标类型；枚举只追加不修改。 */
-export type CaseTargetKind = 'proposal' | 'inquiry' | 'finding' | 'decision' | 'round';
+export type CaseTargetKind =
+  | 'proposal'
+  | 'inquiry'
+  | 'finding'
+  | 'decision'
+  | 'round'
+  | 'risk'
+  | 'delivery';
 
 /** 固定顺序：只用于稳定输出与错误文案，不表示优先级。 */
 export const CASE_TARGET_KINDS: readonly CaseTargetKind[] = [
@@ -131,6 +167,8 @@ export const CASE_TARGET_KINDS: readonly CaseTargetKind[] = [
   'finding',
   'decision',
   'round',
+  'risk',
+  'delivery',
 ];
 
 /** 案件唯一目标。 */
@@ -418,6 +456,84 @@ export interface CaseRoundSection {
   judgments: CaseRoundJudgmentFact[];
 }
 
+/** 一条风险处置事实：直接来自 risk/v1，不重新解释。 */
+export interface CaseRiskDispositionFact {
+  /** 稳定事实 id：risk-disposition:<eventId>。 */
+  factId: string;
+  decision: RiskDispositionDecision | null;
+  reason: string | null;
+  reviewAt: string | null;
+  /** 相对注入的今天：none / current / expired。 */
+  status: RiskDispositionStatus;
+  projectRevision: number;
+  recordedAt: string;
+  actorId: string;
+  actorType: string;
+}
+
+/** 风险分节：风险实体原样 + 最新处置；处置永远不是关闭。 */
+export interface CaseRiskSection {
+  /** 稳定事实 id：risk:<riskId>。 */
+  factId: string;
+  riskId: string;
+  name: string;
+  goal: string;
+  status: LifecycleStatus;
+  /** 非 completed / cancelled 即开放；直接来自 RiskView。 */
+  open: boolean;
+  /** metadata.severity；缺失或非法为 null，不猜测等级。 */
+  severity: RiskSeverity | null;
+  owner: string | null;
+  mitigation: string | null;
+  relatedItemIds: string[];
+  relatedGoalIds: string[];
+  evidenceCount: number;
+  /** 最新处置事实；没有处置为 null。 */
+  disposition: CaseRiskDispositionFact | null;
+  dispositionStatus: RiskDispositionStatus;
+  dispositionTotal: number;
+  /** 固定 false：处置只记录态度，不关闭风险。 */
+  closesRisk: false;
+  /** 固定 false：案件不提供完成 / 取消入口。 */
+  offersCompletion: false;
+}
+
+/** 一条交付裁决事实：原样来自 delivery/v1，不在这里判断当前 / 过期。 */
+export interface CaseDeliveryDecisionFact {
+  /** 稳定事实 id：delivery-decision:<eventId>。 */
+  factId: string;
+  deliveryId: string | null;
+  decision: DeliveryDecision | null;
+  reason: string | null;
+  reviewedRevision: number | null;
+  projectRevision: number;
+  recordedAt: string;
+  blocking: number | null;
+  warning: number | null;
+  findingKeys: string[] | null;
+}
+
+/** 交付分节：ship 状态与完成策略来自 delivery/v1；裁决不是完成。 */
+export interface CaseDeliverySection {
+  /** 稳定事实 id：delivery:<versionId>。 */
+  factId: string;
+  versionId: string;
+  versionName: string;
+  versionStatus: LifecycleStatus;
+  /** 当前 ship 裁决口径：missing / hold / stale / current。 */
+  shipState: DeliveryShipState;
+  /** ship 是否针对当前 revision 有效。 */
+  shipCurrent: boolean;
+  /** 最新交付裁决；从未记录为 null。 */
+  latest: CaseDeliveryDecisionFact | null;
+  /** 版本完成策略现状：只读，不参与 ship / hold 判定。 */
+  policy: DeliveryPolicyStatus;
+  /** 判断台里该版本的 delivery 条目：严重度与关闭方式原样。 */
+  entries: CaseAgendaEntryFact[];
+  /** 固定 false：裁决只记录决定，不完成版本。 */
+  completesVersion: false;
+}
+
 /** 一个固定选项及其后果。 */
 export interface CaseOption {
   key: CaseOptionKey;
@@ -474,6 +590,8 @@ export interface Case {
   finding: CaseFindingSection | null;
   decision: CaseDecisionSection | null;
   round: CaseRoundSection | null;
+  risk: CaseRiskSection | null;
+  delivery: CaseDeliverySection | null;
   agenda: CaseAgendaSection | null;
   /** 该目标可执行或可打开的全部选项；空队列为空数组。 */
   options: CaseOption[];
@@ -896,6 +1014,8 @@ function caseOfProposal(
     finding: null,
     decision: null,
     round: null,
+    risk: null,
+    delivery: null,
     proposal: {
       factId: proposalFactId(proposal.proposalId),
       proposalId: proposal.proposalId,
@@ -963,6 +1083,8 @@ function emptyCase(
     finding: null,
     decision: null,
     round: null,
+    risk: null,
+    delivery: null,
     agenda: null,
     options: [],
     unknowns: [],
@@ -1059,9 +1181,22 @@ function resolveKindPrefixedTarget(
       }
       throw new DomainError('NODE_NOT_FOUND', `回合目标不存在：${id}`, { roundId: id });
     }
+    case 'risk': {
+      const risk = state.items[id];
+      if (risk === undefined || risk.deletedAt !== null || risk.type !== 'risk') {
+        throw new DomainError('NODE_NOT_FOUND', `风险不存在：${id}`, { riskId: id });
+      }
+      return resolvedTarget({ kind: 'risk', id });
+    }
+    case 'delivery': {
+      const version = state.versions[id];
+      if (version === undefined || version.deletedAt !== null) {
+        throw new DomainError('NODE_NOT_FOUND', `版本不存在：${id}`, { versionId: id });
+      }
+      return resolvedTarget({ kind: 'delivery', id: version.id });
+    }
     case 'item':
     case 'version':
-    case 'risk':
     case 'qa':
     case 'goal':
     case 'system':
@@ -1097,6 +1232,10 @@ function resolveCaseTarget(state: ProjectState, ref: string): ResolvedCaseTarget
   const finding = findFinding(state, target);
   if (finding !== null) {
     matches.push({ ...resolvedTarget({ kind: 'finding', id: finding.findingId }), finding });
+  }
+  const risk = state.items[target];
+  if (risk !== undefined && risk.deletedAt === null && risk.type === 'risk') {
+    matches.push(resolvedTarget({ kind: 'risk', id: risk.id }));
   }
   for (const decision of projectDecisions(state)) {
     if (decision.decisionId !== target) continue;
@@ -1166,7 +1305,10 @@ function caseOfSection(
   target: CaseTarget,
   bundle: AgendaBundle | null,
   section: Partial<
-    Pick<Case, 'proposal' | 'inquiry' | 'finding' | 'decision' | 'round'>
+    Pick<
+      Case,
+      'proposal' | 'inquiry' | 'finding' | 'decision' | 'round' | 'risk' | 'delivery'
+    >
   >,
   options: CaseOption[],
   unknowns: CaseUnknown[],
@@ -1186,6 +1328,8 @@ function caseOfSection(
     finding: null,
     decision: null,
     round: null,
+    risk: null,
+    delivery: null,
     ...section,
     agenda: bundle === null ? null : agendaSection(bundle),
     options,
@@ -1201,13 +1345,22 @@ function agendaBundleForTarget(agenda: Agenda, target: CaseTarget): AgendaBundle
     if (
       (target.kind === 'proposal' ||
         target.kind === 'inquiry' ||
-        target.kind === 'decision') &&
+        target.kind === 'decision' ||
+        target.kind === 'risk') &&
       bundle.target.kind === target.kind &&
       bundle.target.id === target.id
     ) {
       return bundle;
     }
     if (target.kind === 'finding' && bundle.entries.some((entry) => entry.entityId === target.id)) {
+      return bundle;
+    }
+    if (
+      target.kind === 'delivery' &&
+      bundle.target.kind === 'version' &&
+      bundle.target.id === target.id &&
+      bundle.entries.some((entry) => entry.type === 'delivery')
+    ) {
       return bundle;
     }
     if (
@@ -1237,6 +1390,13 @@ function caseTargetOfBundle(bundle: AgendaBundle): CaseTarget | null {
     case 'round': {
       const work = parseWorkPlanId(bundle.target.id);
       return work === null ? null : { kind: 'round', id: work.itemId };
+    }
+    case 'risk':
+      return { kind: 'risk', id: bundle.target.id };
+    case 'version': {
+      // 版本 bundle 只有在带 delivery 条目时才是交付案件；其它版本事实不冒充。
+      const delivery = bundle.entries.find((candidate) => candidate.type === 'delivery');
+      return delivery === undefined ? null : { kind: 'delivery', id: bundle.target.id };
     }
     case 'item':
     case 'unknown': {
@@ -2021,6 +2181,315 @@ function caseOfRound(
   );
 }
 
+// ---------------------------------------------------------------------------
+// 风险
+// ---------------------------------------------------------------------------
+
+function riskFactId(id: string): string {
+  return `risk:${id}`;
+}
+
+function riskDispositionFactId(eventId: string): string {
+  return `risk-disposition:${eventId}`;
+}
+
+function riskSection(state: ProjectState, riskId: string, today: string): CaseRiskSection {
+  const risk = new ProjectCalculator(state).risks().find((entry) => entry.id === riskId);
+  if (risk === undefined) {
+    throw new DomainError('NODE_NOT_FOUND', `风险不存在：${riskId}`, { riskId });
+  }
+  const disposition = currentRiskDisposition(state, riskId, today);
+  const record = disposition.record;
+  const total = projectRiskDispositions(state).filter((entry) => entry.riskId === riskId).length;
+  return {
+    factId: riskFactId(risk.id),
+    riskId: risk.id,
+    name: risk.name,
+    goal: risk.goal,
+    status: risk.status,
+    open: risk.open,
+    severity: risk.severity,
+    owner: risk.owner,
+    mitigation: risk.mitigation,
+    relatedItemIds: risk.relatedItemIds,
+    relatedGoalIds: risk.relatedGoalIds,
+    evidenceCount: risk.evidenceCount,
+    disposition:
+      record === null
+        ? null
+        : {
+            factId: riskDispositionFactId(record.eventId),
+            decision: record.decision,
+            reason: record.reason,
+            reviewAt: record.reviewAt,
+            status: disposition.status,
+            projectRevision: record.projectRevision,
+            recordedAt: record.recordedAt,
+            actorId: record.actorId,
+            actorType: record.actorType,
+          },
+    dispositionStatus: disposition.status,
+    dispositionTotal: total,
+    closesRisk: false,
+    offersCompletion: false,
+  };
+}
+
+const RISK_DISPOSE_EFFECT =
+  '只追加 risk.disposition_recorded：处置 ≠ 关闭，不改变风险状态、验收、依赖或 ready，也不提供完成 / 取消';
+
+function riskOptions(section: CaseRiskSection): CaseOption[] {
+  const options: CaseOption[] = RISK_DISPOSITION_DECISIONS.map((decision) => ({
+    key: `dispose:${decision}` as CaseOptionKey,
+    label: `处置：${RISK_DISPOSITION_LABELS[decision]}`,
+    command: `rdhub risk dispose ${section.riskId} ${decision} --reason <原因> [--review-at <YYYY-MM-DD>]`,
+    irreversible: false,
+    humanOnly: false,
+    consequence: `${RISK_DISPOSE_EFFECT}${section.open ? '' : '；风险已关闭，命令会被拒绝'}`,
+  }));
+  options.push({
+    key: 'open',
+    label: '打开风险处置历史',
+    command: `rdhub risk dispositions --risk ${section.riskId}`,
+    irreversible: false,
+    humanOnly: false,
+    consequence: '只读：列出风险处置投影，不写入任何事件',
+  });
+  return options;
+}
+
+function riskUnknowns(section: CaseRiskSection): CaseUnknown[] {
+  const unknowns: CaseUnknown[] = [];
+  const dispositionFact = section.disposition?.factId;
+  const dispositionFactIds =
+    dispositionFact === undefined ? [section.factId] : [section.factId, dispositionFact];
+  if (!section.open) {
+    unknowns.push({
+      code: 'risk_closed',
+      message: '风险已完成或取消：处置命令会被拒绝；案件不提供完成 / 取消入口',
+      factIds: [section.factId],
+    });
+  }
+  if (section.severity === null) {
+    unknowns.push({
+      code: 'severity_unknown',
+      message: '风险没有可识别的严重度（metadata.severity）：不猜测等级',
+      factIds: [section.factId],
+    });
+  }
+  if (section.dispositionStatus === 'expired') {
+    unknowns.push({
+      code: 'disposition_expired',
+      message: `最新处置已过复核点 ${section.disposition?.reviewAt ?? '未知'}：需要重新处置或明确接受`,
+      factIds: dispositionFactIds,
+    });
+  } else if (section.dispositionStatus === 'none') {
+    unknowns.push({
+      code: 'no_disposition',
+      message: '风险还没有处置记录：处置只是记录态度，不关闭风险',
+      factIds: [section.factId],
+    });
+  }
+  return unknowns;
+}
+
+function riskRecommendation(section: CaseRiskSection): CaseRecommendation {
+  return {
+    option: 'open',
+    label: '打开风险处置历史',
+    command: `rdhub risk dispositions --risk ${section.riskId}`,
+    reason: '处置结论需要人判断：建议先打开处置历史；不自动处置，处置也不等于关闭',
+    factIds: [
+      section.factId,
+      ...(section.disposition === null ? [] : [section.disposition.factId]),
+    ],
+  };
+}
+
+function caseOfRisk(
+  state: ProjectState,
+  riskId: string,
+  generatedAt: string,
+  bundle: AgendaBundle | null,
+  queueTotal: number,
+): Case {
+  const today = riskToday(undefined, generatedAt);
+  const section = riskSection(state, riskId, today);
+  return caseOfSection(
+    state,
+    generatedAt,
+    queueTotal,
+    { kind: 'risk', id: riskId },
+    bundle,
+    { risk: section },
+    riskOptions(section),
+    riskUnknowns(section),
+    riskRecommendation(section),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 交付
+// ---------------------------------------------------------------------------
+
+function deliveryFactId(versionId: string): string {
+  return `delivery:${versionId}`;
+}
+
+function deliveryDecisionFactId(eventId: string): string {
+  return `delivery-decision:${eventId}`;
+}
+
+function deliverySection(
+  state: ProjectState,
+  versionId: string,
+  bundle: AgendaBundle | null,
+): CaseDeliverySection {
+  const version = state.versions[versionId];
+  if (version === undefined || version.deletedAt !== null) {
+    throw new DomainError('NODE_NOT_FOUND', `版本不存在：${versionId}`, { versionId });
+  }
+  const ship = deliveryShipStatus(state, versionId);
+  const latest = ship.latest;
+  const entries = (bundle?.entries ?? []).filter((entry) => entry.type === 'delivery');
+  return {
+    factId: deliveryFactId(version.id),
+    versionId: version.id,
+    versionName: version.name,
+    versionStatus: version.status,
+    shipState: ship.state,
+    shipCurrent: ship.state === 'current',
+    latest:
+      latest === null
+        ? null
+        : {
+            factId: deliveryDecisionFactId(latest.eventId),
+            deliveryId: latest.deliveryId,
+            decision: latest.decision,
+            reason: latest.reason,
+            reviewedRevision: latest.reviewedRevision,
+            projectRevision: latest.projectRevision,
+            recordedAt: latest.recordedAt,
+            blocking: latest.blocking,
+            warning: latest.warning,
+            findingKeys: latest.findingKeys,
+          },
+    policy: ship.policy,
+    entries: entries.map((entry) => ({
+      factId: `inbox:${entry.entityId}`,
+      entityId: entry.entityId,
+      type: entry.type,
+      severity: entry.severity,
+      message: entry.message,
+      closeHint: entry.closeHint,
+    })),
+    completesVersion: false,
+  };
+}
+
+function deliveryOptions(section: CaseDeliverySection): CaseOption[] {
+  const shipCommand = `rdhub delivery record ${section.versionName} ship --reason <原因>`;
+  const holdCommand = `rdhub delivery record ${section.versionName} hold --reason <原因>`;
+  return [
+    {
+      key: 'delivery:ship',
+      label: '交付裁决：ship',
+      command: shipCommand,
+      // 与判断台同一口径：ship 命令属于不可逆词，且永远需要人显式确认。
+      irreversible: isIrreversibleAgendaCommand(shipCommand),
+      humanOnly: true,
+      consequence:
+        '人专属：只追加 delivery.recorded（ship），不会自动完成版本；版本完成仍走原验收 / 完成策略门禁。ship 标记不可逆，需显式确认',
+    },
+    {
+      key: 'delivery:hold',
+      label: '交付裁决：hold',
+      command: holdCommand,
+      irreversible: isIrreversibleAgendaCommand(holdCommand),
+      humanOnly: true,
+      consequence:
+        '人专属：只追加 delivery.recorded（hold）；保持暂缓，不改变版本状态，也不完成版本',
+    },
+    {
+      key: 'open',
+      label: '打开交付审查',
+      command: `rdhub delivery ${section.versionName}`,
+      irreversible: false,
+      humanOnly: false,
+      consequence: '只读：查看 delivery/v1 审查与完成策略，不写入任何事件',
+    },
+  ];
+}
+
+function deliveryUnknowns(section: CaseDeliverySection): CaseUnknown[] {
+  const unknowns: CaseUnknown[] = [];
+  const latestFactIds =
+    section.latest === null ? [section.factId] : [section.factId, section.latest.factId];
+  if (section.shipState !== 'current') {
+    unknowns.push({
+      code: 'ship_not_current',
+      message:
+        section.shipState === 'missing'
+          ? '还没有针对当前状态的 ship 裁决：完成前必须由人裁决'
+          : section.shipState === 'hold'
+            ? '最新交付裁决是 hold：需要重新裁决'
+            : 'ship 裁决已过期：revision 已推进，需要重新裁决',
+      factIds: latestFactIds,
+    });
+  }
+  if (section.policy.unmetTotal > 0) {
+    unknowns.push({
+      code: 'completion_policy_unmet',
+      message: `版本完成策略仍有 ${section.policy.unmetTotal} 条未满足：交付裁决不会替你完成版本`,
+      factIds: [section.factId],
+    });
+  }
+  if (section.entries.length === 0) {
+    unknowns.push({
+      code: 'not_in_agenda',
+      message: '当前没有 delivery 待判断条目：ship 可能已有效；案件只展示现状',
+      factIds: [section.factId],
+    });
+  }
+  return unknowns;
+}
+
+function deliveryRecommendation(section: CaseDeliverySection): CaseRecommendation {
+  return {
+    option: 'open',
+    label: '打开交付审查',
+    command: `rdhub delivery ${section.versionName}`,
+    reason:
+      '交付裁决人专属且永不推荐：先打开交付审查看清 blocking / 完成策略，再决定 ship 或 hold',
+    factIds: [
+      section.factId,
+      ...(section.latest === null ? [] : [section.latest.factId]),
+      ...section.entries.map((entry) => entry.factId),
+    ],
+  };
+}
+
+function caseOfDelivery(
+  state: ProjectState,
+  versionId: string,
+  generatedAt: string,
+  bundle: AgendaBundle | null,
+  queueTotal: number,
+): Case {
+  const section = deliverySection(state, versionId, bundle);
+  return caseOfSection(
+    state,
+    generatedAt,
+    queueTotal,
+    { kind: 'delivery', id: versionId },
+    bundle,
+    { delivery: section },
+    deliveryOptions(section),
+    deliveryUnknowns(section),
+    deliveryRecommendation(section),
+  );
+}
+
 /** 按已解析目标生成案件；分节只来自既有投影。 */
 function caseForTarget(
   state: ProjectState,
@@ -2065,11 +2534,15 @@ function caseForTarget(
       const itemId = resolved.roundItemId ?? resolved.target.id;
       return caseOfRound(state, itemId, options.generatedAt, bundle, queueTotal);
     }
+    case 'risk':
+      return caseOfRisk(state, resolved.target.id, options.generatedAt, bundle, queueTotal);
+    case 'delivery':
+      return caseOfDelivery(state, resolved.target.id, options.generatedAt, bundle, queueTotal);
   }
 }
 
 /**
- * 通用案件入口：解析任意支持的目标（提案 / 问询 / 发现 / 决定 / 回合）。
+ * 通用案件入口：解析任意支持的目标（提案 / 问询 / 发现 / 决定 / 回合 / 风险 / 交付）。
  *
  * 纯函数、只读：只搬运既有投影，不新增门禁、不写事件；
  * 目标不存在 / 类型不支持时固定 NODE_NOT_FOUND / INVALID_ARGUMENT。
@@ -2083,6 +2556,8 @@ export function buildCase(
   const agenda = buildAgenda(state, {
     generatedAt: options.generatedAt,
     limit: Number.MAX_SAFE_INTEGER,
+    // 案件需要完整 bundle 才能识别其中的 delivery 条目；展示仍由 agendaSection 截断。
+    entryLimit: Number.MAX_SAFE_INTEGER,
   });
   return caseForTarget(
     state,
@@ -2129,6 +2604,7 @@ export function nextCase(state: ProjectState, options: NextCaseOptions): Case {
     generatedAt: options.generatedAt,
     ...(options.version === undefined ? {} : { version: options.version }),
     limit: Number.MAX_SAFE_INTEGER,
+    entryLimit: Number.MAX_SAFE_INTEGER,
   });
   for (const bundle of agenda.bundles) {
     const target = caseTargetOfBundle(bundle);
@@ -2155,7 +2631,7 @@ export function nextCase(state: ProjectState, options: NextCaseOptions): Case {
 // 案件动作：把一次显式裁决编译成要提交的命令
 // ---------------------------------------------------------------------------
 
-/** `case apply` 的输入：五类案件共用，各选项只读取自己需要的字段。 */
+/** `case apply` 的输入：各类案件共用，各选项只读取自己需要的字段。 */
 export interface CaseActionInput {
   reason?: string | null;
   /** answer-text 的自由回答正文。 */
@@ -2223,7 +2699,7 @@ function unsupportedOption(judgement: Case, optionKey: CaseOptionKey, label: str
 }
 
 /**
- * 校验 `case apply` 的输入：五类案件共用同一入口。
+ * 校验 `case apply` 的输入：各类案件共用同一入口。
  *
  * 必填字段按选项断言（驳回原因、问询回答、处置原因、裁决原因、回合摘要、
  * 改向目标），长度上限复用各协议常量。状态错误不在这里预判：
@@ -2352,6 +2828,68 @@ export function assertCaseActionInput(
         );
       }
     }
+  } else if (kind === 'risk') {
+    const risk = requireSection(judgement.risk, 'risk');
+    if (!optionKey.startsWith('dispose:')) {
+      throw unsupportedOption(judgement, optionKey, '风险');
+    }
+    const decision = optionKey.slice('dispose:'.length) as RiskDispositionDecision;
+    if (!RISK_DISPOSITION_DECISIONS.includes(decision)) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        '必须选择处置结论（accept / mitigate / watch）',
+        { decision },
+      );
+    }
+    if (reason === null) {
+      throw new DomainError('INVALID_ARGUMENT', '处置原因必填', {
+        riskId: risk.riskId,
+      });
+    }
+    if (reason.length > RISK_REASON_MAX_LENGTH) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `处置原因不能超过 ${RISK_REASON_MAX_LENGTH} 字（当前 ${reason.length} 字）`,
+        { field: 'reason', length: reason.length },
+      );
+    }
+    if (reviewAt !== null && !isRiskReviewDate(reviewAt)) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `复核日期必须是 YYYY-MM-DD 的真实日期：${reviewAt}`,
+        { reviewAt },
+      );
+    }
+  } else if (kind === 'delivery') {
+    const delivery = requireSection(judgement.delivery, 'delivery');
+    if (!optionKey.startsWith('delivery:')) {
+      throw unsupportedOption(judgement, optionKey, '交付');
+    }
+    const decision = optionKey.slice('delivery:'.length) as DeliveryDecision;
+    if (decision !== 'ship' && decision !== 'hold') {
+      throw new DomainError('INVALID_ARGUMENT', '必须选择交付裁决（ship / hold）', {
+        decision,
+      });
+    }
+    if (reason === null) {
+      throw new DomainError('INVALID_ARGUMENT', '交付裁决必须说明原因', {
+        versionId: delivery.versionId,
+      });
+    }
+    if (reason.length > DELIVERY_REASON_MAX_LENGTH) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `交付裁决原因不能超过 ${DELIVERY_REASON_MAX_LENGTH} 字（当前 ${reason.length} 字）`,
+        { field: 'reason', length: reason.length },
+      );
+    }
+    if (reviewAt !== null) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        '交付裁决不支持复核点（--review-at）：该参数只用于风险处置',
+        { reviewAt },
+      );
+    }
   } else if (kind === 'decision') {
     const decision = requireSection(judgement.decision, 'decision');
     if (!optionKey.startsWith('decide:')) {
@@ -2440,7 +2978,7 @@ export function assertCaseActionInput(
 }
 
 /**
- * 把一次显式选择编译成要提交的命令：五类案件共用同一条执行路径。
+ * 把一次显式选择编译成要提交的命令：各类案件共用同一条执行路径。
  *
  * - 提案 approve / reject：只构造 resolve_proposal，规则来自 assertProposalResolution；
  * - 提案 apply：只构造提案自己的命令与 plan 元信息，门禁来自 assertProposalApplicable；
@@ -2545,6 +3083,29 @@ export function caseActionPlan(
         reason: action.reason!,
       },
       ...resolved.commands,
+    ];
+  } else if (target.kind === 'risk') {
+    const risk = requireSection(judgement.risk, 'risk');
+    const decision = action.optionKey.slice('dispose:'.length) as RiskDispositionDecision;
+    commands = [
+      {
+        type: 'record_risk_disposition',
+        riskId: risk.riskId,
+        decision,
+        reason: action.reason!,
+        ...(action.reviewAt === null ? {} : { reviewAt: action.reviewAt }),
+      },
+    ];
+  } else if (target.kind === 'delivery') {
+    const delivery = requireSection(judgement.delivery, 'delivery');
+    const decision = action.optionKey.slice('delivery:'.length) as DeliveryDecision;
+    commands = [
+      {
+        type: 'record_delivery',
+        versionId: delivery.versionId,
+        decision,
+        reason: action.reason!,
+      },
     ];
   } else {
     const round = requireSection(judgement.round, 'round');

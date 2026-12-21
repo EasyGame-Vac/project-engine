@@ -104,7 +104,6 @@ import {
   buildInbox,
   buildAgenda,
   buildCase,
-  buildCaseForProposal,
   buildCaseNarrative,
   caseActionPlan,
   nextCase,
@@ -4307,7 +4306,8 @@ function renderCase(judgment: Case): string {
     return lines.join('\n');
   }
 
-  const proposal = judgment.proposal!;
+  const proposal = judgment.proposal;
+  if (proposal !== null) {
   lines.push('');
   lines.push(`【提案】${proposal.factId}`);
   lines.push(`  原因：${proposal.reason}`);
@@ -4370,6 +4370,56 @@ function renderCase(judgment: Case): string {
       .map((fact) => fact.factId)
       .join(' / ')}`,
   );
+  }
+
+  if (judgment.risk !== null) {
+    const risk = judgment.risk;
+    lines.push('');
+    lines.push(`【风险】${risk.factId} · ${risk.name}`);
+    lines.push(
+      `  状态：${risk.status}${risk.open ? '' : '（已关闭）'} · 严重度：${risk.severity ?? '未知'}`,
+    );
+    lines.push(`  负责人：${risk.owner ?? '（无）'} · 应对：${risk.mitigation ?? '（无）'}`);
+    lines.push(`  处置：${risk.dispositionTotal} 条 · 状态：${risk.dispositionStatus}`);
+    if (risk.disposition !== null) {
+      lines.push(
+        `  最新：${risk.disposition.decision ?? '未知'}${
+          risk.disposition.reason === null ? '' : `：${risk.disposition.reason}`
+        }${
+          risk.disposition.reviewAt === null
+            ? ''
+            : `（复核点 ${risk.disposition.reviewAt}）`
+        } · r${risk.disposition.projectRevision}`,
+      );
+    }
+    lines.push('  处置 ≠ 关闭：不改变风险状态、验收、依赖或 ready；不提供完成 / 取消。');
+  }
+
+  if (judgment.delivery !== null) {
+    const delivery = judgment.delivery;
+    lines.push('');
+    lines.push(
+      `【交付】${delivery.factId} · ${delivery.versionName}（${delivery.versionStatus}）`,
+    );
+    lines.push(`  ship：${delivery.shipState}${delivery.shipCurrent ? '（当前有效）' : ''}`);
+    lines.push(
+      `  完成策略：${
+        delivery.policy.empty
+          ? '未定义'
+          : delivery.policy.satisfied
+            ? '已满足'
+            : `未满足 ${delivery.policy.unmetTotal}`
+      }`,
+    );
+    if (delivery.latest !== null) {
+      lines.push(
+        `  最新裁决：${delivery.latest.decision ?? '未知'}${
+          delivery.latest.reason === null ? '' : `：${delivery.latest.reason}`
+        } · r${delivery.latest.projectRevision}`,
+      );
+    }
+    lines.push('  交付裁决只记录 delivery.recorded：不自动完成版本，版本完成仍走原门禁。');
+  }
 
   lines.push('');
   if (judgment.agenda === null) {
@@ -10328,7 +10378,7 @@ const handlers: Record<string, Handler> = {
               generatedAt: state.project.updatedAt,
               ...(version === undefined ? {} : { version }),
             })
-          : buildCaseForProposal(state, ref, { generatedAt: state.project.updatedAt });
+          : buildCase(state, ref, { generatedAt: state.project.updatedAt });
     } catch (error) {
       return failDomain(error);
     }

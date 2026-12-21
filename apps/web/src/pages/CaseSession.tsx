@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  RISK_DISPOSITION_LABELS,
   buildCase,
   caseActionPlan,
   nextCase,
   projectDecisions,
   type Case,
   type CaseDecisionSection,
+  type CaseDeliverySection,
   type CaseFindingSection,
   type CaseInquirySection,
   type CaseOption,
   type CaseOptionKey,
   type CaseProposalSection,
+  type CaseRiskSection,
   type CaseRoundSection,
   type CaseTargetKind,
   type Command,
@@ -44,6 +47,8 @@ const TARGET_KIND_LABEL: Record<CaseTargetKind, string> = {
   finding: '发现',
   decision: '决定',
   round: '回合',
+  risk: '风险',
+  delivery: '交付',
 };
 
 export interface CaseSessionInput {
@@ -590,6 +595,111 @@ function RoundPanel({ round }: { round: CaseRoundSection }) {
   );
 }
 
+function RiskPanel({ risk }: { risk: CaseRiskSection }) {
+  return (
+    <section className="inbox-group">
+      <header className="inbox-group-head">
+        <h2>风险</h2>
+        <code>{risk.factId}</code>
+      </header>
+      <p>{risk.name}</p>
+      <div className="brief-meta">
+        <Field label="状态">
+          {risk.status}
+          {risk.open ? '' : ' · 已关闭'}
+        </Field>
+        <Field label="严重度">{risk.severity ?? '未知'}</Field>
+        <Field label="负责人">{risk.owner ?? '（无）'}</Field>
+        <Field label="应对措施">{risk.mitigation ?? '（无）'}</Field>
+        <Field label="处置状态">{risk.dispositionStatus}</Field>
+        <Field label="处置记录">{risk.dispositionTotal}</Field>
+      </div>
+      {risk.disposition === null ? (
+        <p className="muted small">（没有处置记录）</p>
+      ) : (
+        <p>
+          最新处置：
+          {risk.disposition.decision === null
+            ? '未知'
+            : RISK_DISPOSITION_LABELS[risk.disposition.decision]}
+          {risk.disposition.reason === null ? null : `：${risk.disposition.reason}`}
+          {risk.disposition.reviewAt === null
+            ? null
+            : `（复核点 ${risk.disposition.reviewAt}）`}
+          <span className="muted small">
+            {' '}
+            r{risk.disposition.projectRevision} · {risk.disposition.actorType}:
+            {risk.disposition.actorId}
+          </span>
+        </p>
+      )}
+      <p className="muted small">
+        处置 ≠ 关闭：只记录态度，不改变风险状态、验收、依赖或 ready；案件不提供完成 /
+        取消。
+      </p>
+    </section>
+  );
+}
+
+function DeliveryPanel({ delivery }: { delivery: CaseDeliverySection }) {
+  return (
+    <section className="inbox-group">
+      <header className="inbox-group-head">
+        <h2>交付</h2>
+        <code>{delivery.factId}</code>
+      </header>
+      <p>
+        {delivery.versionName} <span className="muted small">（{delivery.versionStatus}）</span>
+      </p>
+      <div className="brief-meta">
+        <Field label="ship 状态">
+          {delivery.shipState}
+          {delivery.shipCurrent ? ' · 当前有效' : ''}
+        </Field>
+        <Field label="完成策略">
+          {delivery.policy.empty
+            ? '未定义'
+            : delivery.policy.satisfied
+              ? '已满足'
+              : `未满足 ${delivery.policy.unmetTotal}`}
+        </Field>
+        <Field label="判断台条目">{delivery.entries.length}</Field>
+      </div>
+      {delivery.latest === null ? (
+        <p className="muted small">（从未记录交付裁决）</p>
+      ) : (
+        <p>
+          最新裁决：
+          {delivery.latest.decision ?? '未知'}
+          {delivery.latest.reason === null ? null : `：${delivery.latest.reason}`}
+          <span className="muted small">
+            {' '}
+            r{delivery.latest.projectRevision} · 审查 revision{' '}
+            {delivery.latest.reviewedRevision ?? '未知'} · blocking{' '}
+            {delivery.latest.blocking ?? '未知'} / warning {delivery.latest.warning ?? '未知'}
+          </span>
+        </p>
+      )}
+      {delivery.entries.length === 0 ? null : (
+        <ul>
+          {delivery.entries.map((entry) => (
+            <li key={entry.factId}>
+              <Tag tone={entry.severity === 'blocking' ? 'danger' : 'warn'}>
+                {entry.type} · {entry.severity}
+              </Tag>{' '}
+              {entry.message}
+              <div className="muted small">关闭：{entry.closeHint}</div>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p className="muted small">
+        交付裁决只记录 delivery.recorded：不会自动完成版本，版本完成仍走原验收 / 完成策略门禁。
+      </p>
+    </section>
+  );
+}
+
 function AgendaPanel({ judgement }: { judgement: Case }) {
   const agenda = judgement.agenda;
   if (agenda === null) {
@@ -666,6 +776,12 @@ function openNavigation(
       : { page: 'itemDetail', nodeId: judgement.finding.itemId };
   }
   if (judgement.round !== null) return { page: 'work', nodeId: judgement.round.itemId };
+  if (judgement.risk !== null) {
+    return { page: 'itemDetail', nodeId: judgement.risk.riskId };
+  }
+  if (judgement.delivery !== null) {
+    return { page: 'mission', nodeId: judgement.delivery.versionId };
+  }
   if (judgement.decision !== null || judgement.inquiry !== null) return { page: 'inbox' };
   return null;
 }
@@ -900,6 +1016,10 @@ export function CaseSessionPage({
               <DecisionPanel decision={judgement.decision} />
             )}
             {judgement.round === null ? null : <RoundPanel round={judgement.round} />}
+            {judgement.risk === null ? null : <RiskPanel risk={judgement.risk} />}
+            {judgement.delivery === null ? null : (
+              <DeliveryPanel delivery={judgement.delivery} />
+            )}
 
             <section className="inbox-group">
               <header className="inbox-group-head">

@@ -636,6 +636,179 @@ describe('判断案件 case/v1', () => {
   });
 });
 
+describe('风险与交付案件', () => {
+  function addVersion(svc: Service, name = 'V0.1'): string {
+    return addNode(svc, svc.state.project.rootId, name, { type: 'version' });
+  }
+
+  it('风险：过期处置成案；处置只写 record_risk_disposition，不关闭风险', () => {
+    const svc = makeService();
+    const version = addVersion(svc);
+    const risk = addNode(svc, version, '高风险', {
+      type: 'risk',
+      metadata: { severity: 'high' },
+    });
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId: risk,
+      decision: 'watch',
+      reason: '稍后复核',
+      reviewAt: '2026-11-15',
+    });
+
+    const before = svc.state.items[risk]!;
+    const judgement = next(svc.state);
+    expect(judgement.target).toEqual({ kind: 'risk', id: risk });
+    expect(judgement.proposal).toBeNull();
+    expect(judgement.risk).toMatchObject({
+      factId: `risk:${risk}`,
+      riskId: risk,
+      severity: 'high',
+      open: true,
+      dispositionStatus: 'expired',
+      dispositionTotal: 1,
+      closesRisk: false,
+      offersCompletion: false,
+    });
+    expect(judgement.risk!.disposition).toMatchObject({
+      decision: 'watch',
+      reviewAt: '2026-11-15',
+      status: 'expired',
+    });
+    // 严重度与过期升级都来自既有 inbox 投影，案件不重算。
+    expect(judgement.agenda!.severity).toBe('blocking');
+    expect(judgement.options.map((option) => option.key)).toEqual([
+      'dispose:accept',
+      'dispose:mitigate',
+      'dispose:watch',
+      'open',
+    ]);
+    for (const option of judgement.options.slice(0, 3)) {
+      expect(option.consequence).toContain('处置 ≠ 关闭');
+      expect(option.consequence).toContain('不提供完成 / 取消');
+    }
+    expect(judgement.options.some((option) => option.key === 'hold')).toBe(false);
+    expect(judgement.recommendation).toMatchObject({ option: 'open' });
+
+    const plan = caseActionPlan(svc.state, judgement, 'dispose:mitigate', {
+      reason: '加监控',
+      reviewAt: '2026-12-31',
+    });
+    expect(plan.commands).toEqual([
+      {
+        type: 'record_risk_disposition',
+        riskId: risk,
+        decision: 'mitigate',
+        reason: '加监控',
+        reviewAt: '2026-12-31',
+      },
+    ]);
+    expect(
+      plan.commands.some(
+        (command) => command.type === 'complete_node' || command.type === 'cancel_node',
+      ),
+    ).toBe(false);
+    expect(plan.requiresConfirmation).toBe(false);
+
+    svc.dispatch(plan.commands[0]!);
+    const after = svc.state.items[risk]!;
+    expect(after.status).toBe(before.status);
+    expect(after.criteria).toEqual(before.criteria);
+    expect(after.metadata).toEqual(before.metadata);
+
+    const refreshed = anyCase(svc.state, risk);
+    expect(refreshed.risk!.dispositionStatus).toBe('current');
+    expect(refreshed.risk!.disposition!.decision).toBe('mitigate');
+    expect(refreshed.risk!.open).toBe(true);
+    expect(anyCase(svc.state, `risk:${risk}`).target).toEqual({ kind: 'risk', id: risk });
+  });
+
+  it('交付：review 版本带 delivery 条目才成案；裁决只写 record_delivery，不完成版本', () => {
+    const svc = makeService();
+    const version = addVersion(svc);
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+
+    const judgement = next(svc.state);
+    expect(judgement.target).toEqual({ kind: 'delivery', id: version });
+    expect(judgement.delivery).toMatchObject({
+      factId: `delivery:${version}`,
+      versionId: version,
+      versionStatus: 'review',
+      shipState: 'missing',
+      shipCurrent: false,
+      completesVersion: false,
+    });
+    expect(judgement.delivery!.entries.length).toBeGreaterThan(0);
+    expect(judgement.options.map((option) => option.key)).toEqual([
+      'delivery:ship',
+      'delivery:hold',
+      'open',
+    ]);
+    const verdicts = judgement.options.filter((option) =>
+      option.key.startsWith('delivery:'),
+    );
+    expect(verdicts.every((option) => option.humanOnly)).toBe(true);
+    expect(verdicts.filter((option) => option.irreversible).map((option) => option.key)).toEqual([
+      'delivery:ship',
+    ]);
+    expect(judgement.recommendation).toMatchObject({ option: 'open' });
+    expect(judgement.recommendation!.option).not.toBe('delivery:ship');
+    expect(judgement.recommendation!.option).not.toBe('delivery:hold');
+
+    const plan = caseActionPlan(svc.state, judgement, 'delivery:ship', {
+      reason: '确认交付',
+    });
+    expect(plan).toMatchObject({
+      optionKey: 'delivery:ship',
+      mode: 'command',
+      requiresConfirmation: true,
+    });
+    expect(plan.commands).toEqual([
+      { type: 'record_delivery', versionId: version, decision: 'ship', reason: '确认交付' },
+    ]);
+    expect(
+      catchDomainError(() => caseActionPlan(svc.state, judgement, 'delivery:ship')).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() =>
+        caseActionPlan(svc.state, judgement, 'delivery:hold', {
+          reason: '暂缓',
+          reviewAt: '2026-12-31',
+        }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+
+    svc.dispatch(plan.commands[0]!);
+    // 裁决只追加 delivery.recorded：版本仍是 review，等待原门禁。
+    expect(svc.state.versions[version]!.status).toBe('review');
+    const explicit = anyCase(svc.state, `delivery:${version}`);
+    expect(explicit.delivery!.shipState).toBe('current');
+    expect(explicit.delivery!.shipCurrent).toBe(true);
+  });
+
+  it('版本 bundle 没有 delivery 条目：不成交付案件，未知目标显式 empty', () => {
+    const svc = makeService();
+    const version = addVersion(svc);
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    svc.dispatch({
+      type: 'record_delivery',
+      versionId: version,
+      decision: 'ship',
+      reason: '同意交付',
+    });
+
+    const result = next(svc.state);
+    expect(result.status).toBe('empty');
+    expect(result.target).toBeNull();
+    expect(result.note).toContain('delivery');
+
+    // 显式目标仍可读：只展示现状，不伪造案件目标。
+    const explicit = anyCase(svc.state, `delivery:${version}`);
+    expect(explicit.target).toEqual({ kind: 'delivery', id: version });
+    expect(explicit.delivery!.shipState).toBe('current');
+  });
+});
+
 describe('案件叙事 case-narrative/v1', () => {
   it('合法叙事：claim 按序保留、每条带已命中引用，推荐既有可逆选项', () => {
     const svc = makeService();

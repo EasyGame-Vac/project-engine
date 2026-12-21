@@ -79,6 +79,38 @@ describe('case 参数', () => {
     expect(flagBool(args.flags, 'yes')).toBe(true);
   });
 
+  it('case apply：风险处置带 --review-at，交付裁决带 --yes', () => {
+    const risk = parseArgv([
+      'case',
+      'apply',
+      'risk:risk-1',
+      '--option',
+      'dispose:mitigate',
+      '--reason',
+      '缓解',
+      '--review-at',
+      '2026-12-31',
+    ]);
+    expect(risk.positionals).toEqual(['case', 'apply', 'risk:risk-1']);
+    expect(flagString(risk.flags, 'option')).toBe('dispose:mitigate');
+    expect(flagString(risk.flags, 'reason')).toBe('缓解');
+    expect(flagString(risk.flags, 'review-at')).toBe('2026-12-31');
+
+    const delivery = parseArgv([
+      'case',
+      'apply',
+      'delivery:version-1',
+      '--option',
+      'delivery:ship',
+      '--reason',
+      '同意交付',
+      '--yes',
+    ]);
+    expect(delivery.positionals).toEqual(['case', 'apply', 'delivery:version-1']);
+    expect(flagString(delivery.flags, 'option')).toBe('delivery:ship');
+    expect(flagBool(delivery.flags, 'yes')).toBe(true);
+  });
+
   it('case <目标> apply：同一组 flag，目标在 apply 之前', () => {
     const args = parseArgv(['case', 'proposal-1', 'apply', '--option', 'apply']);
     expect(args.positionals).toEqual(['case', 'proposal-1', 'apply']);
