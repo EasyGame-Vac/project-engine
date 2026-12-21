@@ -153,6 +153,7 @@ import {
   checkPlan,
   checkVersionDraft,
   compileConvergeDraft,
+  compileInceptionProposal,
   compileWorkSubmission,
   compileVersionDraftIncremental,
   compileVersionDraftProposal,
@@ -731,6 +732,11 @@ const HELP = `研发中台 CLI（rdhub）
                                        新草案默认只允许 --phase structure；结构未应用时拒绝 --phase wiring；
                                        已有 draftKey 时走增量一条提案；提案 planId 与落地 planId 分离；
                                        命令不超过提案上限 49 条；--dry-run 只预演不落库
+  inception propose --from <文件> [--id <提案>] [--reason <原因>] [--intent <文本>] [--expected-revision <n>] [--dry-run] [--json]
+                                       把 inception-draft/v1 合成一条提案：固定顺序编译版本交付 / 预期 /
+                                       论证 / 问询 / 内嵌版本草案的结构阶段；sourceRefs 命中来源块、
+                                       refs 命中事实索引；命令 1–49 条；--dry-run 只预演不落库，
+                                       不批准、不应用、不执行内嵌命令
   plan init <节点|版本> [--out <文件>] [--dry-run]
                                         从当前状态生成可预演的变更集骨架（默认 stdout）
   plan check <文件> [--target <节点>] [--intent <文本>] [--json] [--id <id>] [--reason <原因>]
@@ -15089,6 +15095,174 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 起始提案：inception-draft/v1 → 一条 record_proposal。
+   * 固定顺序编译版本交付 / 预期 / 论证 / 问询 / 内嵌 draft 结构阶段；
+   * --dry-run 走同一 checkPlan / simulatePlan 预演，不落库；不批准、不应用、不执行内嵌命令。
+   */
+  async 'inception propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail(
+        '用法：rdhub inception propose --from <文件> [--id <提案>] [--reason <原因>] [--intent <文本>] [--expected-revision <n>] [--dry-run] [--json]',
+      );
+    }
+    let draftValue: unknown;
+    try {
+      draftValue = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取起始草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const idFlag = flagString(args.flags, 'id');
+    if (args.flags['id'] !== undefined && idFlag === undefined) {
+      fail('--id 需要提案 id');
+    }
+    const proposalId = idFlag?.trim() || `proposal:${randomUUID()}`;
+    const reasonFlag = flagString(args.flags, 'reason');
+    if (args.flags['reason'] !== undefined && reasonFlag === undefined) {
+      fail('--reason 需要原因文本');
+    }
+    const reason = reasonFlag?.trim();
+    if (args.flags['reason'] !== undefined && !reason) {
+      fail('--reason 需要非空原因');
+    }
+    const intentFlag = flagString(args.flags, 'intent');
+    if (args.flags['intent'] !== undefined && intentFlag === undefined) {
+      fail('--intent 需要文本');
+    }
+    const intent = intentFlag?.trim();
+    if (args.flags['intent'] !== undefined && !intent) {
+      fail('--intent 需要非空文本');
+    }
+    const expectedRaw = flagString(args.flags, 'expected-revision');
+    if (args.flags['expected-revision'] !== undefined && expectedRaw === undefined) {
+      fail('--expected-revision 需要非负整数');
+    }
+    let expectedRevision: number | undefined;
+    if (expectedRaw !== undefined) {
+      expectedRevision = Number(expectedRaw);
+      if (!Number.isInteger(expectedRevision) || expectedRevision < 0) {
+        fail(`--expected-revision 必须是非负整数：${expectedRaw}`);
+      }
+    }
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const json = flagBool(args.flags, 'json');
+
+    const { project, state } = await loadModel(ctx, args);
+    let built: ReturnType<typeof compileInceptionProposal>;
+    try {
+      built = compileInceptionProposal(state, draftValue, {
+        proposalId,
+        ...(reason === undefined ? {} : { reason }),
+        ...(intent === undefined ? {} : { intent }),
+        ...(expectedRevision === undefined ? {} : { expectedRevision }),
+        context: createSystemContext({
+          actor: { id: 'inception-propose', type: 'agent' },
+        }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (json) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          versionId: built.versionId,
+          commandCount: built.commandCount,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+          wiringDeferred: built.wiringDeferred,
+          nextSteps: built.nextSteps,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning`,
+        ];
+        for (const finding of built.findings) {
+          const where =
+            finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        for (const step of built.nextSteps) lines.push(`  ${step}`);
+        lines.push('修正后重新运行 rdhub inception propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: built.versionId,
+      commandCount: built.commandCount,
+      commands: built.commandCount,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+      findings: built.findings,
+      wiringDeferred: built.wiringDeferred,
+      nextSteps: built.nextSteps,
+    };
+
+    if (dryRun) {
+      if (json) {
+        print({ ...summary, dryRun: true, revision: null });
+        return;
+      }
+      const lines = [
+        '起始草案提案预演（未写入）：',
+        `  版本：${built.versionId}`,
+        `  提案：${built.proposalId}（提案 planId ${built.planId}）`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${built.commandCount} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        ...built.nextSteps.map((step) => `  ${step}`),
+        '  去掉 --dry-run 即写入这一条提案（不批准、不应用）。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    if (built.command.type !== 'record_proposal') {
+      fail('内部错误：起始提案只允许写一条 record_proposal');
+    }
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (json) {
+      print({
+        ...summary,
+        dryRun: false,
+        startRevision: result.startRevision,
+        revision: result.revision,
+      });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  版本：${built.versionId}`,
+      `  提案 planId：${built.planId}`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${built.commandCount} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      ...built.nextSteps.map((step) => `  ${step}`),
+      '  只成案：未批准、未应用；应用前版本 / 目标 / 事项 / 验收条件 / 进度不变。',
+      `  查看：rdhub plan proposals`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
    * 从现状生成变更集骨架：默认 stdout，--out 写文件，--dry-run 只输出不落盘。
    * 生成后先在本地预演一遍，保证输出一定可应用（失败 fail fast，不输出半成品）。
    */
@@ -17599,6 +17773,8 @@ async function main(): Promise<void> {
   if (first === 'local' && second === 'docs' && ['add', 'rm', 'scan', 'import'].includes(third ?? '')) {
     key = `local docs ${third}`;
   }
+  // inception propose 是组合写路径；inception 没有单段命令，未知子命令仍走未知命令。
+  if (first === 'inception' && second === 'propose') key = 'inception propose';
   const handler = handlers[key];
   if (!handler || !key) fail(`未知命令：${argv.join(' ')}\n${HELP}`);
 
