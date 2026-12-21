@@ -37,6 +37,11 @@ import {
   SCOPE_CHANGE_SCHEMA_VERSION,
   SCOPE_RESOLUTIONS,
   SCOPE_TARGET_KINDS,
+  SOURCE_CHUNKING_VERSION,
+  SOURCE_REASON_MAX_LENGTH,
+  SOURCE_TEXT_MAX_LENGTH,
+  SOURCE_TITLE_MAX_LENGTH,
+  SOURCE_URI_MAX_LENGTH,
   WORK_RECONCILE_CODES,
   activeWorkLease,
   ProjectCalculator,
@@ -182,14 +187,17 @@ import {
   parseVersionDraft,
   planMetaOfEvent,
   previewDelegation,
+  chunkSourceText,
   projectAssumptions,
   projectChanges,
   projectFindings,
   projectProposals,
   projectRiskDispositions,
+  projectSources,
   projectWitnesses,
   projectWorkLeases,
   riskDispositionStatus,
+  sourceOf,
   simulatePlan,
   versionDraftClauseCoverage,
   versionDraftPlanId,
@@ -217,6 +225,7 @@ import {
   type ExperienceCover,
   type CoverContext,
   type RequirementContext,
+  type SourceEntry,
   type NodeStatus,
   type PlanCheckFinding,
   type ProjectState,
@@ -659,6 +668,11 @@ const HELP = `研发中台 CLI（rdhub）
                                         把 requirement-draft/v1 草案编译成一条 record_proposal
                                         （只含 record_requirement）；基线过期 / 引用不存在阻断，
                                         事实自基线后变化只警告；--dry-run 只校验与预演，不落库
+  source [--json]                     来源列表：id / 标题 / 块数（只读，只从事件派生）
+  source add --from <文件>|--text <文本> --title <标题> [--uri <地址>] [--reason <原因>] [--json]
+                                       记录来源原文：只追加一条 source.recorded；--from 只在本地读文件，
+                                       文本不随命令上传为路径；来源只读，不提供编辑 / 删除
+  source show <来源> [--json]         查看来源原文与块引用 source:<sourceId>:c1..cn；未知来源明确报错
   learn [<版本>] [--to <版本>] [--limit N] [--json]
                                         交付学习上下文 learn-context/v1：来源版本摘要、目标候选、
                                         九节固定事实（delivery / debts / promise / experience / findings /
@@ -801,6 +815,11 @@ function failDomain(error: unknown): never {
     throw new HubError(error.code, error.message, 0, error.details);
   }
   throw error;
+}
+
+/** CLI 侧参数错误也使用固定 INVALID_ARGUMENT，与领域命令校验同码。 */
+function failInvalidArgument(message: string, details?: Record<string, unknown>): never {
+  throw new HubError('INVALID_ARGUMENT', message, 0, details);
 }
 
 /** Agent 门禁错误：服务端 message 已含提案 / 缺失命令 / 下一步，这里补齐结构化字段。 */
@@ -5968,6 +5987,44 @@ function renderConverge(plan: ConvergePlan): string {
     }
   }
   lines.push(`revision：${plan.revision}（生成于 ${plan.generatedAt}）`);
+  return lines.join('\n');
+}
+
+/** 来源列表的人读输出；--json 时输出投影数组。 */
+function renderSourceList(sources: readonly SourceEntry[]): string {
+  if (sources.length === 0) return '没有来源记录';
+  const lines = [`来源（${sources.length} 个）`];
+  for (const source of sources) {
+    const uri = source.uri === null ? '' : ` · ${source.uri}`;
+    lines.push(
+      `  - ${source.sourceId} · ${source.title}${uri} · ${source.chunkCount} 块（${source.chunking}）· revision ${source.projectRevision}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+/** 单条来源的人读输出：明确列出每个块引用 source:<sourceId>:cN。 */
+function renderSource(source: SourceEntry): string {
+  const lines = [
+    `来源：${source.title}（${source.sourceId}）  (${source.schemaVersion})`,
+    `  URI：${source.uri ?? '（无）'}`,
+    `  revision：${source.projectRevision}  记录于：${source.recordedAt}  操作者：${source.actorId}`,
+    `  分块规则：${source.chunking}  块数：${source.chunkCount}`,
+  ];
+  if (source.reason !== null) lines.push(`  原因：${source.reason}`);
+  lines.push('  块引用：');
+  if (source.chunks.length === 0) {
+    lines.push(
+      source.chunking === 'unknown'
+        ? '    （未知分块规则，不按新规则重切）'
+        : '    （无）',
+    );
+  } else {
+    for (const chunk of source.chunks) {
+      lines.push(`    ${chunk.ref}  ${chunk.text}`);
+    }
+  }
+  lines.push('  原文：', source.text);
   return lines.join('\n');
 }
 
@@ -13717,6 +13774,181 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 来源列表：只读投影，只从事件派生，不存储副本也不改 revision。
+   */
+  async source(ctx, args) {
+    const { state } = await loadModel(ctx, args);
+    const sources = projectSources(state);
+    if (flagBool(args.flags, 'json')) {
+      print(sources);
+      return;
+    }
+    process.stdout.write(`${renderSourceList(sources)}\n`);
+  },
+
+  /**
+   * 记录来源原文：只追加一条 source.recorded，不改任何实体。
+   * --from 只在 CLI 本地读文件；上传给命令层的只有文本，不是路径。
+   */
+  async 'source add'(ctx, args) {
+    const hasFrom = args.flags['from'] !== undefined;
+    const hasText = args.flags['text'] !== undefined;
+    if (hasFrom && hasText) {
+      failInvalidArgument('--from 与 --text 只能提供一个', { field: 'from|text' });
+    }
+    if (!hasFrom && !hasText) {
+      failInvalidArgument('缺少来源文本：请提供 --from <文件> 或 --text <文本>', {
+        field: 'text',
+      });
+    }
+    const from = flagString(args.flags, 'from');
+    const inlineText = flagString(args.flags, 'text');
+    if (hasFrom && from === undefined) {
+      failInvalidArgument('--from 需要文件路径', { field: 'from' });
+    }
+    if (hasText && inlineText === undefined) {
+      failInvalidArgument('--text 需要文本', { field: 'text' });
+    }
+    if (args.flags['title'] === undefined) {
+      failInvalidArgument('缺少 --title <标题>', { field: 'title' });
+    }
+    const title = flagString(args.flags, 'title');
+    if (title === undefined) {
+      failInvalidArgument('--title 需要标题文本', { field: 'title' });
+    }
+    const trimmedTitle = title.trim();
+    if (trimmedTitle.length === 0 || trimmedTitle.length > SOURCE_TITLE_MAX_LENGTH) {
+      failInvalidArgument(
+        `--title 去空白后必须是 1–${SOURCE_TITLE_MAX_LENGTH} 字：${trimmedTitle.length}`,
+        { field: 'title', length: trimmedTitle.length, limit: SOURCE_TITLE_MAX_LENGTH },
+      );
+    }
+
+    let rawText: string;
+    if (from !== undefined) {
+      try {
+        rawText = readFileSync(from, 'utf8');
+      } catch (error) {
+        failInvalidArgument(
+          `无法读取来源文件：${from}（${error instanceof Error ? error.message : String(error)}）`,
+          { field: 'from', path: from },
+        );
+      }
+    } else {
+      rawText = inlineText ?? '';
+    }
+    const text = rawText.trim();
+    if (text.length === 0 || text.length > SOURCE_TEXT_MAX_LENGTH) {
+      failInvalidArgument(
+        `来源文本去空白后必须是 1–${SOURCE_TEXT_MAX_LENGTH} 字：${text.length}`,
+        { field: 'text', length: text.length, limit: SOURCE_TEXT_MAX_LENGTH },
+      );
+    }
+
+    let uri: string | undefined;
+    if (args.flags['uri'] !== undefined) {
+      const rawUri = flagString(args.flags, 'uri');
+      if (rawUri === undefined) {
+        failInvalidArgument('--uri 需要地址', { field: 'uri' });
+      }
+      uri = rawUri.trim();
+      if (uri.length === 0 || uri.length > SOURCE_URI_MAX_LENGTH) {
+        failInvalidArgument(
+          `来源地址 uri 去空白后必须是 1–${SOURCE_URI_MAX_LENGTH} 字：${uri.length}`,
+          { field: 'uri', length: uri.length, limit: SOURCE_URI_MAX_LENGTH },
+        );
+      }
+    }
+
+    let reason: string | undefined;
+    if (args.flags['reason'] !== undefined) {
+      const rawReason = flagString(args.flags, 'reason');
+      if (rawReason === undefined) {
+        failInvalidArgument('--reason 需要原因文本', { field: 'reason' });
+      }
+      reason = rawReason.trim();
+      if (reason.length === 0 || reason.length > SOURCE_REASON_MAX_LENGTH) {
+        failInvalidArgument(
+          `来源原因 reason 去空白后必须是 1–${SOURCE_REASON_MAX_LENGTH} 字：${reason.length}`,
+          { field: 'reason', length: reason.length, limit: SOURCE_REASON_MAX_LENGTH },
+        );
+      }
+    }
+
+    const { project } = await loadModel(ctx, args);
+    const command: Command = {
+      type: 'record_source',
+      title: trimmedTitle,
+      text,
+      ...(uri === undefined ? {} : { uri }),
+      ...(reason === undefined ? {} : { reason }),
+    };
+    const result = await sendCommand(ctx, project.id, command);
+    const event = (
+      result.events as Array<{ type?: string; payload?: Record<string, unknown> }>
+    ).find((entry) => entry.type === 'source.recorded');
+    const payload = event?.payload;
+    const sourceId =
+      payload !== undefined && typeof payload['sourceId'] === 'string'
+        ? payload['sourceId']
+        : null;
+    if (sourceId === null || payload === undefined) {
+      return failDomain(
+        new DomainError('INVARIANT_VIOLATION', '后端未返回 source.recorded 事件', {}),
+      );
+    }
+    const storedTitle = typeof payload['title'] === 'string' ? payload['title'] : trimmedTitle;
+    const storedText = typeof payload['text'] === 'string' ? payload['text'] : text;
+    const storedUri = typeof payload['uri'] === 'string' ? payload['uri'] : (uri ?? null);
+    const storedChunking =
+      payload['chunking'] === SOURCE_CHUNKING_VERSION ? SOURCE_CHUNKING_VERSION : 'unknown';
+    const chunkCount =
+      storedChunking === SOURCE_CHUNKING_VERSION ? chunkSourceText(storedText).length : 0;
+
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ok: true,
+        sourceId,
+        title: storedTitle,
+        uri: storedUri,
+        chunking: storedChunking,
+        chunkCount,
+        revision: result.revision,
+      });
+      return;
+    }
+    const lines = [
+      `来源已记录：${sourceId}`,
+      `  标题：${storedTitle}`,
+      `  分块：${storedChunking} · ${chunkCount} 块`,
+      `  revision：${result.revision}`,
+      `  查看：rdhub source show ${sourceId}`,
+    ];
+    if (storedUri !== null) lines.splice(3, 0, `  URI：${storedUri}`);
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
+   * 来源详情：只读投影，列出原文与块引用；未知来源保留 NODE_NOT_FOUND 与 sourceId 详情。
+   */
+  async 'source show'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub source show <来源> [--json]');
+    const { state } = await loadModel(ctx, args);
+    let source: SourceEntry;
+    try {
+      source = sourceOf(state, ref);
+    } catch (error) {
+      return failDomain(error);
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(source);
+      return;
+    }
+    process.stdout.write(`${renderSource(source)}\n`);
+  },
+
+  /**
    * 交付学习上下文：只读投影，不产生事件。
    * 来源版本缺省由 core 决定；目标版本只在显式 --to 时解析，永远不猜。
    */
@@ -16376,6 +16608,8 @@ async function main(): Promise<void> {
   }
   // requirement 默认是单段只读命令（requirement <版本>）；只有 requirement propose 才是写入子命令。
   if (first === 'requirement' && second === 'propose') key = 'requirement propose';
+  // source 默认是单段只读命令（source [--json]）；add / show 才是子命令。
+  if (first === 'source' && (second === 'add' || second === 'show')) key = `source ${second}`;
   // policy 默认是单段只读命令（policy <版本|事项>）；只有 policy record 才是写入子命令。
   if (first === 'policy' && second === 'record') key = 'policy record';
   // authority 默认是单段只读命令（authority [--json]）；record / check / preview 才是子命令。

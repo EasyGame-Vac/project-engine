@@ -68,6 +68,13 @@ import {
   isRequirementKind,
   requirementEntriesOfVersion,
 } from './requirement.js';
+import {
+  SOURCE_CHUNKING_VERSION,
+  SOURCE_REASON_MAX_LENGTH,
+  SOURCE_TEXT_MAX_LENGTH,
+  SOURCE_TITLE_MAX_LENGTH,
+  SOURCE_URI_MAX_LENGTH,
+} from './source.js';
 import { assertNoDependencyCycle, assertDependencyEndpoints, findStructuralDeadlock } from './dependencies.js';
 import {
   CHECK_OUTPUT_LIMIT,
@@ -238,6 +245,7 @@ import type {
   ProposalResolutionDecision,
   RequirementKind,
   RequirementRecordedPayload,
+  SourceRecordedPayload,
   RiskDispositionDecision,
   RoundClosedPayload,
   RoundOpenedPayload,
@@ -623,6 +631,17 @@ export type Command =
       outcome: ExperienceOutcome;
       /** 去空白后 1–2000 字。 */
       reason: string;
+    }
+  | {
+      type: 'record_source';
+      /** 去空白后 1–200 字。 */
+      title: string;
+      /** 去空白后 1–20000 字；原文只读，不提供编辑 / 删除。 */
+      text: string;
+      /** 可选来源地址，去空白后 1–1000 字。 */
+      uri?: string;
+      /** 可选原因，去空白后 1–2000 字。 */
+      reason?: string;
     }
   | {
       type: 'record_requirement';
@@ -4246,6 +4265,73 @@ export function execute(
       return commit(
         state,
         [draftEvent('experience.recorded', version.id, { ...payload }, reason)],
+        ctx,
+      );
+    }
+
+    case 'record_source': {
+      // 来源是事实：只追加一条 source.recorded，不改任何实体字段、状态或进度。
+      const title = typeof command.title === 'string' ? command.title.trim() : '';
+      if (title.length === 0 || title.length > SOURCE_TITLE_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `来源标题去空白后必须是 1–${SOURCE_TITLE_MAX_LENGTH} 字：${title.length}`,
+          { field: 'title', length: title.length, limit: SOURCE_TITLE_MAX_LENGTH },
+        );
+      }
+      const text = typeof command.text === 'string' ? command.text.trim() : '';
+      if (text.length === 0 || text.length > SOURCE_TEXT_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `来源文本去空白后必须是 1–${SOURCE_TEXT_MAX_LENGTH} 字：${text.length}`,
+          { field: 'text', length: text.length, limit: SOURCE_TEXT_MAX_LENGTH },
+        );
+      }
+      let uri: string | null = null;
+      if (command.uri !== undefined) {
+        if (typeof command.uri !== 'string') {
+          throw new DomainError('INVALID_ARGUMENT', '来源地址 uri 必须是字符串', {
+            field: 'uri',
+          });
+        }
+        const trimmed = command.uri.trim();
+        if (trimmed.length === 0 || trimmed.length > SOURCE_URI_MAX_LENGTH) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `来源地址 uri 去空白后必须是 1–${SOURCE_URI_MAX_LENGTH} 字：${trimmed.length}`,
+            { field: 'uri', length: trimmed.length, limit: SOURCE_URI_MAX_LENGTH },
+          );
+        }
+        uri = trimmed;
+      }
+      let reason: string | null = null;
+      if (command.reason !== undefined) {
+        if (typeof command.reason !== 'string') {
+          throw new DomainError('INVALID_ARGUMENT', '来源原因 reason 必须是字符串', {
+            field: 'reason',
+          });
+        }
+        const trimmed = command.reason.trim();
+        if (trimmed.length > SOURCE_REASON_MAX_LENGTH) {
+          throw new DomainError(
+            'INVALID_ARGUMENT',
+            `来源原因 reason 去空白后不能超过 ${SOURCE_REASON_MAX_LENGTH} 字：${trimmed.length}`,
+            { field: 'reason', length: trimmed.length, limit: SOURCE_REASON_MAX_LENGTH },
+          );
+        }
+        reason = trimmed.length === 0 ? null : trimmed;
+      }
+      const payload: SourceRecordedPayload = {
+        sourceId: ctx.ids.next('source'),
+        title,
+        text,
+        uri,
+        chunking: SOURCE_CHUNKING_VERSION,
+        reason,
+      };
+      return commit(
+        state,
+        [draftEvent('source.recorded', null, { ...payload }, payload.reason)],
         ctx,
       );
     }

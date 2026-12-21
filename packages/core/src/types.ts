@@ -314,6 +314,7 @@ export type DomainEventType =
   | 'round.closed'
   | 'experience.recorded'
   | 'requirement.recorded'
+  | 'source.recorded'
   | 'decision.recorded'
   | 'decision.resolved'
   | 'decision.revisited'
@@ -857,6 +858,25 @@ export interface RequirementRecordedPayload {
   /** 被本条论证取代的旧论证 id。 */
   supersedes: string[];
   /** 记录原因；未提供时为 null。 */
+  reason: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// 来源：source.recorded 事件的 payload 与只读投影
+// ---------------------------------------------------------------------------
+
+/**
+ * source.recorded 事件 payload。
+ *
+ * 只追加需求原文与引用锚点，不改任何实体；来源文本只读，不提供编辑 / 删除。
+ * chunking 记录写入时的分块规则版本，读取端遇到未知规则显示 unknown，不重切。
+ */
+export interface SourceRecordedPayload {
+  sourceId: string;
+  title: string;
+  text: string;
+  uri: string | null;
+  chunking: string;
   reason: string | null;
 }
 

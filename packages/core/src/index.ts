@@ -63,6 +63,7 @@ export * from './promise-review.js';
 export * from './promise-proof.js';
 export * from './converge.js';
 export * from './requirement.js';
+export * from './source.js';
 export * from './learn.js';
 export * from './decision.js';
 export * from './challenge.js';

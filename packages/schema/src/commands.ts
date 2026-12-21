@@ -16,6 +16,10 @@ import {
   ROUND_INTENT_MAX_LENGTH,
   ROUND_REASON_MAX_LENGTH,
   ROUND_SUMMARY_MAX_LENGTH,
+  SOURCE_REASON_MAX_LENGTH,
+  SOURCE_TEXT_MAX_LENGTH,
+  SOURCE_TITLE_MAX_LENGTH,
+  SOURCE_URI_MAX_LENGTH,
   VERIFICATION_ATTEMPT_MAX_LENGTH,
   VERIFICATION_EVIDENCE_LIMIT,
   VERIFICATION_METHODS,
@@ -637,6 +641,17 @@ const baseCommandSchema = z.discriminatedUnion('type', [
     reason: z.string().trim().min(1).max(VERIFICATION_REASON_MAX_LENGTH),
     // 可选证据 id：最多 20 条；非空 / 去重 / 归属由命令层校验。
     evidenceIds: z.array(z.string().trim().min(1)).max(VERIFICATION_EVIDENCE_LIMIT).optional(),
+  }),
+  z.object({
+    type: z.literal('record_source'),
+    // 与 core 同口径：去空白后 1–200 字。
+    title: z.string().trim().min(1).max(SOURCE_TITLE_MAX_LENGTH),
+    // 与 core 同口径：去空白后 1–20000 字。
+    text: z.string().trim().min(1).max(SOURCE_TEXT_MAX_LENGTH),
+    // 可选来源地址：去空白后 1–1000 字。
+    uri: z.string().trim().min(1).max(SOURCE_URI_MAX_LENGTH).optional(),
+    // 可选记录原因：去空白后 1–2000 字。
+    reason: z.string().trim().min(1).max(SOURCE_REASON_MAX_LENGTH).optional(),
   }),
   z.object({
     type: z.literal('record_requirement'),
