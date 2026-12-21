@@ -1283,6 +1283,137 @@ warning。版本必须存在、未删除且未取消。
 MCP 对应工具为 `requirement_context`（只读）与 `propose_requirement`（只写提案，不批准、不应用）；
 Web 版本页有同源「需求论证」分节。协议口径见 [实现决策](docs/实现决策.md) §50。
 
+### 开题：从原始材料到版本定义
+
+开题把「这一版要定义什么」写成一份 `inception-draft/v1`：版本交付与预期、来源支撑的论证、待回答问询，
+以及可选的版本树结构（内嵌 `version-draft/v1`，只编译结构阶段）。它只把草案编译成**一条**
+`record_proposal`；不批准、不应用、不执行内嵌命令。
+
+```bash
+# 0. 先把 PRD 原文记成来源（--from 只在本地读文件）
+cat > prd.md <<'MD'
+登录：玩家不知道怎么开始登录。
+
+边界：本版不做第三方登录。
+MD
+node packages/cli/bin/rdhub.mjs source add --from prd.md --title "登录 PRD" --reason "V1 开题材料"
+
+# 1. 读开题上下文（只读）：来源与分块引用、承诺子句、目标与事项、现有论证、未答问询、
+#    facts、显式截断、规则、合法空骨架与草案合同；baseRevision 取这里的 revision。
+#    --source 只收紧来源与来源 fact；--limit 是每节上限；--out 只写本地文件。
+node packages/cli/bin/rdhub.mjs inception context V1.0
+node packages/cli/bin/rdhub.mjs inception context V1.0 --source "登录 PRD" --limit 50 --json --out inception-context.json
+
+# 2. 导出骨架（只读）：基线 / 版本 id / 空数组；--source 只填一条带真实来源块引用的 TODO 占位，
+#    未填写前 check 会报 todo_placeholder（blocking）。
+node packages/cli/bin/rdhub.mjs inception draft V1.0 --source "登录 PRD" --out inception.json
+
+# 3. 编辑 inception.json：baseRevision 换成上一步的 revision（示例里的 2 只是占位），
+#    <来源 id> 换成 source add 输出的来源 id。填 reason / delivery / expectation /
+#    requirements / inquiries，可选嵌入 draft（这里只编译结构阶段）。
+cat > inception.json <<'JSON'
+{
+  "schemaVersion": "inception-draft/v1",
+  "version": "V1.0",
+  "baseRevision": 2,
+  "reason": "用登录 PRD 定义 V1",
+  "intent": "从原始材料写出版本定义",
+  "delivery": "玩家可以完成登录并看到失败提示",
+  "expectation": "正确账号能进入，错误密码有明确提示",
+  "requirements": [
+    {
+      "kind": "problem",
+      "text": "玩家不知道怎么开始登录",
+      "sourceRefs": ["source:<来源 id>:c1"]
+    },
+    {
+      "kind": "boundary",
+      "text": "本版不做第三方登录",
+      "sourceRefs": ["source:<来源 id>:c1"]
+    },
+    {
+      "kind": "evidence",
+      "text": "版本交付子句已存在",
+      "refs": ["clause:delivery"]
+    }
+  ],
+  "inquiries": [
+    {
+      "question": "登录失败是否要区分账号不存在与密码错误？",
+      "options": [
+        { "label": "区分" },
+        { "label": "不区分", "tradeoff": "更少的信息泄露" }
+      ],
+      "recommendationIndex": 1,
+      "blocking": false
+    }
+  ],
+  "draft": {
+    "draftId": "v1-login",
+    "version": "V1.0",
+    "goals": [
+      {
+        "key": "login",
+        "name": "登录可用",
+        "content": "玩家能完成登录",
+        "items": ["login-api"],
+        "serves": ["delivery"]
+      }
+    ],
+    "systems": [{ "key": "auth", "name": "认证服务" }],
+    "items": [
+      {
+        "key": "login-api",
+        "name": "登录接口",
+        "system": "auth",
+        "criteria": ["正确账号返回成功"]
+      }
+    ]
+  }
+}
+JSON
+
+# 4. 检查并逐条预演（只读）：结构 / 引用 / 基线 / 内嵌版本草案 / 命令；有 blocking 时退出码 1
+node packages/cli/bin/rdhub.mjs inception check --from inception.json
+
+# 5. 提案预演（与 check 同一份 findings，不落库；可带提案身份）
+node packages/cli/bin/rdhub.mjs inception propose --from inception.json --dry-run --id proposal:v1-inception
+
+# 6. 成案：只写一条 record_proposal，不批准、不应用
+node packages/cli/bin/rdhub.mjs inception propose --from inception.json \
+  --id proposal:v1-inception --reason "V1 开题"
+
+# 7. 人批准并应用：批准只授权，应用后才落交付 / 预期 / 论证 / 问询 / 结构命令
+node packages/cli/bin/rdhub.mjs plan approve proposal:v1-inception --reason "同意"
+node packages/cli/bin/rdhub.mjs plan apply proposal:v1-inception
+
+# 8. 读回：现有论证、未答问询、目标与事项应出现在上下文里
+node packages/cli/bin/rdhub.mjs inception context V1.0
+```
+
+固定顺序：版本交付 `update_node` → 预期 `set_version_expectation` → `record_requirement[]` →
+`record_inquiry[]` → 内嵌草案的结构阶段 `create_goal[] → create_node[]`。交付 / 预期只在有变化时生成命令；
+命令总数 1–49 条，超过必须按阶段拆分。
+
+**固定边界**：
+
+- **开题草案是材料，不是需求验证**：`sourceRefs` 命中来源块、`refs` 命中事实索引只说明引用了哪条材料，
+  不证明论证为真、需求已验证，也不证明版本可以完成。
+- **提案不是批准**：`inception propose` 只写 `record_proposal`；`plan approve` 才写批准，代批也只追加批准。
+- **批准不是应用**：`plan approve` 不执行内嵌命令；只有 `plan apply` 整批原子应用。
+- **开题不新增门禁**：不改变 `ready / complete / work close / ship`，不新增验收条件、证据、进度或完成规则；
+  blocking 问询只是注意力级别。
+- **上下文不调用 LLM，也不自动生成草案**：`inception context` 只组合既有投影、规则、空骨架与草案合同，
+  不选择目标或事项；内容由人或 Agent 填写。
+- **已提案不是已定义**：提案存在（甚至已批准）都不等于版本已定义；以应用后的读回为准。
+
+已知缺口（都不是已有能力）：不会自动生成草案（骨架是空信封，`--source` 只是 TODO 占位）；内嵌版本草案
+只编译结构阶段，接线阶段另走 `draft propose --phase wiring`，两阶段不是原子的；命令上限 49 条，没有
+开题专用的批量 / 应用入口（应用仍是 `plan apply`，一次一份提案）；`inception check` 只接受 `--from` /
+`--json`；来源与目标 / 事项 / 验收条件没有对齐，`assumption` 的可证伪条件也没有跟踪或自动验证；Web 版本页
+「开题」只读，MCP 只有 `inception_context`（只读）与 `propose_inception`（只成案），都不能批准 / 应用。
+协议口径见 [实现决策](docs/实现决策.md) §67。
+
 ### 作业单与结果回收：作业单是投影，提交只成案
 
 ```bash
