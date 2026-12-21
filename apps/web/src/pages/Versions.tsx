@@ -69,6 +69,22 @@ import { deliveryJudgmentView } from './delivery';
 import { parallelView, type ParallelView } from './parallel';
 import { shiftView, type ShiftView } from './shift';
 import {
+  SOURCE_DRAFT_COMMAND,
+  SOURCE_DRAFT_COMMAND_NOTE,
+  SOURCE_READ_ONLY_NOTE,
+  groupSourceViews,
+  readSourceProjection,
+  sourceChunkViews,
+  sourceCoverageCountViews,
+  sourceCoverageSummaryText,
+  sourceEmptyText,
+  sourceErrorText,
+  sourceTruncationLines,
+  unmappedChunkEmptyText,
+  unmappedChunkViews,
+  type SourceProjectionView,
+} from './source';
+import {
   EMPTY_REALITY_DECLARATION_FORM,
   REALITY_HEURISTIC_LABEL,
   REALITY_HEURISTIC_TEXT,
@@ -195,7 +211,7 @@ import {
   requirementTruncationLines,
 } from './requirement';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'reality' | 'parallel' | 'shift' | 'completion' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'source' | 'reality' | 'parallel' | 'shift' | 'completion' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -971,6 +987,48 @@ export function VersionsPage({
     () => parseRequirementDraftText(requirementDraftText),
     [requirementDraftText],
   );
+
+  // 需求源头只读分节：同一投影 = source/v1 + source-coverage/v1；不重切、不重算覆盖。
+  const sourceState = useMemo((): {
+    view: SourceProjectionView | null;
+    error: string | null;
+  } => {
+    if (!selected || tab !== 'source') return { view: null, error: null };
+    try {
+      return {
+        view: readSourceProjection(state, selected.id, {
+          generatedAt: state.project.updatedAt,
+        }),
+        error: null,
+      };
+    } catch (caught) {
+      return { view: null, error: sourceErrorText(caught) };
+    }
+  }, [tab, state, selected?.id]);
+  const sourceView = sourceState.view;
+  const sourceGroups = useMemo(
+    () => (sourceView === null ? [] : groupSourceViews(sourceView.sources, sourceView.coverage)),
+    [sourceView],
+  );
+  const sourceCounts = useMemo(
+    () => (sourceView === null ? [] : sourceCoverageCountViews(sourceView.coverage)),
+    [sourceView],
+  );
+  const sourceChunks = useMemo(
+    () => (sourceView === null ? [] : sourceChunkViews(sourceView.coverage)),
+    [sourceView],
+  );
+  const sourceUnmapped = useMemo(
+    () => (sourceView === null ? [] : unmappedChunkViews(sourceView.coverage)),
+    [sourceView],
+  );
+  const sourceTruncations = useMemo(
+    () => (sourceView === null ? [] : sourceTruncationLines(sourceView.coverage)),
+    [sourceView],
+  );
+  const sourceEmpty = sourceView === null ? null : sourceEmptyText(sourceView.coverage);
+  const sourceUnmappedEmpty =
+    sourceView === null ? null : unmappedChunkEmptyText(sourceView.coverage);
 
   // 工程现实与 CLI 同源：只读 core 的 reality/v1，按版本子树对账路径声明与既有事实。
   // 页面只分组展示，所有提示都是启发式的，不进入门禁；只在当前页签构建。
@@ -1830,6 +1888,7 @@ export function VersionsPage({
       tab === 'experience' ||
       tab === 'converge' ||
       tab === 'requirement' ||
+      tab === 'source' ||
       tab === 'reality' ||
       tab === 'parallel' ||
       tab === 'shift' ||
@@ -1859,6 +1918,7 @@ export function VersionsPage({
           tab !== 'experience' &&
           tab !== 'converge' &&
           tab !== 'requirement' &&
+          tab !== 'source' &&
           tab !== 'reality' &&
           tab !== 'parallel' &&
           tab !== 'shift' &&
@@ -1993,6 +2053,12 @@ export function VersionsPage({
                 需求论证{' '}
                 <span className={`tab-count${(requirementContext?.hints.length ?? 0) > 0 ? ' is-warn' : ''}`}>
                   {requirementContext ? requirementContext.counts.requirements.active : '—'}
+                </span>
+              </button>
+              <button type="button" className={tab === 'source' ? 'tab active' : 'tab'} onClick={() => setTab('source')}>
+                需求源头{' '}
+                <span className={`tab-count${(sourceView?.coverage.counts.unmapped ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {sourceView ? sourceView.coverage.counts.sources : '—'}
                 </span>
               </button>
               <button type="button" className={tab === 'reality' ? 'tab active' : 'tab'} onClick={() => setTab('reality')}>
@@ -4952,6 +5018,171 @@ export function VersionsPage({
                     {requirementNotice === null ? null : (
                       <p className="notice notice-ok">{requirementNotice}</p>
                     )}
+                  </>
+                )}
+              </section>
+            ) : null}
+
+            {tab === 'source' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>需求源头</h2>
+                    <p className="muted small">
+                      只读消费 core 的 source/v1 与 source-coverage/v1：来源原文、块覆盖状态与未映射块
+                      来自同一投影；页面只分组与格式化，不重切来源、不重算覆盖，也不发写请求。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {sourceView
+                        ? `${sourceView.coverage.schemaVersion} · revision ${sourceView.coverage.baseRevision}`
+                        : '—'}
+                    </span>
+                    <Tag tone="neutral">只读</Tag>
+                  </div>
+                </div>
+
+                {sourceState.error !== null ? (
+                  <div className="notice notice-warn">
+                    <b>无法构建需求源头</b>
+                    <p>{sourceState.error}</p>
+                  </div>
+                ) : sourceView === null ? (
+                  <p className="muted small">还没有选中版本。</p>
+                ) : (
+                  <>
+                    <div className="version-accept-list">
+                      <div>
+                        <span>来源</span>
+                        <b>{sourceView.coverage.counts.sources} 个</b>
+                      </div>
+                      <div>
+                        <span>来源块</span>
+                        <b>{sourceView.coverage.counts.chunks} 块</b>
+                      </div>
+                      {sourceCounts.map((count) => (
+                        <div key={count.status}>
+                          <span>{count.label}</span>
+                          <b>{count.count}</b>
+                        </div>
+                      ))}
+                      <div>
+                        <span>论证</span>
+                        <b>
+                          活动 {sourceView.coverage.counts.requirements.active} · 已取代{' '}
+                          {sourceView.coverage.counts.requirements.superseded}
+                        </b>
+                      </div>
+                    </div>
+                    <p className="muted small">{sourceCoverageSummaryText(sourceView.coverage)}</p>
+                    <p className="muted small">{sourceView.coverage.boundary.statement}</p>
+                    <p className="muted small">{SOURCE_READ_ONLY_NOTE}</p>
+
+                    {sourceTruncations.length === 0 ? null : (
+                      <div className="notice notice-warn">
+                        <b>覆盖已截断（显式）</b>
+                        {sourceTruncations.map((line, index) => (
+                          <p key={index} className="muted small">{line}</p>
+                        ))}
+                      </div>
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      来源分组（{sourceView.coverage.sources.length}/
+                      {sourceView.coverage.counts.sources}）
+                    </h3>
+                    {sourceEmpty !== null ? (
+                      <p className="muted small">{sourceEmpty}</p>
+                    ) : (
+                      sourceGroups.map((group) => (
+                        <div key={group.status}>
+                          <h4>
+                            <Tag tone={group.tone}>{group.label}</Tag>（{group.sources.length}）
+                          </h4>
+                          <ul className="mission-list">
+                            {group.sources.map(({ source, text, uri }) => (
+                              <li key={source.sourceId}>
+                                <div className="finding-head">
+                                  <code>{source.sourceId}</code>
+                                  <b>{source.title}</b>
+                                  <span className="muted small">
+                                    {source.chunking} · {source.chunkCount} 块
+                                  </span>
+                                  {uri === null ? null : (
+                                    <span className="muted small">{uri}</span>
+                                  )}
+                                </div>
+                                <p className="muted small">
+                                  块 {source.counts.chunks} · 已引用 {source.counts.mapped} / 仅被取代{' '}
+                                  {source.counts.supersededOnly} / 未映射 {source.counts.unmapped} /
+                                  分块未知 {source.counts.unknown}
+                                </p>
+                                <details>
+                                  <summary>来源原文</summary>
+                                  <pre>{text}</pre>
+                                </details>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      未映射块（{sourceView.coverage.counts.unmapped}）
+                    </h3>
+                    {sourceUnmappedEmpty !== null ? (
+                      <p className="muted small">{sourceUnmappedEmpty}</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {sourceUnmapped.map((view) => (
+                          <li key={view.label}>
+                            <div className="finding-head">
+                              <Tag tone={view.tone}>{view.statusLabel}</Tag>
+                              <code>{view.label}</code>
+                              <span className="muted small">{view.chunk.sourceTitle}</span>
+                            </div>
+                            <p className="muted small">{view.activeText}</p>
+                            <p className="muted small">{view.supersededText}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      块覆盖明细（{sourceChunks.length}/{sourceView.coverage.counts.chunks}）
+                    </h3>
+                    {sourceChunks.length === 0 ? (
+                      <p className="muted small">还没有来源块。</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {sourceChunks.map((view) => (
+                          <li key={view.label}>
+                            <div className="finding-head">
+                              <Tag tone={view.tone}>{view.statusLabel}</Tag>
+                              <code>{view.label}</code>
+                              <span className="muted small">{view.chunk.sourceTitle}</span>
+                            </div>
+                            <p className="muted small">{view.activeText}</p>
+                            <p className="muted small">{view.supersededText}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      草案命令（复制到终端；页面不执行）
+                    </h3>
+                    <div className="version-accept-gaps">
+                      <code>{SOURCE_DRAFT_COMMAND}</code>
+                      <div className="row-actions">
+                        <button type="button" onClick={() => copyText(SOURCE_DRAFT_COMMAND)}>
+                          复制命令
+                        </button>
+                      </div>
+                      <p className="muted small">{SOURCE_DRAFT_COMMAND_NOTE}</p>
+                    </div>
                   </>
                 )}
               </section>
