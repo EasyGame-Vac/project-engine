@@ -543,10 +543,14 @@ const HELP = `研发中台 CLI（rdhub）
                                        提案事实、按序命令与不可逆标记、检查、diff、判断台严重度与
                                        关闭方式、选项与后果、未知项、保守建议（只读）；
                                        --narrative 附 case-narrative/v1 论证（材料，不是裁决）
-  case apply [<目标>] --option <key> [--reason <原因>] [--dry-run] [--json]
-                                       执行案件的显式选项：approve / reject 只写 plan.approved /
-                                       plan.rejected；apply 只提交已批准提案的命令与 plan 元信息
-                                       （与 plan apply 同形）；--dry-run 只做服务端预演，不落库
+  case apply [<目标>] --option <key> [--reason <原因>] [--answer-text <回答>]
+             [--review-at <YYYY-MM-DD>] [--round-summary <摘要>] [--work-goal <目标>]
+             [--yes] [--dry-run] [--json]
+                                       执行案件的显式选项（提案 / 问询 / 发现 / 决定 / 回合同一路径）：
+                                       approve / reject 只写 plan.approved / plan.rejected；apply 只提交
+                                       已批准提案的命令与 plan 元信息（与 plan apply 同形）；
+                                       人专属选项（决定裁决、最终受理裁决）必须加 --yes 显式确认；
+                                       --dry-run 只做服务端预演，不落库
   intake <文本> [--version <版本>] [--json]
                                        意图上下文：命中事项/系统/版本/目标/风险与版本上下文（只读）
   ask <文本> [--version <版本>] [--json]
@@ -6849,13 +6853,23 @@ function renderOutcomeLedger(ledger: OutcomeLedger): string {
  */
 async function runCaseApply(ctx: Ctx, args: ParsedArgs, target?: string): Promise<void> {
   const usage =
-    '用法：rdhub case apply [<目标>] --option <key> [--reason <原因>] [--dry-run] [--json]';
+    '用法：rdhub case apply [<目标>] --option <key> [--reason <原因>] [--answer-text <回答>]' +
+    ' [--review-at <YYYY-MM-DD>] [--round-summary <摘要>] [--work-goal <目标>] [--yes] [--dry-run] [--json]';
   const optionRaw = flagString(args.flags, 'option');
   if (optionRaw === undefined) fail(usage);
   if (args.flags['reason'] !== undefined && flagString(args.flags, 'reason') === undefined) {
     fail('--reason 需要原因');
   }
+  for (const name of ['answer-text', 'review-at', 'round-summary', 'work-goal'] as const) {
+    if (args.flags[name] !== undefined && flagString(args.flags, name) === undefined) {
+      fail(`--${name} 需要值`);
+    }
+  }
   const reason = flagString(args.flags, 'reason')?.trim();
+  const answerText = flagString(args.flags, 'answer-text');
+  const reviewAt = flagString(args.flags, 'review-at');
+  const roundSummary = flagString(args.flags, 'round-summary');
+  const workGoal = flagString(args.flags, 'work-goal');
   const dryRun = flagBool(args.flags, 'dry-run');
   const { project, state } = await loadModel(ctx, args);
 
@@ -6873,9 +6887,16 @@ async function runCaseApply(ctx: Ctx, args: ParsedArgs, target?: string): Promis
   try {
     plan = caseActionPlan(state, judgement, optionRaw as CaseOptionKey, {
       reason: reason ?? null,
+      answerText: answerText ?? null,
+      reviewAt: reviewAt ?? null,
+      roundSummary: roundSummary ?? null,
+      workGoal: workGoal ?? null,
     });
   } catch (error) {
     return failDomain(error);
+  }
+  if (!dryRun && plan.requiresConfirmation && !flagBool(args.flags, 'yes')) {
+    fail(`选项 ${plan.optionKey} 只能由人执行：请加 --yes 显式确认`);
   }
 
   const request = {
@@ -6909,7 +6930,9 @@ async function runCaseApply(ctx: Ctx, args: ParsedArgs, target?: string): Promis
         ? `已应用：${result.commands.length} 条命令`
         : plan.optionKey === 'approve'
           ? `已批准（尚未应用）：${proposal?.proposalId ?? ''}`
-          : `已驳回：${proposal?.proposalId ?? ''}`,
+          : plan.optionKey === 'reject'
+            ? `已驳回：${proposal?.proposalId ?? ''}`
+            : `已执行：${plan.optionKey}`,
     `  目标：${judgement.target?.kind ?? 'empty'}:${judgement.target?.id ?? ''}`,
     `  选项：${plan.optionKey}（${plan.mode}）`,
   ];

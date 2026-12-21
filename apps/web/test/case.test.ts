@@ -2,8 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   DomainError,
   ProjectService,
+  caseActionPlan,
   createSequentialIds,
   createSteppingClock,
+  createSystemContext,
+  execute,
+  type CaseOptionKey,
   type Command,
 } from '@project-engine/core';
 import {
@@ -18,6 +22,7 @@ import {
   caseOptionReasonRequired,
   caseOptionRequirementText,
   caseOptionWrites,
+  type CaseSessionInput,
 } from '../src/pages/CaseSession';
 
 const FIXED_START = '2026-12-01T00:00:00.000Z';
@@ -86,6 +91,79 @@ function recordInquiry(
   })[0];
   if (event === undefined) throw new Error('期望 inquiry.recorded 事件');
   return String(event.payload['inquiryId']);
+}
+
+function recordFinding(svc: ProjectService): string {
+  const itemId = addNode(svc, svc.rootId, '待审查事项');
+  svc.dispatch({ type: 'change_status', nodeId: itemId, to: 'in_progress' });
+  svc.dispatch({
+    type: 'add_criterion',
+    nodeId: itemId,
+    description: '测试通过',
+    required: true,
+  });
+  const criterionId = svc.state.items[itemId]!.criteria[0]!.id;
+  const review = svc.dispatch({
+    type: 'record_review',
+    itemId,
+    verdict: 'reject',
+    reason: '验收不通过',
+    findings: [{ criterionId, status: 'fail', kind: 'evidence', note: '缺少报告' }],
+  })[0]!;
+  return `${String(review.payload['reviewId'])}:${criterionId}`;
+}
+
+function recordDecision(svc: ProjectService): string {
+  const itemId = addNode(svc, svc.rootId, '决定事项');
+  const event = svc.dispatch({
+    type: 'record_decision',
+    decisionId: 'decision-case',
+    title: '选择推进方式',
+    reason: '需要裁决',
+    options: [
+      {
+        key: 'safe',
+        label: '安全推进',
+        commands: [{ type: 'change_status', nodeId: itemId, to: 'in_progress' }],
+      },
+      {
+        key: 'risky',
+        label: '直接完成',
+        commands: [{ type: 'complete_node', nodeId: itemId }],
+      },
+    ],
+    recommendation: 'safe',
+  })[0]!;
+  return String(event.payload['decisionId']);
+}
+
+function openRoundItem(svc: ProjectService): string {
+  const itemId = addNode(svc, svc.rootId, '回合事项');
+  svc.dispatch({ type: 'change_status', nodeId: itemId, to: 'in_progress' });
+  svc.dispatch({ type: 'open_round', itemId, intent: '推进这一轮', reason: '开始' });
+  return itemId;
+}
+
+/** 每个写选项一份合法输入：reviewAt 只给 deferred，其余选项留空。 */
+function inputForOption(key: CaseOptionKey): CaseSessionInput {
+  return {
+    ...EMPTY_CASE_SESSION_INPUT,
+    reason: '原因',
+    answerText: '自由回答',
+    reviewAt: key === 'resolve:deferred' ? '2026-12-31' : '',
+    roundSummary: '回合摘要',
+    workGoal: '新目标',
+  };
+}
+
+/** 命令或错误文案：两边必须完全一致，错误也不能被页面吞掉。 */
+function captureCommands(fn: () => Command[]): Command[] | string {
+  try {
+    return fn();
+  } catch (caught) {
+    if (caught instanceof DomainError) return `${caught.code}：${caught.message}`;
+    return caught instanceof Error ? caught.message : String(caught);
+  }
 }
 
 describe('判断会话：同源案件', () => {
@@ -293,5 +371,78 @@ describe('判断会话：错误展示', () => {
     });
 
     expect(caseErrorText(error)).toBe('VERSION_CONFLICT：基线已过期（已执行 1 步）');
+  });
+});
+
+describe('判断会话：五类案件共享 core 映射', () => {
+  it('每个写选项的命令与 core caseActionPlan 完全一致：Web 不再拥有映射逻辑', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc);
+    const inquiryId = recordInquiry(svc);
+    const findingId = recordFinding(svc);
+    const decisionId = recordDecision(svc);
+    const roundItemId = openRoundItem(svc);
+
+    const compare = (service: ProjectService, refs: readonly string[]) => {
+      for (const ref of refs) {
+        const judgement = buildCaseSession(service.state, ref);
+        for (const option of judgement.options.filter(caseOptionWrites)) {
+          const input = inputForOption(option.key);
+          const web = captureCommands(() =>
+            caseOptionCommand(service.state, judgement, option, input),
+          );
+          const core = captureCommands(
+            () =>
+              caseActionPlan(service.state, judgement, option.key, {
+                reason: input.reason,
+                answerText: input.answerText,
+                reviewAt: input.reviewAt,
+                roundSummary: input.roundSummary,
+                workGoal: input.workGoal,
+              }).commands,
+          );
+          expect(web, `${judgement.target?.kind ?? 'empty'}:${option.key}`).toEqual(core);
+        }
+      }
+    };
+
+    compare(svc, [proposalId, inquiryId, findingId, decisionId, roundItemId]);
+
+    // 已批准后多出 apply 选项：同一入口仍与 core 一致。
+    const approvalSvc = makeService();
+    const approvedProposalId = recordProposal(approvalSvc);
+    approvalSvc.dispatch({
+      type: 'resolve_proposal',
+      proposalId: approvedProposalId,
+      decision: 'approve',
+    });
+    compare(approvalSvc, [approvedProposalId]);
+  });
+
+  it('Demo：同一问询案件在 Web 与 CLI 各回答一次，事件载荷一致', () => {
+    const svc = makeService();
+    const inquiryId = recordInquiry(svc);
+    const judgement = buildCaseSession(svc.state, inquiryId);
+    const option = judgement.options.find((entry) => entry.key === 'answer:0')!;
+    const input = { ...EMPTY_CASE_SESSION_INPUT, reason: '先做' };
+
+    const webCommands = caseOptionCommand(svc.state, judgement, option, input);
+    const cliCommands = caseActionPlan(svc.state, judgement, 'answer:0', {
+      reason: input.reason,
+    }).commands;
+    expect(webCommands).toEqual(cliCommands);
+
+    const context = () =>
+      createSystemContext({
+        ids: createSequentialIds(),
+        clock: createSteppingClock(FIXED_START),
+        actor: { id: 'tester', type: 'user' },
+      });
+    const web = execute(svc.state, webCommands[0]!, context());
+    const cli = execute(svc.state, cliCommands[0]!, context());
+    expect(web.events.map((event) => ({ type: event.type, payload: event.payload }))).toEqual(
+      cli.events.map((event) => ({ type: event.type, payload: event.payload })),
+    );
+    expect(web.events[0]!.type).toBe('inquiry.answered');
   });
 });

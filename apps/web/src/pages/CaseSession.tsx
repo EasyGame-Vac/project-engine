@@ -1,9 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  DomainError,
   buildCase,
   caseActionPlan,
-  draftWorkVerdictPlan,
   nextCase,
   projectDecisions,
   type Case,
@@ -18,26 +16,16 @@ import {
   type Command,
   type FindingResolution,
   type ProjectState,
-  type WorkVerdictAction,
 } from '@project-engine/core';
 import { PageHeader } from '../components/PageHeader';
 import { Tag } from '../components/Pills';
 import { api } from '../lib/api';
 import { formatDateTime } from '../lib/format';
 import type { PageKey } from '../pages';
-import {
-  answerInquiryCommand,
-  inquiryAnswerFormError,
-  inquiryAnsweredText,
-  inquiryScopeText,
-} from './inquiry';
-import { inboxErrorText, proposalActionCommand, proposalActionError } from './Inbox';
-import {
-  findingResolutionFormError,
-  findingResolutionLabel,
-  resolveFindingCommand,
-} from './findings';
-import { closeRoundCommand, roundCloseFormError } from './round';
+import { inquiryAnswerFormError, inquiryAnsweredText, inquiryScopeText } from './inquiry';
+import { inboxErrorText, proposalActionError } from './Inbox';
+import { findingResolutionFormError, findingResolutionLabel } from './findings';
+import { roundCloseFormError } from './round';
 import { canWrite, type PageProps } from './shared';
 
 /**
@@ -219,9 +207,9 @@ export function caseOptionError(
 }
 
 /**
- * 把 core 选项翻译成既有命令。
+ * 把 core 选项翻译成既有命令：映射只在 core（caseActionPlan），页面不复制分支。
  *
- * 只按 option.key 分派，不重新决定选项是否存在、顺序或推荐；
+ * 只按 option.key 交给 core，不重新决定选项是否存在、顺序或推荐；
  * 不可执行（open / hold / command === null）返回空数组。
  */
 export function caseOptionCommand(
@@ -231,116 +219,13 @@ export function caseOptionCommand(
   input: CaseSessionInput,
 ): Command[] {
   if (!caseOptionWrites(option)) return [];
-  const reason = input.reason.trim();
-
-  if (judgement.proposal !== null) {
-    if (option.key === 'apply') {
-      // 与 plan apply 相同：提交提案自己的命令（plan 元信息见 caseApplyRequest）。
-      return caseActionPlan(state, judgement, option.key, { reason }).commands;
-    }
-    if (option.key !== 'approve' && option.key !== 'reject') {
-      throw new Error(`INVALID_ARGUMENT：提案案件不支持选项 ${option.key}`);
-    }
-    return [proposalActionCommand(judgement.proposal.proposalId, option.key, reason)];
-  }
-
-  if (judgement.inquiry !== null) {
-    if (option.key === 'answer-text') {
-      return [
-        answerInquiryCommand(judgement.inquiry.inquiryId, {
-          optionIndex: null,
-          text: input.answerText,
-          reason,
-        }),
-      ];
-    }
-    if (option.key.startsWith('answer:')) {
-      const index = Number(option.key.slice('answer:'.length));
-      if (!Number.isInteger(index)) {
-        throw new Error(`INVALID_ARGUMENT：选项下标不是整数：${option.key}`);
-      }
-      return [
-        answerInquiryCommand(judgement.inquiry.inquiryId, {
-          optionIndex: index,
-          text: '',
-          reason,
-        }),
-      ];
-    }
-    throw new Error(`INVALID_ARGUMENT：问询案件不支持选项 ${option.key}`);
-  }
-
-  if (judgement.finding !== null) {
-    if (!option.key.startsWith('resolve:')) {
-      throw new Error(`INVALID_ARGUMENT：发现案件不支持选项 ${option.key}`);
-    }
-    return [
-      resolveFindingCommand(judgement.finding.findingId, {
-        resolution: option.key.slice('resolve:'.length) as FindingResolution,
-        reason,
-        reviewAt: input.reviewAt,
-        evidenceId: '',
-        changeId: '',
-      }),
-    ];
-  }
-
-  if (judgement.decision !== null) {
-    if (!option.key.startsWith('decide:')) {
-      throw new Error(`INVALID_ARGUMENT：决定案件不支持选项 ${option.key}`);
-    }
-    const optionKey = option.key.slice('decide:'.length);
-    const record = projectDecisions(state).find(
-      (entry) => entry.decisionId === judgement.decision!.decisionId,
-    );
-    const decisionOption = record?.options.find((entry) => entry.key === optionKey);
-    if (record === undefined || decisionOption === undefined) {
-      throw new DomainError(
-        'NODE_NOT_FOUND',
-        `决定选项不存在：${judgement.decision.decisionId} / ${optionKey}`,
-      );
-    }
-    if (record.status !== 'open') {
-      throw new DomainError(
-        'INVALID_TRANSITION',
-        `决定已${record.status === 'resolved' ? '裁决' : '被取代'}：不能再执行选项 ${optionKey}`,
-      );
-    }
-    return [
-      {
-        type: 'resolve_decision',
-        decisionId: record.decisionId,
-        optionKey,
-        reason,
-      },
-      ...decisionOption.commands,
-    ];
-  }
-
-  if (judgement.round !== null) {
-    if (option.key === 'round-close') {
-      return [
-        closeRoundCommand(judgement.round.itemId, {
-          summary: input.roundSummary,
-          reason,
-        }),
-      ];
-    }
-    if (option.key.startsWith('work:')) {
-      const verdict = option.key.slice('work:'.length) as WorkVerdictAction;
-      if (verdict !== 'accept' && verdict !== 'rework' && verdict !== 'redirect') {
-        throw new Error(`INVALID_ARGUMENT：未知裁决：${option.key}`);
-      }
-      return draftWorkVerdictPlan(state, judgement.round.itemId, {
-        verdict,
-        reason,
-        ...(verdict === 'redirect' ? { goal: input.workGoal.trim() } : {}),
-      });
-    }
-    throw new Error(`INVALID_ARGUMENT：回合案件不支持选项 ${option.key}`);
-  }
-
-  throw new Error(`INVALID_ARGUMENT：案件没有可执行的选项 ${option.key}`);
+  return caseActionPlan(state, judgement, option.key, {
+    reason: input.reason,
+    answerText: input.answerText,
+    reviewAt: input.reviewAt,
+    roundSummary: input.roundSummary,
+    workGoal: input.workGoal,
+  }).commands;
 }
 
 /**

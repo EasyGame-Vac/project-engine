@@ -51,6 +51,34 @@ describe('case 参数', () => {
     expect(flagBool(args.flags, 'json')).toBe(true);
   });
 
+  it('case apply：五类案件共用输入 flag 与 --yes 显式确认', () => {
+    const args = parseArgv([
+      'case',
+      'apply',
+      'inquiry-1',
+      '--option',
+      'answer-text',
+      '--reason',
+      '补充',
+      '--answer-text',
+      '自由回答',
+      '--review-at',
+      '2026-12-31',
+      '--round-summary',
+      '回合摘要',
+      '--work-goal',
+      '新目标',
+      '--yes',
+    ]);
+    expect(flagString(args.flags, 'option')).toBe('answer-text');
+    expect(flagString(args.flags, 'reason')).toBe('补充');
+    expect(flagString(args.flags, 'answer-text')).toBe('自由回答');
+    expect(flagString(args.flags, 'review-at')).toBe('2026-12-31');
+    expect(flagString(args.flags, 'round-summary')).toBe('回合摘要');
+    expect(flagString(args.flags, 'work-goal')).toBe('新目标');
+    expect(flagBool(args.flags, 'yes')).toBe(true);
+  });
+
   it('case <目标> apply：同一组 flag，目标在 apply 之前', () => {
     const args = parseArgv(['case', 'proposal-1', 'apply', '--option', 'apply']);
     expect(args.positionals).toEqual(['case', 'proposal-1', 'apply']);

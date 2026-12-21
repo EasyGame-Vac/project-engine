@@ -10,6 +10,7 @@ import {
   CASE_NARRATIVE_SCHEMA_VERSION,
   CASE_NARRATIVE_TEXT_LIMIT,
   CASE_SCHEMA_VERSION,
+  FINDING_RESOLUTIONS,
   assertCaseActionInput,
   buildCase,
   buildCaseForProposal,
@@ -19,6 +20,7 @@ import {
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  draftWorkVerdictPlan,
   execute,
   nextCase,
   parseCaseNarrative,
@@ -128,7 +130,7 @@ function recordFinding(svc: Service): { itemId: string; findingId: string } {
   return { itemId, findingId: `${String(review.payload['reviewId'])}:${criterionId}` };
 }
 
-function recordDecision(svc: Service): string {
+function recordDecision(svc: Service): { decisionId: string; itemId: string } {
   const itemId = addNode(svc, svc.state.project.rootId, '决定事项');
   const event = svc.dispatch({
     type: 'record_decision',
@@ -149,7 +151,7 @@ function recordDecision(svc: Service): string {
     ],
     recommendation: 'safe',
   })[0]!;
-  return String(event.payload['decisionId']);
+  return { decisionId: String(event.payload['decisionId']), itemId };
 }
 
 /** 造出同一个事项上的三类回合事实：无最终裁决、回流待处理、未确认 blocking 偏差。 */
@@ -548,7 +550,7 @@ describe('判断案件 case/v1', () => {
 
   it('决定：裁决标为人专属；含不可逆命令的选项只给转提案提示', () => {
     const svc = makeService();
-    const decisionId = recordDecision(svc);
+    const { decisionId } = recordDecision(svc);
 
     const result = anyCase(svc.state, decisionId);
     expect(result.target).toEqual({ kind: 'decision', id: decisionId });
@@ -629,7 +631,7 @@ describe('判断案件 case/v1', () => {
     expect(next(inquirySvc.state).target).toEqual({ kind: 'inquiry', id: inquiryId });
 
     const decisionSvc = makeService();
-    const decisionId = recordDecision(decisionSvc);
+    const { decisionId } = recordDecision(decisionSvc);
     expect(next(decisionSvc.state).target).toEqual({ kind: 'decision', id: decisionId });
   });
 });
@@ -929,6 +931,7 @@ describe('案件动作 case apply', () => {
       commands: [{ type: 'resolve_proposal', proposalId, decision: 'approve' }],
       planId: null,
       reason: null,
+      requiresConfirmation: false,
     });
     expect(caseActionPlan(svc.state, judgement, 'reject', { reason: ' 不行 ' })).toEqual({
       optionKey: 'reject',
@@ -938,6 +941,7 @@ describe('案件动作 case apply', () => {
       ],
       planId: null,
       reason: null,
+      requiresConfirmation: false,
     });
     expect(catchDomainError(() => caseActionPlan(svc.state, judgement, 'reject')).code).toBe(
       'INVALID_ARGUMENT',
@@ -961,6 +965,7 @@ describe('案件动作 case apply', () => {
       commands: [{ type: 'set_project_direction', expectation: '方向' }],
       planId: `plan-${proposalId}`,
       reason: '推进事项',
+      requiresConfirmation: false,
     });
 
     const appliedState = applyProposalCommands(svc.state, proposalId);
@@ -986,13 +991,21 @@ describe('案件动作 case apply', () => {
     const proposalId = recordProposal(svc, { proposalId: 'proposal-input' });
     const judgement = caseFor(svc.state, proposalId);
 
+    const empty = {
+      answerText: null,
+      reviewAt: null,
+      roundSummary: null,
+      workGoal: null,
+    };
     expect(assertCaseActionInput(judgement, 'approve')).toEqual({
       optionKey: 'approve',
       reason: null,
+      ...empty,
     });
     expect(assertCaseActionInput(judgement, 'apply', { reason: '  ' })).toEqual({
       optionKey: 'apply',
       reason: null,
+      ...empty,
     });
     expect(catchDomainError(() => assertCaseActionInput(judgement, 'hold')).code).toBe(
       'INVALID_ARGUMENT',
@@ -1008,5 +1021,193 @@ describe('案件动作 case apply', () => {
     expect(catchDomainError(() => assertCaseActionInput(inquiryCase, 'approve')).code).toBe(
       'INVALID_ARGUMENT',
     );
+  });
+});
+
+describe('案件动作：五类案件共享一条执行路径', () => {
+  /** 不可逆选项永不进入 recommendation：有建议时必须命中一个可逆选项。 */
+  function expectSafeRecommendation(judgement: Case): void {
+    if (judgement.recommendation === null) return;
+    const option = judgement.options.find(
+      (entry) => entry.key === judgement.recommendation!.option,
+    );
+    expect(option).toBeDefined();
+    expect(option!.irreversible).toBe(false);
+  }
+
+  it('问询：每个选项逐条构造 answer_inquiry，原因与正文由 core 断言', () => {
+    const svc = makeService();
+    const inquiryId = recordInquiry(svc, { recommendationIndex: 0 });
+    const judgement = anyCase(svc.state, inquiryId);
+
+    expect(caseActionPlan(svc.state, judgement, 'answer:0', { reason: ' 先做 ' })).toEqual({
+      optionKey: 'answer:0',
+      mode: 'command',
+      commands: [
+        { type: 'answer_inquiry', inquiryId, optionIndex: 0, reason: '先做' },
+      ],
+      planId: null,
+      reason: null,
+      requiresConfirmation: false,
+    });
+    expect(caseActionPlan(svc.state, judgement, 'answer:1', { reason: '不做' }).commands).toEqual([
+      { type: 'answer_inquiry', inquiryId, optionIndex: 1, reason: '不做' },
+    ]);
+    expect(
+      caseActionPlan(svc.state, judgement, 'answer-text', {
+        reason: '补充',
+        answerText: ' 自由文本 ',
+      }).commands,
+    ).toEqual([
+      { type: 'answer_inquiry', inquiryId, text: '自由文本', reason: '补充' },
+    ]);
+
+    expect(catchDomainError(() => caseActionPlan(svc.state, judgement, 'answer:0')).code).toBe(
+      'INVALID_ARGUMENT',
+    );
+    expect(
+      catchDomainError(() =>
+        caseActionPlan(svc.state, judgement, 'answer-text', { reason: '补充' }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expectSafeRecommendation(judgement);
+  });
+
+  it('发现：四种处置逐条构造 resolve_finding，复核日期只给 deferred', () => {
+    const svc = makeService();
+    const { findingId } = recordFinding(svc);
+    const judgement = anyCase(svc.state, findingId);
+
+    for (const resolution of FINDING_RESOLUTIONS) {
+      const reviewAt = resolution === 'deferred' ? '2026-12-31' : null;
+      expect(
+        caseActionPlan(svc.state, judgement, `resolve:${resolution}`, {
+          reason: ' 已处理 ',
+          reviewAt,
+        }).commands,
+      ).toEqual([
+        {
+          type: 'resolve_finding',
+          findingId,
+          resolution,
+          reason: '已处理',
+          ...(reviewAt === null ? {} : { reviewAt }),
+        },
+      ]);
+    }
+    expect(
+      catchDomainError(() =>
+        caseActionPlan(svc.state, judgement, 'resolve:fixed', {
+          reason: '原因',
+          reviewAt: '2026-12-31',
+        }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() =>
+        caseActionPlan(svc.state, judgement, 'resolve:deferred', {
+          reason: '原因',
+          reviewAt: '2026-02-30',
+        }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expect(
+      catchDomainError(() => caseActionPlan(svc.state, judgement, 'resolve:fixed', {})).code,
+    ).toBe('INVALID_ARGUMENT');
+    expectSafeRecommendation(judgement);
+  });
+
+  it('决定：裁决命令 + 选项命令，人专属显式确认，不可逆选项只能转提案', () => {
+    const svc = makeService();
+    const { decisionId, itemId } = recordDecision(svc);
+    const judgement = anyCase(svc.state, decisionId);
+
+    expect(caseActionPlan(svc.state, judgement, 'decide:safe', { reason: ' 采用 ' })).toEqual({
+      optionKey: 'decide:safe',
+      mode: 'command',
+      commands: [
+        { type: 'resolve_decision', decisionId, optionKey: 'safe', reason: '采用' },
+        { type: 'change_status', nodeId: itemId, to: 'in_progress' },
+      ],
+      planId: null,
+      reason: null,
+      requiresConfirmation: true,
+    });
+    expect(
+      catchDomainError(() =>
+        caseActionPlan(svc.state, judgement, 'decide:risky', { reason: '直接完成' }),
+      ).code,
+    ).toBe('APPROVAL_REQUIRED');
+    expect(
+      catchDomainError(() => caseActionPlan(svc.state, judgement, 'decide:safe')).code,
+    ).toBe('INVALID_ARGUMENT');
+    expectSafeRecommendation(judgement);
+  });
+
+  it('回合：关闭回合与三种最终裁决复用既有命令层', () => {
+    const svc = makeService();
+    const { itemId, state } = roundCaseState(svc);
+    const judgement = anyCase(state, itemId);
+
+    expect(
+      caseActionPlan(state, judgement, 'round-close', {
+        reason: ' 收口 ',
+        roundSummary: ' 这一轮完成 ',
+      }),
+    ).toEqual({
+      optionKey: 'round-close',
+      mode: 'command',
+      commands: [
+        { type: 'close_round', itemId, summary: '这一轮完成', reason: '收口' },
+      ],
+      planId: null,
+      reason: null,
+      requiresConfirmation: false,
+    });
+
+    for (const verdict of ['rework', 'redirect'] as const) {
+      const plan = caseActionPlan(state, judgement, `work:${verdict}`, {
+        reason: ' 裁决原因 ',
+        workGoal: ' 新目标 ',
+      });
+      expect(plan.commands).toEqual(
+        draftWorkVerdictPlan(state, itemId, {
+          verdict,
+          reason: '裁决原因',
+          ...(verdict === 'redirect' ? { goal: '新目标' } : {}),
+        }),
+      );
+      expect(plan.requiresConfirmation).toBe(true);
+    }
+    expect(
+      catchDomainError(() =>
+        caseActionPlan(state, judgement, 'work:accept', { reason: '受理' }),
+      ).code,
+    ).toBe('WORK_CONTRACT_DEVIATION');
+    expect(
+      catchDomainError(() =>
+        caseActionPlan(state, judgement, 'work:redirect', { reason: '改向' }),
+      ).code,
+    ).toBe('INVALID_ARGUMENT');
+    expectSafeRecommendation(judgement);
+  });
+
+  it('五类案件：不可逆选项永不进入 recommendation', () => {
+    const svc = makeService();
+
+    const proposalId = recordProposal(svc, { proposalId: 'proposal-safe-rec' });
+    expectSafeRecommendation(anyCase(svc.state, proposalId));
+
+    const inquiryId = recordInquiry(svc, { recommendationIndex: 0 });
+    expectSafeRecommendation(anyCase(svc.state, inquiryId));
+
+    const { findingId } = recordFinding(svc);
+    expectSafeRecommendation(anyCase(svc.state, findingId));
+
+    const { decisionId } = recordDecision(svc);
+    expectSafeRecommendation(anyCase(svc.state, decisionId));
+
+    const round = roundCaseState(svc);
+    expectSafeRecommendation(anyCase(round.state, round.itemId));
   });
 });

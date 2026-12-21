@@ -9,6 +9,8 @@ import type { Command } from './commands.js';
 import type { WorkReconcileDeviation } from './contract.js';
 import {
   DECISION_IRREVERSIBLE_COMMANDS,
+  DECISION_REASON_MAX_LENGTH,
+  assertDecisionResolution,
   findDecision,
   projectDecisions,
   type DecisionRecord,
@@ -16,13 +18,17 @@ import {
 } from './decision.js';
 import { DomainError } from './errors.js';
 import {
+  FINDING_REASON_MAX_LENGTH,
   FINDING_RESOLUTIONS,
   findFinding,
+  isFindingReviewDate,
   type FindingRecord,
   type FindingResolutionRecord,
 } from './findings.js';
 import type { InboxEntryType, InboxSeverity, InboxTarget } from './inbox.js';
 import {
+  INQUIRY_ANSWER_TEXT_MAX_LENGTH,
+  INQUIRY_REASON_MAX_LENGTH,
   buildInquiries,
   findInquiry,
   type InquiryAnswer,
@@ -37,6 +43,8 @@ import {
   projectProposals,
 } from './proposal.js';
 import {
+  ROUND_REASON_MAX_LENGTH,
+  ROUND_SUMMARY_MAX_LENGTH,
   projectRounds,
   roundItemIds,
   roundSectionOf,
@@ -47,7 +55,9 @@ import { parseWorkPlanId } from './thread.js';
 import type { FindingResolution, ProjectState, ProposalRecord, ProposalStatus } from './types.js';
 import {
   buildWorkEpisode,
+  draftWorkVerdictPlan,
   type WorkOpenQuestion,
+  type WorkVerdictAction,
   type WorkVerdictId,
 } from './work.js';
 
@@ -2145,16 +2155,27 @@ export function nextCase(state: ProjectState, options: NextCaseOptions): Case {
 // 案件动作：把一次显式裁决编译成要提交的命令
 // ---------------------------------------------------------------------------
 
-/** `case apply` 的输入：只有原因；驳回必填，其余可选。 */
+/** `case apply` 的输入：五类案件共用，各选项只读取自己需要的字段。 */
 export interface CaseActionInput {
   reason?: string | null;
+  /** answer-text 的自由回答正文。 */
+  answerText?: string | null;
+  /** resolve:deferred 的复核日期。 */
+  reviewAt?: string | null;
+  /** round-close 的回合摘要。 */
+  roundSummary?: string | null;
+  /** work:redirect 的新目标。 */
+  workGoal?: string | null;
 }
 
-/** 校验并归一后的输入。 */
+/** 校验并归一后的输入：全部去空白，空串归一为 null。 */
 export interface CaseActionInputView {
   optionKey: CaseOptionKey;
-  /** 去空白后的原因；空串归一为 null。 */
   reason: string | null;
+  answerText: string | null;
+  reviewAt: string | null;
+  roundSummary: string | null;
+  workGoal: string | null;
 }
 
 /** 一次案件动作要提交的批次与可选的 plan 元信息。 */
@@ -2168,14 +2189,46 @@ export interface CaseActionPlan {
   planId: string | null;
   /** apply 时随命令提交的变更集原因；command 时为 null。 */
   reason: string | null;
+  /** 执行前必须显式确认：人专属选项（决定裁决、最终受理裁决）永远为 true。 */
+  requiresConfirmation: boolean;
+}
+
+function actionText(
+  value: string | null | undefined,
+  field: keyof CaseActionInput,
+): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') {
+    throw new DomainError('INVALID_ARGUMENT', `case apply 的 ${field} 必须是字符串`, {
+      field,
+    });
+  }
+  const text = value.trim();
+  return text.length === 0 ? null : text;
+}
+
+function requireSection<T>(value: T | null, kind: CaseTargetKind): T {
+  if (value === null) {
+    throw new DomainError('INVALID_ARGUMENT', `案件缺少 ${kind} 分节`, { kind });
+  }
+  return value;
+}
+
+function unsupportedOption(judgement: Case, optionKey: CaseOptionKey, label: string): DomainError {
+  return new DomainError('INVALID_ARGUMENT', `${label}案件不支持选项：${optionKey}`, {
+    optionKey,
+    target: judgement.target,
+    options: judgement.options.map((option) => option.key),
+  });
 }
 
 /**
- * 校验 `case apply` 的输入。
+ * 校验 `case apply` 的输入：五类案件共用同一入口。
  *
- * 本轮只支持提案案件：approve / reject / apply。
- * 这里不预判提案状态：apply 的未批准 / 已应用错误码由 assertProposalApplicable
- * 给出，approve 的基线过期由 assertProposalResolution 给出，与 plan 命令完全一致。
+ * 必填字段按选项断言（驳回原因、问询回答、处置原因、裁决原因、回合摘要、
+ * 改向目标），长度上限复用各协议常量。状态错误不在这里预判：
+ * 提案交给 assertProposalResolution / assertProposalApplicable，
+ * 决定交给 assertDecisionResolution，回合裁决交给 draftWorkVerdictPlan。
  */
 export function assertCaseActionInput(
   judgement: Case,
@@ -2185,45 +2238,213 @@ export function assertCaseActionInput(
   if (judgement.status !== 'ready' || judgement.target === null) {
     throw new DomainError('INVALID_ARGUMENT', '案件为空：没有可执行的选项', { optionKey });
   }
-  if (judgement.proposal === null) {
-    throw new DomainError(
-      'INVALID_ARGUMENT',
-      `本轮只支持提案案件：${judgement.target.kind}`,
-      { optionKey, target: judgement.target },
-    );
+
+  const reason = actionText(input.reason, 'reason');
+  const answerText = actionText(input.answerText, 'answerText');
+  const reviewAt = actionText(input.reviewAt, 'reviewAt');
+  const roundSummary = actionText(input.roundSummary, 'roundSummary');
+  const workGoal = actionText(input.workGoal, 'workGoal');
+  const kind = judgement.target.kind;
+
+  if (kind === 'proposal') {
+    const proposal = requireSection(judgement.proposal, 'proposal');
+    if (optionKey !== 'approve' && optionKey !== 'reject' && optionKey !== 'apply') {
+      throw unsupportedOption(judgement, optionKey, '提案');
+    }
+    if (reason !== null && reason.length > 500) {
+      throw new DomainError('INVALID_ARGUMENT', '提案 reason 不能超过 500 字', {
+        field: 'reason',
+        length: reason.length,
+      });
+    }
+    if (optionKey === 'reject' && reason === null) {
+      throw new DomainError('INVALID_ARGUMENT', '驳回提案必须给出原因（reason）', {
+        proposalId: proposal.proposalId,
+      });
+    }
+  } else if (kind === 'inquiry') {
+    const inquiry = requireSection(judgement.inquiry, 'inquiry');
+    if (optionKey === 'answer-text') {
+      if (answerText === null) {
+        throw new DomainError('INVALID_ARGUMENT', '选项与正文至少提供一个', {
+          optionKey,
+        });
+      }
+      if (answerText.length > INQUIRY_ANSWER_TEXT_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `回答正文去空白后不能超过 ${INQUIRY_ANSWER_TEXT_MAX_LENGTH} 字（当前 ${answerText.length} 字）`,
+          { field: 'answerText', length: answerText.length },
+        );
+      }
+    } else if (optionKey.startsWith('answer:')) {
+      const index = Number(optionKey.slice('answer:'.length));
+      if (
+        !Number.isInteger(index) ||
+        index < 0 ||
+        index >= inquiry.options.length
+      ) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `选项下标必须是 0–${Math.max(0, inquiry.options.length - 1)} 的整数`,
+          { optionIndex: index, optionCount: inquiry.options.length },
+        );
+      }
+    } else {
+      throw unsupportedOption(judgement, optionKey, '问询');
+    }
+    if (inquiry.answer !== null) {
+      throw new DomainError('DUPLICATE', `问询已回答，不能重复回答：${inquiry.inquiryId}`, {
+        inquiryId: inquiry.inquiryId,
+        answeredRevision: inquiry.answer.answeredRevision,
+      });
+    }
+    if (reason === null) {
+      throw new DomainError('INVALID_ARGUMENT', '必须填写回答原因', {
+        inquiryId: inquiry.inquiryId,
+      });
+    }
+    if (reason.length > INQUIRY_REASON_MAX_LENGTH) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `回答原因去空白后不能超过 ${INQUIRY_REASON_MAX_LENGTH} 字（当前 ${reason.length} 字）`,
+        { field: 'reason', length: reason.length },
+      );
+    }
+  } else if (kind === 'finding') {
+    const finding = requireSection(judgement.finding, 'finding');
+    if (!optionKey.startsWith('resolve:')) {
+      throw unsupportedOption(judgement, optionKey, '发现');
+    }
+    const resolution = optionKey.slice('resolve:'.length) as FindingResolution;
+    if (!FINDING_RESOLUTIONS.includes(resolution)) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        '必须选择处置结论（fixed / accepted / deferred / invalid）',
+        { resolution },
+      );
+    }
+    if (reason === null) {
+      throw new DomainError('INVALID_ARGUMENT', '处置原因必填', {
+        findingId: finding.findingId,
+      });
+    }
+    if (reason.length > FINDING_REASON_MAX_LENGTH) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `处置原因不能超过 ${FINDING_REASON_MAX_LENGTH} 字（当前 ${reason.length} 字）`,
+        { field: 'reason', length: reason.length },
+      );
+    }
+    if (reviewAt !== null) {
+      if (resolution !== 'deferred') {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `只有 deferred 处置可以设置复核日期：${resolution}`,
+          { resolution, reviewAt },
+        );
+      }
+      if (!isFindingReviewDate(reviewAt)) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `复核日期必须是 YYYY-MM-DD 的真实日期：${reviewAt}`,
+          { reviewAt },
+        );
+      }
+    }
+  } else if (kind === 'decision') {
+    const decision = requireSection(judgement.decision, 'decision');
+    if (!optionKey.startsWith('decide:')) {
+      throw unsupportedOption(judgement, optionKey, '决定');
+    }
+    const decisionOptionKey = optionKey.slice('decide:'.length);
+    if (reason === null) {
+      throw new DomainError('INVALID_ARGUMENT', '裁决必须说明原因', {
+        decisionId: decision.decisionId,
+      });
+    }
+    if (reason.length > DECISION_REASON_MAX_LENGTH) {
+      throw new DomainError(
+        'INVALID_ARGUMENT',
+        `裁决原因不能超过 ${DECISION_REASON_MAX_LENGTH} 字（当前 ${reason.length} 字）`,
+        { field: 'reason', length: reason.length },
+      );
+    }
+    if (!decision.options.some((option) => option.key === decisionOptionKey)) {
+      throw new DomainError(
+        'NODE_NOT_FOUND',
+        `决定选项不存在：${decision.decisionId} / ${decisionOptionKey}`,
+        { decisionId: decision.decisionId, optionKey: decisionOptionKey },
+      );
+    }
+    if (decision.status !== 'open') {
+      throw new DomainError(
+        'INVALID_TRANSITION',
+        `决定已${decision.status === 'resolved' ? '裁决' : '被取代'}：不能再执行选项 ${decisionOptionKey}`,
+        { decisionId: decision.decisionId, status: decision.status },
+      );
+    }
+  } else {
+    const round = requireSection(judgement.round, 'round');
+    if (optionKey === 'round-close') {
+      if (round.openRound === null) {
+        throw new DomainError('INVALID_TRANSITION', `事项没有开放回合：${round.itemName}`, {
+          itemId: round.itemId,
+        });
+      }
+      if (roundSummary === null) {
+        throw new DomainError('INVALID_ARGUMENT', '摘要 summary必填', {
+          field: 'roundSummary',
+        });
+      }
+      if (roundSummary.length > ROUND_SUMMARY_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `摘要 summary去空白后必须是 1–${ROUND_SUMMARY_MAX_LENGTH} 字（当前 ${roundSummary.length} 字）`,
+          { field: 'roundSummary', length: roundSummary.length },
+        );
+      }
+      if (reason === null) {
+        throw new DomainError('INVALID_ARGUMENT', '原因 reason必填', { field: 'reason' });
+      }
+      if (reason.length > ROUND_REASON_MAX_LENGTH) {
+        throw new DomainError(
+          'INVALID_ARGUMENT',
+          `原因 reason去空白后必须是 1–${ROUND_REASON_MAX_LENGTH} 字（当前 ${reason.length} 字）`,
+          { field: 'reason', length: reason.length },
+        );
+      }
+    } else if (optionKey.startsWith('work:')) {
+      const verdict = optionKey.slice('work:'.length) as WorkVerdictAction;
+      if (verdict !== 'accept' && verdict !== 'rework' && verdict !== 'redirect') {
+        throw unsupportedOption(judgement, optionKey, '回合');
+      }
+      if (reason === null) {
+        throw new DomainError('INVALID_ARGUMENT', '最终裁决必须说明原因', {
+          itemId: round.itemId,
+          verdict,
+        });
+      }
+      if (verdict === 'redirect' && workGoal === null) {
+        throw new DomainError('INVALID_ARGUMENT', '改向必须给出新目标（goal）', {
+          itemId: round.itemId,
+          verdict,
+        });
+      }
+    } else {
+      throw unsupportedOption(judgement, optionKey, '回合');
+    }
   }
-  if (optionKey !== 'approve' && optionKey !== 'reject' && optionKey !== 'apply') {
-    throw new DomainError('INVALID_ARGUMENT', `提案案件不支持选项：${optionKey}`, {
-      optionKey,
-      options: judgement.options.map((option) => option.key),
-    });
-  }
-  const raw = input.reason ?? '';
-  if (typeof raw !== 'string') {
-    throw new DomainError('INVALID_ARGUMENT', 'case apply 的 reason 必须是字符串', {
-      field: 'reason',
-    });
-  }
-  const reason = raw.trim();
-  if (reason.length > 500) {
-    throw new DomainError('INVALID_ARGUMENT', '提案 reason 不能超过 500 字', {
-      field: 'reason',
-      length: reason.length,
-    });
-  }
-  if (optionKey === 'reject' && reason.length === 0) {
-    throw new DomainError('INVALID_ARGUMENT', '驳回提案必须给出原因（reason）', {
-      proposalId: judgement.proposal.proposalId,
-    });
-  }
-  return { optionKey, reason: reason.length === 0 ? null : reason };
+
+  return { optionKey, reason, answerText, reviewAt, roundSummary, workGoal };
 }
 
 /**
- * 把一次显式选择编译成要提交的命令。
+ * 把一次显式选择编译成要提交的命令：五类案件共用同一条执行路径。
  *
- * - approve / reject：只构造一条 resolve_proposal，规则全部来自 assertProposalResolution；
- * - apply：只构造提案自己的命令与 plan 元信息，门禁全部来自 assertProposalApplicable。
+ * - 提案 approve / reject：只构造 resolve_proposal，规则来自 assertProposalResolution；
+ * - 提案 apply：只构造提案自己的命令与 plan 元信息，门禁来自 assertProposalApplicable；
+ * - 问询 / 发现 / 决定 / 回合：只构造各命令层已有命令，参数与 Web 表单一一对应。
  * 纯函数：不修改 state、不写事件；是否 dryRun 由调用方决定。
  */
 export function caseActionPlan(
@@ -2233,36 +2454,126 @@ export function caseActionPlan(
   input: CaseActionInput = {},
 ): CaseActionPlan {
   const action = assertCaseActionInput(judgement, optionKey, input);
-  const proposal = judgement.proposal!;
-  if (action.optionKey === 'approve' || action.optionKey === 'reject') {
-    const resolution = assertProposalResolution(state, {
-      proposalId: proposal.proposalId,
-      decision: action.optionKey,
-      reason: action.reason,
-    });
+  const option = judgement.options.find((entry) => entry.key === optionKey);
+  const requiresConfirmation = option?.humanOnly ?? false;
+  const target = judgement.target!;
+
+  if (target.kind === 'proposal') {
+    const proposal = requireSection(judgement.proposal, 'proposal');
+    if (action.optionKey === 'approve' || action.optionKey === 'reject') {
+      const resolution = assertProposalResolution(state, {
+        proposalId: proposal.proposalId,
+        decision: action.optionKey,
+        reason: action.reason,
+      });
+      return {
+        optionKey: action.optionKey,
+        mode: 'command',
+        commands: [
+          {
+            type: 'resolve_proposal',
+            proposalId: resolution.proposal.proposalId,
+            decision: action.optionKey,
+            ...(resolution.reason === null ? {} : { reason: resolution.reason }),
+          },
+        ],
+        planId: null,
+        reason: null,
+        requiresConfirmation,
+      };
+    }
+    const applicable = assertProposalApplicable(state, proposal.proposalId);
     return {
-      optionKey: action.optionKey,
-      mode: 'command',
-      commands: [
-        {
-          type: 'resolve_proposal',
-          proposalId: resolution.proposal.proposalId,
-          decision: action.optionKey,
-          ...(resolution.reason === null ? {} : { reason: resolution.reason }),
-        },
-      ],
-      planId: null,
-      reason: null,
+      optionKey: 'apply',
+      mode: 'apply',
+      commands: [...applicable.commands],
+      planId: applicable.planId,
+      // 显式原因覆盖提案记录的原因；缺省时与 plan apply 完全一致。
+      reason: action.reason ?? applicable.reason,
+      requiresConfirmation,
     };
   }
-  const applicable = assertProposalApplicable(state, proposal.proposalId);
+
+  let commands: Command[];
+  if (target.kind === 'inquiry') {
+    const inquiry = requireSection(judgement.inquiry, 'inquiry');
+    commands =
+      action.optionKey === 'answer-text'
+        ? [
+            {
+              type: 'answer_inquiry',
+              inquiryId: inquiry.inquiryId,
+              text: action.answerText!,
+              reason: action.reason!,
+            },
+          ]
+        : [
+            {
+              type: 'answer_inquiry',
+              inquiryId: inquiry.inquiryId,
+              optionIndex: Number(action.optionKey.slice('answer:'.length)),
+              reason: action.reason!,
+            },
+          ];
+  } else if (target.kind === 'finding') {
+    const finding = requireSection(judgement.finding, 'finding');
+    const resolution = action.optionKey.slice('resolve:'.length) as FindingResolution;
+    commands = [
+      {
+        type: 'resolve_finding',
+        findingId: finding.findingId,
+        resolution,
+        reason: action.reason!,
+        ...(resolution === 'deferred' && action.reviewAt !== null
+          ? { reviewAt: action.reviewAt }
+          : {}),
+      },
+    ];
+  } else if (target.kind === 'decision') {
+    const decision = requireSection(judgement.decision, 'decision');
+    const decisionOptionKey = action.optionKey.slice('decide:'.length);
+    const resolved = assertDecisionResolution(
+      state,
+      { decisionId: decision.decisionId, optionKey: decisionOptionKey, reason: action.reason! },
+      'user',
+    );
+    commands = [
+      {
+        type: 'resolve_decision',
+        decisionId: decision.decisionId,
+        optionKey: decisionOptionKey,
+        reason: action.reason!,
+      },
+      ...resolved.commands,
+    ];
+  } else {
+    const round = requireSection(judgement.round, 'round');
+    if (action.optionKey === 'round-close') {
+      commands = [
+        {
+          type: 'close_round',
+          itemId: round.itemId,
+          summary: action.roundSummary!,
+          reason: action.reason!,
+        },
+      ];
+    } else {
+      const verdict = action.optionKey.slice('work:'.length) as WorkVerdictAction;
+      commands = draftWorkVerdictPlan(state, round.itemId, {
+        verdict,
+        reason: action.reason!,
+        ...(verdict === 'redirect' ? { goal: action.workGoal! } : {}),
+      });
+    }
+  }
+
   return {
-    optionKey: 'apply',
-    mode: 'apply',
-    commands: [...applicable.commands],
-    planId: applicable.planId,
-    // 显式原因覆盖提案记录的原因；缺省时与 plan apply 完全一致。
-    reason: action.reason ?? applicable.reason,
+    optionKey,
+    mode: 'command',
+    commands,
+    planId: null,
+    reason: null,
+    requiresConfirmation,
   };
 }
 
