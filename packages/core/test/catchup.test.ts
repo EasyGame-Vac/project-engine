@@ -2,14 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   CATCHUP_CODES,
   CATCHUP_EVENT_IDS_LIMIT,
+  CATCHUP_NARRATIVE_SCHEMA_VERSION,
   CATCHUP_NEXT_PRIORITY,
   CATCHUP_SCHEMA_VERSION,
   CATCHUP_SECTIONS,
+  CATCHUP_SECTION_TITLE,
   ProjectService,
   buildCatchup,
   createSequentialIds,
   createSteppingClock,
   projectFindings,
+  renderCatchupMarkdown,
+  validateCatchupNarrative,
   type BuildCatchupOptions,
   type Catchup,
   type CatchupEntry,
@@ -1007,5 +1011,220 @@ describe('增量包 catchup/v1', () => {
     expect(result.sections.promise.entries.map((entry) => entry.code)).toContain(
       'completion_policy_recorded',
     );
+  });
+});
+
+/** 取 Markdown 中某个 `## ` 标题到下一个 `## ` 之间的内容。 */
+function markdownSection(markdown: string, heading: string): string {
+  const start = markdown.indexOf(heading);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const rest = markdown.slice(start + heading.length);
+  const end = rest.indexOf('\n## ');
+  return end === -1 ? rest : rest.slice(0, end);
+}
+
+describe('人读简报 catchup brief', () => {
+  it('空节写「无」而不是省略；窗口、未归类、截断说明、next、可引用事实固定出现', () => {
+    const svc = makeService();
+    const revision = svc.state.project.revision;
+    const packet = catchup(svc.state, { sinceRevision: revision });
+    const markdown = renderCatchupMarkdown(packet);
+
+    expect(markdown).toContain(`# 增量简报 ${CATCHUP_SCHEMA_VERSION}`);
+    expect(markdown).toContain(`(${revision}, ${revision}]`);
+    expect(markdown).toContain('叙事不是简报内容');
+
+    for (const section of CATCHUP_SECTIONS) {
+      const block = markdownSection(
+        markdown,
+        `## ${CATCHUP_SECTION_TITLE[section]}（${section}）`,
+      );
+      expect(block).toContain('- 无');
+    }
+
+    expect(markdownSection(markdown, '## 未归类')).toContain('- 类型：无');
+    expect(markdownSection(markdown, '## 截断说明')).toContain('- 无截断');
+    expect(markdownSection(markdown, '## 下一步')).toContain('- 无');
+    expect(markdown).toContain('## 可引用事实（0 个）');
+  });
+
+  it('Markdown 与 JSON 来自同一个包：条目、截断、next 与可引用 id 一致，且逐字节稳定', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '登录', { status: 'in_progress' });
+    toReview(svc, item);
+    const completed = svc.dispatch({ type: 'complete_node', nodeId: item });
+    const completedEvent = completed.find((event) => event.type === 'item.completed')!;
+    svc.dispatch({ type: 'reopen_node', nodeId: item, reason: '返工' });
+
+    const options = { sinceRevision: 0, generatedAt: FIXED_START, limit: 1 };
+    const packet = buildCatchup(svc.state, options);
+    const markdown = renderCatchupMarkdown(packet);
+
+    // 同一 packet 与同一 revision 重新构建都逐字节稳定。
+    expect(renderCatchupMarkdown(packet)).toBe(markdown);
+    expect(renderCatchupMarkdown(buildCatchup(svc.state, options))).toBe(markdown);
+    expect(JSON.stringify(buildCatchup(svc.state, options))).toBe(JSON.stringify(packet));
+
+    const work = packet.sections.work.entries[0]!;
+    expect(work.code).toBe('item_completed');
+    expect(markdown).toContain(work.message);
+    expect(markdown).toContain(`entry:${work.id}`);
+    expect(markdown).toContain(`event:${completedEvent.eventId}`);
+    expect(markdown).toContain('· 已截断');
+    expect(markdown).toContain('已截断 1/');
+    expect(markdown).toContain(`## 下一步（前 ${packet.next.length} 条）`);
+    for (const entry of packet.next) {
+      expect(markdown).toContain(entry.command ?? entry.todo ?? entry.nextStep);
+    }
+    expect(markdown).toContain(
+      `## 可引用事实（${markdown.match(/^- `(?:entry|event):/gm)!.length} 个）`,
+    );
+  });
+});
+
+describe('叙事合同 catchup-narrative/v1', () => {
+  /** 建一个有完成事实的包，返回包与第一条 work 条目。 */
+  function narrativeFixture(): { svc: Service; packet: Catchup; entry: CatchupEntry } {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '登录', { status: 'in_progress' });
+    toReview(svc, item);
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+    const packet = catchup(svc.state);
+    const entry = packet.sections.work.entries.find((candidate) => candidate.code === 'item_completed')!;
+    return { svc, packet, entry };
+  }
+
+  it('合法 claim 通过：cites 只接受包内 entry / event id，且不写库、不改 revision、不并入包', () => {
+    const { svc, packet, entry } = narrativeFixture();
+    const narrative = {
+      schemaVersion: CATCHUP_NARRATIVE_SCHEMA_VERSION,
+      sinceRevision: packet.window.sinceRevision,
+      claims: [
+        {
+          text: '事项已完成',
+          cites: [`entry:${entry.id}`, `event:${entry.eventIds[0]}`],
+        },
+      ],
+    };
+    const packetBefore = JSON.stringify(packet);
+    const revisionBefore = svc.state.project.revision;
+
+    const result = validateCatchupNarrative(packet, narrative);
+    expect(result.accepted).toBe(true);
+    expect(result.warnings).toEqual([]);
+    expect(result.rejectedCites).toEqual([]);
+    expect(result.claims).toEqual(narrative.claims);
+
+    expect(svc.state.project.revision).toBe(revisionBefore);
+    expect(JSON.stringify(packet)).toBe(packetBefore);
+    expect(Object.keys(packet)).not.toContain('narrative');
+    expect(JSON.stringify(packet)).not.toContain('事项已完成');
+  });
+
+  it('未知 cite、重复 cite、空 claim、空 cites 全部拒绝并逐条列出', () => {
+    const { packet, entry } = narrativeFixture();
+    const base = {
+      schemaVersion: CATCHUP_NARRATIVE_SCHEMA_VERSION,
+      sinceRevision: packet.window.sinceRevision,
+    };
+
+    const unknown = validateCatchupNarrative(packet, {
+      ...base,
+      claims: [{ text: '编的故事', cites: ['event:no-such-event'] }],
+    });
+    expect(unknown.accepted).toBe(false);
+    expect(unknown.claims).toEqual([]);
+    expect(unknown.rejectedCites).toEqual(['event:no-such-event']);
+    expect(unknown.warnings.some((warning) => warning.includes('未知引用'))).toBe(true);
+
+    const duplicate = validateCatchupNarrative(packet, {
+      ...base,
+      claims: [{ text: '重复引用', cites: [`entry:${entry.id}`, `entry:${entry.id}`] }],
+    });
+    expect(duplicate.accepted).toBe(false);
+    expect(duplicate.rejectedCites).toEqual([`entry:${entry.id}`]);
+    expect(duplicate.warnings.some((warning) => warning.includes('重复引用'))).toBe(true);
+
+    const emptyText = validateCatchupNarrative(packet, {
+      ...base,
+      claims: [{ text: '   ', cites: [`entry:${entry.id}`] }],
+    });
+    expect(emptyText.accepted).toBe(false);
+    expect(emptyText.warnings.some((warning) => warning.includes('.text 不能为空'))).toBe(true);
+
+    const emptyCites = validateCatchupNarrative(packet, {
+      ...base,
+      claims: [{ text: '没有引用', cites: [] }],
+    });
+    expect(emptyCites.accepted).toBe(false);
+    expect(emptyCites.warnings.some((warning) => warning.includes('.cites 至少一条'))).toBe(
+      true,
+    );
+
+    // 一条坏引用整份拒绝：好的 claim 也不返回。
+    const mixed = validateCatchupNarrative(packet, {
+      ...base,
+      claims: [
+        { text: '真实事实', cites: [`entry:${entry.id}`] },
+        { text: '虚构事实', cites: ['event:no-such-event'] },
+      ],
+    });
+    expect(mixed.accepted).toBe(false);
+    expect(mixed.claims).toEqual([]);
+    expect(mixed.rejectedCites).toEqual(['event:no-such-event']);
+  });
+
+  it('schemaVersion、sinceRevision 必须与简报一致；非对象输入显式拒绝', () => {
+    const { packet, entry } = narrativeFixture();
+    const claim = { text: '事项已完成', cites: [`entry:${entry.id}`] };
+
+    const wrongVersion = validateCatchupNarrative(packet, {
+      schemaVersion: 'catchup-narrative/v0',
+      sinceRevision: packet.window.sinceRevision,
+      claims: [claim],
+    });
+    expect(wrongVersion.accepted).toBe(false);
+    expect(wrongVersion.warnings[0]).toContain('schemaVersion');
+
+    const wrongSince = validateCatchupNarrative(packet, {
+      schemaVersion: CATCHUP_NARRATIVE_SCHEMA_VERSION,
+      sinceRevision: packet.window.sinceRevision + 1,
+      claims: [claim],
+    });
+    expect(wrongSince.accepted).toBe(false);
+    expect(wrongSince.warnings[0]).toContain('sinceRevision');
+
+    for (const value of [null, 'narrative', [], 42]) {
+      const result = validateCatchupNarrative(packet, value);
+      expect(result.accepted).toBe(false);
+      expect(result.claims).toEqual([]);
+      expect(result.warnings.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('Demo：brief 可直接贴进对话；引用不存在事件的 claim 被拒绝，改正后通过', () => {
+    const { packet, entry } = narrativeFixture();
+    const markdown = renderCatchupMarkdown(packet);
+    expect(markdown).toContain('## 可引用事实');
+    expect(markdown).toContain(`entry:${entry.id}`);
+
+    const base = {
+      schemaVersion: CATCHUP_NARRATIVE_SCHEMA_VERSION,
+      sinceRevision: packet.window.sinceRevision,
+    };
+    const bad = validateCatchupNarrative(packet, {
+      ...base,
+      claims: [{ text: '事项在一件不存在的事件里完成', cites: ['event:missing'] }],
+    });
+    expect(bad.accepted).toBe(false);
+    expect(bad.rejectedCites).toEqual(['event:missing']);
+
+    const fixed = validateCatchupNarrative(packet, {
+      ...base,
+      claims: [
+        { text: '事项已完成', cites: [`entry:${entry.id}`, `event:${entry.eventIds[0]}`] },
+      ],
+    });
+    expect(fixed.accepted).toBe(true);
   });
 });

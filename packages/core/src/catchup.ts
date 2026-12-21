@@ -1625,3 +1625,292 @@ export function buildCatchup(
     next,
   };
 }
+
+// ---------------------------------------------------------------------------
+// 人读简报：只排版同一个 Catchup，不重算任何字段
+// ---------------------------------------------------------------------------
+
+/** 各分节的人读标题；只用于 Markdown 排版，不参与分类。 */
+export const CATCHUP_SECTION_TITLE: Readonly<Record<CatchupSection, string>> = {
+  work: '工作',
+  judgment: '判断',
+  acceptance: '验收',
+  risk: '风险',
+  agent: 'Agent 活动',
+  delivery: '交付',
+  promise: '承诺',
+};
+
+/**
+ * 包内可引用的稳定 id，按包内顺序去重：
+ * `entry:<entryId>` 与 `event:<eventId>`（entry.eventIds）。
+ *
+ * 只读 packet，不重新构建；被 --limit 截掉的条目不在包里，因此不可引用。
+ */
+function stableFactIds(packet: Catchup): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const push = (id: string): void => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    ids.push(id);
+  };
+  for (const section of CATCHUP_SECTIONS) {
+    for (const entry of packet.sections[section].entries) {
+      push(`entry:${entry.id}`);
+      for (const eventId of entry.eventIds) push(`event:${eventId}`);
+    }
+  }
+  for (const entry of packet.next) {
+    push(`entry:${entry.id}`);
+    for (const eventId of entry.eventIds) push(`event:${eventId}`);
+  }
+  return ids;
+}
+
+/**
+ * 人读简报（Markdown）：纯函数，只排版已有的 Catchup，不重算窗口、分节或 next。
+ *
+ * 固定包含：窗口、全部分节（空节写「无」而不是省略）、next、未知与截断说明、
+ * 可引用事实 id 列表。同一 packet 输出逐字节稳定。
+ */
+export function renderCatchupMarkdown(packet: Catchup): string {
+  const lines: string[] = [];
+  lines.push(`# 增量简报 ${packet.schemaVersion}`);
+  lines.push('');
+  lines.push(`- 项目：${packet.projectId}`);
+  lines.push(`- revision：${packet.revision}`);
+  lines.push(
+    `- 窗口：(${packet.window.sinceRevision}, ${packet.window.currentRevision}] · 事件 ${packet.window.eventCount} 条`,
+  );
+  lines.push(`- 版本：${packet.versionId ?? '全部'}`);
+  lines.push(`- 生成于：${packet.generatedAt}`);
+  lines.push(`- 今天：${packet.today}`);
+  lines.push('');
+  lines.push(
+    '> 叙事不是简报内容：简报只陈述窗口内的事实；叙事只允许引用「可引用事实」中的 id，校验不保存。',
+  );
+
+  lines.push('');
+  lines.push('## 未归类');
+  lines.push(`- 事件：${packet.unknown.unclassifiedEvents} 条`);
+  lines.push(
+    `- 类型：${
+      packet.unknown.unclassifiedTypes.length === 0
+        ? '无'
+        : packet.unknown.unclassifiedTypes.join('、')
+    }`,
+  );
+
+  for (const section of CATCHUP_SECTIONS) {
+    const result = packet.sections[section];
+    lines.push('');
+    lines.push(
+      `## ${CATCHUP_SECTION_TITLE[section]}（${section}）· ${result.entries.length}/${result.total} 条${
+        result.truncated ? ' · 已截断' : ''
+      }`,
+    );
+    if (result.entries.length === 0) {
+      lines.push('- 无');
+      continue;
+    }
+    for (const entry of result.entries) {
+      lines.push(`- [${entry.severity}] \`${entry.code}\` · ${entry.message}`);
+      lines.push(
+        `  - 实体：\`${entry.entityId}\`${
+          entry.entityName === null ? '' : `（${entry.entityName}）`
+        }`,
+      );
+      lines.push(
+        `  - revision：${entry.firstRevision}..${entry.lastRevision} · 事件 ${entry.eventIds.length} 条`,
+      );
+      lines.push(`  - 下一步：${entry.nextStep}`);
+      lines.push(
+        `  - 可引用：\`entry:${entry.id}\`${entry.eventIds
+          .map((eventId) => `、\`event:${eventId}\``)
+          .join('')}`,
+      );
+    }
+  }
+
+  lines.push('');
+  lines.push('## 截断说明');
+  const truncated = CATCHUP_SECTIONS.map((section) => packet.sections[section]).filter(
+    (result) => result.truncated,
+  );
+  if (truncated.length === 0) {
+    lines.push('- 无截断');
+  } else {
+    for (const result of truncated) {
+      lines.push(
+        `- ${CATCHUP_SECTION_TITLE[result.section]}：已截断 ${result.entries.length}/${result.total}（--limit 调整）`,
+      );
+    }
+  }
+
+  lines.push('');
+  lines.push(`## 下一步（前 ${packet.next.length} 条）`);
+  if (packet.next.length === 0) {
+    lines.push('- 无');
+  } else {
+    packet.next.forEach((entry, index) => {
+      lines.push(
+        `${index + 1}. [${entry.severity}] ${entry.section}/${entry.code} · ${entry.message}`,
+      );
+      lines.push(`   - 下一步：${entry.command ?? entry.todo ?? entry.nextStep}`);
+    });
+  }
+
+  const facts = stableFactIds(packet);
+  lines.push('');
+  lines.push(`## 可引用事实（${facts.length} 个）`);
+  if (facts.length === 0) {
+    lines.push('- 无');
+  } else {
+    for (const id of facts) lines.push(`- \`${id}\``);
+  }
+
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// 叙事合同：只校验、不保存、不进入简报或 next
+// ---------------------------------------------------------------------------
+
+export const CATCHUP_NARRATIVE_SCHEMA_VERSION = 'catchup-narrative/v1' as const;
+
+/**
+ * 叙事合同：模型对简报的叙述，只能引用包内稳定 id。
+ *
+ * - `sinceRevision` 必须等于简报窗口起点，防止叙事与简报错配；
+ * - 每条 claim 至少一条 cite，cite 只能是 `event:<eventId>` 或 `entry:<entryId>`；
+ * - 空 claim、重复 cite、未知 cite 全部拒绝；
+ * - 叙事不是第二份事实：这里只返回校验结果，调用方不得保存或并入包。
+ */
+export interface CatchupNarrativeClaim {
+  text: string;
+  cites: string[];
+}
+
+export interface CatchupNarrative {
+  schemaVersion: typeof CATCHUP_NARRATIVE_SCHEMA_VERSION;
+  sinceRevision: number;
+  claims: CatchupNarrativeClaim[];
+}
+
+/** 校验结果：整份接受时 claims 才非空；拒绝时逐条列出坏引用与原因。 */
+export interface CatchupNarrativeValidation {
+  accepted: boolean;
+  claims: CatchupNarrativeClaim[];
+  /** 被拒绝的 cite（重复或未知），按首次出现顺序去重。 */
+  rejectedCites: string[];
+  warnings: string[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * 校验叙事合同。纯函数：不写库、不改 revision、不修改 packet，也不把叙事并入包。
+ *
+ * 任何一条 claim 有问题都整份拒绝，claims 返回空数组；warnings 逐条说明原因，
+ * rejectedCites 单独列出重复 / 未知的 cite。
+ */
+export function validateCatchupNarrative(
+  packet: Catchup,
+  value: unknown,
+): CatchupNarrativeValidation {
+  const warnings: string[] = [];
+  const rejectedCites: string[] = [];
+  const reject = (): CatchupNarrativeValidation => ({
+    accepted: false,
+    claims: [],
+    rejectedCites,
+    warnings,
+  });
+  const rejectCite = (cite: string): void => {
+    if (!rejectedCites.includes(cite)) rejectedCites.push(cite);
+  };
+
+  if (!isRecord(value)) {
+    warnings.push('叙事必须是 JSON 对象');
+    return reject();
+  }
+  if (value['schemaVersion'] !== CATCHUP_NARRATIVE_SCHEMA_VERSION) {
+    warnings.push(
+      `schemaVersion 必须是 ${CATCHUP_NARRATIVE_SCHEMA_VERSION}：${String(value['schemaVersion'])}`,
+    );
+    return reject();
+  }
+  const sinceRevision = value['sinceRevision'];
+  if (typeof sinceRevision !== 'number' || !Number.isInteger(sinceRevision)) {
+    warnings.push(`sinceRevision 必须是整数：${String(sinceRevision)}`);
+    return reject();
+  }
+  if (sinceRevision !== packet.window.sinceRevision) {
+    warnings.push(
+      `sinceRevision 与简报窗口不一致：${sinceRevision} ≠ ${packet.window.sinceRevision}`,
+    );
+    return reject();
+  }
+  const rawClaims = value['claims'];
+  if (!Array.isArray(rawClaims)) {
+    warnings.push('claims 必须是数组');
+    return reject();
+  }
+  if (rawClaims.length === 0) {
+    warnings.push('claims 不能为空');
+    return reject();
+  }
+
+  const known = new Set(stableFactIds(packet));
+  const claims: CatchupNarrativeClaim[] = [];
+  rawClaims.forEach((rawClaim, claimIndex) => {
+    const claimLabel = `claims[${claimIndex}]`;
+    if (!isRecord(rawClaim)) {
+      warnings.push(`${claimLabel} 必须是对象`);
+      return;
+    }
+    const text = typeof rawClaim['text'] === 'string' ? rawClaim['text'].trim() : '';
+    if (text.length === 0) warnings.push(`${claimLabel}.text 不能为空`);
+
+    const rawCites = rawClaim['cites'];
+    if (!Array.isArray(rawCites) || rawCites.length === 0) {
+      warnings.push(`${claimLabel}.cites 至少一条`);
+    }
+    const cites: string[] = [];
+    let citesValid = Array.isArray(rawCites) && rawCites.length > 0;
+    if (Array.isArray(rawCites)) {
+      const seen = new Set<string>();
+      rawCites.forEach((rawCite, citeIndex) => {
+        const citeLabel = `${claimLabel}.cites[${citeIndex}]`;
+        if (typeof rawCite !== 'string' || rawCite.trim().length === 0) {
+          warnings.push(`${citeLabel} 必须是非空字符串`);
+          citesValid = false;
+          return;
+        }
+        const cite = rawCite.trim();
+        if (seen.has(cite)) {
+          warnings.push(`${citeLabel} 重复引用：${cite}`);
+          rejectCite(cite);
+          citesValid = false;
+          return;
+        }
+        seen.add(cite);
+        if (!known.has(cite)) {
+          warnings.push(`${citeLabel} 未知引用：${cite}`);
+          rejectCite(cite);
+          citesValid = false;
+          return;
+        }
+        cites.push(cite);
+      });
+    }
+
+    if (text.length > 0 && citesValid) claims.push({ text, cites });
+  });
+
+  if (warnings.length > 0) return reject();
+  return { accepted: true, claims, rejectedCites, warnings };
+}

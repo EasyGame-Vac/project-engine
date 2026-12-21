@@ -108,6 +108,8 @@ import {
   caseActionPlan,
   nextCase,
   buildCatchup,
+  renderCatchupMarkdown,
+  validateCatchupNarrative,
   CATCHUP_SECTIONS,
   parseCaseNarrativeText,
   buildInquiries,
@@ -371,6 +373,12 @@ const HELP = `研发中台 CLI（rdhub）
   catchup [--since <revision>] [--version <版本>] [--limit N] [--json]
                                        增量包 catchup/v1：窗口内的完成 / 重开 / 取消 / 进度回退、判断、验收、风险、
                                        Agent 活动、交付与承诺事实（只读；--since 省略时从 revision 0 开始）
+  catchup brief [--since <revision>] [--version <版本>] [--limit N] [--out <文件>]
+                                       人读简报（Markdown）：窗口、各分节（空节写「无」）、下一步、未知与截断说明、
+                                       可引用事实 id；默认 stdout，--out 只写本地文件
+  catchup narrative check --from <文件> [--since <revision>] [--json]
+                                       校验叙事合同 catchup-narrative/v1：claim 只能引用包内 event:<id> / entry:<id>；
+                                       不保存、不写库、不改 revision；坏引用整份拒绝并逐条列出（拒绝时退出码 1）
   mission <版本> [--json] [--check]     版本任务台：焦点 + 固定分节（交付/预期/目标/进度/工作/风险/下一步，只读）；
                                        --check 只列对齐发现，有 blocking 时退出码 1
   mission plan <版本> [--out <文件>] [--dry-run] [--json]
@@ -7211,9 +7219,121 @@ const handlers: Record<string, Handler> = {
 
   /**
    * 增量包：自 --since（省略为 0）以来的工作与判断事实。
+   * `catchup brief` 只排版同一个包（Markdown），`catchup narrative check` 只校验叙事合同。
    * generatedAt 注入 project.updatedAt，保证同一 revision 连续执行输出完全一致。
    */
   async catchup(ctx, args) {
+    const sub = args.positionals[0];
+
+    if (sub === 'brief') {
+      const limitRaw = flagString(args.flags, 'limit');
+      if (args.flags['limit'] !== undefined && limitRaw === undefined) {
+        fail('--limit 需要正整数');
+      }
+      const limit = limitRaw === undefined ? undefined : Number(limitRaw);
+      if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+        fail(`--limit 必须是正整数：${limitRaw}`);
+      }
+      const version = flagString(args.flags, 'version');
+      if (args.flags['version'] !== undefined && version === undefined) {
+        fail('--version 需要版本 id 或名称');
+      }
+      const out = flagString(args.flags, 'out');
+      if (args.flags['out'] !== undefined && out === undefined) {
+        fail('--out 需要文件路径');
+      }
+
+      const { state } = await loadModel(ctx, args);
+      const sinceRevision = parseSinceRevision(state, args) ?? 0;
+      let packet: Catchup;
+      try {
+        packet = buildCatchup(state, {
+          sinceRevision,
+          generatedAt: state.project.updatedAt,
+          ...(version === undefined ? {} : { versionId: version }),
+          ...(limit === undefined ? {} : { limit }),
+        });
+      } catch (error) {
+        return failDomain(error);
+      }
+      const markdown = renderCatchupMarkdown(packet);
+      if (out !== undefined) {
+        writeFileSync(out, `${markdown}\n`, 'utf8');
+        process.stdout.write(
+          `已写入人读简报：${out}\nrevision：${packet.revision} · 窗口 (${packet.window.sinceRevision}, ${packet.window.currentRevision}]\n`,
+        );
+        return;
+      }
+      process.stdout.write(`${markdown}\n`);
+      return;
+    }
+
+    if (sub === 'narrative') {
+      if (args.positionals[1] !== 'check') {
+        fail('用法：rdhub catchup narrative check --from <文件> [--since <revision>] [--json]');
+      }
+      const from = flagString(args.flags, 'from');
+      if (args.flags['from'] !== undefined && from === undefined) {
+        fail('--from 需要文件路径');
+      }
+      if (from === undefined) {
+        fail('用法：rdhub catchup narrative check --from <文件> [--since <revision>] [--json]');
+      }
+
+      const { state } = await loadModel(ctx, args);
+      const sinceRevision = parseSinceRevision(state, args) ?? 0;
+      let packet: Catchup;
+      try {
+        packet = buildCatchup(state, {
+          sinceRevision,
+          generatedAt: state.project.updatedAt,
+        });
+      } catch (error) {
+        return failDomain(error);
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(readFileSync(from, 'utf8')) as unknown;
+      } catch (error) {
+        fail(`无法读取叙事文件 ${from}：${String(error)}`);
+      }
+      const result = validateCatchupNarrative(packet, parsed);
+      if (flagBool(args.flags, 'json')) {
+        print(result);
+      } else {
+        const lines: string[] = [];
+        lines.push(
+          `叙事校验：catchup-narrative/v1 · ${result.accepted ? '通过' : '拒绝'} · revision ${packet.revision} · 窗口 (${packet.window.sinceRevision}, ${packet.window.currentRevision}]`,
+        );
+        if (result.accepted) {
+          result.claims.forEach((claim, index) => {
+            lines.push(`  ${index + 1}. ${claim.text}`);
+            lines.push(`     cite：${claim.cites.join('、')}`);
+          });
+        }
+        if (result.rejectedCites.length > 0) {
+          lines.push(`拒绝引用（${result.rejectedCites.length} 条）：`);
+          for (const cite of result.rejectedCites) lines.push(`  - ${cite}`);
+        }
+        if (result.warnings.length > 0) {
+          lines.push(`原因（${result.warnings.length} 条）：`);
+          for (const warning of result.warnings) lines.push(`  - ${warning}`);
+        }
+        lines.push('叙事不是简报内容：校验不写库、不改 revision、不并入包。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      if (!result.accepted) process.exitCode = 1;
+      return;
+    }
+
+    if (sub !== undefined) {
+      fail(
+        '用法：rdhub catchup [--since <revision>] [--version <版本>] [--limit N] [--json]；' +
+          '或 catchup brief / catchup narrative check',
+      );
+    }
+
     const limitRaw = flagString(args.flags, 'limit');
     if (args.flags['limit'] !== undefined && limitRaw === undefined) {
       fail('--limit 需要正整数');

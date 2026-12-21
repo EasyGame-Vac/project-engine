@@ -69,4 +69,74 @@ describe('catchup 参数', () => {
     // next 只排版核心给出的 command / todo，不在 CLI 重新推导命令。
     expect(source).toContain('${entry.command ?? entry.todo ?? entry.nextStep}');
   });
+
+  it('brief / narrative check 参数解析：--out / --from 保持原样', () => {
+    const brief = parseArgv([
+      'catchup',
+      'brief',
+      '--since',
+      '3',
+      '--version',
+      'V1.0',
+      '--limit',
+      '5',
+      '--out',
+      'brief.md',
+    ]);
+    expect(brief.positionals).toEqual(['catchup', 'brief']);
+    expect(flagString(brief.flags, 'since')).toBe('3');
+    expect(flagString(brief.flags, 'version')).toBe('V1.0');
+    expect(flagString(brief.flags, 'limit')).toBe('5');
+    expect(flagString(brief.flags, 'out')).toBe('brief.md');
+
+    const check = parseArgv([
+      'catchup',
+      'narrative',
+      'check',
+      '--from',
+      'narrative.json',
+      '--since',
+      '2',
+      '--json',
+    ]);
+    expect(check.positionals).toEqual(['catchup', 'narrative', 'check']);
+    expect(flagString(check.flags, 'from')).toBe('narrative.json');
+    expect(flagString(check.flags, 'since')).toBe('2');
+    expect(flagBool(check.flags, 'json')).toBe(true);
+  });
+
+  it('接线：catchup brief 与 narrative check 在同一处理器内，brief 只写本地、check 不写库', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/main.ts', import.meta.url)),
+      'utf8',
+    );
+    expect(source).toContain(
+      'catchup brief [--since <revision>] [--version <版本>] [--limit N] [--out <文件>]',
+    );
+    expect(source).toContain(
+      'catchup narrative check --from <文件> [--since <revision>] [--json]',
+    );
+    expect(source).toContain("if (sub === 'brief')");
+    expect(source).toContain("if (sub === 'narrative')");
+    expect(source).toContain("args.positionals[1] !== 'check'");
+    expect(source).toContain('renderCatchupMarkdown(packet)');
+    expect(source).toContain('validateCatchupNarrative(packet, parsed)');
+
+    const briefBlock = source.slice(
+      source.indexOf("if (sub === 'brief')"),
+      source.indexOf("if (sub === 'narrative')"),
+    );
+    // --out 只写本地文件，不经过后端命令。
+    expect(briefBlock).toContain('writeFileSync(out');
+    expect(briefBlock).not.toContain('sendCommand');
+
+    const narrativeBlock = source.slice(
+      source.indexOf("if (sub === 'narrative')"),
+      source.indexOf("if (sub !== undefined)"),
+    );
+    // 叙事只校验：不保存、不写库、不改 revision、不并入包。
+    expect(narrativeBlock).not.toContain('sendCommand');
+    expect(narrativeBlock).not.toContain('dispatch');
+    expect(narrativeBlock).toContain('process.exitCode = 1');
+  });
 });
