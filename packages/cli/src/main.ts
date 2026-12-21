@@ -77,6 +77,9 @@ import {
   buildConverge,
   buildConvergeDraft,
   buildPlanReview,
+  buildReplanContext,
+  buildReplanProposalCommand,
+  REPLAN_DRAFT_SCHEMA_VERSION,
   buildDecisions,
   buildDelegationLedger,
   buildDelegationPolicy,
@@ -262,6 +265,8 @@ import {
   type VerificationProjection,
   type ConvergePlan,
   type PlanReview,
+  type ReplanContext,
+  type ReplanDraft,
   type DeliveryReview,
   type Handoff,
   type Agenda,
@@ -743,6 +748,15 @@ const HELP = `研发中台 CLI（rdhub）
   plan review <版本> [--limit N] [--json]
                                        计划体检 plan-review/v1：把来源覆盖、承诺证明、推进回执、
                                        体验覆盖与交付审查合成固定阶段信号（只读；注意力不是门禁）
+  replan context <版本> [--limit N] [--json] [--out <文件>]
+                                       replan-context/v1：计划体检信号（带稳定 ref）+ 草案上下文摘要 +
+                                       来源块 / 活动论证 / 未答问询 / facts[] + 计数 / 截断 + 草案合同（只读）
+  replan draft <版本> [--out <文件>]    replan-draft/v1 占位骨架：基线、全部信号 addresses 与空版本草案
+                                       （只读，不写项目；--out 只写本地文件）
+  replan propose --from <文件> [--dry-run] [--json]
+                                       把 replan-draft/v1 编译成一条 record_proposal：addresses 必须命中
+                                       信号 ref，草案复用 version-draft 校验；基线过期报 VERSION_CONFLICT；
+                                       --dry-run 只预演不落库；不批准、不应用、不执行内嵌命令
   outcome <提案> [--json]              提案回执 plan-outcome/v1：已应用提案写下的引用现状
                                         （closed / open / unknown、closedBy、依据 revision）与
                                         不可复核命令计数（只读，不写库）
@@ -6064,6 +6078,65 @@ function renderPlanReview(review: PlanReview): string {
   }
   lines.push(`边界：${review.boundary}`);
   lines.push(`revision：${review.revision}（生成于 ${review.generatedAt}）`);
+  return lines.join('\n');
+}
+
+/** 计划修订上下文的人读输出；不在这里重算规则，全部字段来自 replan-context/v1。 */
+function renderReplanContext(context: ReplanContext): string {
+  const lines: string[] = [];
+  lines.push(`计划修订上下文：${context.version.name}  (${context.schemaVersion})`);
+  lines.push(
+    `  revision：${context.baseRevision}  状态：${context.version.status}  承诺：${
+      context.version.promise.length > 0 ? context.version.promise : '（空）'
+    }`,
+  );
+  lines.push(`  预期：${context.version.expectation ?? '（未设置）'}`);
+  lines.push(
+    `  信号：${context.counts.signals.total} 条（blocking ${context.counts.signals.blocking} / warning ${
+      context.counts.signals.warning
+    } / info ${context.counts.signals.info}）${
+      context.truncation.signals.truncated ? '  （存在截断）' : ''
+    }`,
+  );
+  if (context.signals.length === 0) lines.push('  （没有计划体检信号）');
+  for (const signal of context.signals) {
+    lines.push(`  [${signal.severity}] ${signal.stage}:${signal.code}  ref=${signal.refId}`);
+    lines.push(`      ref：${signal.ref}`);
+    lines.push(`      为什么：${signal.why}`);
+    if (signal.command !== null) lines.push(`      命令：${signal.command}`);
+    else lines.push(`      TODO：${signal.todo ?? '来源没有给出关闭方式'}`);
+    if (signal.refs.length > 0) lines.push(`      引用：${signal.refs.join('、')}`);
+  }
+  lines.push(
+    `  草案上下文：子句 ${context.draftContext.clauses.length} · 已确认 Q&A ${context.draftContext.versionQa.length} · 现有树 目标 ${context.draftContext.tree.goals.length} / 系统 ${context.draftContext.tree.systems.length} / 事项 ${context.draftContext.tree.items.length}`,
+  );
+  lines.push(
+    `  来源块：${context.counts.sourceBlocks.kept}/${context.counts.sourceBlocks.total}  活动论证：${context.counts.requirements.active}  未答问询：${context.counts.inquiries.kept}/${context.counts.inquiries.total}  事实：${context.counts.facts.total}`,
+  );
+  const truncations: string[] = [];
+  if (context.truncation.signals.truncated) {
+    truncations.push(
+      `signals ${context.truncation.signals.kept}/${context.truncation.signals.total}`,
+    );
+  }
+  if (context.truncation.sourceBlocks.truncated) {
+    truncations.push(
+      `sourceBlocks ${context.truncation.sourceBlocks.kept}/${context.truncation.sourceBlocks.total}`,
+    );
+  }
+  for (const [name, entry] of Object.entries(context.truncation.draftContext)) {
+    if (entry.truncated || entry.sourceCapped === true) {
+      truncations.push(`${name} ${entry.kept}/${entry.total}`);
+    }
+  }
+  lines.push(`  截断：${truncations.length === 0 ? '（无）' : truncations.join('、')}`);
+  for (const hint of context.hints) {
+    lines.push(`  提示 [${hint.severity}] ${hint.code}（heuristic）：${hint.message}`);
+    lines.push(`      关闭：${hint.closeHint}`);
+  }
+  lines.push(`  草案合同：${context.draft.schemaVersion} · addresses 命中 ${context.draft.addressSource}`);
+  lines.push(`    校验：${context.draft.check}`);
+  lines.push(`    提案：${context.draft.propose}`);
   return lines.join('\n');
 }
 
@@ -15570,6 +15643,257 @@ const handlers: Record<string, Handler> = {
   },
 
   /**
+   * 计划修订上下文：replan-context/v1，只读投影。
+   *
+   * 信号沿用 plan-review/v1（带稳定 ref），草案摘要沿用 draft-context/v1；
+   * 不写 state、不产生事件、不改 revision。
+   */
+  async 'replan context'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub replan context <版本> [--limit N] [--json] [--out <文件>]');
+    const { project, state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    if (state.versions[version.id] === undefined) fail(`不是版本：${ref}`);
+    let limit: number | undefined;
+    if (args.flags['limit'] !== undefined) {
+      const parsed = flagNumber(args.flags, 'limit');
+      if (parsed === undefined || !Number.isInteger(parsed) || parsed < 1) {
+        fail('--limit 必须是正整数');
+      }
+      limit = parsed;
+    }
+    const scenarios = await ctx.client.listExperienceScenarios(project.id);
+    if (!Array.isArray(scenarios)) fail('体验场景响应不是数组：拒绝当作空场景');
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    let context: ReplanContext;
+    try {
+      context = buildReplanContext(state, version.id, {
+        generatedAt: state.project.updatedAt,
+        ...(limit === undefined ? {} : { limit }),
+        scenarios,
+        ...(versionQa.length === 0 ? {} : { versionQa }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    const out = flagString(args.flags, 'out');
+    if (args.flags['out'] !== undefined && out === undefined) fail('--out 需要文件路径');
+    if (out !== undefined) {
+      writeFileSync(out, `${JSON.stringify(context, null, 2)}\n`, 'utf8');
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: true,
+          out,
+          schemaVersion: context.schemaVersion,
+          baseRevision: context.baseRevision,
+        });
+      } else {
+        process.stdout.write(
+          `计划修订上下文已写入：${out}（版本 ${context.version.name}，revision ${context.baseRevision}）\n`,
+        );
+      }
+      return;
+    }
+    if (flagBool(args.flags, 'json')) {
+      print(context);
+      return;
+    }
+    process.stdout.write(`${renderReplanContext(context)}\n`);
+  },
+
+  /**
+   * 修订草案骨架：replan-draft/v1 占位骨架，只读。
+   *
+   * addresses 取当前保留的全部信号 ref；draft 是 draft-context 的合法空骨架。
+   * 不写 state、不产生事件、不改 revision；--out 只写本地文件。
+   */
+  async 'replan draft'(ctx, args) {
+    const ref = args.positionals[0];
+    if (!ref) fail('用法：rdhub replan draft <版本> [--out <文件>]');
+    const { project, state, model } = await loadModel(ctx, args);
+    const version = resolveNode(model, ref);
+    if (state.versions[version.id] === undefined) fail(`不是版本：${ref}`);
+    const scenarios = await ctx.client.listExperienceScenarios(project.id);
+    if (!Array.isArray(scenarios)) fail('体验场景响应不是数组：拒绝当作空场景');
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    let context: ReplanContext;
+    try {
+      context = buildReplanContext(state, version.id, {
+        generatedAt: state.project.updatedAt,
+        scenarios,
+        ...(versionQa.length === 0 ? {} : { versionQa }),
+      });
+    } catch (error) {
+      return failDomain(error);
+    }
+    const skeleton: ReplanDraft = {
+      schemaVersion: REPLAN_DRAFT_SCHEMA_VERSION,
+      baseRevision: context.baseRevision,
+      reason: '回应计划体检信号并修订版本结构',
+      addresses: context.signals
+        .slice(0, context.draft.limits.addresses)
+        .map((signal) => signal.ref),
+      draft: context.draftContext.skeleton,
+    };
+    const text = `${JSON.stringify(skeleton, null, 2)}\n`;
+    const out = flagString(args.flags, 'out');
+    if (args.flags['out'] !== undefined && out === undefined) fail('--out 需要文件路径');
+    if (out !== undefined) {
+      writeFileSync(out, text, 'utf8');
+      process.stdout.write(
+        `修订草案骨架已写入：${out}（版本 ${context.version.name}，信号 ${skeleton.addresses.length} 条）\n`,
+      );
+      return;
+    }
+    process.stdout.write(text);
+  },
+
+  /**
+   * 修订草案成案：replan-draft/v1 → 一条 record_proposal。
+   * 先校验基线 / addresses / 版本草案并预演；--dry-run 不落库；
+   * 不批准、不应用、不执行内嵌命令。
+   */
+  async 'replan propose'(ctx, args) {
+    const file = flagString(args.flags, 'from');
+    if (file === undefined) {
+      fail('用法：rdhub replan propose --from <文件> [--dry-run] [--json]');
+    }
+    let draftValue: unknown;
+    try {
+      draftValue = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (error) {
+      fail(`无法读取修订草案：${error instanceof Error ? error.message : String(error)}`);
+    }
+    const { project, state } = await loadModel(ctx, args);
+    const dryRun = flagBool(args.flags, 'dry-run');
+    const scenarios = await ctx.client.listExperienceScenarios(project.id);
+    if (!Array.isArray(scenarios)) fail('体验场景响应不是数组：拒绝当作空场景');
+    const versionQa = await ctx.client.listVersionQa(project.id);
+    let built: ReturnType<typeof buildReplanProposalCommand>;
+    try {
+      built = buildReplanProposalCommand(
+        state,
+        {
+          draft: draftValue,
+          proposalId: `proposal:${randomUUID()}`,
+          scenarios,
+          ...(versionQa.length === 0 ? {} : { versionQa }),
+        },
+        createSystemContext({ actor: { id: 'replan-propose', type: 'agent' } }),
+      );
+    } catch (error) {
+      return failDomain(error);
+    }
+
+    if (!built.ok) {
+      if (flagBool(args.flags, 'json')) {
+        print({
+          ok: false,
+          dryRun,
+          proposalId: built.proposalId,
+          planId: built.planId,
+          baselineRevision: built.baselineRevision,
+          versionId: built.versionId,
+          addresses: built.addresses,
+          draftId: built.draftId,
+          phase: built.phase,
+          mode: built.mode,
+          landingPlanId: built.landingPlanId,
+          commandCount: built.commandCount,
+          blocking: built.blocking,
+          warning: built.warning,
+          findings: built.findings,
+        });
+      } else {
+        const lines = [
+          `提案未记录：${built.blocking} 个 blocking / ${built.warning} 个 warning` +
+            `（修订草案 ${built.draftId} · 阶段 ${built.phase} · 模式 ${built.mode}）`,
+        ];
+        for (const finding of built.findings) {
+          const where =
+            finding.commandIndex === null ? '' : `  第 ${finding.commandIndex + 1} 条`;
+          lines.push(`  [${finding.severity}] ${finding.code}${where}  ${finding.message}`);
+        }
+        lines.push('修正后重新运行 rdhub replan propose；不会记录半成品提案。');
+        process.stdout.write(`${lines.join('\n')}\n`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    const summary = {
+      ok: true,
+      proposalId: built.proposalId,
+      planId: built.planId,
+      baselineRevision: built.baselineRevision,
+      versionId: built.versionId,
+      addresses: built.addresses,
+      draftId: built.draftId,
+      phase: built.phase,
+      mode: built.mode,
+      landingPlanId: built.landingPlanId,
+      commandCount: built.commandCount,
+      commands: built.commands.length,
+      check: { blocking: built.blocking, warning: built.warning },
+      diff: built.diff,
+      findings: built.findings,
+    };
+
+    if (dryRun) {
+      if (flagBool(args.flags, 'json')) {
+        print({ ...summary, dryRun: true, revision: null });
+        return;
+      }
+      const lines = [
+        '修订草案提案预演（未写入）：',
+        `  版本：${built.versionId} · 草案：${built.draftId} · 阶段：${built.phase} · 模式：${built.mode}`,
+        `  回应信号：${built.addresses.length} 条`,
+        `  提案：${built.proposalId}（提案 planId ${built.planId}）`,
+        `  落地 planId：${built.landingPlanId ?? '（无）'}`,
+        `  基线 revision：${built.baselineRevision}（当前 ${state.project.revision}）`,
+        `  命令：${built.commandCount} 条  blocking ${built.blocking} / warning ${built.warning}`,
+        `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+        '  去掉 --dry-run 即写入这一条提案（不批准、不应用）。',
+      ];
+      process.stdout.write(`${lines.join('\n')}\n`);
+      return;
+    }
+
+    if (built.command.type !== 'record_proposal') {
+      fail('内部错误：修订草案提案只允许写一条 record_proposal');
+    }
+    const result = await ctx.client.commandBatch(project.id, {
+      commands: [built.command],
+      expectedRevision: state.project.revision,
+    });
+    if (flagBool(args.flags, 'json')) {
+      print({
+        ...summary,
+        dryRun: false,
+        startRevision: result.startRevision,
+        revision: result.revision,
+      });
+      return;
+    }
+    const lines = [
+      `提案已记录：${built.proposalId}`,
+      `  版本：${built.versionId} · 草案：${built.draftId} · 阶段：${built.phase} · 模式：${built.mode}`,
+      `  回应信号：${built.addresses.length} 条`,
+      `  提案 planId：${built.planId}`,
+      `  落地 planId：${built.landingPlanId ?? '（无）'}（与提案 planId 分离）`,
+      `  基线 revision：${built.baselineRevision}  →  记录后 ${result.revision}`,
+      `  命令：${built.commandCount} 条  blocking ${built.blocking} / warning ${built.warning}`,
+      `  diff：+${built.diff.added} ~${built.diff.updated} -${built.diff.removed}`,
+      '  只成案：未批准、未应用；应用前事项 / 验收条件 / 进度 / 版本字段不变。',
+      `  查看：rdhub plan proposals`,
+      `  批准：rdhub plan approve ${built.proposalId}`,
+      `  应用：rdhub plan apply ${built.proposalId}`,
+      `  复核：rdhub plan review ${built.versionId}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  },
+
+  /**
    * 提案回执 / 推进回执台账：只读投影。
    *
    * - `outcome <提案>`：plan-outcome/v1，回答「这份提案写下的引用现在是什么状态」；
@@ -17124,7 +17448,7 @@ async function main(): Promise<void> {
 
   // 多段命令：project create / dep add / local docs add
   let key = first ?? '';
-  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'assumption', 'change', 'inquiry', 'align', 'scope', 'acceptance', 'promise', 'audit']);
+  const twoWordPrefixes = new Set(['project', 'dep', 'local', 'migrate', 'criterion', 'goal', 'evolve', 'ds', 'scenario', 'qa', 'plan', 'draft', 'replan', 'assumption', 'change', 'inquiry', 'align', 'scope', 'acceptance', 'promise', 'audit']);
   if (twoWordPrefixes.has(first ?? '') && second) {
     key = `${first} ${second}`;
   }

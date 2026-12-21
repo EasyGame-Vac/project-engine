@@ -70,6 +70,7 @@ export * from './promise-review.js';
 export * from './promise-proof.js';
 export * from './converge.js';
 export * from './plan-review.js';
+export * from './replan.js';
 export * from './requirement.js';
 export * from './source.js';
 export * from './learn.js';
