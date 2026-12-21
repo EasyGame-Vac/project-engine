@@ -93,6 +93,87 @@ describe('inception CLI 接线', () => {
   });
 });
 
+describe('inception draft|check CLI 接线', () => {
+  it('inception draft：版本位置参数与 --source / --out 正确解析', () => {
+    const args = parseArgv([
+      'inception',
+      'draft',
+      'V1.0',
+      '--source',
+      'source-1',
+      '--out',
+      'inception.json',
+    ]);
+    expect(args.positionals).toEqual(['inception', 'draft', 'V1.0']);
+    expect(flagString(args.flags, 'source')).toBe('source-1');
+    expect(flagString(args.flags, 'out')).toBe('inception.json');
+  });
+
+  it('inception check：--from 支持空格与 = 形式，--json 正确解析', () => {
+    const spaced = parseArgv(['inception', 'check', '--from', 'inception.json']);
+    expect(spaced.positionals).toEqual(['inception', 'check']);
+    expect(flagString(spaced.flags, 'from')).toBe('inception.json');
+    expect(flagBool(spaced.flags, 'json')).toBe(false);
+
+    const inline = parseArgv(['inception', 'check', '--from=inception.json', '--json']);
+    expect(flagString(inline.flags, 'from')).toBe('inception.json');
+    expect(flagBool(inline.flags, 'json')).toBe(true);
+  });
+
+  it('帮助与子命令分派注册 inception draft / check', () => {
+    const source = mainSource();
+    expect(source).toContain("first === 'inception' && second === 'draft'");
+    expect(source).toContain("first === 'inception' && second === 'check'");
+    expect(source).toContain("async 'inception draft'(ctx, args)");
+    expect(source).toContain("async 'inception check'(ctx, args)");
+    expect(source).toContain('inception draft <版本> [--source <来源>] [--out <文件>]');
+    expect(source).toContain('inception check --from <文件> [--json]');
+  });
+
+  it('inception draft：只写本地文件 / stdout，不派发命令、不改项目', () => {
+    const source = mainSource();
+    const start = source.indexOf("async 'inception draft'(ctx, args)");
+    const end = source.indexOf("async 'inception check'(ctx, args)", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const handler = source.slice(start, end);
+
+    expect(handler).toContain('exportInceptionDraft(');
+    expect(handler).toContain("flagString(args.flags, 'source')");
+    expect(handler).toContain("flagString(args.flags, 'out')");
+    expect(handler).toContain('writeFileSync');
+    expect(handler).toContain('failDomain(error)');
+    expect(handler).not.toContain('dispatch(');
+    expect(handler).not.toContain('commandBatch');
+  });
+
+  it('inception check：本地读 --from，复用 checkInceptionDraft，有 blocking 时退出码 1', () => {
+    const source = mainSource();
+    const start = source.indexOf("async 'inception check'(ctx, args)");
+    const end = source.indexOf("async 'inception propose'(ctx, args)", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const handler = source.slice(start, end);
+
+    expect(handler).toContain('readFileSync(file');
+    expect(handler).toContain('checkInceptionDraft(');
+    expect(handler).toContain("flagString(args.flags, 'from')");
+    expect(handler).toContain("flagBool(args.flags, 'json')");
+    expect(handler).toContain('process.exitCode = 1');
+    // 只读：不派发命令、不落提案。
+    expect(handler).not.toContain('dispatch(');
+    expect(handler).not.toContain('commandBatch');
+  });
+
+  it('inception propose --dry-run 复用 checkInceptionDraft', () => {
+    const source = mainSource();
+    const start = source.indexOf("async 'inception propose'(ctx, args)");
+    const end = source.indexOf("async 'plan init'(ctx, args)", start);
+    const handler = source.slice(start, end);
+    expect(handler).toContain('checkInceptionDraft(');
+  });
+});
+
 describe('inception context CLI 接线', () => {
   it('inception context：--source / --limit / --json / --out 正确解析', () => {
     const args = parseArgv([

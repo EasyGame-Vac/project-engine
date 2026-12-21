@@ -32,7 +32,11 @@ import {
   INQUIRY_SCOPES,
 } from './inquiry.js';
 import type { PlanCheckFinding } from './plan.js';
-import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand } from './proposal.js';
+import {
+  PROPOSAL_COMMAND_LIMIT,
+  buildRecordProposalCommand,
+  projectProposals,
+} from './proposal.js';
 import {
   REQUIREMENT_FALSIFY_MAX_LENGTH,
   REQUIREMENT_KINDS,
@@ -871,6 +875,18 @@ export function compileInceptionProposal(
   }
 
   const limitFindings: InceptionProposalFinding[] = [];
+  // 唯一 id 由提案投影判定；命令层 assertProposalDraft 仍会把关，这里提前给出同一结论。
+  if (projectProposals(state).some((record) => record.proposalId === proposalId)) {
+    limitFindings.push({
+      code: 'duplicate_proposal_id',
+      severity: 'blocking',
+      message: `提案 id 已存在：${proposalId}；请换一个 id，不会覆盖或重复记录`,
+      source: 'draft',
+      commandIndex: null,
+      entityKey: 'proposalId',
+      entityId: proposalId,
+    });
+  }
   if (commands.length === 0) {
     limitFindings.push({
       code: 'empty_plan',
@@ -955,6 +971,165 @@ export function compileInceptionProposal(
     command: built.command,
     diff: built.diff,
   };
+}
+
+// ---------------------------------------------------------------------------
+// 骨架导出与检查：同一份草案，先看会生成什么，再决定是否成案
+// ---------------------------------------------------------------------------
+
+export interface ExportInceptionDraftOptions {
+  /** 只保留这一条来源：生成一条带来源块引用的占位论证。 */
+  source?: string;
+}
+
+/**
+ * 导出一份可直接填写的 inception-draft/v1 骨架。
+ *
+ * 只读：version 统一解析成 id，baseRevision 取当前 revision，数组默认为空。
+ * --source 时只放一条占位论证：sourceRefs 填该来源的真实分块引用，text 以
+ * `TODO:` 开头，保证未填写前 check 会明确报占位而不是悄悄通过。
+ */
+export function exportInceptionDraft(
+  state: ProjectState,
+  versionRef: string,
+  options: ExportInceptionDraftOptions = {},
+): InceptionDraft {
+  const version = resolveVersion(state, versionRef);
+  const requirements: InceptionRequirementEntry[] = [];
+  if (options.source !== undefined) {
+    if (options.source.trim().length === 0) {
+      throw invalid('source 不能为空：来源 id / source:<id> / 唯一标题', { field: 'source' });
+    }
+    const source = sourceOf(state, options.source);
+    requirements.push({
+      kind: 'evidence',
+      text: `TODO: 填写来源「${source.title}」支撑的论证`,
+      sourceRefs: source.chunks
+        .slice(0, INCEPTION_SOURCE_REFS_LIMIT)
+        .map((chunk) => chunk.ref),
+    });
+  }
+  return inceptionSkeletonOf(version.id, state.project.revision, requirements);
+}
+
+/** 检查选项与编译选项同一口径：不新增第二套基线 / 提案身份。 */
+export type CheckInceptionDraftOptions = CompileInceptionProposalOptions;
+
+/**
+ * 一次检查的全部结论：findings 与 compileInceptionProposal 完全同源。
+ * ok=false 时命令仍然列出（可能是超限的那一批），但不构造提案。
+ */
+export interface InceptionDraftCheck {
+  ok: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number | null;
+  currentRevision: number;
+  versionId: string | null;
+  commandCount: number;
+  /** 提案内嵌命令上限（PROPOSAL_COMMAND_LIMIT）。 */
+  commandLimit: number;
+  /** 上限余量：max(0, commandLimit - commandCount)。 */
+  remaining: number;
+  commands: Command[];
+  blocking: number;
+  warning: number;
+  findings: InceptionProposalFinding[];
+  wiringDeferred: boolean;
+  nextSteps: string[];
+  /** 预演成功时的最终 diff 摘要；有 blocking 时为 undefined。 */
+  diff?: ProposalDiffSummary;
+}
+
+/** check 未显式给提案 id 时的占位：不落库，只为复用同一条编译 / 预演路径。 */
+const INCEPTION_CHECK_PROPOSAL_ID = 'proposal:inception-check';
+
+function findingOfError(error: DomainError): InceptionProposalFinding {
+  const field = error.details['field'];
+  const entityId =
+    typeof error.details['versionId'] === 'string'
+      ? error.details['versionId']
+      : typeof error.details['proposalId'] === 'string'
+        ? error.details['proposalId']
+        : typeof error.details['sourceId'] === 'string'
+          ? error.details['sourceId']
+          : null;
+  return {
+    code: error.code.toLowerCase(),
+    severity: 'blocking',
+    message: error.message,
+    source: 'draft',
+    commandIndex: null,
+    entityKey: typeof field === 'string' ? field : null,
+    entityId,
+  };
+}
+
+function failedInceptionCheck(
+  state: ProjectState,
+  error: DomainError,
+  proposalId: string,
+): InceptionDraftCheck {
+  const versionId = error.details['versionId'];
+  const baselineRevision = error.details['baseRevision'];
+  return {
+    ok: false,
+    proposalId,
+    planId: proposalId,
+    baselineRevision: typeof baselineRevision === 'number' ? baselineRevision : null,
+    currentRevision: state.project.revision,
+    versionId: typeof versionId === 'string' ? versionId : null,
+    commandCount: 0,
+    commandLimit: PROPOSAL_COMMAND_LIMIT,
+    remaining: PROPOSAL_COMMAND_LIMIT,
+    commands: [],
+    blocking: 1,
+    warning: 0,
+    findings: [findingOfError(error)],
+    wiringDeferred: false,
+    nextSteps: [],
+  };
+}
+
+/**
+ * 只读检查一份 inception-draft/v1：结构 / 字段 / 引用 / 基线 / 内嵌版本草案，
+ * 再对编译出的每条命令跑 checkPlan / simulatePlan，汇总成 findings。
+ *
+ * 与 compileInceptionProposal 共用同一个编译入口：能成案时 findings、命令数、
+ * diff 与提案完全一致；不能成案时把 DomainError 收敛成一条 blocking finding
+ * （code 为错误码小写），不落库、不抛可预期错误。
+ */
+export function checkInceptionDraft(
+  state: ProjectState,
+  value: unknown,
+  options: CheckInceptionDraftOptions = {},
+): InceptionDraftCheck {
+  const proposalId = options.proposalId?.trim() || INCEPTION_CHECK_PROPOSAL_ID;
+  try {
+    const compiled = compileInceptionProposal(state, value, { ...options, proposalId });
+    return {
+      ok: compiled.ok,
+      proposalId: compiled.proposalId,
+      planId: compiled.planId,
+      baselineRevision: compiled.baselineRevision,
+      currentRevision: state.project.revision,
+      versionId: compiled.versionId,
+      commandCount: compiled.commandCount,
+      commandLimit: PROPOSAL_COMMAND_LIMIT,
+      remaining: Math.max(0, PROPOSAL_COMMAND_LIMIT - compiled.commandCount),
+      commands: compiled.commands,
+      blocking: compiled.blocking,
+      warning: compiled.warning,
+      findings: compiled.findings,
+      wiringDeferred: compiled.wiringDeferred,
+      nextSteps: compiled.nextSteps,
+      ...(compiled.ok ? { diff: compiled.diff } : {}),
+    };
+  } catch (error) {
+    // 只有领域拒绝收敛成 finding；实现缺陷继续抛出。
+    if (!(error instanceof DomainError)) throw error;
+    return failedInceptionCheck(state, error, proposalId);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,13 +1268,17 @@ export interface BuildInceptionContextOptions {
 
 const INCEPTION_SKELETON_REASON = '（待填写）这一版要定义什么、为什么现在定义';
 
-function inceptionSkeletonOf(versionId: string, baseRevision: number): InceptionDraft {
+function inceptionSkeletonOf(
+  versionId: string,
+  baseRevision: number,
+  requirements: InceptionRequirementEntry[] = [],
+): InceptionDraft {
   return {
     schemaVersion: INCEPTION_DRAFT_SCHEMA_VERSION,
     version: versionId,
     baseRevision,
     reason: INCEPTION_SKELETON_REASON,
-    requirements: [],
+    requirements,
     inquiries: [],
   };
 }

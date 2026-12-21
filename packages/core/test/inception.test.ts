@@ -3,14 +3,17 @@ import {
   DRAFT_CONTEXT_RULES,
   INCEPTION_CONTEXT_SCHEMA_VERSION,
   INCEPTION_DRAFT_SCHEMA_VERSION,
+  PROPOSAL_COMMAND_LIMIT,
   ProjectService,
   buildInceptionContext,
   buildInquiries,
   buildSourceContext,
+  checkInceptionDraft,
   compileInceptionProposal,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
+  exportInceptionDraft,
   findExpectation,
   parseInceptionDraft,
   projectSources,
@@ -647,5 +650,233 @@ describe('起始上下文 buildInceptionContext', () => {
     );
     expect(missingRef.code).toBe('INVALID_ARGUMENT');
     expect(missingRef.message).toContain('source:missing:c1');
+  });
+});
+
+describe('起始草案骨架 exportInceptionDraft', () => {
+  it('只读：版本 id、当前基线、空数组，能被 parse / check 读回', () => {
+    const svc = makeService('起始骨架项目');
+    const version = addVersion(svc, 'V1.0');
+    const before = entitySnapshot(svc.state);
+    const revision = svc.state.project.revision;
+
+    const skeleton = exportInceptionDraft(svc.state, version);
+
+    expect(entitySnapshot(svc.state)).toBe(before);
+    expect(svc.state.project.revision).toBe(revision);
+    expect(skeleton.schemaVersion).toBe(INCEPTION_DRAFT_SCHEMA_VERSION);
+    expect(skeleton.version).toBe(version);
+    expect(skeleton.baseRevision).toBe(revision);
+    expect(skeleton.requirements).toEqual([]);
+    expect(skeleton.inquiries).toEqual([]);
+    expect(parseInceptionDraft(skeleton).version).toBe(version);
+    expect(
+      checkInceptionDraft(svc.state, skeleton).findings.some(
+        (entry) => entry.code === 'empty_plan',
+      ),
+    ).toBe(true);
+  });
+
+  it('--source 填真实来源块占位；未知来源直接报错', () => {
+    const svc = makeService('起始骨架来源项目');
+    const version = addVersion(svc, 'V1.0');
+    addSource(svc, '登录 PRD', '第一段\n\n第二段');
+    const source = projectSources(svc.state)[0]!;
+
+    const skeleton = exportInceptionDraft(svc.state, version, { source: source.sourceId });
+
+    expect(skeleton.requirements).toHaveLength(1);
+    expect(skeleton.requirements[0]!.sourceRefs).toEqual(
+      source.chunks.slice(0, 5).map((chunk) => chunk.ref),
+    );
+    expect(skeleton.requirements[0]!.text.startsWith('TODO:')).toBe(true);
+
+    // 占位未填：check 明确报 TODO，而不是悄悄通过或误报未知引用。
+    const checked = checkInceptionDraft(svc.state, skeleton);
+    expect(checked.findings.some((entry) => entry.code === 'todo_placeholder')).toBe(true);
+    expect(checked.findings.some((entry) => entry.code === 'invalid_argument')).toBe(false);
+
+    expect(
+      catchDomainError(() =>
+        exportInceptionDraft(svc.state, version, { source: '不存在的来源' }),
+      ).code,
+    ).toBe('NODE_NOT_FOUND');
+  });
+});
+
+describe('起始草案检查 checkInceptionDraft', () => {
+  function setup(): { svc: Service; version: string } {
+    const svc = makeService('起始检查项目');
+    const version = addVersion(svc, 'V1.0', '旧交付');
+    return { svc, version };
+  }
+
+  function validDraft(version: string, baseRevision: number): Record<string, unknown> {
+    return draftOf(version, baseRevision, {
+      delivery: '新交付',
+      requirements: [{ kind: 'problem', text: '登录失败没有提示' }],
+    });
+  }
+
+  function manyRequirements(count: number): unknown[] {
+    return Array.from({ length: count }, (_, index) => ({
+      kind: 'problem',
+      text: `论证 ${index + 1}`,
+    }));
+  }
+
+  it('与 compile 同源：findings 完全一致，并给出命令数与提案上限余量', () => {
+    const { svc, version } = setup();
+    const draft = validDraft(version, svc.state.project.revision);
+    const before = entitySnapshot(svc.state);
+
+    const checked = checkInceptionDraft(svc.state, draft, {
+      proposalId: 'proposal:parity',
+      context: context(),
+    });
+    const built = compileInceptionProposal(svc.state, draft, {
+      proposalId: 'proposal:parity',
+      context: context(),
+    });
+
+    expect(entitySnapshot(svc.state)).toBe(before);
+    expect(checked.ok).toBe(true);
+    expect(checked.findings).toEqual(built.findings);
+    expect(checked.commandCount).toBe(built.commandCount);
+    expect(checked.commandLimit).toBe(PROPOSAL_COMMAND_LIMIT);
+    expect(checked.remaining).toBe(PROPOSAL_COMMAND_LIMIT - built.commandCount);
+    expect(checked.diff).toEqual(built.ok ? built.diff : undefined);
+  });
+
+  it('第 3 条引用未知：blocking finding 带 code / severity / commandIndex 与条目定位', () => {
+    const { svc, version } = setup();
+    const checked = checkInceptionDraft(
+      svc.state,
+      draftOf(version, svc.state.project.revision, {
+        requirements: [
+          { kind: 'problem', text: '第一条' },
+          { kind: 'problem', text: '第二条' },
+          { kind: 'problem', text: '第三条', sourceRefs: ['source:missing:c1'] },
+        ],
+      }),
+    );
+
+    expect(checked.ok).toBe(false);
+    const finding = checked.findings.find((entry) =>
+      entry.message.includes('source:missing:c1'),
+    )!;
+    expect(finding.code).toBe('invalid_argument');
+    expect(finding.severity).toBe('blocking');
+    expect(finding.commandIndex).toBeNull();
+    expect(finding.entityKey).toBe('requirements[2].sourceRefs');
+    expect(finding.message).toContain('requirements[2]');
+    expect(checked.blocking).toBe(1);
+  });
+
+  it('基线过期 / 未知版本 / 未知字段都收敛成 blocking finding，不抛错', () => {
+    const { svc, version } = setup();
+    const revision = svc.state.project.revision;
+
+    const stale = checkInceptionDraft(svc.state, draftOf(version, revision - 1));
+    expect(stale.findings[0]!.code).toBe('version_conflict');
+    expect(stale.findings[0]!.severity).toBe('blocking');
+
+    const unknownVersion = checkInceptionDraft(svc.state, draftOf('不存在的版本', revision));
+    expect(unknownVersion.findings[0]!.code).toBe('node_not_found');
+
+    const unknownField = checkInceptionDraft(
+      svc.state,
+      draftOf(version, revision, { extra: true }),
+    );
+    expect(unknownField.findings[0]!.code).toBe('invalid_argument');
+    expect(unknownField.findings[0]!.message).toContain('extra');
+  });
+
+  it('超过提案上限：命令仍列出，余量为 0，整份拒绝', () => {
+    const { svc, version } = setup();
+    const checked = checkInceptionDraft(
+      svc.state,
+      draftOf(version, svc.state.project.revision, {
+        delivery: '新交付',
+        requirements: manyRequirements(49),
+      }),
+    );
+
+    expect(checked.ok).toBe(false);
+    expect(checked.commandCount).toBe(50);
+    expect(checked.commandLimit).toBe(PROPOSAL_COMMAND_LIMIT);
+    expect(checked.remaining).toBe(0);
+    expect(checked.commands).toHaveLength(50);
+    expect(
+      checked.findings.some(
+        (entry) => entry.code === 'too_many_commands' && entry.severity === 'blocking',
+      ),
+    ).toBe(true);
+  });
+
+  it('Demo：骨架 → 第 3 条引用未知 → 修正 → propose 预演通过', () => {
+    const svc = makeService('起始演示项目');
+    const version = addVersion(svc, 'V1.0');
+    addSource(svc, '登录 PRD', '第一段登录需求\n\n第二段错误提示');
+    const source = projectSources(svc.state)[0]!;
+    const chunk = source.chunks[0]!.ref;
+
+    const skeleton = exportInceptionDraft(svc.state, version, { source: source.sourceId });
+    const broken = {
+      ...skeleton,
+      reason: '定义登录版本',
+      delivery: '用户可以登录',
+      requirements: [
+        { kind: 'problem', text: '第一条', sourceRefs: [chunk] },
+        { kind: 'problem', text: '第二条', sourceRefs: [chunk] },
+        { kind: 'problem', text: '第三条', sourceRefs: ['source:missing:c1'] },
+      ],
+    };
+
+    const failed = checkInceptionDraft(svc.state, broken);
+    expect(failed.ok).toBe(false);
+    expect(
+      failed.findings.some((entry) => entry.message.includes('requirements[2]')),
+    ).toBe(true);
+
+    const fixed = {
+      ...broken,
+      requirements: [
+        { kind: 'problem', text: '第一条', sourceRefs: [chunk] },
+        { kind: 'problem', text: '第二条', sourceRefs: [chunk] },
+        { kind: 'problem', text: '第三条', sourceRefs: [chunk] },
+      ],
+    };
+    const checked = checkInceptionDraft(svc.state, fixed);
+    expect(checked.ok).toBe(true);
+    const proposed = compileInceptionProposal(svc.state, fixed, {
+      proposalId: 'proposal:demo',
+      context: context(),
+    });
+    expect(proposed.ok).toBe(true);
+  });
+
+  it('重复 proposalId：在落库前作为 blocking finding 拒绝', () => {
+    const { svc, version } = setup();
+    const first = compileInceptionProposal(
+      svc.state,
+      validDraft(version, svc.state.project.revision),
+      { proposalId: 'proposal:duplicate', context: context() },
+    );
+    if (!first.ok) throw new Error('预期首个提案可成案');
+    svc.dispatch(first.command);
+
+    const checked = checkInceptionDraft(
+      svc.state,
+      validDraft(version, svc.state.project.revision),
+      { proposalId: 'proposal:duplicate', context: context() },
+    );
+
+    expect(checked.ok).toBe(false);
+    expect(
+      checked.findings.some(
+        (entry) => entry.code === 'duplicate_proposal_id' && entry.severity === 'blocking',
+      ),
+    ).toBe(true);
   });
 });
