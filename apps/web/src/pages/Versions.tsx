@@ -138,6 +138,13 @@ import {
   convergePlanView,
 } from './converge';
 import {
+  PLAN_REVIEW_READ_ONLY_NOTE,
+  planReviewErrorText,
+  planReviewView,
+  readPlanReview,
+  type PlanReviewView,
+} from './planReview';
+import {
   DRAFT_PHASE_LABEL,
   compileDraftPhase,
   draftApplyBlockedReason,
@@ -211,7 +218,7 @@ import {
   requirementTruncationLines,
 } from './requirement';
 
-type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'source' | 'reality' | 'parallel' | 'shift' | 'completion' | 'draft';
+type Tab = 'overview' | 'scenarios' | 'goals' | 'items' | 'records' | 'qa' | 'scope' | 'promise' | 'proof' | 'experience' | 'converge' | 'requirement' | 'source' | 'reality' | 'parallel' | 'shift' | 'completion' | 'plan-review' | 'draft';
 type DialogKind = 'create-version' | 'add-goal' | 'edit-goal' | 'split-goal' | 'remove-goal' | null;
 type Goal = ReturnType<typeof listGoals>[number];
 
@@ -578,6 +585,30 @@ export function VersionsPage({
   const [relatedError, setRelatedError] = useState<string | null>(null);
   /** loading / error 必须和「确实没有数据」区分开，否则 0 条会被读成事实。 */
   const [relatedState, setRelatedState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+
+  // 计划体检与 CLI `rdhub plan review` 同源：只读 core 的 plan-review/v1，
+  // 页面只做标签、分组与文案；不重排、不重算信号，也不发写请求；只在当前页签构建。
+  const planReviewState = useMemo((): {
+    view: PlanReviewView | null;
+    error: string | null;
+  } => {
+    if (!selected || tab !== 'plan-review') return { view: null, error: null };
+    try {
+      return {
+        view: planReviewView(
+          readPlanReview(state, selected.id, {
+            generatedAt: state.project.updatedAt,
+            scenarios,
+            ...(qaEntries.length === 0 ? {} : { versionQa: qaEntries }),
+          }),
+        ),
+        error: null,
+      };
+    } catch (caught) {
+      return { view: null, error: planReviewErrorText(caught) };
+    }
+  }, [tab, state, selected?.id, scenarios, qaEntries]);
+  const planReview = planReviewState.view;
 
   // 草案面板：解析、缺口与两阶段命令数都是纯函数结果；应用时只提交命令，不改 state。
   const draftParsed = useMemo(
@@ -2083,6 +2114,12 @@ export function VersionsPage({
                 完成契约{' '}
                 <span className={`tab-count${(completionPolicy?.unmetTotal ?? 0) > 0 ? ' is-warn' : ''}`}>
                   {completionPolicy ? completionPolicy.unmetTotal : '—'}
+                </span>
+              </button>
+              <button type="button" className={tab === 'plan-review' ? 'tab active' : 'tab'} onClick={() => setTab('plan-review')}>
+                计划体检{' '}
+                <span className={`tab-count${(planReview?.counts.blocking ?? 0) > 0 ? ' is-warn' : ''}`}>
+                  {planReview ? planReview.counts.total : '—'}
                 </span>
               </button>
               <button type="button" className={tab === 'draft' ? 'tab active' : 'tab'} onClick={() => setTab('draft')}>
@@ -6531,6 +6568,169 @@ export function VersionsPage({
                         ) : null}
                       </>
                     ) : null}
+                  </>
+                )}
+              </section>
+            ) : null}
+
+            {tab === 'plan-review' ? (
+              <section className="version-panel">
+                <div className="version-panel-head">
+                  <div>
+                    <h2>计划体检</h2>
+                    <p className="muted small">
+                      只读消费 core 的 plan-review/v1：五个固定阶段（来源 → 承诺 → 回执 → 体验 →
+                      交付）只搬运既有投影信号；页面只分组与格式化，不重排、不重算信号，也不发写请求。
+                    </p>
+                  </div>
+                  <div className="row-actions">
+                    <span className="muted small">
+                      {planReview
+                        ? `${planReview.schemaVersion} · revision ${planReview.revision}`
+                        : '—'}
+                    </span>
+                    <Tag tone="neutral">只读</Tag>
+                  </div>
+                </div>
+
+                {planReviewState.error !== null ? (
+                  <div className="notice notice-warn">
+                    <b>无法构建计划体检</b>
+                    <p>{planReviewState.error}</p>
+                  </div>
+                ) : planReview === null ? (
+                  <p className="muted small">还没有选中版本。</p>
+                ) : (
+                  <>
+                    <div className="version-accept-list">
+                      <div>
+                        <span>阻塞</span>
+                        <b>{planReview.counts.blocking}</b>
+                      </div>
+                      <div>
+                        <span>提醒</span>
+                        <b>{planReview.counts.warning}</b>
+                      </div>
+                      <div>
+                        <span>信息</span>
+                        <b>{planReview.counts.info}</b>
+                      </div>
+                      <div>
+                        <span>合计</span>
+                        <b>{planReview.counts.total}</b>
+                      </div>
+                      <div>
+                        <span>实际展示</span>
+                        <b>{planReview.counts.keptTotal}</b>
+                      </div>
+                    </div>
+                    <p className="muted small">{planReview.counts.summaryText}</p>
+                    <p className="muted small">{planReview.boundary}</p>
+                    <p className="muted small">{PLAN_REVIEW_READ_ONLY_NOTE}</p>
+
+                    {planReview.truncationText === null ? null : (
+                      <div className="notice notice-warn">
+                        <b>已截断（显式）</b>
+                        <p className="muted small">{planReview.truncationText}</p>
+                      </div>
+                    )}
+
+                    {planReview.emptyState === null ? null : (
+                      <div className="notice">
+                        <b>{planReview.emptyState.title}</b>
+                        <p className="muted small">{planReview.emptyState.detail}</p>
+                      </div>
+                    )}
+
+                    {planReview.stages.map((stage) => (
+                      <div key={stage.stage}>
+                        <h3 className="scenario-section-title">
+                          {stage.label}（{stage.kept}/{stage.total}）· <code>{stage.projection}</code>
+                        </h3>
+                        {stage.truncationText === null ? null : (
+                          <p className="notice notice-warn">{stage.truncationText}</p>
+                        )}
+                        {stage.emptyText === null ? null : (
+                          <p className="muted small">{stage.emptyText}</p>
+                        )}
+                        {stage.actions.length === 0 ? null : (
+                          <ul className="mission-list">
+                            {stage.actions.map((action) => (
+                              <li key={action.key}>
+                                <div className="finding-head">
+                                  <Tag tone={action.tone}>{action.severityLabel}</Tag>
+                                  <code>{action.code}</code>
+                                  <span className="muted small">
+                                    {action.stageLabel} · ref {action.refId}
+                                  </span>
+                                </div>
+                                <p>
+                                  <b>为什么：</b>
+                                  {action.why}
+                                </p>
+                                <p>
+                                  <b>下一步：</b>
+                                  {action.next}
+                                </p>
+                                {action.command !== null ? (
+                                  <p className="muted small">
+                                    命令：<code>{action.command}</code>
+                                  </p>
+                                ) : (
+                                  <p className="muted small">
+                                    TODO：{action.todo ?? '来源没有给出关闭方式'}
+                                  </p>
+                                )}
+                                {action.refs.length === 0 ? null : (
+                                  <p className="muted small">引用：{action.refsText}</p>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ))}
+
+                    <h3 className="scenario-section-title">
+                      未知（{planReview.unknowns.length} 类）
+                    </h3>
+                    <p className="muted small">{planReview.unknownState.detail}</p>
+                    {planReview.unknowns.length === 0 ? (
+                      <p className="muted small">{planReview.unknownState.title}。</p>
+                    ) : (
+                      <ul className="mission-list">
+                        {planReview.unknowns.map((unknown) => (
+                          <li key={unknown.key}>
+                            <div className="finding-head">
+                              <code>{unknown.code}</code>
+                              <span className="muted small">
+                                {unknown.stageLabel} · ×{unknown.count}
+                              </span>
+                            </div>
+                            <p className="muted small">{unknown.message}</p>
+                            {unknown.refs.length === 0 ? null : (
+                              <p className="muted small">refs：{unknown.refsText}</p>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <h3 className="scenario-section-title">
+                      下一步命令（复制到终端；页面不执行）
+                    </h3>
+                    <div className="version-accept-gaps">
+                      <code>{planReview.commandHint.command}</code>
+                      <div className="row-actions">
+                        <button
+                          type="button"
+                          onClick={() => copyText(planReview.commandHint.command)}
+                        >
+                          复制命令
+                        </button>
+                      </div>
+                      <p className="muted small">{planReview.commandHint.detail}</p>
+                    </div>
                   </>
                 )}
               </section>

@@ -23,6 +23,21 @@ import {
   type ParsedPlan,
   type ProposalDraft,
 } from '../src/pages/PlanReview';
+import {
+  PLAN_REVIEW_READ_ONLY_NOTE,
+  planReviewCommandHint,
+  planReviewCountsView,
+  planReviewEmptyState,
+  planReviewErrorText,
+  planReviewShellArg,
+  planReviewStageEmptyText,
+  planReviewStageGroups,
+  planReviewTruncationText,
+  planReviewUnknownState,
+  planReviewUnknownViews,
+  planReviewView,
+  readPlanReview,
+} from '../src/pages/planReview';
 
 const VALID_COMMAND = { type: 'change_status', nodeId: 'item_1', to: 'in_progress' } as const;
 
@@ -330,5 +345,194 @@ describe('提案意图', () => {
     if (!result.ok) return;
     expect(result.draft.intent).toBe('补齐登录权限');
     expect(proposalRecordCommand(result.draft)).toMatchObject({ intent: '补齐登录权限' });
+  });
+});
+
+describe('计划体检：plan-review/v1 只读展示', () => {
+  const REVIEW_START = '2026-12-01T09:00:00.000Z';
+  const REVIEW_GENERATED_AT = '2026-12-01T00:00:00.000Z';
+
+  function catchError(run: () => unknown): unknown {
+    try {
+      run();
+      return null;
+    } catch (error) {
+      return error;
+    }
+  }
+
+  function makeReviewService(): ProjectService {
+    return ProjectService.create(
+      { name: 'T5 计划体检', status: 'in_progress' },
+      {
+        context: {
+          ids: createSequentialIds(),
+          clock: createSteppingClock(REVIEW_START),
+          actor: { id: 'tester', type: 'user' },
+        },
+      },
+    );
+  }
+
+  function addReviewVersion(svc: ProjectService): string {
+    const events = svc.dispatch({
+      type: 'create_node',
+      parentId: svc.rootId,
+      input: { name: 'V1.0', type: 'version' },
+    });
+    const event = events.find((entry) => entry.nodeId !== null);
+    if (!event?.nodeId) throw new Error('缺少创建事件');
+    return event.nodeId;
+  }
+
+  /** 演示：2 块未映射来源 + 1 条无目标的对齐子句。 */
+  function demoReviewState(): { svc: ProjectService; versionId: string } {
+    const svc = makeReviewService();
+    const versionId = addReviewVersion(svc);
+    svc.dispatch({ type: 'update_node', nodeId: versionId, patch: { goal: '交付登录闭环' } });
+    svc.dispatch({ type: 'record_source', title: '登录 PRD', text: '甲'.repeat(2500) });
+    svc.dispatch({
+      type: 'record_alignment',
+      versionId,
+      promise: '交付登录闭环',
+      clauses: [{ key: 'c1', text: '登录必须可用', goalIds: [] }],
+      reason: '记录映射',
+    });
+    return { svc, versionId };
+  }
+
+  it('Demo：阶段分组、每条信号的 why / next 与可复制的 replan context 命令，且只读', () => {
+    const { svc, versionId } = demoReviewState();
+    const before = JSON.stringify(svc.state);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const review = readPlanReview(svc.state, versionId, { generatedAt: REVIEW_GENERATED_AT });
+    expect(review.schemaVersion).toBe('plan-review/v1');
+    expect(JSON.stringify(svc.state)).toBe(before);
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events).toHaveLength(eventCount);
+
+    const view = planReviewView(review);
+    expect(view.stages.map((stage) => stage.stage)).toEqual([
+      'source',
+      'promise',
+      'outcome',
+      'experience',
+      'delivery',
+    ]);
+    expect(view.stages.map((stage) => stage.label)).toEqual([
+      '来源',
+      '承诺',
+      '回执',
+      '体验',
+      '交付',
+    ]);
+    expect(view.stages.map((stage) => stage.projection)).toEqual([
+      'source-coverage/v1',
+      'promise-proof/v1',
+      'outcome-ledger/v1',
+      'experience-cover/v1',
+      'delivery/v1',
+    ]);
+    expect(view.empty).toBe(false);
+    expect(view.emptyState).toBeNull();
+    expect(view.truncated).toBe(false);
+    expect(view.truncationText).toBeNull();
+
+    // 分组不重排：每组动作顺序与 core 完全一致。
+    const groups = planReviewStageGroups(review);
+    for (let index = 0; index < review.stages.length; index += 1) {
+      expect(groups[index]!.actions.map((action) => action.code)).toEqual(
+        review.stages[index]!.actions.map((action) => action.code),
+      );
+    }
+
+    const actions = view.stages.flatMap((stage) => stage.actions);
+    expect(actions.length).toBeGreaterThan(0);
+    for (const action of actions) {
+      expect(action.why.length).toBeGreaterThan(0);
+      expect(action.next.length).toBeGreaterThan(0);
+      expect(action.codeLabel).toContain(action.code);
+      expect(['阻塞', '提醒', '信息']).toContain(action.severityLabel);
+      // command / todo 恰好一个非空：命令可复制，或显式 TODO。
+      expect(action.command === null || action.todo === null).toBe(true);
+      expect(action.command !== null || action.todo !== null).toBe(true);
+    }
+    expect(actions.some((action) => action.code === 'unmapped_chunk')).toBe(true);
+    expect(actions.some((action) => action.code === 'clause_unmapped')).toBe(true);
+
+    expect(view.counts.total).toBe(review.counts.total);
+    expect(view.counts.summaryText).toContain('信号');
+    expect(view.commandHint.command).toBe(`rdhub replan context ${versionId}`);
+    expect(view.commandHint.detail).toContain('页面不执行');
+    expect(PLAN_REVIEW_READ_ONLY_NOTE).toContain('只读');
+    expect(view.boundary).toContain('不是门禁');
+  });
+
+  it('截断：每阶段上限与全量计数并排显示，不重算', () => {
+    const { svc, versionId } = demoReviewState();
+    const full = readPlanReview(svc.state, versionId, { generatedAt: REVIEW_GENERATED_AT });
+    const limited = readPlanReview(svc.state, versionId, {
+      generatedAt: REVIEW_GENERATED_AT,
+      limit: 1,
+    });
+    const view = planReviewView(limited);
+
+    expect(view.counts.total).toBe(full.counts.total);
+    expect(view.counts.summaryText).toContain('已截断');
+    expect(view.truncationText).toContain('阶段动作被截断');
+    expect(planReviewTruncationText(full)).toBeNull();
+
+    for (const stage of view.stages) {
+      const source = full.stages.find((entry) => entry.stage === stage.stage)!;
+      expect(stage.total).toBe(source.total);
+      expect(stage.kept).toBe(Math.min(1, source.total));
+      expect(stage.actions.length).toBeLessThanOrEqual(1);
+      if (source.total > 1) {
+        expect(stage.truncated).toBe(true);
+        expect(stage.truncationText).toContain('上限 1');
+      }
+    }
+  });
+
+  it('空态、未知与错误文案固定：不按 0 或通过兜底', () => {
+    expect(planReviewEmptyState({ empty: true })).toMatchObject({ kind: 'empty' });
+    expect(planReviewEmptyState({ empty: false })).toBeNull();
+    expect(planReviewStageEmptyText({ total: 0 })).toBe('（本阶段无信号）');
+    expect(planReviewStageEmptyText({ total: 2 })).toBeNull();
+    expect(planReviewUnknownState({ unknowns: [] }).kind).toBe('none');
+
+    const svc = makeReviewService();
+    const versionId = addReviewVersion(svc);
+    const review = readPlanReview(svc.state, versionId, { generatedAt: REVIEW_GENERATED_AT });
+    expect(planReviewUnknownState(review).kind).toBe('present');
+    const unknowns = planReviewUnknownViews(review.unknowns);
+    expect(unknowns.length).toBeGreaterThan(0);
+    expect(unknowns.every((entry) => entry.stageLabel.length > 0)).toBe(true);
+
+    const caught = catchError(() =>
+      readPlanReview(svc.state, 'missing-version', { generatedAt: REVIEW_GENERATED_AT }),
+    );
+    expect(caught).not.toBeNull();
+    expect(planReviewErrorText(caught)).toContain('NODE_NOT_FOUND');
+  });
+
+  it('命令引用安全转义；计数视图只读 core 字段', () => {
+    expect(planReviewShellArg('version_1')).toBe('version_1');
+    expect(planReviewShellArg('V 1.0')).toBe("'V 1.0'");
+    expect(planReviewShellArg("a'b")).toBe("'a'\\''b'");
+    expect(() => planReviewShellArg('')).toThrowError();
+    expect(() => planReviewCommandHint('   ')).toThrowError();
+    expect(planReviewCommandHint('version_1').command).toBe('rdhub replan context version_1');
+
+    const counts = planReviewCountsView({
+      counts: { blocking: 1, warning: 2, info: 0, total: 3 },
+      keptCounts: { blocking: 1, warning: 1, info: 0, total: 2 },
+      truncated: true,
+    });
+    expect(counts.summaryText).toContain('实际展示 2 条');
+    expect(counts.total).toBe(3);
+    expect(counts.keptTotal).toBe(2);
   });
 });
