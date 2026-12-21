@@ -1,14 +1,24 @@
 import { containingVersionId } from './brief.js';
+import { changeOfEvent } from './changes.js';
 import { DomainError } from './errors.js';
 import { findingResolutionOfEvent, projectFindings } from './findings.js';
 import { buildInquiries, type InquiryEntry } from './inquiry.js';
 import { planMetaOfEvent } from './plan.js';
 import { projectProposals } from './proposal.js';
 import { projectReviews } from './review.js';
+import {
+  isRiskReviewDate,
+  projectRiskDispositions,
+  riskDispositionLabel,
+  riskDispositionOfEvent,
+} from './risk.js';
+import { RISK_ITEM_TYPE } from './types.js';
 import type {
   DomainEvent,
+  ItemRecord,
   ProjectState,
   ProposalRecord,
+  RiskDispositionRecord,
   VersionRecord,
 } from './types.js';
 
@@ -16,7 +26,7 @@ import type {
  * 增量包 catchup/v1：自某个 revision 以来「发生了什么」的只读投影。
  *
  * 只回答窗口 `(sinceRevision, currentRevision]` 内的增量：
- * - 固定分节顺序（本轮 work、judgment），固定 code；
+ * - 固定分节顺序（work、judgment、acceptance、risk），固定 code；
  * - 同一 `section + code + entityId` 合并一条，保留首末 revision；
  * - 读不懂的事件只计入 unknown，不推断语义；
  * - 不重算 inbox 的严重度或关闭方式：severity 是这里固定的注意力级别，
@@ -25,9 +35,14 @@ import type {
 export const CATCHUP_SCHEMA_VERSION = 'catchup/v1' as const;
 
 /** 固定分节顺序；后续分节只追加，不改变已有顺序。 */
-export type CatchupSection = 'work' | 'judgment';
+export type CatchupSection = 'work' | 'judgment' | 'acceptance' | 'risk';
 
-export const CATCHUP_SECTIONS: readonly CatchupSection[] = ['work', 'judgment'];
+export const CATCHUP_SECTIONS: readonly CatchupSection[] = [
+  'work',
+  'judgment',
+  'acceptance',
+  'risk',
+];
 
 /** 注意力级别；只用于 next 排序，不是门禁。 */
 export type CatchupSeverity = 'blocking' | 'warning' | 'info';
@@ -78,7 +93,43 @@ export const CATCHUP_JUDGMENT_CODES: readonly CatchupJudgmentCode[] = [
   'finding_resolved',
 ];
 
-export type CatchupCode = CatchupWorkCode | CatchupJudgmentCode;
+/** acceptance 分节的固定 code：只看验收事实的明确字段。 */
+export type CatchupAcceptanceCode =
+  | 'criterion_reset'
+  | 'check_failed'
+  | 'check_regressed'
+  | 'check_stale_after_change'
+  | 'evidence_submitted';
+
+/** 固定 code 顺序即同一分节内的输出顺序。 */
+export const CATCHUP_ACCEPTANCE_CODES: readonly CatchupAcceptanceCode[] = [
+  'criterion_reset',
+  'check_failed',
+  'check_regressed',
+  'check_stale_after_change',
+  'evidence_submitted',
+];
+
+/** risk 分节的固定 code。 */
+export type CatchupRiskCode =
+  | 'risk_opened'
+  | 'risk_disposed'
+  | 'risk_review_overdue'
+  | 'risk_closed';
+
+/** 固定 code 顺序即同一分节内的输出顺序。 */
+export const CATCHUP_RISK_CODES: readonly CatchupRiskCode[] = [
+  'risk_opened',
+  'risk_disposed',
+  'risk_review_overdue',
+  'risk_closed',
+];
+
+export type CatchupCode =
+  | CatchupWorkCode
+  | CatchupJudgmentCode
+  | CatchupAcceptanceCode
+  | CatchupRiskCode;
 
 /** 每个分节的固定 code 表。 */
 export const CATCHUP_CODES: Readonly<
@@ -86,6 +137,8 @@ export const CATCHUP_CODES: Readonly<
 > = {
   work: CATCHUP_WORK_CODES,
   judgment: CATCHUP_JUDGMENT_CODES,
+  acceptance: CATCHUP_ACCEPTANCE_CODES,
+  risk: CATCHUP_RISK_CODES,
 };
 
 /** next 最多条数：先看最需要关注的三条，完整增量仍在 entries 里。 */
@@ -110,6 +163,15 @@ const CATCHUP_SEVERITY: Record<CatchupCode, CatchupSeverity> = {
   review_rejected: 'warning',
   review_approved: 'info',
   finding_resolved: 'info',
+  criterion_reset: 'warning',
+  check_failed: 'warning',
+  check_regressed: 'warning',
+  check_stale_after_change: 'warning',
+  evidence_submitted: 'info',
+  risk_opened: 'warning',
+  risk_disposed: 'info',
+  risk_review_overdue: 'warning',
+  risk_closed: 'info',
 };
 
 /** 一条窗口内增量；id 即合并键 `section:code:entityId`。 */
@@ -167,12 +229,14 @@ export interface Catchup {
   schemaVersion: typeof CATCHUP_SCHEMA_VERSION;
   /** 由调用方注入；默认取 project.updatedAt，不读墙钟。 */
   generatedAt: string;
+  /** 复核点比较用的今天；由调用方注入，默认取 project.updatedAt 的日期部分。 */
+  today: string;
   projectId: string;
   revision: number;
   /** --version 过滤时为目标版本 id；否则 null。 */
   versionId: string | null;
   window: CatchupWindow;
-  /** 固定分节顺序 work、judgment。 */
+  /** 固定分节顺序 work、judgment、acceptance、risk。 */
   sections: Record<CatchupSection, CatchupSectionResult>;
   unknown: CatchupUnknown;
   /** 按严重度 / 分节 / code / lastRevision 取前 CATCHUP_NEXT_LIMIT 条。 */
@@ -188,6 +252,11 @@ export interface BuildCatchupOptions {
   limit?: number;
   /** 由调用方注入；省略时取 state.project.updatedAt，保证纯函数不读系统时钟。 */
   generatedAt?: string;
+  /**
+   * 复核点比较用的今天（YYYY-MM-DD）；省略时取 state.project.updatedAt 的日期部分。
+   * 与 generatedAt 一样由调用方注入，绝不读取系统时钟。
+   */
+  today?: string;
 }
 
 interface CatchupGroup {
@@ -221,6 +290,8 @@ const SEVERITY_RANK: Record<CatchupSeverity, number> = {
 const SECTION_RANK: Record<CatchupSection, number> = {
   work: 0,
   judgment: 1,
+  acceptance: 2,
+  risk: 3,
 };
 
 function compareText(a: string, b: string): number {
@@ -325,6 +396,24 @@ function nextStepOf(
       return `rdhub complete ${ref}`;
     case 'finding_resolved':
       return 'rdhub findings --status resolved';
+    case 'criterion_reset':
+      return `rdhub brief ${ref} 核对条件；重新提交证据后 rdhub criterion met ${ref} <条件 id>`;
+    case 'check_failed':
+      return `rdhub check ${ref} --criterion <条件 id>；修复后重跑`;
+    case 'check_regressed':
+      return `rdhub check ${ref} --criterion <条件 id>；对比上次通过结果，修复后重跑`;
+    case 'check_stale_after_change':
+      return `rdhub check ${ref} --criterion <条件 id>；改动 / 重开后重跑再下结论`;
+    case 'evidence_submitted':
+      return `rdhub brief ${ref} 查看证据与验收结论`;
+    case 'risk_opened':
+      return `rdhub risk dispose ${ref} accept|mitigate|watch --reason <原因> [--review-at YYYY-MM-DD]`;
+    case 'risk_disposed':
+      return `rdhub risk review 查看复核点；到期前重新处置：rdhub risk dispose ${ref} ...`;
+    case 'risk_review_overdue':
+      return `rdhub risk dispose ${ref} accept|mitigate|watch --reason <原因> --review-at YYYY-MM-DD`;
+    case 'risk_closed':
+      return `rdhub show ${entityId}`;
   }
 }
 
@@ -500,6 +589,337 @@ function classifyJudgment(
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// acceptance：只认 payload 明确字段；回归必须同事项、同条件
+// ---------------------------------------------------------------------------
+
+interface AcceptanceContext {
+  /** 窗口内每个「事项 + 条件」的最新检查。 */
+  latestCheckByCriterion: ReadonlyMap<string, DomainEvent>;
+  /** 窗口内每个事项的最新改动 / 重开锚点。 */
+  latestItemAnchor: ReadonlyMap<string, DomainEvent>;
+  /** 窗口内每个「事项 + 条件」的最新重置锚点。 */
+  latestCriterionAnchor: ReadonlyMap<string, DomainEvent>;
+}
+
+/** 逐事件推进的检查历史；只在同一事项、同一条件内比较。 */
+interface AcceptanceRun {
+  /** 最近一次带明确 passed 的检查。 */
+  lastCheck: Map<string, { passed: boolean; revision: number }>;
+}
+
+function eventKey(itemId: string, criterionId: string): string {
+  return `${itemId}\u0000${criterionId}`;
+}
+
+function keepLater(map: Map<string, DomainEvent>, key: string, event: DomainEvent): void {
+  const current = map.get(key);
+  if (current === undefined || compareEvents(event, current) > 0) map.set(key, event);
+}
+
+function criterionIdOf(event: DomainEvent): string | null {
+  return nonEmptyText(event.payload['criterionId']);
+}
+
+/**
+ * 条件重置：与 checks.ts 的时效锚点同口径（resetStatus / created），
+ * 外加显式的 from=met 且 to≠met。
+ * 只有其它字段变化、状态未变（没有 resetStatus / from / to）的更新不算。
+ */
+function isCriterionReset(event: DomainEvent): boolean {
+  if (event.type !== 'criterion.updated') return false;
+  if (event.payload['resetStatus'] === true) return true;
+  const from = event.payload['from'];
+  const to = event.payload['to'];
+  return from === 'met' && typeof to === 'string' && to !== 'met';
+}
+
+/** 只从窗口内事件建立先后关系；不读系统时钟，也不看窗口外历史。 */
+function acceptanceContextOf(events: readonly DomainEvent[]): AcceptanceContext {
+  const latestCheckByCriterion = new Map<string, DomainEvent>();
+  const latestItemAnchor = new Map<string, DomainEvent>();
+  const latestCriterionAnchor = new Map<string, DomainEvent>();
+  for (const event of events) {
+    const itemId = event.nodeId;
+    if (itemId === null) continue;
+    if (event.type === 'criterion.checked') {
+      const criterionId = criterionIdOf(event);
+      if (criterionId !== null) {
+        keepLater(latestCheckByCriterion, eventKey(itemId, criterionId), event);
+      }
+      continue;
+    }
+    if (event.type === 'item.reopened') {
+      keepLater(latestItemAnchor, itemId, event);
+      continue;
+    }
+    if (event.type === 'change.recorded') {
+      const changedItemId = changeOfEvent(event)?.itemId;
+      if (changedItemId !== undefined) keepLater(latestItemAnchor, changedItemId, event);
+      continue;
+    }
+    if (event.type === 'criterion.updated' && isCriterionReset(event)) {
+      const criterionId = criterionIdOf(event);
+      if (criterionId !== null) {
+        keepLater(latestCriterionAnchor, eventKey(itemId, criterionId), event);
+      }
+    }
+  }
+  return { latestCheckByCriterion, latestItemAnchor, latestCriterionAnchor };
+}
+
+function latestAnchorFor(
+  context: AcceptanceContext,
+  itemId: string,
+  criterionId: string,
+): DomainEvent | null {
+  const candidates: DomainEvent[] = [];
+  const itemAnchor = context.latestItemAnchor.get(itemId);
+  if (itemAnchor !== undefined) candidates.push(itemAnchor);
+  const criterionAnchor = context.latestCriterionAnchor.get(eventKey(itemId, criterionId));
+  if (criterionAnchor !== undefined) candidates.push(criterionAnchor);
+  if (candidates.length === 0) return null;
+  return candidates.reduce((latest, event) => (compareEvents(event, latest) > 0 ? event : latest));
+}
+
+function entityNameOf(state: ProjectState, nodeId: string): string | null {
+  return state.items[nodeId]?.name ?? state.systems[nodeId]?.name ?? null;
+}
+
+function criterionDescriptionOf(
+  state: ProjectState,
+  nodeId: string,
+  criterionId: string,
+): string {
+  const criterion =
+    state.items[nodeId]?.criteria.find((entry) => entry.id === criterionId) ??
+    state.systems[nodeId]?.criteria.find((entry) => entry.id === criterionId);
+  return criterion?.description ?? criterionId;
+}
+
+/**
+ * 验收分节：
+ * - criterion_reset 只认 from / to / resetStatus；
+ * - check_failed 只认 passed=false；
+ * - check_regressed 只在同一事项、同一条件内「先通过、后失败」；
+ * - check_stale_after_change 只在窗口内最新检查早于之后的改动 / 重开 / 重置；
+ * - evidence_submitted 来自 evidence.submitted。
+ * 无法证明的事件不报回归，留给 unknown 计数。
+ */
+function classifyAcceptance(
+  state: ProjectState,
+  event: DomainEvent,
+  context: AcceptanceContext,
+  run: AcceptanceRun,
+): CatchupCandidate[] {
+  const nodeId = event.nodeId;
+  if (nodeId === null) return [];
+  const entityName = entityNameOf(state, nodeId);
+  const base = {
+    section: 'acceptance' as const,
+    entityId: nodeId,
+    entityName,
+    versionId: containingVersionId(state, nodeId),
+    event,
+  };
+  const label = entityLabel(entityName, nodeId);
+  const out: CatchupCandidate[] = [];
+
+  if (event.type === 'criterion.updated') {
+    const criterionId = criterionIdOf(event);
+    if (criterionId === null || !isCriterionReset(event)) return [];
+    run.lastCheck.delete(eventKey(nodeId, criterionId));
+    const description = criterionDescriptionOf(state, nodeId, criterionId);
+    const from = event.payload['from'];
+    const to = event.payload['to'];
+    out.push({
+      ...base,
+      code: 'criterion_reset',
+      message:
+        typeof from === 'string' && typeof to === 'string'
+          ? `事项「${label}」条件「${description}」已重置：${from} → ${to}`
+          : `事项「${label}」条件「${description}」已重置（验收口径变化）`,
+    });
+    return out;
+  }
+
+  if (event.type === 'criterion.checked') {
+    const criterionId = criterionIdOf(event);
+    if (criterionId === null) return [];
+    const key = eventKey(nodeId, criterionId);
+    const description = criterionDescriptionOf(state, nodeId, criterionId);
+    const passed = event.payload['passed'];
+    const exitCode = event.payload['exitCode'];
+    if (passed === false) {
+      const previous = run.lastCheck.get(key);
+      out.push({
+        ...base,
+        code: 'check_failed',
+        message: `事项「${label}」条件「${description}」检查失败${
+          typeof exitCode === 'number' ? `（退出码 ${exitCode}）` : ''
+        }`,
+      });
+      if (previous?.passed === true) {
+        out.push({
+          ...base,
+          code: 'check_regressed',
+          message: `事项「${label}」条件「${description}」检查回归：revision ${previous.revision} 通过 → revision ${event.projectRevision} 失败`,
+        });
+      }
+    }
+    if (typeof passed === 'boolean') {
+      run.lastCheck.set(key, { passed, revision: event.projectRevision });
+    }
+
+    // 只对窗口内该条件的最新检查报过期，避免旧检查在重跑后仍然报警。
+    const latestCheck = context.latestCheckByCriterion.get(key);
+    if (latestCheck !== undefined && latestCheck.eventId === event.eventId) {
+      const anchor = latestAnchorFor(context, nodeId, criterionId);
+      if (anchor !== null && anchor.projectRevision > event.projectRevision) {
+        out.push({
+          ...base,
+          code: 'check_stale_after_change',
+          message: `事项「${label}」条件「${description}」最新检查（revision ${event.projectRevision}）早于之后的改动 / 重开 / 重置（revision ${anchor.projectRevision}）`,
+        });
+      }
+    }
+    return out;
+  }
+
+  if (event.type === 'evidence.submitted') {
+    const evidenceId = nonEmptyText(event.payload['evidenceId']);
+    const uri = nonEmptyText(event.payload['uri']);
+    out.push({
+      ...base,
+      code: 'evidence_submitted',
+      message: `事项「${label}」提交证据${evidenceId === null ? '' : ` ${evidenceId}`}${
+        uri === null ? '' : `：${uri}`
+      }`,
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// risk：实体已删除或类型未知时保持未知，不猜
+// ---------------------------------------------------------------------------
+
+interface RiskContext {
+  /** 每个风险的最新处置；由 risk/v1 投影按 revision 倒序取首条。 */
+  latestDispositionByRisk: ReadonlyMap<string, RiskDispositionRecord>;
+}
+
+function riskContextOf(state: ProjectState): RiskContext {
+  const latestDispositionByRisk = new Map<string, RiskDispositionRecord>();
+  for (const record of projectRiskDispositions(state)) {
+    if (record.riskId === null || latestDispositionByRisk.has(record.riskId)) continue;
+    latestDispositionByRisk.set(record.riskId, record);
+  }
+  return { latestDispositionByRisk };
+}
+
+/** 当前仍是未删除的风险事项；其它情况（不存在 / 已删除 / 非风险）一律返回 null。 */
+function riskItemOf(state: ProjectState, nodeId: string | null): ItemRecord | null {
+  if (nodeId === null) return null;
+  const item = state.items[nodeId];
+  if (item === undefined || item.deletedAt !== null) return null;
+  return item.type === RISK_ITEM_TYPE ? item : null;
+}
+
+function riskCandidate(
+  state: ProjectState,
+  event: DomainEvent,
+  risk: ItemRecord,
+  code: CatchupRiskCode,
+  message: string,
+): CatchupCandidate {
+  return {
+    section: 'risk',
+    code,
+    entityId: risk.id,
+    entityName: risk.name,
+    versionId: containingVersionId(state, risk.id),
+    event,
+    message,
+  };
+}
+
+/**
+ * 风险分节：opened / disposed / review_overdue / closed。
+ *
+ * - item.created 只在当前实体仍是 risk 时算 opened；
+ * - 处置事件只在当前风险仍存在时投影，过期只认最新处置且 reviewAt 是真实日期；
+ * - item.completed / item.cancelled 只在当前实体仍是 risk 时算 closed。
+ */
+function classifyRisk(
+  state: ProjectState,
+  event: DomainEvent,
+  context: RiskContext,
+  today: string,
+): CatchupCandidate[] {
+  switch (event.type) {
+    case 'item.created': {
+      const risk = riskItemOf(state, event.nodeId);
+      if (risk === null) return [];
+      return [riskCandidate(state, event, risk, 'risk_opened', `风险「${risk.name}」已登记`)];
+    }
+    case 'item.completed':
+    case 'item.cancelled': {
+      const risk = riskItemOf(state, event.nodeId);
+      if (risk === null) return [];
+      return [
+        riskCandidate(
+          state,
+          event,
+          risk,
+          'risk_closed',
+          `风险「${risk.name}」已${event.type === 'item.completed' ? '关闭' : '取消'}`,
+        ),
+      ];
+    }
+    case 'risk.disposition_recorded': {
+      const record = riskDispositionOfEvent(event);
+      const risk = riskItemOf(state, record?.riskId ?? event.nodeId);
+      if (risk === null) return [];
+      const out = [
+        riskCandidate(
+          state,
+          event,
+          risk,
+          'risk_disposed',
+          `风险「${risk.name}」记录处置：${riskDispositionLabel(record?.decision ?? null)}${
+            record?.reviewAt === null || record?.reviewAt === undefined
+              ? ''
+              : `，复核点 ${record.reviewAt}`
+          }`,
+        ),
+      ];
+      const latest = context.latestDispositionByRisk.get(risk.id);
+      if (
+        latest !== undefined &&
+        latest.eventId === event.eventId &&
+        latest.decision !== null &&
+        latest.reviewAt !== null &&
+        isRiskReviewDate(latest.reviewAt) &&
+        latest.reviewAt < today
+      ) {
+        out.push(
+          riskCandidate(
+            state,
+            event,
+            risk,
+            'risk_review_overdue',
+            `风险「${risk.name}」复核点已过期：${latest.reviewAt} < 今天 ${today}`,
+          ),
+        );
+      }
+      return out;
+    }
+    default:
+      return [];
+  }
+}
+
 /**
  * 构建增量包。
  *
@@ -508,7 +928,7 @@ function classifyJudgment(
  * - sinceRevision 越界与 brief --since 同口径报错；
  * - 同一 `section + code + entityId` 合并，保留首末 revision 与全部事件 id；
  * - 未归类事件只计数并列出类型，不推断语义；
- * - generatedAt 由调用方注入（默认项目更新时间），同一 revision 输出完全稳定。
+ * - generatedAt / today 由调用方注入（默认项目更新时间及其日期），同一 revision 输出完全稳定。
  */
 export function buildCatchup(
   state: ProjectState,
@@ -537,6 +957,14 @@ export function buildCatchup(
   if (typeof generatedAt !== 'string' || generatedAt.trim().length === 0) {
     throw new DomainError('INVALID_ARGUMENT', 'generatedAt 必须是非空字符串', {
       generatedAt,
+    });
+  }
+
+  // today 与 generatedAt 一样由调用方注入；缺省取项目更新时间的日期，不读系统时钟。
+  const today = options.today ?? state.project.updatedAt.slice(0, 10);
+  if (!isRiskReviewDate(today)) {
+    throw new DomainError('INVALID_ARGUMENT', `today 必须是 YYYY-MM-DD 的真实日期：${today}`, {
+      today,
     });
   }
 
@@ -583,6 +1011,11 @@ export function buildCatchup(
     reviewItemByEvent,
   };
 
+  // 验收 / 风险：只从窗口事件建立先后，实体类型回查当前状态。
+  const acceptanceContext = acceptanceContextOf(events);
+  const acceptanceRun: AcceptanceRun = { lastCheck: new Map() };
+  const riskContext = riskContextOf(state);
+
   const groups = new Map<string, CatchupGroup>();
   const classified = new Set<string>();
   const unclassifiedTypes = new Set<string>();
@@ -624,7 +1057,16 @@ export function buildCatchup(
     if (work !== null) add(work);
     const judgments = classifyJudgment(state, event, context);
     for (const judgment of judgments) add(judgment);
-    if (work === null && judgments.length === 0) {
+    const acceptances = classifyAcceptance(state, event, acceptanceContext, acceptanceRun);
+    for (const acceptance of acceptances) add(acceptance);
+    const riskCandidates = classifyRisk(state, event, riskContext, today);
+    for (const riskCandidate of riskCandidates) add(riskCandidate);
+    if (
+      work === null &&
+      judgments.length === 0 &&
+      acceptances.length === 0 &&
+      riskCandidates.length === 0
+    ) {
       unclassifiedTypes.add(event.type);
     }
   }
@@ -682,6 +1124,7 @@ export function buildCatchup(
   return {
     schemaVersion: CATCHUP_SCHEMA_VERSION,
     generatedAt,
+    today,
     projectId: state.project.id,
     revision,
     versionId: versionFilter,

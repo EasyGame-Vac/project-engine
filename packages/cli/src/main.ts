@@ -3798,6 +3798,8 @@ function renderInbox(inbox: Inbox): string {
 const CATCHUP_SECTION_LABEL: Record<CatchupSection, string> = {
   work: '工作',
   judgment: '判断',
+  acceptance: '验收',
+  risk: '风险',
 };
 
 /** 增量包文本：只排版 catchup/v1，不重算 code、严重度或排序。 */

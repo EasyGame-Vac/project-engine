@@ -10,7 +10,7 @@ import {
   type Catchup,
   type ProjectState,
 } from '../src/index.js';
-import { FIXED_START, addNode, catchDomainError, makeService } from './helpers.js';
+import { FIXED_START, addNode, catchDomainError, makeService, submitForReview } from './helpers.js';
 
 type Service = ReturnType<typeof makeService>;
 
@@ -29,6 +29,52 @@ function toReview(svc: Service, itemId: string): void {
     svc.dispatch({ type: 'change_status', nodeId: itemId, to: 'in_progress' });
   }
   svc.dispatch({ type: 'change_status', nodeId: itemId, to: 'review' });
+}
+
+function addCriterion(svc: Service, itemId: string, description: string): string {
+  svc.dispatch({ type: 'add_criterion', nodeId: itemId, description, required: true });
+  const criteria = svc.state.items[itemId]!.criteria;
+  return criteria[criteria.length - 1]!.id;
+}
+
+function satisfyCriterion(svc: Service, itemId: string, criterionId: string): void {
+  svc.dispatch({
+    type: 'submit_evidence',
+    nodeId: itemId,
+    uri: 'file:///proof',
+    criterionIds: [criterionId],
+  });
+  svc.dispatch({ type: 'set_criterion_status', nodeId: itemId, criterionId, status: 'met' });
+}
+
+function checkResult(svc: Service, itemId: string, criterionId: string, exitCode: number) {
+  return svc.dispatch({
+    type: 'record_check',
+    nodeId: itemId,
+    criterionId,
+    command: 'pnpm test',
+    exitCode,
+  });
+}
+
+function recordChange(svc: Service, itemId: string) {
+  return svc.dispatch({
+    type: 'record_change',
+    itemId,
+    commit: 'a'.repeat(40),
+    summary: '一次改动',
+    files: [{ path: 'src/a.ts' }],
+  });
+}
+
+function disposeRisk(svc: Service, riskId: string, reviewAt?: string) {
+  return svc.dispatch({
+    type: 'record_risk_disposition',
+    riskId,
+    decision: 'mitigate',
+    reason: '准备降级方案',
+    ...(reviewAt === undefined ? {} : { reviewAt }),
+  });
 }
 
 describe('增量包 catchup/v1', () => {
@@ -320,5 +366,287 @@ describe('增量包 catchup/v1', () => {
     for (const entry of result.next) {
       expect(entry.nextStep.trim().length).toBeGreaterThan(0);
     }
+  });
+
+  it('分节固定顺序追加 acceptance、risk，且 today 缺省取项目更新时间的日期', () => {
+    const svc = makeService();
+    const result = catchup(svc.state);
+    expect(Object.keys(result.sections)).toEqual(['work', 'judgment', 'acceptance', 'risk']);
+    expect(result.today).toBe(svc.state.project.updatedAt.slice(0, 10));
+    expect(catchup(svc.state, { today: '2030-01-02' }).today).toBe('2030-01-02');
+
+    const error = catchDomainError(() => catchup(svc.state, { today: '2030-02-30' }));
+    expect(error.code).toBe('INVALID_ARGUMENT');
+  });
+
+  it('criterion_reset 只认 from=met→非 met 或 resetStatus=true，不把状态未变的更新算重置', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项', { status: 'in_progress' });
+    const criterionId = addCriterion(svc, item, '测试通过');
+    satisfyCriterion(svc, item, criterionId);
+    const since = svc.state.project.revision;
+
+    // 只改 required：描述与状态都没变，resetStatus=false，不是重置。
+    const requiredOnly = svc.dispatch({
+      type: 'update_criterion',
+      nodeId: item,
+      criterionId,
+      required: false,
+    });
+    const unmet = svc.dispatch({
+      type: 'set_criterion_status',
+      nodeId: item,
+      criterionId,
+      status: 'unmet',
+    });
+    // 改描述：resetStatus=true，即使没有 from / to 也是重置。
+    const retext = svc.dispatch({
+      type: 'update_criterion',
+      nodeId: item,
+      criterionId,
+      description: '新口径',
+    });
+
+    const result = catchup(svc.state, { sinceRevision: since });
+    const resets = result.sections.acceptance.entries.filter(
+      (entry) => entry.code === 'criterion_reset',
+    );
+    expect(resets).toHaveLength(1);
+    expect(resets[0]!.eventIds).toEqual([unmet[0]!.eventId, retext[0]!.eventId]);
+    expect(resets[0]!.eventIds).not.toContain(requiredOnly[0]!.eventId);
+    expect(resets[0]!.severity).toBe('warning');
+    expect(resets[0]!.nextStep.trim().length).toBeGreaterThan(0);
+    // 无法证明是重置的更新只保留未归类计数。
+    expect(result.unknown.unclassifiedEvents).toBe(1);
+  });
+
+  it('check_failed / check_regressed 只在同一事项、同一条件内成立', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项', { status: 'in_progress' });
+    const a = addCriterion(svc, item, '条件 A');
+    const b = addCriterion(svc, item, '条件 B');
+    const other = addNode(svc, svc.state.project.rootId, '另一事项', { status: 'in_progress' });
+    const c = addCriterion(svc, other, '条件 C');
+    const since = svc.state.project.revision;
+
+    checkResult(svc, item, a, 0);
+    const failB = checkResult(svc, item, b, 1);
+    // 跨条件：A 通过、B 失败，不构成回归。
+    let result = catchup(svc.state, { sinceRevision: since });
+    expect(
+      result.sections.acceptance.entries.some((entry) => entry.code === 'check_regressed'),
+    ).toBe(false);
+
+    const failA = checkResult(svc, item, a, 1);
+    // 跨事项：另一事项只有失败，没有通过，不构成回归。
+    const failC = checkResult(svc, other, c, 1);
+
+    result = catchup(svc.state, { sinceRevision: since });
+    const regressions = result.sections.acceptance.entries.filter(
+      (entry) => entry.code === 'check_regressed',
+    );
+    expect(regressions).toHaveLength(1);
+    expect(regressions[0]!.entityId).toBe(item);
+    expect(regressions[0]!.eventIds).toEqual([failA[0]!.eventId]);
+    expect(regressions[0]!.eventIds).not.toContain(failB[0]!.eventId);
+    expect(regressions[0]!.eventIds).not.toContain(failC[0]!.eventId);
+
+    const failed = result.sections.acceptance.entries.filter(
+      (entry) => entry.code === 'check_failed',
+    );
+    expect(failed.find((entry) => entry.entityId === item)!.eventIds).toEqual([
+      failB[0]!.eventId,
+      failA[0]!.eventId,
+    ]);
+  });
+
+  it('check_stale_after_change 只报窗口内明确先后，并只针对该条件最新检查', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项', { status: 'in_progress' });
+    const criterionId = addCriterion(svc, item, '测试通过');
+    satisfyCriterion(svc, item, criterionId);
+    const since = svc.state.project.revision;
+
+    const firstCheck = checkResult(svc, item, criterionId, 0);
+    recordChange(svc, item);
+    // 改动后重跑：最新检查晚于改动，不算过期。
+    const secondCheck = checkResult(svc, item, criterionId, 0);
+    let result = catchup(svc.state, { sinceRevision: since });
+    expect(
+      result.sections.acceptance.entries.some(
+        (entry) => entry.code === 'check_stale_after_change',
+      ),
+    ).toBe(false);
+
+    // 完成再重开：最新检查早于重开，标过期。
+    toReview(svc, item);
+    svc.dispatch({ type: 'complete_node', nodeId: item });
+    svc.dispatch({ type: 'reopen_node', nodeId: item, reason: '返工' });
+    result = catchup(svc.state, { sinceRevision: since });
+    const stale = result.sections.acceptance.entries.find(
+      (entry) => entry.code === 'check_stale_after_change',
+    );
+    expect(stale).toBeDefined();
+    expect(stale!.eventIds).toEqual([secondCheck[0]!.eventId]);
+    expect(stale!.eventIds).not.toContain(firstCheck[0]!.eventId);
+    expect(stale!.nextStep.trim().length).toBeGreaterThan(0);
+
+    // 重开后再次检查：最新检查晚于重开，过期消失。
+    checkResult(svc, item, criterionId, 0);
+    result = catchup(svc.state, { sinceRevision: since });
+    expect(
+      result.sections.acceptance.entries.some(
+        (entry) => entry.code === 'check_stale_after_change',
+      ),
+    ).toBe(false);
+  });
+
+  it('evidence_submitted 进入验收分节并带关闭提示', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '事项', { status: 'in_progress' });
+    const criterionId = addCriterion(svc, item, '测试通过');
+    const since = svc.state.project.revision;
+    const events = svc.dispatch({
+      type: 'submit_evidence',
+      nodeId: item,
+      uri: 'file:///proof',
+      criterionIds: [criterionId],
+    });
+
+    const entry = catchup(svc.state, { sinceRevision: since }).sections.acceptance.entries.find(
+      (candidate) => candidate.code === 'evidence_submitted',
+    )!;
+    expect(entry.entityId).toBe(item);
+    expect(entry.eventIds).toEqual([events[0]!.eventId]);
+    expect(entry.message).toContain('file:///proof');
+    expect(entry.severity).toBe('info');
+    expect(entry.nextStep.trim().length).toBeGreaterThan(0);
+  });
+
+  it('risk 分节：opened / disposed / overdue / closed 来自明确事实，无复核点不伪造过期', () => {
+    const svc = makeService();
+    const since = svc.state.project.revision;
+    const risk = addNode(svc, svc.state.project.rootId, '依赖风险', {
+      type: 'risk',
+      status: 'in_progress',
+    });
+    const task = addNode(svc, svc.state.project.rootId, '普通事项', { status: 'in_progress' });
+    const noReview = addNode(svc, svc.state.project.rootId, '无复核点风险', {
+      type: 'risk',
+      status: 'in_progress',
+    });
+    const disposition = disposeRisk(svc, risk, '2026-11-01');
+    disposeRisk(svc, noReview);
+
+    const result = catchup(svc.state, { sinceRevision: since, today: '2026-11-24' });
+    const entries = result.sections.risk.entries;
+    const opened = entries.filter((entry) => entry.code === 'risk_opened');
+    expect(opened.map((entry) => entry.entityId).sort()).toEqual([risk, noReview].sort());
+    expect(opened.some((entry) => entry.entityId === task)).toBe(false);
+
+    const disposed = entries.find(
+      (entry) => entry.code === 'risk_disposed' && entry.entityId === risk,
+    )!;
+    expect(disposed.eventIds).toEqual([disposition[0]!.eventId]);
+    expect(disposed.severity).toBe('info');
+
+    const overdue = entries.filter((entry) => entry.code === 'risk_review_overdue');
+    expect(overdue).toHaveLength(1);
+    expect(overdue[0]!.entityId).toBe(risk);
+    expect(overdue[0]!.eventIds).toEqual([disposition[0]!.eventId]);
+    expect(overdue[0]!.nextStep.trim().length).toBeGreaterThan(0);
+
+    // 更新为未来复核点后不再过期；关闭风险留下 risk_closed。
+    disposeRisk(svc, risk, '2026-12-31');
+    submitForReview(svc, risk);
+    svc.dispatch({ type: 'complete_node', nodeId: risk, reason: '影响已接受' });
+    const after = catchup(svc.state, { sinceRevision: since, today: '2026-11-24' });
+    expect(
+      after.sections.risk.entries.some(
+        (entry) => entry.code === 'risk_review_overdue' && entry.entityId === risk,
+      ),
+    ).toBe(false);
+    expect(
+      after.sections.risk.entries.find((entry) => entry.code === 'risk_closed')?.entityId,
+    ).toBe(risk);
+  });
+
+  it('风险实体已删除时保持未知，不猜 risk_opened', () => {
+    const svc = makeService();
+    const since = svc.state.project.revision;
+    const risk = addNode(svc, svc.state.project.rootId, '将被删除的风险', { type: 'risk' });
+    svc.dispatch({ type: 'delete_node', nodeId: risk });
+
+    const result = catchup(svc.state, { sinceRevision: since });
+    expect(result.sections.risk.entries).toEqual([]);
+    expect(result.unknown.unclassifiedEvents).toBeGreaterThan(0);
+  });
+
+  it('版本过滤：acceptance / risk 条目按事项所属版本归属，窗口与未归类统计保持全量', () => {
+    const svc = makeService();
+    const versionA = addVersion(svc, 'V-A');
+    const versionB = addVersion(svc, 'V-B');
+    const since = svc.state.project.revision;
+
+    const itemA = addNode(svc, versionA, 'A 事项', { status: 'in_progress' });
+    const itemB = addNode(svc, versionB, 'B 事项', { status: 'in_progress' });
+    const criterionA = addCriterion(svc, itemA, 'A 条件');
+    const criterionB = addCriterion(svc, itemB, 'B 条件');
+    checkResult(svc, itemA, criterionA, 1);
+    checkResult(svc, itemB, criterionB, 1);
+
+    const riskA = addNode(svc, versionA, 'A 风险', { type: 'risk', status: 'in_progress' });
+    const riskB = addNode(svc, versionB, 'B 风险', { type: 'risk', status: 'in_progress' });
+    disposeRisk(svc, riskA, '2026-11-01');
+    disposeRisk(svc, riskB, '2026-11-01');
+
+    const all = catchup(svc.state, { sinceRevision: since, today: '2026-11-24' });
+    const filtered = catchup(svc.state, {
+      sinceRevision: since,
+      today: '2026-11-24',
+      versionId: 'V-A',
+    });
+    expect(filtered.versionId).toBe(versionA);
+    expect(filtered.window).toEqual(all.window);
+    expect(filtered.unknown).toEqual(all.unknown);
+
+    const acceptanceEntities = filtered.sections.acceptance.entries.map(
+      (entry) => entry.entityId,
+    );
+    expect(acceptanceEntities).toContain(itemA);
+    expect(acceptanceEntities).not.toContain(itemB);
+    const riskEntities = filtered.sections.risk.entries.map((entry) => entry.entityId);
+    expect(riskEntities).toContain(riskA);
+    expect(riskEntities).not.toContain(riskB);
+  });
+
+  it('Demo：条件重置、检查回归、风险复核过期同时出现，JSON 两次输出一致', () => {
+    const svc = makeService();
+    const item = addNode(svc, svc.state.project.rootId, '登录', { status: 'in_progress' });
+    const criterionId = addCriterion(svc, item, '测试通过');
+    satisfyCriterion(svc, item, criterionId);
+    const since = svc.state.project.revision;
+
+    svc.dispatch({ type: 'set_criterion_status', nodeId: item, criterionId, status: 'unmet' });
+    checkResult(svc, item, criterionId, 0);
+    checkResult(svc, item, criterionId, 1);
+    const risk = addNode(svc, svc.state.project.rootId, '依赖风险', {
+      type: 'risk',
+      status: 'in_progress',
+    });
+    disposeRisk(svc, risk, '2026-01-01');
+
+    const options = { sinceRevision: since, today: '2026-06-01', generatedAt: FIXED_START };
+    const first = buildCatchup(svc.state, options);
+    const second = buildCatchup(svc.state, options);
+    expect(JSON.stringify(second)).toBe(JSON.stringify(first));
+
+    const codes = [
+      ...first.sections.acceptance.entries,
+      ...first.sections.risk.entries,
+    ].map((entry) => entry.code);
+    expect(codes).toContain('criterion_reset');
+    expect(codes).toContain('check_regressed');
+    expect(codes).toContain('risk_review_overdue');
   });
 });

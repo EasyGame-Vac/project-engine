@@ -50,4 +50,18 @@ describe('catchup 参数', () => {
     expect(source).toContain('buildCatchup');
     expect(source).toContain('renderCatchup');
   });
+
+  it('分节显示名覆盖 work / judgment / acceptance / risk，渲染器仍按 CATCHUP_SECTIONS 通用排版', () => {
+    const source = readFileSync(
+      fileURLToPath(new URL('../src/main.ts', import.meta.url)),
+      'utf8',
+    );
+    expect(source).toContain("work: '工作'");
+    expect(source).toContain("judgment: '判断'");
+    expect(source).toContain("acceptance: '验收'");
+    expect(source).toContain("risk: '风险'");
+    expect(source).toContain('for (const section of CATCHUP_SECTIONS)');
+    // 渲染器只读 entry 上已算好的字段，不重新映射 code 或 severity。
+    expect(source).toContain('${entry.severity}] ${entry.code}');
+  });
 });
