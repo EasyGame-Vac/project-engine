@@ -37,6 +37,11 @@ import {
   type DelegationGrantView,
 } from './delegation.js';
 import { ProjectCalculator } from './derived.js';
+import type {
+  VersionDraftPhase,
+  VersionDraftProposalFinding,
+  VersionDraftProposalMode,
+} from './draft.js';
 import { DomainError, type ErrorCode } from './errors.js';
 import {
   EXPERIENCE_COVER_LIMIT_MAX,
@@ -72,7 +77,9 @@ import {
   type ParallelProposalFinding,
 } from './parallel.js';
 import { checkPlan, type PlanCheckFinding } from './plan.js';
+import { buildPlanReview, type PlanReview } from './plan-review.js';
 import { PROPOSAL_COMMAND_LIMIT, buildRecordProposalCommand, projectProposals } from './proposal.js';
+import { REPLAN_DRAFT_SCHEMA_VERSION, buildReplanProposalCommand } from './replan.js';
 import { createSystemContext, type CommandContext } from './runtime.js';
 import {
   SHIFT_DRAFT_OPERATION_LIMIT,
@@ -338,6 +345,34 @@ export interface ProposeSourceOutput {
   eventIds: string[];
 }
 
+/**
+ * 计划修订提案输出：只搬运 replan propose 的摘要；不暴露裁决字段。
+ *
+ * addresses 是草案声明回应的信号 ref；phase / mode / landingPlanId 来自版本草案编译，
+ * 只描述结构，不是批准或应用。
+ */
+export interface ProposeReplanOutput {
+  /** 恒为 true：本工具只成案，不执行内嵌命令，也不批准 / 应用。 */
+  proposalOnly: true;
+  revision: number | null;
+  dryRun: boolean;
+  proposalId: string;
+  planId: string;
+  baselineRevision: number;
+  versionId: string;
+  addresses: string[];
+  draftId: string;
+  phase: VersionDraftPhase;
+  mode: VersionDraftProposalMode;
+  landingPlanId: string | null;
+  blocking: number;
+  warning: number;
+  commands: number;
+  findings: VersionDraftProposalFinding[];
+  diff: ProposalDiffSummary;
+  eventIds: string[];
+}
+
 /** 最近一次代批的摘要：只搬运 delegation/v1 台账字段。 */
 export interface DelegationContextApproval {
   proposalId: string;
@@ -452,6 +487,8 @@ const PROPOSE_SHIFT_NAME = 'propose_shift';
 const SHIFT_REPORT_NAME = 'shift_report';
 const SOURCE_CONTEXT_NAME = 'source_context';
 const PROPOSE_SOURCE_NAME = 'propose_source';
+const PLAN_REVIEW_NAME = 'plan_review';
+const PROPOSE_REPLAN_NAME = 'propose_replan';
 
 const NEXT_WORK_DEFAULT_LIMIT = 10;
 const NEXT_WORK_MAX_LIMIT = 50;
@@ -1180,6 +1217,48 @@ export function listAgentTools(): AgentToolDefinition[] {
           draft: {
             type: 'object',
             description: `来源草案对象（${SOURCE_DRAFT_SCHEMA_VERSION}：{ schemaVersion, version（或 versionId）, baseRevision, reason, intent?, proposalId?, planId?, operations }，operations 最多 ${SOURCE_DRAFT_OPERATION_LIMIT} 条）。`,
+          },
+          dryRun: {
+            type: 'boolean',
+            description: '为 true 时只校验并返回摘要，不写入提案。',
+          },
+        },
+        required: ['draft'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: PLAN_REVIEW_NAME,
+      description:
+        '读取计划体检 plan-review/v1：按版本 id 或唯一名称解析，五个固定阶段（source → promise → outcome → experience → delivery）只搬运既有投影信号，返回 counts / keptCounts / unknowns / 截断标记与固定边界声明。只读；与 CLI `rdhub plan review` 同源，只调用 buildPlanReview。不写库、不产生事件、不改 revision；不批准、不应用，也不提供完成 / 取消 / 删除 / 改状态入口。计划体检是注意力，不是门禁：不改变 ready / complete / work close / ship。limit 只截断各阶段动作并保留全量计数；MCP 不注入版本 Q&A。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          version: {
+            type: 'string',
+            minLength: 1,
+            description: '版本 id 或唯一名称。',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            description: '每阶段保留的动作数上限（正整数，上限由 plan-review/v1 校验）；省略时用默认值。',
+          },
+        },
+        required: ['version'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: PROPOSE_REPLAN_NAME,
+      description:
+        `把 ${REPLAN_DRAFT_SCHEMA_VERSION} 落成提案：信封 / addresses 长度与内层版本草案由 core 解析，addresses 必须命中同一 plan-review 信号 ref，基线、版本归属与命令缺口全部复用 buildReplanProposalCommand 的命令层校验，只构造一条 record_proposal（内嵌版本草案编译出的既有命令）并交给命令层写入。只成案：不执行内嵌命令，不批准、不应用，也不提供完成 / 取消 / 删除 / 改状态入口；批准与应用仍由人完成。dryRun 时只校验并返回摘要，不写入。`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          draft: {
+            type: 'object',
+            description: `修订草案对象（${REPLAN_DRAFT_SCHEMA_VERSION}：{ schemaVersion?, baseRevision, reason, intent?, addresses, draft }；draft 是 version-draft/v1）。`,
           },
           dryRun: {
             type: 'boolean',
@@ -3132,6 +3211,141 @@ async function proposeSource(
 }
 
 /**
+ * 读取可选的体验场景：后端不提供时返回 undefined（core 按空场景投影），
+ * 提供但不是数组时显式拒绝，绝不把坏响应当作空场景。
+ */
+async function optionalExperienceScenarios(
+  backend: AgentToolBackend,
+): Promise<readonly ExperienceScenarioInput[] | undefined> {
+  const read = backend.listExperienceScenarios;
+  if (read === undefined) return undefined;
+  const scenarios = await read.call(backend);
+  if (!Array.isArray(scenarios)) {
+    throw new DomainError(
+      'INVALID_CONFIG',
+      '体验场景响应不是数组：拒绝当作空场景',
+      { capability: 'experience_scenarios' },
+    );
+  }
+  return scenarios;
+}
+
+/**
+ * 计划体检：只读复用 plan-review/v1，不写库、不产生事件。
+ *
+ * 与 CLI `plan review` 同一 core 函数与同一时间注入（project.updatedAt）；
+ * 不提供批准 / 应用 / 完成 / 取消 / 删除 / 改状态入口。
+ */
+async function planReviewTool(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<PlanReview> {
+  const tool = PLAN_REVIEW_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['version', 'limit'], tool);
+
+  const version = requireNonEmptyString(args['version'], 'version', tool);
+  const limit = optionalPositiveInteger(args['limit'], 'limit', tool);
+
+  const state = await backend.getState();
+  const scenarios = await optionalExperienceScenarios(backend);
+  return buildPlanReview(state, version, {
+    generatedAt: state.project.updatedAt,
+    ...(limit === undefined ? {} : { limit }),
+    ...(scenarios === undefined ? {} : { scenarios }),
+  });
+}
+
+/**
+ * 修订提案：只构造并（可选）写入一条 record_proposal。
+ *
+ * 不执行内嵌命令，不批准、不应用，也不提供完成 / 取消 / 删除 / 改状态入口。
+ */
+async function proposeReplan(
+  backend: AgentToolBackend,
+  input: unknown,
+): Promise<ProposeReplanOutput> {
+  const tool = PROPOSE_REPLAN_NAME;
+  const args = asArgumentsObject(input, tool);
+  assertKnownKeys(args, ['draft', 'dryRun'], tool);
+  if (args['draft'] === undefined) {
+    throw new DomainError('INVALID_ARGUMENT', 'draft 必填', { tool, field: 'draft' });
+  }
+  const rawDryRun = args['dryRun'];
+  if (rawDryRun !== undefined && typeof rawDryRun !== 'boolean') {
+    throw new DomainError('INVALID_ARGUMENT', 'dryRun 必须是布尔值', {
+      tool,
+      field: 'dryRun',
+    });
+  }
+  const dryRun = rawDryRun === true;
+
+  const state = await backend.getState();
+  const scenarios = await optionalExperienceScenarios(backend);
+  const context = agentSystemContext(backend);
+  const built = buildReplanProposalCommand(
+    state,
+    {
+      draft: args['draft'],
+      proposalId: context.ids.next('proposal'),
+      ...(scenarios === undefined ? {} : { scenarios }),
+    },
+    context,
+  );
+  if (!built.ok) {
+    throw new DomainError(
+      'PLAN_CHECK_BLOCKED' as unknown as ErrorCode,
+      `提案未记录：${built.blocking} 个 blocking finding（${built.findings
+        .filter((finding) => finding.severity === 'blocking')
+        .map((finding) => finding.code)
+        .join('、')}）`,
+      {
+        proposalId: built.proposalId,
+        planId: built.planId,
+        baselineRevision: built.baselineRevision,
+        versionId: built.versionId,
+        draftId: built.draftId,
+        phase: built.phase,
+        mode: built.mode,
+        landingPlanId: built.landingPlanId,
+        blocking: built.blocking,
+        warning: built.warning,
+        findings: built.findings,
+      },
+    );
+  }
+
+  const summary = {
+    proposalOnly: true as const,
+    dryRun,
+    proposalId: built.proposalId,
+    planId: built.planId,
+    baselineRevision: built.baselineRevision,
+    versionId: built.versionId,
+    addresses: [...built.addresses],
+    draftId: built.draftId,
+    phase: built.phase,
+    mode: built.mode,
+    landingPlanId: built.landingPlanId,
+    blocking: built.blocking,
+    warning: built.warning,
+    commands: built.commandCount,
+    findings: built.findings,
+    diff: built.diff,
+  };
+  if (dryRun) {
+    return { ...summary, revision: null, eventIds: [] };
+  }
+
+  const result = await backend.dispatch(built.command, built.baselineRevision);
+  return {
+    ...summary,
+    revision: result.revision,
+    eventIds: result.events.map((event) => event.eventId),
+  };
+}
+
+/**
  * 调用 Agent 工具：领域拒绝以 DomainError 抛出，由协议层转成工具错误内容。
  */
 export async function callAgentTool(
@@ -3190,6 +3404,10 @@ export async function callAgentTool(
       return sourceContext(backend, input);
     case PROPOSE_SOURCE_NAME:
       return proposeSource(backend, input);
+    case PLAN_REVIEW_NAME:
+      return planReviewTool(backend, input);
+    case PROPOSE_REPLAN_NAME:
+      return proposeReplan(backend, input);
     default:
       throw new DomainError('INVALID_ARGUMENT', `未知工具：${name}`, { tool: name });
   }

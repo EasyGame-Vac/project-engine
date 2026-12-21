@@ -21,12 +21,14 @@ import {
   EXPERIENCE_DRAFT_SCHEMA_VERSION,
   MEMORY_DRAFT_SCHEMA_VERSION,
   PARALLEL_DRAFT_SCHEMA_VERSION,
+  PLAN_REVIEW_SCHEMA_VERSION,
   PROMISE_DRAFT_SCHEMA_VERSION,
   PROMISE_PROOF_LIMIT,
   PROMISE_PROOF_LIMIT_MAX,
   PROPOSAL_COMMAND_LIMIT,
   REALITY_CONTEXT_SCHEMA_VERSION,
   REALITY_DRAFT_SCHEMA_VERSION,
+  REPLAN_DRAFT_SCHEMA_VERSION,
   ProjectService,
   REQUIREMENT_DRAFT_SCHEMA_VERSION,
   SOURCE_CONTEXT_SCHEMA_VERSION,
@@ -46,6 +48,7 @@ import {
   buildJudgment,
   buildMemoryReview,
   buildParallelContext,
+  buildPlanReview,
   buildPromiseProof,
   buildPromiseReview,
   buildRealityContext,
@@ -63,11 +66,13 @@ import {
   openRoundOf,
   projectDecisions,
   projectProposals,
+  replanSignalRef,
   roundStart,
   type AgentToolBackend,
   type AgentToolDispatchResult,
   type Command,
   type ExperienceScenarioInput,
+  type PlanReviewAction,
   type ProjectState,
 } from '@project-engine/core';
 import { commandRequestSchema } from '@project-engine/schema';
@@ -375,7 +380,7 @@ describe('MCP stdio 协议帧', () => {
     });
   });
 
-  it('tools/list 返回固定五十四个工具，schema 明确 additionalProperties:false', async () => {
+  it('tools/list 返回固定六十个工具，schema 明确 additionalProperties:false', async () => {
     const { backend } = makeProject();
     const session = createMcpSession(backend);
     const response = await session.handleMessage({
@@ -412,6 +417,8 @@ describe('MCP stdio 协议帧', () => {
       'shift_report',
       'source_context',
       'propose_source',
+      'plan_review',
+      'propose_replan',
       'get_scope_context',
       'record_scope_decision',
       'review_draft',
@@ -6840,6 +6847,312 @@ describe('MCP 来源工具', () => {
         id,
         method: 'tools/call',
         params: { name: 'propose_source', arguments: args },
+      });
+      expect(response).toMatchObject({
+        id,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(projectProposals(svc.state)).toEqual([]);
+  });
+});
+
+describe('MCP 计划体检 / 修订工具', () => {
+  /** 演示版本：来源未映射 + 承诺子句没有目标，两条信号都带稳定 ref。 */
+  function makePlanReviewProject() {
+    const project = makeProject();
+    const { svc } = project;
+    const versionId = svc.rootId;
+    svc.dispatch({ type: 'update_node', nodeId: versionId, patch: { goal: '交付登录闭环' } });
+    svc.dispatch({
+      type: 'record_source',
+      title: '登录 PRD',
+      text: '第一段：登录必须可用。\n\n第二段：登录失败要可恢复。',
+    });
+    svc.dispatch({
+      type: 'record_alignment',
+      versionId,
+      promise: svc.state.versions[versionId]!.description,
+      clauses: [{ key: 'c1', text: '登录必须可用', goalIds: [] }],
+      reason: '记录映射',
+    });
+    return { ...project, versionId };
+  }
+
+  type ReviewAction = PlanReviewAction;
+
+  function sampleReplanDraft(
+    review: { revision: number; stages: Array<{ actions: ReviewAction[] }> },
+    versionId: string,
+  ) {
+    const actions = review.stages.flatMap((stage) => stage.actions);
+    const source = actions.find((action) => action.stage === 'source')!;
+    const promise = actions.find((action) => action.stage === 'promise')!;
+    return {
+      schemaVersion: REPLAN_DRAFT_SCHEMA_VERSION,
+      baseRevision: review.revision,
+      reason: '补登录目标与事项，回应来源未映射与承诺无目标',
+      addresses: [replanSignalRef(source), replanSignalRef(promise)],
+      draft: {
+        schemaVersion: 'version-draft/v1',
+        draftId: 'replan-demo',
+        version: versionId,
+        baseRevision: review.revision,
+        delivery: null,
+        expectation: null,
+        goals: [
+          {
+            key: 'g-login',
+            name: '登录目标',
+            content: '完成登录闭环',
+            kind: 'implementation',
+            items: ['i-login'],
+            serves: ['c1'],
+          },
+        ],
+        systems: [],
+        items: [
+          {
+            key: 'i-login',
+            name: '登录事项',
+            goal: 'g-login',
+            type: null,
+            parent: null,
+            system: null,
+            criteria: [{ description: '登录可用', required: true }],
+            dependsOn: [],
+          },
+        ],
+      },
+    };
+  }
+
+  it('plan_review 与 buildPlanReview 同源：只读，limit 截断保留全量计数，错误码同源', async () => {
+    const { svc, backend, dispatch, versionId } = makePlanReviewProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+    const expected = JSON.parse(
+      JSON.stringify(
+        buildPlanReview(svc.state, versionId, {
+          generatedAt: svc.state.project.updatedAt,
+        }),
+      ),
+    ) as Record<string, unknown>;
+
+    const payload = toolPayload(
+      await callToolFrame(session, 'plan_review', { version: versionId }, 1),
+    );
+    expect(payload.isError).toBe(false);
+    expect(payload.parsed).toEqual(expected);
+    expect(payload.parsed['schemaVersion']).toBe(PLAN_REVIEW_SCHEMA_VERSION);
+    expect(payload.parsed['revision']).toBe(revision);
+    expect(
+      (payload.parsed['stages'] as Array<{ stage: string }>).map((stage) => stage.stage),
+    ).toEqual(['source', 'promise', 'outcome', 'experience', 'delivery']);
+    expect(
+      (payload.parsed['stages'] as Array<{ actions: unknown[] }>).flatMap(
+        (stage) => stage.actions,
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(payload.parsed['boundary']).toContain('不是门禁');
+
+    const limited = toolPayload(
+      await callToolFrame(session, 'plan_review', { version: versionId, limit: 1 }, 2),
+    );
+    expect(limited.isError).toBe(false);
+    const fullStages = payload.parsed['stages'] as Array<{ total: number }>;
+    const limitedStages = limited.parsed['stages'] as Array<{
+      total: number;
+      kept: number;
+      truncated: boolean;
+    }>;
+    for (const [index, stage] of limitedStages.entries()) {
+      expect(stage.total).toBe(fullStages[index]!.total);
+      expect(stage.kept).toBe(Math.min(1, fullStages[index]!.total));
+      expect(stage.truncated).toBe(fullStages[index]!.total > 1);
+    }
+    expect(limited.parsed['counts']).toEqual(payload.parsed['counts']);
+
+    for (const [id, args] of [
+      [3, {}],
+      [4, { version: versionId, limit: 0 }],
+      [5, { version: versionId, approve: true }],
+    ] as const) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'plan_review', arguments: args },
+      });
+      expect(response).toMatchObject({
+        id,
+        error: { code: JSON_RPC_ERROR_CODES.invalidParams },
+      });
+    }
+
+    const missing = toolPayload(
+      await callToolFrame(session, 'plan_review', { version: '不存在' }, 6),
+    );
+    expect(missing.isError).toBe(true);
+    expect(missing.parsed['code']).toBe('NODE_NOT_FOUND');
+    expect(typeof missing.parsed['message']).toBe('string');
+    expect(typeof missing.parsed['details']).toBe('object');
+
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(svc.revision).toBe(revision);
+    expect(svc.state.events.length).toBe(eventCount);
+  });
+
+  it('Demo：MCP plan_review → propose_replan 只落一条待批提案，plan 侧可见且未应用', async () => {
+    const { svc, backend, dispatch, versionId } = makePlanReviewProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const eventCount = svc.state.events.length;
+
+    const context = toolPayload(
+      await callToolFrame(session, 'plan_review', { version: versionId }, 1),
+    );
+    expect(context.isError).toBe(false);
+    const draft = sampleReplanDraft(
+      {
+        revision: context.parsed['revision'] as number,
+        stages: context.parsed['stages'] as Array<{ actions: ReviewAction[] }>,
+      },
+      versionId,
+    );
+
+    const dry = toolPayload(
+      await callToolFrame(session, 'propose_replan', { draft, dryRun: true }, 2),
+    );
+    expect(dry.isError).toBe(false);
+    expect(dry.parsed).toMatchObject({
+      proposalOnly: true,
+      dryRun: true,
+      baselineRevision: revision,
+      versionId,
+      addresses: draft.addresses,
+      blocking: 0,
+      revision: null,
+      eventIds: [],
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(projectProposals(svc.state)).toEqual([]);
+
+    const written = toolPayload(
+      await callToolFrame(session, 'propose_replan', { draft }, 3),
+    );
+    expect(written.isError).toBe(false);
+    expect(written.parsed).toMatchObject({
+      proposalOnly: true,
+      dryRun: false,
+      baselineRevision: revision,
+      versionId,
+      addresses: draft.addresses,
+      blocking: 0,
+      revision: revision + 1,
+    });
+    expect(written.parsed['eventIds']).toHaveLength(1);
+
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    const sent = dispatch.mock.calls[0]![0] as Command;
+    expect(sent.type).toBe('record_proposal');
+    if (sent.type !== 'record_proposal') throw new Error('期望 record_proposal');
+    expect(sent.commands.length).toBe(written.parsed['commands']);
+    expect(sent.commands.every((command) => command.type !== 'resolve_proposal')).toBe(true);
+    expect(dispatch.mock.calls[0]![1]).toBe(revision);
+
+    // 只成案：内嵌命令未执行，只追加 plan.proposed；plan 侧可见待批提案。
+    expect(svc.revision).toBe(revision + 1);
+    expect(svc.state.events.length).toBe(eventCount + 1);
+    expect(svc.state.events.at(-1)!.type).toBe('plan.proposed');
+    expect(svc.state.events.filter((event) => event.type === 'plan.approved')).toHaveLength(0);
+    expect(Object.values(svc.state.items).some((item) => item.name === '登录事项')).toBe(false);
+    expect(projectProposals(svc.state)).toMatchObject([
+      { proposalId: written.parsed['proposalId'], planId: written.parsed['planId'], status: 'proposed' },
+    ]);
+  });
+
+  it('propose_replan：基线过期 / 未知 address / 非白名单 / blocking 返回 code+message+details，且不写库', async () => {
+    const { svc, backend, dispatch, versionId } = makePlanReviewProject();
+    const session = createMcpSession(backend);
+    const revision = svc.revision;
+    const context = toolPayload(
+      await callToolFrame(session, 'plan_review', { version: versionId }, 1),
+    );
+    const sample = sampleReplanDraft(
+      {
+        revision: context.parsed['revision'] as number,
+        stages: context.parsed['stages'] as Array<{ actions: ReviewAction[] }>,
+      },
+      versionId,
+    );
+    const item = sample.draft.items[0]!;
+
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      [
+        'stale',
+        { ...sample, baseRevision: revision - 1 },
+        'VERSION_CONFLICT',
+      ],
+      [
+        'unknown-address',
+        { ...sample, addresses: ['signal:source:unmapped_chunk:missing'] },
+        'INVALID_ARGUMENT',
+      ],
+      [
+        'duplicate-address',
+        { ...sample, addresses: [sample.addresses[0], sample.addresses[0]] },
+        'DUPLICATE',
+      ],
+      [
+        'unknown-field',
+        { ...sample, draft: { ...sample.draft, extra: true } },
+        'INVALID_ARGUMENT',
+      ],
+      [
+        'blocking',
+        { ...sample, draft: { ...sample.draft, items: [{ ...item, parent: 'i-login' }] } },
+        'PLAN_CHECK_BLOCKED',
+      ],
+    ];
+    for (const [index, [label, draft, code]] of cases.entries()) {
+      const payload = toolPayload(
+        await callToolFrame(session, 'propose_replan', { draft }, 10 + index),
+      );
+      expect(payload.isError, label).toBe(true);
+      expect(payload.parsed['code'], label).toBe(code);
+      expect(typeof payload.parsed['message'], label).toBe('string');
+      expect(typeof payload.parsed['details'], label).toBe('object');
+    }
+    const blocked = toolPayload(
+      await callToolFrame(
+        session,
+        'propose_replan',
+        {
+          draft: { ...sample, draft: { ...sample.draft, items: [{ ...item, parent: 'i-login' }] } },
+        },
+        30,
+      ),
+    );
+    expect(
+      (blocked.parsed['details'] as { findings: Array<{ code: string }> }).findings.map(
+        (finding) => finding.code,
+      ),
+    ).toContain('parent_cycle');
+
+    for (const [id, args] of [
+      [31, {}],
+      [32, { draft: sample, dryRun: 'yes' }],
+      [33, { draft: sample, apply: true }],
+    ] as const) {
+      const response = await session.handleMessage({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'propose_replan', arguments: args },
       });
       expect(response).toMatchObject({
         id,

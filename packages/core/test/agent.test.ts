@@ -3,12 +3,15 @@ import {
   AGENT_TOOL_SCHEMA_VERSION,
   HANDOFF_SCHEMA_VERSION,
   MEMORY_DRAFT_SCHEMA_VERSION,
+  PLAN_REVIEW_SCHEMA_VERSION,
   PROPOSAL_COMMAND_LIMIT,
+  REPLAN_DRAFT_SCHEMA_VERSION,
   SOURCE_CONTEXT_SCHEMA_VERSION,
   SOURCE_DRAFT_SCHEMA_VERSION,
   DomainError,
   ProjectService,
   buildMemoryReview,
+  buildPlanReview,
   buildSourceContext,
   buildWorkBrief,
   buildWorkContract,
@@ -16,6 +19,7 @@ import {
   listAgentTools,
   projectChanges,
   projectProposals,
+  replanSignalRef,
   type AgentToolBackend,
   type AgentToolDispatchResult,
   type AskInquiryOutput,
@@ -25,8 +29,10 @@ import {
   type ItemBriefOutput,
   type MemoryReview,
   type NextWorkOutput,
+  type PlanReview,
   type ProposeMemoryOutput,
   type ProposePlanOutput,
+  type ProposeReplanOutput,
   type ProposeSourceOutput,
   type ProjectContextOutput,
   type ProjectState,
@@ -124,6 +130,8 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
       'shift_report',
       'source_context',
       'propose_source',
+      'plan_review',
+      'propose_replan',
     ]);
     const names = new Set(first.map((tool) => tool.name));
     for (const forbidden of [
@@ -213,6 +221,22 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     expect(proposeSource.inputSchema['required']).toEqual(['draft']);
     expect(
       Object.keys(proposeSource.inputSchema['properties'] as Record<string, unknown>),
+    ).toEqual(['draft', 'dryRun']);
+    const planReview = first.find((tool) => tool.name === 'plan_review')!;
+    expect(planReview.description).toContain('只读');
+    expect(planReview.description).toContain('不写库');
+    expect(planReview.description).toContain('不是门禁');
+    expect(planReview.inputSchema['required']).toEqual(['version']);
+    expect(
+      Object.keys(planReview.inputSchema['properties'] as Record<string, unknown>),
+    ).toEqual(['version', 'limit']);
+    const proposeReplan = first.find((tool) => tool.name === 'propose_replan')!;
+    expect(proposeReplan.description).toContain('只成案');
+    expect(proposeReplan.description).toContain('不批准');
+    expect(proposeReplan.description).toContain('不应用');
+    expect(proposeReplan.inputSchema['required']).toEqual(['draft']);
+    expect(
+      Object.keys(proposeReplan.inputSchema['properties'] as Record<string, unknown>),
     ).toEqual(['draft', 'dryRun']);
   });
 
@@ -1975,6 +1999,274 @@ describe('Agent 工具注册表 agent-tools/v1', () => {
     expect(dispatch).not.toHaveBeenCalled();
     expect(svc.revision).toBe(revision);
     expect(projectProposals(svc.state)).toEqual([]);
+  });
+
+  describe('计划体检 / 修订工具', () => {
+    /** 演示版本：来源未映射 + 承诺子句没有目标，两条信号都带稳定 ref。 */
+    function planReviewDemo() {
+      const svc = makeService('计划修订项目');
+      const version = addNode(svc, svc.rootId, 'V1.0', { type: 'version' });
+      svc.dispatch({ type: 'update_node', nodeId: version, patch: { goal: '交付登录闭环' } });
+      svc.dispatch({ type: 'change_status', nodeId: version, to: 'in_progress' });
+      svc.dispatch({
+        type: 'record_source',
+        title: '登录 PRD',
+        text: '第一段：登录必须可用。\n\n第二段：登录失败要可恢复。',
+      });
+      svc.dispatch({
+        type: 'record_alignment',
+        versionId: version,
+        promise: svc.state.versions[version]!.description,
+        clauses: [{ key: 'c1', text: '登录必须可用', goalIds: [] }],
+        reason: '记录映射',
+      });
+      return { svc, version };
+    }
+
+    function sampleReplanDraft(review: PlanReview, version: string) {
+      const actions = review.stages.flatMap((stage) => stage.actions);
+      const source = actions.find((action) => action.stage === 'source')!;
+      const promise = actions.find((action) => action.stage === 'promise')!;
+      return {
+        schemaVersion: REPLAN_DRAFT_SCHEMA_VERSION,
+        baseRevision: review.revision,
+        reason: '补登录目标与事项，回应来源未映射与承诺无目标',
+        addresses: [replanSignalRef(source), replanSignalRef(promise)],
+        draft: {
+          schemaVersion: 'version-draft/v1',
+          draftId: 'replan-demo',
+          version,
+          baseRevision: review.revision,
+          delivery: null,
+          expectation: null,
+          goals: [
+            {
+              key: 'g-login',
+              name: '登录目标',
+              content: '完成登录闭环',
+              kind: 'implementation',
+              items: ['i-login'],
+              serves: ['c1'],
+            },
+          ],
+          systems: [],
+          items: [
+            {
+              key: 'i-login',
+              name: '登录事项',
+              goal: 'g-login',
+              type: null,
+              parent: null,
+              system: null,
+              criteria: [{ description: '登录可用', required: true }],
+              dependsOn: [],
+            },
+          ],
+        },
+      };
+    }
+
+    it('plan_review 与 buildPlanReview 同源：只读，limit 截断保留全量计数，错误码同源', async () => {
+      const { svc, version } = planReviewDemo();
+      const { backend, dispatch } = memoryBackend(svc);
+      const revision = svc.revision;
+      const eventCount = svc.state.events.length;
+      const generatedAt = svc.state.project.updatedAt;
+      const expected = JSON.parse(
+        JSON.stringify(buildPlanReview(svc.state, version, { generatedAt })),
+      ) as Record<string, unknown>;
+
+      const output = (await callAgentTool(backend, 'plan_review', { version })) as PlanReview;
+      expect(JSON.parse(JSON.stringify(output))).toEqual(expected);
+      expect(output.schemaVersion).toBe(PLAN_REVIEW_SCHEMA_VERSION);
+      expect(output.revision).toBe(revision);
+      expect(output.version.id).toBe(version);
+      expect(output.stages.map((stage) => stage.stage)).toEqual([
+        'source',
+        'promise',
+        'outcome',
+        'experience',
+        'delivery',
+      ]);
+      expect(output.stages.flatMap((stage) => stage.actions).length).toBeGreaterThan(0);
+      expect(output.boundary).toContain('不是门禁');
+
+      const limited = (await callAgentTool(backend, 'plan_review', {
+        version,
+        limit: 1,
+      })) as PlanReview;
+      for (const [index, stage] of limited.stages.entries()) {
+        const full = output.stages[index]!;
+        expect(stage.total).toBe(full.total);
+        expect(stage.kept).toBe(Math.min(1, full.total));
+        expect(stage.truncated).toBe(full.total > 1);
+      }
+      expect(limited.counts).toEqual(output.counts);
+      expect(limited.keptCounts.total).toBeLessThanOrEqual(output.stages.length);
+
+      const missing = await catchDomainError(() =>
+        callAgentTool(backend, 'plan_review', { version: '不存在' }),
+      );
+      expect(missing.code).toBe('NODE_NOT_FOUND');
+      const badLimit = await catchDomainError(() =>
+        callAgentTool(backend, 'plan_review', { version, limit: 0 }),
+      );
+      expect(badLimit.code).toBe('INVALID_ARGUMENT');
+      const tooLarge = await catchDomainError(() =>
+        callAgentTool(backend, 'plan_review', { version, limit: 501 }),
+      );
+      expect(tooLarge.code).toBe('INVALID_ARGUMENT');
+      const extra = await catchDomainError(() =>
+        callAgentTool(backend, 'plan_review', { version, approve: true }),
+      );
+      expect(extra.code).toBe('INVALID_ARGUMENT');
+
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(svc.revision).toBe(revision);
+      expect(svc.state.events).toHaveLength(eventCount);
+    });
+
+    it('Demo：plan_review → propose_replan 只落一条待批提案，plan 侧可见且未应用', async () => {
+      const { svc, version } = planReviewDemo();
+      const { backend, dispatch } = memoryBackend(svc);
+      const revision = svc.revision;
+      const eventCount = svc.state.events.length;
+
+      const review = (await callAgentTool(backend, 'plan_review', { version })) as PlanReview;
+      const draft = sampleReplanDraft(review, version);
+      expect(draft.addresses).toHaveLength(2);
+
+      const dry = (await callAgentTool(backend, 'propose_replan', {
+        draft,
+        dryRun: true,
+      })) as ProposeReplanOutput;
+      expect(dry).toMatchObject({
+        proposalOnly: true,
+        dryRun: true,
+        baselineRevision: revision,
+        versionId: version,
+        addresses: draft.addresses,
+        blocking: 0,
+        revision: null,
+        eventIds: [],
+      });
+      expect(dry.commands).toBeGreaterThan(0);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(projectProposals(svc.state)).toEqual([]);
+
+      const written = (await callAgentTool(backend, 'propose_replan', {
+        draft,
+      })) as ProposeReplanOutput;
+      expect(written).toMatchObject({
+        proposalOnly: true,
+        dryRun: false,
+        baselineRevision: revision,
+        versionId: version,
+        addresses: draft.addresses,
+        blocking: 0,
+        revision: revision + 1,
+      });
+      expect(written.eventIds).toHaveLength(1);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      const [command, expectedRevision] = dispatch.mock.calls[0]!;
+      expect(expectedRevision).toBe(revision);
+      expect(command.type).toBe('record_proposal');
+      if (command.type !== 'record_proposal') throw new Error('期望 record_proposal');
+      expect(command.commands.length).toBe(written.commands);
+      expect(command.commands.every((entry) => entry.type !== 'resolve_proposal')).toBe(true);
+
+      // 只成案：内嵌命令未执行，只追加 plan.proposed；plan 侧可见待批提案。
+      expect(svc.state.events).toHaveLength(eventCount + 1);
+      expect(svc.state.events.at(-1)!.type).toBe('plan.proposed');
+      expect(svc.state.events.some((event) => event.type === 'plan.approved')).toBe(false);
+      expect(Object.values(svc.state.items).some((item) => item.name === '登录事项')).toBe(false);
+      expect(projectProposals(svc.state)).toMatchObject([
+        { proposalId: written.proposalId, planId: written.planId, status: 'proposed' },
+      ]);
+
+      const after = (await callAgentTool(backend, 'plan_review', { version })) as PlanReview;
+      expect(after.stages.flatMap((stage) => stage.actions).length).toBeGreaterThan(0);
+    });
+
+    it('propose_replan：基线过期 / 未知 address / 非白名单 / 未知参数 / blocking 都 fail fast 且不 dispatch', async () => {
+      const { svc, version } = planReviewDemo();
+      const { backend, dispatch } = memoryBackend(svc);
+      const revision = svc.revision;
+      const review = (await callAgentTool(backend, 'plan_review', { version })) as PlanReview;
+      const sample = sampleReplanDraft(review, version);
+      const baseDraft = (overrides: Record<string, unknown> = {}) => ({
+        ...sample,
+        ...overrides,
+      });
+
+      const stale = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_replan', {
+          draft: baseDraft({ baseRevision: revision - 1 }),
+        }),
+      );
+      expect(stale.code).toBe('VERSION_CONFLICT');
+      expect(stale.details).toMatchObject({
+        baseRevision: revision - 1,
+        currentRevision: revision,
+      });
+
+      const unknownAddress = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_replan', {
+          draft: baseDraft({ addresses: ['signal:source:unmapped_chunk:missing'] }),
+        }),
+      );
+      expect(unknownAddress.code).toBe('INVALID_ARGUMENT');
+
+      const duplicateAddress = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_replan', {
+          draft: baseDraft({ addresses: [sample.addresses[0], sample.addresses[0]] }),
+        }),
+      );
+      expect(duplicateAddress.code).toBe('DUPLICATE');
+
+      const unknownField = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_replan', {
+          draft: baseDraft({
+            draft: { ...sample.draft, extra: true },
+          }),
+        }),
+      );
+      expect(unknownField.code).toBe('INVALID_ARGUMENT');
+
+      const missingDraft = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_replan', {}),
+      );
+      expect(missingDraft.code).toBe('INVALID_ARGUMENT');
+      const badDryRun = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_replan', { draft: sample, dryRun: 'yes' }),
+      );
+      expect(badDryRun.code).toBe('INVALID_ARGUMENT');
+      const extraArg = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_replan', { draft: sample, apply: true }),
+      );
+      expect(extraArg.code).toBe('INVALID_ARGUMENT');
+
+      const item = sample.draft.items[0]!;
+      const blocked = await catchDomainError(() =>
+        callAgentTool(backend, 'propose_replan', {
+          draft: baseDraft({
+            draft: { ...sample.draft, items: [{ ...item, parent: 'i-login' }] },
+          }),
+        }),
+      );
+      expect(blocked.code).toBe('PLAN_CHECK_BLOCKED');
+      expect(blocked.details).toMatchObject({
+        versionId: version,
+        blocking: expect.any(Number),
+      });
+      expect(
+        (blocked.details['findings'] as Array<{ code: string }>).map((finding) => finding.code),
+      ).toContain('parent_cycle');
+
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(svc.revision).toBe(revision);
+      expect(projectProposals(svc.state)).toEqual([]);
+    });
   });
 
   it('record_change / check_plan / propose_plan 不调用 git', async () => {
