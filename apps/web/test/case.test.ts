@@ -3,6 +3,7 @@ import {
   DomainError,
   ProjectService,
   caseActionPlan,
+  caseFactIds,
   createSequentialIds,
   createSteppingClock,
   createSystemContext,
@@ -16,9 +17,11 @@ import {
   caseEmptyText,
   caseApplyRequest,
   caseErrorText,
+  caseNarrativeView,
   caseOptionCommand,
   caseOptionDryRun,
   caseOptionError,
+  caseOptionNeedsConfirmation,
   caseOptionReasonRequired,
   caseOptionRequirementText,
   caseOptionWrites,
@@ -142,6 +145,28 @@ function openRoundItem(svc: ProjectService): string {
   svc.dispatch({ type: 'change_status', nodeId: itemId, to: 'in_progress' });
   svc.dispatch({ type: 'open_round', itemId, intent: '推进这一轮', reason: '开始' });
   return itemId;
+}
+
+function addVersion(svc: ProjectService, name: string): string {
+  const events = svc.dispatch({
+    type: 'create_node',
+    parentId: svc.rootId,
+    input: { name, type: 'version' },
+  });
+  const id = events.find((event) => event.nodeId !== null)?.nodeId;
+  if (id === undefined || id === null) throw new Error('期望版本创建事件');
+  return id;
+}
+
+function addRisk(svc: ProjectService, versionId: string, name: string): string {
+  const events = svc.dispatch({
+    type: 'create_node',
+    parentId: versionId,
+    input: { name, type: 'risk', metadata: { severity: 'high' } },
+  });
+  const id = events.find((event) => event.nodeId !== null)?.nodeId;
+  if (id === undefined || id === null) throw new Error('期望风险创建事件');
+  return id;
 }
 
 /** 每个写选项一份合法输入：reviewAt 只给 deferred，其余选项留空。 */
@@ -337,6 +362,8 @@ describe('判断会话：应用选项', () => {
 
     expect(apply).toBeDefined();
     expect(caseOptionReasonRequired(apply)).toBe(false);
+    // 应用永远先展示 dry-run 摘要，不与确认合成一步。
+    expect(caseOptionNeedsConfirmation(apply)).toBe(true);
     expect(caseOptionCommand(svc.state, judgement, apply, EMPTY_CASE_SESSION_INPUT)).toEqual([
       { type: 'set_project_direction', expectation: '方向' },
     ]);
@@ -444,5 +471,218 @@ describe('判断会话：五类案件共享 core 映射', () => {
       cli.events.map((event) => ({ type: event.type, payload: event.payload })),
     );
     expect(web.events[0]!.type).toBe('inquiry.answered');
+  });
+});
+
+describe('判断会话：风险与交付', () => {
+  it('风险：处置选项与 CLI 同命令；理由与复核日期由 core 校验', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    const riskId = addRisk(svc, version, '高风险');
+    svc.dispatch({
+      type: 'record_risk_disposition',
+      riskId,
+      decision: 'watch',
+      reason: '稍后复核',
+      reviewAt: '2026-11-15',
+    });
+
+    const judgement = buildCaseSession(svc.state, riskId);
+    expect(judgement.target).toEqual({ kind: 'risk', id: riskId });
+    expect(judgement.options.map((option) => option.key)).toEqual([
+      'dispose:accept',
+      'dispose:mitigate',
+      'dispose:watch',
+      'open',
+    ]);
+
+    const mitigate = judgement.options.find((option) => option.key === 'dispose:mitigate')!;
+    const input = {
+      ...EMPTY_CASE_SESSION_INPUT,
+      reason: '加监控',
+      reviewAt: '2026-12-31',
+    };
+    expect(caseOptionCommand(svc.state, judgement, mitigate, input)).toEqual(
+      caseActionPlan(svc.state, judgement, 'dispose:mitigate', input).commands,
+    );
+    expect(caseOptionCommand(svc.state, judgement, mitigate, input)).toEqual([
+      {
+        type: 'record_risk_disposition',
+        riskId,
+        decision: 'mitigate',
+        reason: '加监控',
+        reviewAt: '2026-12-31',
+      },
+    ]);
+    expect(
+      caseOptionError(svc.state, judgement, mitigate, { ...input, reason: '' }),
+    ).toContain('INVALID_ARGUMENT');
+    expect(
+      caseOptionError(svc.state, judgement, mitigate, { ...input, reviewAt: '2026-13-40' }),
+    ).toContain('INVALID_ARGUMENT');
+    // 风险处置既不是不可逆也不是人专属：不需要额外的确认页。
+    expect(caseOptionNeedsConfirmation(mitigate)).toBe(false);
+  });
+
+  it('交付：ship / hold 都是人专属，必须先看后果摘要；命令与 CLI 一致', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+
+    const judgement = buildCaseSession(svc.state, `delivery:${version}`);
+    expect(judgement.target).toEqual({ kind: 'delivery', id: version });
+    const ship = judgement.options.find((option) => option.key === 'delivery:ship')!;
+    const hold = judgement.options.find((option) => option.key === 'delivery:hold')!;
+    expect(ship).toMatchObject({ irreversible: true, humanOnly: true });
+    expect(hold).toMatchObject({ humanOnly: true });
+    expect(caseOptionNeedsConfirmation(ship)).toBe(true);
+    expect(caseOptionNeedsConfirmation(hold)).toBe(true);
+
+    const input = { ...EMPTY_CASE_SESSION_INPUT, reason: '暂缓交付' };
+    expect(caseOptionCommand(svc.state, judgement, hold, input)).toEqual(
+      caseActionPlan(svc.state, judgement, 'delivery:hold', { reason: input.reason })
+        .commands,
+    );
+    expect(caseOptionCommand(svc.state, judgement, hold, input)).toEqual([
+      { type: 'record_delivery', versionId: version, decision: 'hold', reason: '暂缓交付' },
+    ]);
+    expect(
+      caseOptionError(svc.state, judgement, hold, EMPTY_CASE_SESSION_INPUT),
+    ).toContain('INVALID_ARGUMENT');
+    expect(
+      caseOptionError(svc.state, judgement, hold, { ...input, reviewAt: '2026-12-31' }),
+    ).toContain('不支持复核点');
+  });
+});
+
+describe('判断会话：案件论证只留在浏览器', () => {
+  it('合法叙事：展示 claims、已命中引用与叙事未知，不改变案件', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc);
+    const judgement = buildCaseSession(svc.state, proposalId);
+    const text = JSON.stringify({
+      schemaVersion: 'case-narrative/v1',
+      claims: [
+        {
+          text: '为什么选这个：提案未过期',
+          cites: [`proposal:${proposalId}`, `revision:current:${judgement.revision}`],
+        },
+        { text: '最强反方：只有一条命令', cites: ['command:0:set_project_direction'] },
+      ],
+      recommendedOptionKey: 'reject',
+      unknowns: ['缺少执行后的回滚证据'],
+    });
+    const before = JSON.stringify(judgement);
+
+    expect(caseNarrativeView(judgement, '   ')).toEqual({ kind: 'empty' });
+    const view = caseNarrativeView(judgement, text);
+    expect(view.kind).toBe('ready');
+    if (view.kind !== 'ready') throw new Error('期望叙事通过校验');
+    expect(view.report.notice).toBe('论证是材料，不是裁决');
+    expect(view.report.claims.map((claim) => claim.cites)).toEqual([
+      [`proposal:${proposalId}`, `revision:current:${judgement.revision}`],
+      ['command:0:set_project_direction'],
+    ]);
+    expect(view.report.recommendedOptionKey).toBe('reject');
+    expect(view.report.warning).toBeNull();
+    expect(view.report.unknowns).toEqual(['缺少执行后的回滚证据']);
+
+    // 只读：不修改案件、选项或建议，也不写任何事件。
+    expect(JSON.stringify(judgement)).toBe(before);
+    expect(svc.state.project.revision).toBe(judgement.revision);
+  });
+
+  it('未知引用：整份拒绝并逐条列出 rejected cites 与位置', () => {
+    const svc = makeService();
+    const proposalId = recordProposal(svc);
+    const judgement = buildCaseSession(svc.state, proposalId);
+    const text = JSON.stringify({
+      schemaVersion: 'case-narrative/v1',
+      claims: [
+        { text: '第一条', cites: [`proposal:${proposalId}`, 'command:9:missing'] },
+        { text: '第二条', cites: ['agenda:nope'] },
+      ],
+    });
+
+    const view = caseNarrativeView(judgement, text);
+    expect(view).toMatchObject({
+      kind: 'error',
+      code: 'INVALID_ARGUMENT',
+      reason: 'unknown_cite',
+      path: '$.claims[0].cites[1]',
+    });
+    if (view.kind !== 'error') throw new Error('期望叙事被拒绝');
+    expect(view.rejected).toEqual([
+      { path: '$.claims[0].cites[1]', cite: 'command:9:missing' },
+      { path: '$.claims[1].cites[0]', cite: 'agenda:nope' },
+    ]);
+  });
+
+  it('不可逆推荐：不采纳叙事推荐，展示 warning 与核心建议', () => {
+    const svc = makeService();
+    const version = addVersion(svc, 'V0.1');
+    svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    const judgement = buildCaseSession(svc.state, `delivery:${version}`);
+    const text = JSON.stringify({
+      schemaVersion: 'case-narrative/v1',
+      claims: [{ text: '直接放行', cites: [`delivery:${version}`] }],
+      recommendedOptionKey: 'delivery:ship',
+    });
+
+    const view = caseNarrativeView(judgement, text);
+    expect(view.kind).toBe('ready');
+    if (view.kind !== 'ready') throw new Error('期望叙事通过校验');
+    expect(view.report.recommendedOptionKey).toBeNull();
+    expect(view.report.warning).toMatchObject({
+      code: 'irreversible_recommendation',
+      optionKey: 'delivery:ship',
+      coreRecommendation: 'open',
+    });
+  });
+
+  it('坏 JSON：返回固定原因码，不把异常抛给页面', () => {
+    const svc = makeService();
+    const judgement = buildCaseSession(svc.state);
+
+    const view = caseNarrativeView(judgement, '{"claims":');
+    expect(view).toMatchObject({ kind: 'error', reason: 'bad_json', path: '$', rejected: [] });
+  });
+});
+
+describe('判断会话：交付 Demo', () => {
+  it('打开交付案件 → 粘贴论证通过引用校验 → hold 填理由 → 切到下一条', () => {
+    const svc = makeService();
+    const first = addVersion(svc, 'V0.1');
+    const second = addVersion(svc, 'V0.2');
+    for (const version of [first, second]) {
+      svc.dispatch({ type: 'change_status', nodeId: version, to: 'review' });
+    }
+
+    // 显式打开第二个交付案件（判断会话的 pinned target）。
+    const judgement = buildCaseSession(svc.state, `delivery:${second}`);
+    expect(judgement.target).toEqual({ kind: 'delivery', id: second });
+
+    // 粘贴论证：引用本案事实 id 时通过校验。
+    const text = JSON.stringify({
+      schemaVersion: 'case-narrative/v1',
+      claims: [{ text: '交付门禁未满足', cites: [`delivery:${second}`] }],
+      unknowns: ['缺少 ship 证据'],
+    });
+    expect(caseNarrativeView(judgement, text).kind).toBe('ready');
+    expect(caseFactIds(judgement)).toContain(`delivery:${second}`);
+
+    // 选择 hold 并填理由：先确认，再提交 core 生成的命令。
+    const hold = judgement.options.find((option) => option.key === 'delivery:hold')!;
+    const input = { ...EMPTY_CASE_SESSION_INPUT, reason: '暂缓交付' };
+    expect(caseOptionNeedsConfirmation(hold)).toBe(true);
+    const commands = caseOptionCommand(svc.state, judgement, hold, input);
+    expect(commands).toEqual([
+      { type: 'record_delivery', versionId: second, decision: 'hold', reason: '暂缓交付' },
+    ]);
+    for (const command of commands) svc.dispatch(command);
+
+    // 成功后页面清空 pin：下一条是队列里的第一个交付案件。
+    const next = buildCaseSession(svc.state);
+    expect(next.target).toEqual({ kind: 'delivery', id: first });
   });
 });

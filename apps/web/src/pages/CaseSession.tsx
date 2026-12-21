@@ -1,15 +1,21 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  CASE_NARRATIVE_NOTICE,
+  DomainError,
   RISK_DISPOSITION_LABELS,
   buildCase,
+  buildCaseNarrative,
   caseActionPlan,
   nextCase,
+  parseCaseNarrativeText,
   projectDecisions,
   type Case,
   type CaseDecisionSection,
   type CaseDeliverySection,
   type CaseFindingSection,
   type CaseInquirySection,
+  type CaseNarrativeRejectedCite,
+  type CaseNarrativeReport,
   type CaseOption,
   type CaseOptionKey,
   type CaseProposalSection,
@@ -96,6 +102,16 @@ export function caseEmptyText(judgement: Case): string | null {
 /** 该选项是否会写入命令；open / hold 只读。 */
 export function caseOptionWrites(option: CaseOption): boolean {
   return option.command !== null && option.key !== 'open' && option.key !== 'hold';
+}
+
+/**
+ * 执行前是否必须先展示后果摘要。
+ *
+ * 不可逆、人专属（交付裁决、决定、最终受理）以及 apply 都必须先确认；
+ * 页面不自己判断后果，只读 core 选项上的既定标记。
+ */
+export function caseOptionNeedsConfirmation(option: CaseOption): boolean {
+  return option.key === 'apply' || option.irreversible || option.humanOnly;
 }
 
 /** 需要理由的写选项；批准与应用的理由可选。 */
@@ -189,6 +205,19 @@ export function caseOptionError(
       return `INVALID_TRANSITION：决定已${
         record.status === 'resolved' ? '裁决' : '被取代'
       }：不能再执行选项 ${optionKey}`;
+    }
+    return null;
+  }
+
+  if (judgement.risk !== null || judgement.delivery !== null) {
+    // 风险 / 交付的必填字段、长度与复核日期规则全部在 core：页面只转发。
+    try {
+      caseActionPlan(state, judgement, option.key, {
+        reason,
+        reviewAt: input.reviewAt,
+      });
+    } catch (caught) {
+      return caseErrorText(caught);
     }
     return null;
   }
@@ -317,8 +346,67 @@ export function caseOptionDryRun(
     commands: commands.map(
       (command, index) => `${index + 1}. [${command.type}] ${JSON.stringify(command)}`,
     ),
-    note: '确认后只提交这一批命令；失败会保留当前案件。',
+    note: option.humanOnly
+      ? '人专属操作：确认后只提交这一批命令；失败会保留当前案件。'
+      : '确认后只提交这一批命令；失败会保留当前案件。',
   };
+}
+
+// ---------------------------------------------------------------------------
+// 案件论证：只在浏览器里校验与展示，不发送、不写库
+// ---------------------------------------------------------------------------
+
+/** 论证面板的三种状态：空、通过校验、整份拒绝。 */
+export type CaseNarrativeView =
+  | { kind: 'empty' }
+  | { kind: 'ready'; report: CaseNarrativeReport }
+  | {
+      kind: 'error';
+      code: string;
+      message: string;
+      reason: string | null;
+      path: string | null;
+      /** unknown_cite 时逐条列出被拒绝的引用；其它错误为空。 */
+      rejected: CaseNarrativeRejectedCite[];
+    };
+
+function rejectedCites(value: unknown): CaseNarrativeRejectedCite[] {
+  if (!Array.isArray(value)) return [];
+  const rejected: CaseNarrativeRejectedCite[] = [];
+  for (const entry of value) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const record = entry as Record<string, unknown>;
+    const path = record['path'];
+    const cite = record['cite'];
+    if (typeof path === 'string' && typeof cite === 'string') {
+      rejected.push({ path, cite });
+    }
+  }
+  return rejected;
+}
+
+/**
+ * 把粘贴 / 选择的 case-narrative/v1 文本校验成可渲染材料。
+ *
+ * 解析、引用校验与不可逆推荐警告全部来自 core；页面只把结果分类展示。
+ * 纯函数：不修改案件、不写库、不发请求。
+ */
+export function caseNarrativeView(judgement: Case, text: string): CaseNarrativeView {
+  if (text.trim().length === 0) return { kind: 'empty' };
+  try {
+    const report = buildCaseNarrative(judgement, parseCaseNarrativeText(text));
+    return { kind: 'ready', report };
+  } catch (caught) {
+    const details = caught instanceof DomainError ? caught.details : {};
+    return {
+      kind: 'error',
+      code: caught instanceof DomainError ? caught.code : 'INVALID_ARGUMENT',
+      message: caught instanceof Error ? caught.message : String(caught),
+      reason: typeof details['reason'] === 'string' ? details['reason'] : null,
+      path: typeof details['path'] === 'string' ? details['path'] : null,
+      rejected: rejectedCites(details['rejected']),
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -700,6 +788,121 @@ function DeliveryPanel({ delivery }: { delivery: CaseDeliverySection }) {
   );
 }
 
+function NarrativePanel({
+  judgement,
+  text,
+  onText,
+}: {
+  judgement: Case;
+  text: string;
+  onText: (value: string) => void;
+}) {
+  const view = useMemo(() => caseNarrativeView(judgement, text), [judgement, text]);
+  return (
+    <section className="inbox-group">
+      <header className="inbox-group-head">
+        <h2>案件论证</h2>
+        <span className="muted small">case-narrative/v1 · 只留在浏览器</span>
+      </header>
+      <p className="muted small">
+        {CASE_NARRATIVE_NOTICE}：每条论证必须引用本案事实 id；不写库、不发请求，刷新即消失。
+      </p>
+      <label className="field">
+        <span>粘贴论证 JSON</span>
+        <textarea
+          rows={5}
+          value={text}
+          placeholder='{"schemaVersion":"case-narrative/v1","claims":[{"text":"…","cites":["proposal:…"]}]}'
+          onChange={(event) => onText(event.target.value)}
+        />
+      </label>
+      <label className="field">
+        <span>或选择本地文件</span>
+        <input
+          type="file"
+          accept=".json,application/json"
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            // 文件只在浏览器里读取；读完清空 input，方便再次选择同一文件。
+            if (file !== undefined) void file.text().then(onText);
+            event.target.value = '';
+          }}
+        />
+      </label>
+
+      {view.kind === 'empty' ? (
+        <p className="muted small">（还没有论证）</p>
+      ) : view.kind === 'error' ? (
+        <div className="notice notice-warn">
+          <p>
+            <code>{view.code}</code>：{view.message}
+          </p>
+          {view.reason === null ? null : (
+            <p className="muted small">
+              原因：{view.reason}
+              {view.path === null ? '' : ` · ${view.path}`}
+            </p>
+          )}
+          {view.rejected.length === 0 ? null : (
+            <>
+              <p>被拒绝的引用 {view.rejected.length} 条：</p>
+              <ul>
+                {view.rejected.map((entry) => (
+                  <li key={`${entry.path}:${entry.cite}`}>
+                    <code>{entry.path}</code> → <code>{entry.cite}</code>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+      ) : (
+        <>
+          <p className="notice notice-ok">
+            {view.report.notice}（{view.report.schemaVersion}）
+          </p>
+          <ol>
+            {view.report.claims.map((claim) => (
+              <li key={claim.index}>
+                {claim.text}
+                <div className="muted small">
+                  引用：
+                  {claim.cites.map((cite) => (
+                    <code key={cite}> {cite}</code>
+                  ))}
+                </div>
+              </li>
+            ))}
+          </ol>
+          {view.report.warning === null ? (
+            <p className="muted small">
+              叙事推荐：{view.report.recommendedOptionKey ?? '无'}（不替代核心建议）
+            </p>
+          ) : (
+            <div className="notice notice-warn">
+              <strong>{view.report.warning.message}</strong>
+              <p>
+                叙事推荐：{view.report.warning.optionKey}（{view.report.warning.optionLabel}）
+                · 核心建议保持不变：{view.report.warning.coreRecommendation ?? '无'}
+              </p>
+            </div>
+          )}
+          {view.report.unknowns.length === 0 ? null : (
+            <>
+              <h4>叙事声明的未知 {view.report.unknowns.length}</h4>
+              <ul>
+                {view.report.unknowns.map((unknown, index) => (
+                  <li key={index}>{unknown}</li>
+                ))}
+              </ul>
+            </>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 function AgendaPanel({ judgement }: { judgement: Case }) {
   const agenda = judgement.agenda;
   if (agenda === null) {
@@ -800,6 +1003,7 @@ export function CaseSessionPage({
   const writable = canWrite(me.role);
   const [pinnedRef, setPinnedRef] = useState<string | null>(selectedNodeId ?? null);
   const [input, setInput] = useState<CaseSessionInput>(EMPTY_CASE_SESSION_INPUT);
+  const [narrative, setNarrative] = useState('');
   const [busyKey, setBusyKey] = useState<CaseOptionKey | null>(null);
   const [pending, setPending] = useState<{
     option: CaseOption;
@@ -834,6 +1038,8 @@ export function CaseSessionPage({
 
   useEffect(() => {
     setInput(EMPTY_CASE_SESSION_INPUT);
+    // 论证只属于当前案件：换案（含成功后前进）即清空，不跨案件保留。
+    setNarrative('');
     setPending(null);
     setError(null);
   }, [caseKey]);
@@ -900,16 +1106,13 @@ export function CaseSessionPage({
         setError(caseErrorText(caught));
         return;
       }
-      if (option.irreversible) {
-        setPending({
-          option,
-          commands: applyRequest.commands,
-          dryRun: caseOptionDryRun(judgement, option, applyRequest.commands),
-          applyRequest,
-        });
-        return;
-      }
-      runApply(option, applyRequest);
+      // 应用永远先展示 dry-run 摘要：不把「确认」与「执行」并成一步。
+      setPending({
+        option,
+        commands: applyRequest.commands,
+        dryRun: caseOptionDryRun(judgement, option, applyRequest.commands),
+        applyRequest,
+      });
       return;
     }
     let commands: Command[];
@@ -923,7 +1126,7 @@ export function CaseSessionPage({
       setError('INVALID_ARGUMENT：该选项不写入任何命令');
       return;
     }
-    if (option.irreversible) {
+    if (caseOptionNeedsConfirmation(option)) {
       setPending({
         option,
         commands,
@@ -1021,6 +1224,12 @@ export function CaseSessionPage({
               <DeliveryPanel delivery={judgement.delivery} />
             )}
 
+            <NarrativePanel
+              judgement={judgement}
+              text={narrative}
+              onText={(value) => setNarrative(value)}
+            />
+
             <section className="inbox-group">
               <header className="inbox-group-head">
                 <h2>处理</h2>
@@ -1108,7 +1317,9 @@ export function CaseSessionPage({
                           />
                         </label>
                       ) : null}
-                      {option.key === 'resolve:deferred' && writes ? (
+                      {(option.key === 'resolve:deferred' ||
+                        option.key.startsWith('dispose:')) &&
+                      writes ? (
                         <label className="field">
                           <span>复核日期（可选，YYYY-MM-DD）</span>
                           <input
@@ -1119,6 +1330,11 @@ export function CaseSessionPage({
                             }
                           />
                         </label>
+                      ) : null}
+                      {option.key.startsWith('delivery:') && writes ? (
+                        <p className="muted small">
+                          交付裁决必须填写理由；不支持复核点（它只用于风险处置）。
+                        </p>
                       ) : null}
 
                       {writes ? (
@@ -1160,7 +1376,11 @@ export function CaseSessionPage({
 
               {pending === null ? null : (
                 <div className="notice notice-warn">
-                  <strong>不可逆操作：{pending.option.label}</strong>
+                  <strong>
+                    {pending.option.irreversible ? '不可逆操作' : '需要确认'}：
+                    {pending.option.label}
+                  </strong>
+                  <p>{pending.option.consequence}</p>
                   <p>{pending.dryRun.note}</p>
                   <ol>
                     {pending.dryRun.commands.map((command, index) => (
