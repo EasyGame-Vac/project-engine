@@ -1016,6 +1016,116 @@ record_scope_change / record_review / record_experience / record_risk_dispositio
 `converge_context`（只读）与 `propose_convergence`（只写提案，不批准、不应用）。协议口径见
 [实现决策](docs/实现决策.md) §49。
 
+### 计划体检与重规划：体检是注意力，修订是提案
+
+```bash
+# 1. 计划体检（只读）：固定阶段 source → promise → outcome → experience → delivery，
+#    每阶段只搬运一个既有投影；动作保留来源 code / 引用 / 严重度 / 说明 / 关闭提示。
+#    --limit 只截断每阶段动作（1–500），counts 仍按全量。
+pnpm rdhub plan review <版本>
+pnpm rdhub plan review <版本> --limit 10 --json
+
+# 2. 重规划上下文（只读）：同一批信号（稳定 ref signal:<stage>:<code>:<refId>）+
+#    版本 / 子句 / 预期 / 已确认 Q&A / 现有树 / 空骨架 + 来源块 / 活动论证 / 未答问询 /
+#    facts[] + 计数 / 截断 + 草案合同；--out 写文件，--json 输出完整协议（与 --out 同用只输出写入摘要）。
+pnpm rdhub replan context <版本>
+pnpm rdhub replan context <版本> --limit 10 --json --out replan-context.json
+
+# 3. 修订草案骨架（只读；--out 只写本地文件）：基线、当前信号的 addresses 与空版本草案。
+#    骨架不是自动生成的修订：目标 / 系统 / 事项 / 交付 / 预期仍要人或 Agent 填写。
+pnpm rdhub replan draft <版本> --out replan-draft.json
+
+# 4. 编辑 replan-draft.json：addresses 只能引用上面 signals[].ref；draft 是 version-draft/v1。
+#    保留骨架里的 baseRevision / version / draftId，至少补一个目标、事项、系统或交付 / 预期变更。
+
+# 5. 预演：解析信封、校验基线 / addresses / 版本归属与版本草案，并跑命令层预演；不落库。
+pnpm rdhub replan propose --from replan-draft.json --dry-run
+
+# 6. 成案：只记录一条 record_proposal（plan.proposed），不批准、不应用、不执行内嵌命令。
+pnpm rdhub replan propose --from replan-draft.json
+
+# 7. 人批准，再应用：批准只写 plan.approved；应用才把内嵌的既有命令整批原子落库。
+pnpm rdhub plan approve <提案 id> --reason "同意修订"
+pnpm rdhub plan apply <提案 id>
+
+# 8. 应用后重新体检：信号不会自动关闭，也不保证一次修订全覆盖。
+pnpm rdhub plan review <版本>
+```
+
+一份可提交的 `replan-draft/v1` 形状如下（把版本、revision 与 addresses 换成实际值；`draft` 沿用
+`replan draft` 骨架）：
+
+```json
+{
+  "schemaVersion": "replan-draft/v1",
+  "baseRevision": 42,
+  "reason": "承诺子句 c1 没有目标：补目标与事项",
+  "addresses": ["signal:promise:clause_unmapped:c1"],
+  "draft": {
+    "schemaVersion": "version-draft/v1",
+    "draftId": "replan-v1-42",
+    "version": "V1.0",
+    "baseRevision": 42,
+    "delivery": null,
+    "expectation": null,
+    "goals": [
+      {
+        "key": "g-login",
+        "name": "登录可用",
+        "content": "让用户能登录",
+        "kind": "implementation",
+        "items": ["i-login"],
+        "serves": ["c1"]
+      }
+    ],
+    "systems": [],
+    "items": [
+      {
+        "key": "i-login",
+        "name": "登录事项",
+        "goal": "g-login",
+        "type": null,
+        "parent": null,
+        "system": null,
+        "criteria": [{ "description": "登录可用", "required": true }],
+        "dependsOn": []
+      }
+    ]
+  }
+}
+```
+
+如果版本当前没有信号，`replan context` 仍可读取（`signals` 为空），但 `replan draft` 的 `addresses`
+也是空，`replan propose` 会拒绝（addresses 至少 1 条）：「没有信号」不是「计划已通过」，只是没有
+可回应的修订入口。
+
+`draft propose` 是不经过计划体检的通用版本草案入口，和 `replan propose` 共用同一条编译路径：
+
+```bash
+pnpm rdhub draft propose version-draft.json --phase structure --dry-run
+pnpm rdhub draft propose version-draft.json --phase structure --id proposal:login --reason "补登录目标"
+pnpm rdhub draft propose version-draft.json --phase wiring   # 结构阶段已应用后
+```
+
+`replan propose` 固定按结构阶段（已有 `draftKey` 或结构已应用时走增量）编译，不接受 `--phase`；
+接线阶段仍用 `draft propose --phase wiring`。
+
+**固定边界**：
+
+- **计划体检是注意力，不是门禁**：它只提示计划可能哪里已经不对，不判断信号真假，也不改树；不新增门禁，
+  不改变 `ready / complete / work close / ship`。
+- **草案提案不是执行**：`replan propose` / `draft propose` 只写一条 `record_proposal`，内嵌命令不执行。
+- **提案不是批准**：提案只是待裁决的审查批次；`plan approve` 才写批准（有代批授权时也只追加批准）。
+- **批准不等于应用**：`plan approve` 不执行任何命令；只有 `plan apply` 整批原子应用后才改变版本 / 目标 /
+  事项 / 验收条件 / 进度。
+- **已提案不是已修订**：提案存在（甚至已批准）都不等于版本结构已改变；以应用后的读回为准。
+
+已知缺口（都不是已有能力）：不会自动生成修订草案（`replan draft` 只是占位骨架）；`addresses` 只校验
+命中信号 ref，不校验草案是否真的回应了信号；没有批量应用（一次只应用一份提案）；来源块与目标 / 事项 /
+验收条件仍没有对齐；`replan propose` 不接受 `--limit`，按默认阶段上限重建上下文，信号被截断时 addresses
+可能命中不了。MCP 工具为 `plan_review`（只读）与 `propose_replan`（只写提案，不批准、不应用）；Web
+版本页「计划体检」页签只读。协议口径见 [实现决策](docs/实现决策.md) §66。
+
 ### 需求源头：来源是引用账本，不是文档库
 
 来源只把需求原文与引用锚点记成一条 `source.recorded` 事件，不建实体表、不复制原文、不解析成目标或事项。
